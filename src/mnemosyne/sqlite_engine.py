@@ -3689,9 +3689,7 @@ class SqliteEngine:
     ) -> dict[str, Any] | None:
         tenant_id, branch, max_trust, max_sensitivity = key
         old = entry["oracle"]
-        if old.policy is not self.policy or old.adapters is not self.adapters:
-            return None
-        if revision == entry["revision"]:
+        if revision == entry["revision"] and old.policy is self.policy and old.adapters is self.adapters:
             return entry
         changes = self._source_changes(conn, tenant_id, entry["revision"], revision)
         if changes is None:
@@ -3942,9 +3940,9 @@ class SqliteEngine:
         entry: dict[str, Any], revision: int,
     ) -> dict[str, Any] | None:
         old = entry["oracle"]
-        if old.policy is not self.policy or old.adapters is not self.adapters:
-            return None
-        if revision == entry["revision"]:
+        # Hydrated rows do not depend on the adapters or policy (the key carries what the
+        # SQL does), so a swap (e.g. a host's local-recall fallback) only needs a new oracle.
+        if revision == entry["revision"] and old.policy is self.policy and old.adapters is self.adapters:
             return entry
         changes = self._source_changes(conn, target, entry["revision"], revision)
         if changes is None or "relations" in changes:

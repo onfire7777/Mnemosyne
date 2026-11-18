@@ -920,3 +920,35 @@ def test_evidence_blob_cache_rows_equal_select_star(tmp_path: Path, monkeypatch:
         assert cached == plain
     finally:
         engine.close()
+
+
+def test_change_log_oracles_survive_adapter_swap_without_rehydrating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
+    root = tmp_path / "root"
+    _seed_sqlite_root(root)
+    engine = SqliteEngine(root)
+    try:
+        calls = {"n": 0}
+        real_scan = SqliteEngine._hydrate_scan_oracle
+
+        def scan(self, *a, **k):
+            calls["n"] += 1
+            return real_scan(self, *a, **k)
+
+        monkeypatch.setattr(SqliteEngine, "_hydrate_scan_oracle", scan)
+        filt = {"tenant_id": TENANT, "branch": "main"}
+        first = engine._scan_oracle(filt)
+        saved = engine.adapters
+        engine.adapters = dc_replace(saved)  # e.g. a host's local-recall fallback
+        swapped = engine._scan_oracle(filt)
+        engine.adapters = saved
+        restored = engine._scan_oracle(filt)
+        assert calls["n"] == 1
+        assert swapped.adapters is not saved and restored.adapters is saved
+        assert list(swapped.evidence) == list(first.evidence) == list(restored.evidence)
+    finally:
+        engine.close()
