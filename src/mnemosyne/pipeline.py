@@ -2257,9 +2257,14 @@ def run_retrieval_pipeline(
         else:
             chronological_order = "earliest_first"
     chronological_window = bool(chronological_order)
+    # Fused routes are already bounded (fuse(k=...)); relevance-ordered routes can hand over
+    # every candidate (a date question's soft fallback scores the whole store), which a
+    # cross-encoder cannot score in time. Their head is the relevance order, so rerank the
+    # same width ordinary search reranks.
+    rerank_pool = fused[:max(width, k * 2)] if relevance_order else fused
     reranked = (
         fused if chronological_window or (relevance_order and ops.adapters.reranker.name == "local-similarity")
-        else ops.adapters.reranker.rerank(rerank_query, fused, k=max(k * 2, k))
+        else ops.adapters.reranker.rerank(rerank_query, rerank_pool, k=max(k * 2, k))
     )
     reranked = _diversify_facets(query, reranked, k=max(k, 5))
     if chronological_window:

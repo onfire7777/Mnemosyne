@@ -34,6 +34,9 @@ class LearningStore:
             if hasattr(engine, "_tenant_db_path")
             else ("postgres" if hasattr(engine, "dsn") else "local")
         )
+        # Parsed learning state by tenant at its learning revision (see read()).
+        self._read_cache: dict[str, tuple[int, dict]] = {}
+        self._revision_ready: dict[str, bool] = {}
 
     @contextmanager
     def transaction(self, tenant: str):
@@ -173,8 +176,49 @@ class LearningStore:
             )
 
     def read(self, tenant: str) -> dict:
+        if self.backend == "sqlite":
+            state = self._read_sqlite(tenant)
+            if state is not None:
+                return state
         with self.transaction(tenant) as (state, _):
             return state  # transaction() already hands out a private copy on every backend
+
+    def _read_sqlite(self, tenant: str) -> dict | None:
+        """Read without taking the write lock, reusing the parsed state while the
+        trigger-maintained learning revision is unchanged. Returns a private copy, like
+        transaction(). None (use transaction()) inside an open transaction or when the
+        revision triggers are missing."""
+        with self.lock, self.engine._lock:
+            conn = self.engine._connect(tenant)
+            if conn.in_transaction:
+                return None
+            ready = self._revision_ready.get(tenant)
+            if ready is None:
+                ready = conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'learning_%_revision_%'"
+                ).fetchone()[0] == 3 * len(TABLES)
+                self._revision_ready[tenant] = ready
+            if not ready:
+                return None
+            conn.execute("BEGIN")  # one snapshot for the revision and the rows
+            try:
+                row = conn.execute(
+                    "SELECT revision FROM learning_revisions WHERE tenant_id = ?", (tenant,)
+                ).fetchone()
+                revision = int(row[0]) if row else 0
+                cached = self._read_cache.get(tenant)
+                if cached is None or cached[0] != revision:
+                    state = empty_state()
+                    for key, table in TABLES.items():
+                        for record_key, payload in conn.execute(
+                            f"SELECT record_key, payload FROM {table} WHERE tenant_id=?", (tenant,)
+                        ):
+                            state[key][record_key] = json.loads(payload)
+                    cached = (revision, state)
+                    self._read_cache[tenant] = cached
+            finally:
+                conn.execute("COMMIT")
+            return copy.deepcopy(cached[1])
 
     def history(self, tenant: str) -> list[dict]:
         with self.lock:

@@ -572,6 +572,19 @@ ENSURE_STATEMENTS.extend(
     "payload TEXT NOT NULL, PRIMARY KEY (tenant_id, record_key))"
     for table in LEARNING_TABLES
 )
+# Every learning write bumps the tenant's learning revision, so a reader can reuse state it
+# already parsed while the revision is unchanged (experience/store.py ExperienceStore.read).
+ENSURE_STATEMENTS.append(
+    "CREATE TABLE IF NOT EXISTS learning_revisions (tenant_id TEXT PRIMARY KEY, revision INTEGER NOT NULL)"
+)
+for _learning_table in LEARNING_TABLES:
+    for _operation, _side in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+        ENSURE_STATEMENTS.append(
+            f"CREATE TRIGGER IF NOT EXISTS {_learning_table}_revision_{_operation.lower()} "
+            f"AFTER {_operation} ON {_learning_table} BEGIN "
+            f"INSERT INTO learning_revisions VALUES ({_side}.tenant_id, 1) "
+            "ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1; END"
+        )
 
 # Transaction-coupled source changes let maintained answers revalidate only the
 # affected source dependency closure. These tables contain identifiers only.

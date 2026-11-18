@@ -482,6 +482,21 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
     )
 
 
+class _EvidenceRowWithBlob:
+    """A ``sqlite3.Row`` of evidence read without its ``embedding`` column, plus that BLOB."""
+    __slots__ = ("_row", "_blob")
+
+    def __init__(self, row: sqlite3.Row, blob: bytes | None):
+        self._row = row
+        self._blob = blob
+
+    def __getitem__(self, key: str) -> Any:
+        return self._blob if key == "embedding" else self._row[key]
+
+    def keys(self) -> list[str]:
+        return [*self._row.keys(), "embedding"]
+
+
 def _evidence_from_row(row: sqlite3.Row) -> Evidence:
     """Rehydrate an evidence row through the exact model constructor."""
     signed_provenance = row["signed_provenance"]
@@ -1003,6 +1018,16 @@ class SqliteEngine:
         self._scan_oracle_memo: OrderedDict[
             tuple[Any, ...], tuple[LocalMemoryEngine, dict[str, bytes | None]]
         ] = OrderedDict()
+        # Evidence embedding BLOBs by tenant -> (source revision, {(branch, cid): blob}).
+        # Reading every BLOB dominated each hydration; the memory_source_changes log
+        # names every evidence row changed since a revision, so only those are re-read
+        # (see _evidence_rows). Same kill-switch as the scan-oracle memo.
+        self._evidence_blob_cache: dict[str, tuple[int, dict[tuple[str, str], bytes | None]]] = {}
+        self._source_log_ready: dict[str, bool] = {}
+        # Graph-scope and scan-scope oracles, kept current from the same change log
+        # (see _graph_oracle / _scan_oracle). Each refresh builds a new oracle.
+        self._graph_oracle_memo: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._scan_oracle_entries: dict[tuple[Any, ...], dict[str, Any]] = {}
         # Observability checklist §1-3 signals (evidence-durability, rebuild-lag,
         # per-write audit stream, erasure-propagation). The engine emits directly
         # into this registry — durability is the highest SLO (§15) so the loss
@@ -1200,6 +1225,10 @@ class SqliteEngine:
                 conn.close()
             self._connections.clear()
             self._scan_oracle_memo.clear()
+            self._evidence_blob_cache.clear()
+            self._source_log_ready.clear()
+            self._graph_oracle_memo.clear()
+            self._scan_oracle_entries.clear()
             self._retrieval_result_cache_nonce = secrets.token_hex(16)
 
     def _insert_evidence(self, ev: Evidence) -> None:
@@ -2293,6 +2322,9 @@ class SqliteEngine:
                 state["ending"] = True
                 sqlite3.Connection.rollback(conn)
                 self._scan_oracle_memo.clear()
+                self._evidence_blob_cache.clear()
+                self._graph_oracle_memo.clear()
+                self._scan_oracle_entries.clear()
                 self._registries.clear()
                 self._passage_bm25_index = None
                 self._retrieval_result_cache_nonce = secrets.token_hex(16)
@@ -2770,6 +2802,9 @@ class SqliteEngine:
                 (tenant_id, branch),
             )
             self._scan_oracle_memo.clear()
+            self._evidence_blob_cache.clear()
+            self._graph_oracle_memo.clear()
+            self._scan_oracle_entries.clear()
             self._registries.clear()
             self._passage_bm25_index = None
             self._retrieval_result_cache_nonce = secrets.token_hex(16)
@@ -3592,6 +3627,10 @@ class SqliteEngine:
         )
         cached: tuple[LocalMemoryEngine, dict[str, bytes | None]]
         if tenant_id:
+            refreshed = self._scan_oracle_from_log(filt, tenant_id, branch, max_trust, max_sensitivity)
+            if refreshed is not None:
+                oracle, raw_blobs = refreshed
+                return (oracle, raw_blobs) if with_blobs else oracle
             with self._lock:
                 key = (
                     tenant_id,
@@ -3614,9 +3653,103 @@ class SqliteEngine:
         oracle, raw_blobs = cached
         return (oracle, raw_blobs) if with_blobs else oracle
 
+    def _scan_oracle_from_log(
+        self, filt: dict[str, Any], tenant_id: str, branch: str, max_trust: int, max_sensitivity: int,
+    ) -> tuple[LocalMemoryEngine, dict[str, bytes | None]] | None:
+        """Scan oracle kept current from memory_source_changes: the previous oracle's
+        rows plus the changed evidence/assertion rows re-read under the same pushed-down
+        WHERE (preferences, a handful, reload whole). Reads change access metadata on
+        every retrieve, so the write-fingerprint memo alone re-hydrated every time.
+        None when the log is unavailable (the fingerprint memo then applies)."""
+        with self._lock:
+            conn = self._connect(tenant_id)
+            if not self._source_log_available(conn, tenant_id):
+                return None
+            key = (tenant_id, branch, max_trust, max_sensitivity)
+            own_transaction = not conn.in_transaction
+            if own_transaction:
+                conn.execute("BEGIN")
+            try:
+                revision = self._source_revision(conn, tenant_id)
+                entry = self._scan_oracle_entries.get(key)
+                if entry is not None:
+                    entry = self._refreshed_scan_entry(conn, key, entry, revision)
+                if entry is None:
+                    oracle, raw_blobs, max_rowids = self._hydrate_scan_oracle(filt, with_max_rowids=True)
+                    entry = {"oracle": oracle, "raw_blobs": raw_blobs, "revision": revision,
+                             "max_rowids": max_rowids}
+                self._scan_oracle_entries[key] = entry
+            finally:
+                if own_transaction:
+                    conn.execute("COMMIT")
+            return entry["oracle"], entry["raw_blobs"]
+
+    def _refreshed_scan_entry(
+        self, conn: sqlite3.Connection, key: tuple[Any, ...], entry: dict[str, Any], revision: int,
+    ) -> dict[str, Any] | None:
+        tenant_id, branch, max_trust, max_sensitivity = key
+        old = entry["oracle"]
+        if old.policy is not self.policy or old.adapters is not self.adapters:
+            return None
+        if revision == entry["revision"]:
+            return entry
+        changes = self._source_changes(conn, tenant_id, entry["revision"], revision)
+        if changes is None:
+            return None
+        oracle = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
+        max_ev, max_as = entry["max_rowids"]
+        evidence, raw_blobs = dict(old.evidence), dict(entry["raw_blobs"])
+        if changes.get("evidence"):
+            patched = self._patched_evidence(
+                conn, tenant_id,
+                "tenant_id = ? AND branch = ? AND erased = 0 AND trust_tier <= ? AND sensitivity <= ?",
+                (tenant_id, branch, max_trust, max_sensitivity),
+                oracle, evidence, raw_blobs, changes["evidence"], max_ev)
+            if patched is None:
+                return None
+            evidence, raw_blobs, max_ev = patched
+        assertions = dict(old.assertions)
+        if changes.get("assertions"):
+            changed = changes["assertions"]
+            where = ("tenant_id = ? AND branch = ? AND status IN ('active', 'contested') "
+                     "AND trust_tier <= ? AND sensitivity <= ?")
+            fresh = []
+            for start in range(0, len(changed), 500):
+                chunk = changed[start:start + 500]
+                fresh.extend(conn.execute(
+                    f"SELECT rowid AS _scan_rowid, * FROM assertions WHERE {where} AND id IN ({', '.join('?' * len(chunk))}) ",
+                    (tenant_id, branch, max_trust, max_sensitivity, *chunk)).fetchall())
+            fresh_ids = {}
+            for row in sorted(fresh, key=lambda r: r["_scan_rowid"]):
+                assertion = _assertion_from_row(row)
+                fresh_ids[assertion.id] = (row["_scan_rowid"], assertion)
+            for assertion_id in changed:
+                if assertion_id in assertions and assertion_id not in fresh_ids:
+                    del assertions[assertion_id]
+            for assertion_id, (rowid, assertion) in fresh_ids.items():
+                if assertion_id not in assertions:
+                    if rowid <= max_as:
+                        return None
+                    max_as = rowid
+                assertions[assertion_id] = assertion
+        for evidence_key, ev in evidence.items():
+            oracle.evidence[evidence_key] = ev
+        for assertion_id, assertion in assertions.items():
+            oracle.assertions[assertion_id] = assertion
+        if changes.get("preferences"):
+            for row in conn.execute(
+                "SELECT record FROM preferences WHERE tenant_id = ? ORDER BY rowid", (tenant_id,)
+            ):
+                pref = Preference.from_dict(json.loads(row["record"]))
+                oracle.preferences[pref.id] = pref
+        else:
+            for pref_id, pref in old.preferences.items():
+                oracle.preferences[pref_id] = pref
+        return {"oracle": oracle, "raw_blobs": raw_blobs, "revision": revision, "max_rowids": (max_ev, max_as)}
+
     def _hydrate_scan_oracle(
-        self, filt: dict[str, Any]
-    ) -> tuple[LocalMemoryEngine, dict[str, bytes | None]]:
+        self, filt: dict[str, Any], *, with_max_rowids: bool = False
+    ) -> Any:
         """Hydrate a candidate-scope oracle by SQL-PREDICATE PUSHDOWN (Task 7,
         spec §4.2 binding scale requirement): rather than loading the whole
         (tenant, branch) — O(tenant-rows) — the WHERE pushes the cheap, indexable
@@ -3646,11 +3779,11 @@ class SqliteEngine:
                 # index and return cid/id order, breaking equal-score tie parity).
                 # The trust/sensitivity/erased predicates are the pushed-down
                 # superset of _candidate_hits' per-row skips.
-                ev_rows = conn.execute(
-                    "SELECT * FROM evidence WHERE tenant_id = ? AND branch = ? "
-                    "AND erased = 0 AND trust_tier <= ? AND sensitivity <= ? ORDER BY rowid",
+                ev_rows = self._evidence_rows(
+                    conn, tenant_id,
+                    "tenant_id = ? AND branch = ? AND erased = 0 AND trust_tier <= ? AND sensitivity <= ?",
                     (tenant_id, branch, max_trust, max_sensitivity),
-                ).fetchall()
+                )
                 a_rows = conn.execute(
                     "SELECT * FROM assertions WHERE tenant_id = ? AND branch = ? "
                     "AND status IN ('active', 'contested') "
@@ -3672,7 +3805,102 @@ class SqliteEngine:
             for row in p_rows:
                 pref = Preference.from_dict(json.loads(row["record"]))
                 oracle.preferences[pref.id] = pref
-        return oracle, raw_blobs
+            if with_max_rowids:
+                with self._lock:
+                    max_rowids = (
+                        conn.execute(
+                            "SELECT COALESCE(MAX(rowid), 0) FROM evidence WHERE tenant_id = ? AND branch = ? "
+                            "AND erased = 0 AND trust_tier <= ? AND sensitivity <= ?",
+                            (tenant_id, branch, max_trust, max_sensitivity)).fetchone()[0],
+                        conn.execute(
+                            "SELECT COALESCE(MAX(rowid), 0) FROM assertions WHERE tenant_id = ? AND branch = ? "
+                            "AND status IN ('active', 'contested') AND trust_tier <= ? AND sensitivity <= ?",
+                            (tenant_id, branch, max_trust, max_sensitivity)).fetchone()[0],
+                    )
+                return oracle, raw_blobs, max_rowids
+        return (oracle, raw_blobs, (0, 0)) if with_max_rowids else (oracle, raw_blobs)
+
+    def _evidence_rows(
+        self, conn: sqlite3.Connection, tenant_id: str, where: str, params: tuple[Any, ...]
+    ) -> list[Any]:
+        """``SELECT * FROM evidence WHERE <where> ORDER BY rowid`` with the embedding BLOBs
+        served from a per-tenant cache. Same rows, same order, same bytes: every column
+        but ``embedding`` is read fresh, and a cached BLOB is reused only while the
+        memory_source_changes log proves its row unchanged (any gap, delete or
+        rewind empties the cache). One read transaction covers the log, the rows and
+        any re-read, so they share a snapshot exactly like the single SELECT.
+        Caller holds ``self._lock``."""
+        if not _candidate_memo_enabled() or not self._source_log_available(conn, tenant_id):
+            return conn.execute(f"SELECT * FROM evidence WHERE {where} ORDER BY rowid", params).fetchall()
+        columns = ", ".join(
+            f'"{row[1]}"' for row in conn.execute("PRAGMA table_info(evidence)") if row[1] != "embedding"
+        )
+        own_transaction = not conn.in_transaction
+        if own_transaction:
+            conn.execute("BEGIN")
+        try:
+            blobs = self._synced_blob_cache(conn, tenant_id)
+            rows = conn.execute(
+                f"SELECT {columns} FROM evidence WHERE {where} ORDER BY rowid", params
+            ).fetchall()
+            missing = list(dict.fromkeys(
+                row["cid"] for row in rows if (row["branch"], row["cid"]) not in blobs
+            ))
+            for start in range(0, len(missing), 500):
+                chunk = missing[start:start + 500]
+                for branch, cid, blob in conn.execute(
+                    "SELECT branch, cid, embedding FROM evidence WHERE tenant_id = ? AND cid IN ("
+                    + ", ".join("?" * len(chunk)) + ")",
+                    (tenant_id, *chunk),
+                ):
+                    blobs[(branch, cid)] = blob
+            return [_EvidenceRowWithBlob(row, blobs[(row["branch"], row["cid"])]) for row in rows]
+        finally:
+            if own_transaction:
+                conn.execute("COMMIT")
+
+    def _source_log_available(self, conn: sqlite3.Connection, tenant_id: str) -> bool:
+        """The BLOB cache is exact only if every evidence write is logged by the triggers."""
+        ready = self._source_log_ready.get(tenant_id)
+        if ready is None:
+            names = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN "
+                "('memory_source_evidence_insert', 'memory_source_evidence_update', "
+                "'memory_source_evidence_delete')"
+            )}
+            ready = len(names) == 3
+            self._source_log_ready[tenant_id] = ready
+        return ready
+
+    def _synced_blob_cache(
+        self, conn: sqlite3.Connection, tenant_id: str
+    ) -> dict[tuple[str, str], bytes | None]:
+        """Drop cached BLOBs of evidence changed since the cache's revision."""
+        row = conn.execute(
+            "SELECT revision FROM memory_source_revisions WHERE tenant_id = ?", (tenant_id,)
+        ).fetchone()
+        revision = int(row[0]) if row else 0
+        state = self._evidence_blob_cache.get(tenant_id)
+        if state is not None and state[0] != revision:
+            cached_revision, blobs = state
+            changes = conn.execute(
+                "SELECT collection, item_id FROM memory_source_changes "
+                "WHERE tenant_id = ? AND revision > ? AND revision <= ? LIMIT 4097",
+                (tenant_id, cached_revision, revision),
+            ).fetchall() if revision > cached_revision else []
+            if (revision < cached_revision or len(changes) != revision - cached_revision
+                    or len(changes) > 4096 or any(change[0] == "*" for change in changes)):
+                state = None
+            else:
+                changed = {change[1] for change in changes if change[0] == "evidence"}
+                if changed:
+                    for key in [key for key in blobs if key[1] in changed]:
+                        del blobs[key]
+                state = (revision, blobs)
+        if state is None:
+            state = (revision, {})
+        self._evidence_blob_cache[tenant_id] = state
+        return state[1]
 
     def _graph_oracle(
         self,
@@ -3680,29 +3908,160 @@ class SqliteEngine:
         branch: str | None,
         filt: dict[str, Any] | None,
     ) -> LocalMemoryEngine:
+        """Memoizing front for :meth:`_hydrate_graph_oracle`. Every read changes some
+        evidence (access metadata), so rather than re-hydrating the whole graph scope,
+        the next oracle is built from the previous one's rows plus the evidence rows the
+        memory_source_changes log names, re-read from SQL (see _patched_oracle_rows).
+        A new oracle each time: one already handed out is never modified."""
+        target = tenant_id or dict(filt or {}).get("tenant_id")
+        if not target or not _candidate_memo_enabled():
+            return self._hydrate_graph_oracle(tenant_id, branch, filt)
+        conn = self._connect(target)
+        with self._lock:
+            if not self._source_log_available(conn, target):
+                return self._hydrate_graph_oracle(tenant_id, branch, filt)
+            key = (target, branch, self.adapters.graph_retriever is not None)
+            own_transaction = not conn.in_transaction
+            if own_transaction:
+                conn.execute("BEGIN")
+            try:
+                revision = self._source_revision(conn, target)
+                entry = self._graph_oracle_memo.get(key)
+                entry = self._refreshed_graph_entry(conn, target, branch, entry, revision) if entry else None
+                if entry is None:
+                    oracle, max_rowid = self._hydrate_graph_oracle(tenant_id, branch, filt, with_max_rowid=True)
+                    entry = {"oracle": oracle, "revision": revision, "max_rowid": max_rowid}
+                self._graph_oracle_memo[key] = entry
+            finally:
+                if own_transaction:
+                    conn.execute("COMMIT")
+            return entry["oracle"]
+
+    def _refreshed_graph_entry(
+        self, conn: sqlite3.Connection, target: str, branch: str | None,
+        entry: dict[str, Any], revision: int,
+    ) -> dict[str, Any] | None:
+        old = entry["oracle"]
+        if old.policy is not self.policy or old.adapters is not self.adapters:
+            return None
+        if revision == entry["revision"]:
+            return entry
+        changes = self._source_changes(conn, target, entry["revision"], revision)
+        if changes is None or "relations" in changes:
+            return None
+        oracle = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
+        for rel_id, rel in old.relations.items():
+            oracle.relations[rel_id] = rel
+        evidence, max_rowid = dict(old.evidence), entry["max_rowid"]
+        if changes.get("evidence") and (old.relations or self.adapters.graph_retriever is not None):
+            where, params = ("tenant_id = ?", (target,)) if branch is None else (
+                "tenant_id = ? AND branch = ?", (target, branch))
+            patched = self._patched_evidence(conn, target, where, params, oracle, evidence,
+                                             None, changes["evidence"], max_rowid)
+            if patched is None:
+                return None
+            evidence, _blobs, max_rowid = patched
+        for evidence_key, ev in evidence.items():
+            oracle.evidence[evidence_key] = ev
+        return {"oracle": oracle, "revision": revision, "max_rowid": max_rowid}
+
+    def _source_revision(self, conn: sqlite3.Connection, tenant_id: str) -> int:
+        row = conn.execute(
+            "SELECT revision FROM memory_source_revisions WHERE tenant_id = ?", (tenant_id,)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def _source_changes(
+        self, conn: sqlite3.Connection, tenant_id: str, after: int, current: int
+    ) -> dict[str, list[str]] | None:
+        """Changed item ids by collection between two revisions, or None when the log
+        cannot prove the full set (rewind, gap, overflow, or a delete, logged as "*")."""
+        if current < after:
+            return None
+        changes = conn.execute(
+            "SELECT collection, item_id FROM memory_source_changes "
+            "WHERE tenant_id = ? AND revision > ? AND revision <= ? LIMIT 4097",
+            (tenant_id, after, current),
+        ).fetchall() if current > after else []
+        if len(changes) != current - after or len(changes) > 4096:
+            return None
+        grouped: dict[str, dict[str, None]] = {}
+        for collection, item_id in changes:
+            if collection == "*":
+                return None
+            grouped.setdefault(collection, {})[item_id] = None
+        return {collection: list(ids) for collection, ids in grouped.items()}
+
+    def _patched_evidence(
+        self, conn: sqlite3.Connection, tenant_id: str, where: str, params: tuple[Any, ...],
+        oracle: LocalMemoryEngine, evidence: dict[str, Any], raw_blobs: dict[str, bytes | None] | None,
+        changed: list[str], max_rowid: int,
+    ) -> tuple[dict[str, Any], dict[str, bytes | None] | None, int] | None:
+        """``evidence`` (a copy, in rowid order) brought up to date for the changed cids:
+        re-read rows replace theirs in place, rows that left ``where`` are dropped, and a
+        new row is appended only if its rowid follows every kept row (otherwise None:
+        it would not sit where ORDER BY rowid puts it)."""
+        fresh = []
+        for start in range(0, len(changed), 500):
+            chunk = changed[start:start + 500]
+            marks = ", ".join("?" * len(chunk))
+            rowids = {(r[0], r[1]): r[2] for r in conn.execute(
+                f"SELECT branch, cid, rowid FROM evidence WHERE {where} AND cid IN ({marks})", (*params, *chunk))}
+            for row in self._evidence_rows(conn, tenant_id, f"{where} AND cid IN ({marks})", (*params, *chunk)):
+                fresh.append((rowids[(row["branch"], row["cid"])], row))
+        changed_set = set(changed)
+        fresh_keys = {}
+        for rowid, row in sorted(fresh, key=lambda item: item[0]):
+            ev = _evidence_from_row(row)
+            fresh_keys[oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")] = (rowid, ev, row["embedding"])
+        for evidence_key in [k for k, ev in evidence.items() if ev.cid in changed_set and k not in fresh_keys]:
+            del evidence[evidence_key]
+            if raw_blobs is not None:
+                raw_blobs.pop(evidence_key, None)
+        for evidence_key, (rowid, ev, blob) in fresh_keys.items():
+            if evidence_key not in evidence:
+                if rowid <= max_rowid:
+                    return None
+                max_rowid = rowid
+            evidence[evidence_key] = ev
+            if raw_blobs is not None:
+                raw_blobs[evidence_key] = blob
+        return evidence, raw_blobs, max_rowid
+
+    def _hydrate_graph_oracle(
+        self,
+        tenant_id: str | None,
+        branch: str | None,
+        filt: dict[str, Any] | None,
+        *,
+        with_max_rowid: bool = False,
+    ) -> Any:
         """Hydrate a graph-scope oracle: relations plus the evidence their
         source-CID security lookups read. Scoped to (tenant, branch) when a
         branch is given, else tenant-wide (Local considers all branches)."""
         target = tenant_id or dict(filt or {}).get("tenant_id")
         oracle = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
         if not target:
-            return oracle
+            return (oracle, 0) if with_max_rowid else oracle
         conn = self._connect(target)
         if branch is not None:
             rel_sql = "SELECT * FROM relations WHERE tenant_id = ? AND branch = ? ORDER BY rowid"
-            ev_sql = "SELECT * FROM evidence WHERE tenant_id = ? AND branch = ? ORDER BY rowid"
+            ev_where = "tenant_id = ? AND branch = ?"
             params: tuple[str, ...] = (target, branch)
         else:
             rel_sql = "SELECT * FROM relations WHERE tenant_id = ? ORDER BY rowid"
-            ev_sql = "SELECT * FROM evidence WHERE tenant_id = ? ORDER BY rowid"
+            ev_where = "tenant_id = ?"
             params = (target,)
         with self._lock:
             rel_rows = conn.execute(rel_sql, params).fetchall()
             # Local graph_ppr builds hits only from relations: without any, evidence is never read.
             ev_rows = (
-                conn.execute(ev_sql, params).fetchall()
+                self._evidence_rows(conn, target, ev_where, params)
                 if rel_rows or self.adapters.graph_retriever is not None else []
             )
+            max_rowid = conn.execute(
+                f"SELECT COALESCE(MAX(rowid), 0) FROM evidence WHERE {ev_where}", params
+            ).fetchone()[0] if with_max_rowid else 0
         for row in rel_rows:
             rel = _relation_from_row(row)
             oracle.relations[rel.id] = rel
@@ -3711,7 +4070,7 @@ class SqliteEngine:
             oracle.evidence[
                 oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
             ] = ev
-        return oracle
+        return (oracle, max_rowid) if with_max_rowid else oracle
 
     def _packed_embedding_for_hit(
         self,
