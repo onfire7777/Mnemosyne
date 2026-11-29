@@ -994,6 +994,20 @@ def test_codex_worker_main_persists_inprocess_queue_and_consolidates(tmp_path, m
     worker_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(worker_mod)
 
+    # Stop the worker after discovery and before its first claim. Simulate a
+    # fresh process and inspect the persisted queue without executing a handler.
+    with monkeypatch.context() as patch:
+        def interrupt_before_claim(self):
+            raise RuntimeError("interrupted before processing")
+        patch.setattr(worker_mod.QueueWorker, "run_once", interrupt_before_claim)
+        with pytest.raises(RuntimeError, match="interrupted before processing"):
+            worker_mod.main()
+    with _open_facade() as restarted:
+        queued = [job for job in restarted.queue.jobs.values() if job.kind == CONSOLIDATE_EVIDENCE_JOB]
+        watermark = json.loads((state / "consolidation-watermark.json").read_text())
+        assert {cid for job in queued for cid in job.payload["source_evidence_cids"]} == set(watermark["enqueued_cids"])
+        assert queued and all(job.status == "queued" for job in queued)
+
     worker_mod.main()
     status = json.loads((state / "worker-status.json").read_text(encoding="utf-8"))
     assert any(p["kind"] == CONSOLIDATE_EVIDENCE_JOB and p["status"] == "complete" for p in status["processed"])
@@ -5368,3 +5382,46 @@ def test_post_evolution_auto_contradiction_alias_refine_and_same_session_standin
                 eng.close_connections()
             else:
                 eng.close()  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("interrupted_write", ["queue", "watermark"])
+def test_consolidation_restart_recovers_each_durability_boundary(tmp_path, monkeypatch, interrupted_write):
+    import json
+    from mnemosyne import consolidation
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+    from mnemosyne.queue import InProcessQueue
+
+    engine = LocalMemoryEngine()
+    cid = engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user",
+        source_type="learning_turn", content="The local service uses Postgres."))
+    checkpoint = tmp_path / "watermark.json"
+    persisted = {}
+    def persist(queue):
+        persisted.update(queue.to_dict())
+    def interrupt(*args):
+        raise OSError("interrupted write")
+    options = dict(tenant_id="t", user_id="u", checkpoint_path=checkpoint, sleep_turn_threshold=1)
+    with monkeypatch.context() as patch:
+        if interrupted_write == "watermark":
+            patch.setattr(consolidation, "_save_consolidation_watermark", interrupt)
+        with pytest.raises(OSError, match="interrupted write"):
+            consolidation.enqueue_host_consolidation(engine, InProcessQueue(), **options,
+                persist_queue=interrupt if interrupted_write == "queue" else persist)
+    assert not checkpoint.exists()
+    restarted = InProcessQueue.from_dict(persisted)
+    consolidation.enqueue_host_consolidation(engine, restarted, **options, persist_queue=persist)
+    saved = json.loads(checkpoint.read_text())
+    assert saved["enqueued_cids"] == [cid]
+    jobs = list(restarted.jobs.values())
+    assert sorted(job.kind for job in jobs) == ["consolidate_evidence", "consolidate_sleep"]
+    sleep = next(job for job in jobs if job.kind == "consolidate_sleep")
+    assert saved["sleep"]["last_fingerprint"] == sleep.payload["idempotency_fingerprint"]
+    assert saved["sleep"]["turns_since_sleep"] == 0
+    assert saved["sleep"]["tier_index"] == 1
+    for job in jobs:
+        restarted.complete(job.id)
+    idle = consolidation.enqueue_host_consolidation(engine, InProcessQueue.from_dict(restarted.to_dict()),
+        **options, persist_queue=persist)
+    assert idle["evidence_jobs"] == 0 and not idle["sleep_enqueued"]
+    engine.close()

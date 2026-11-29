@@ -13,7 +13,7 @@ from mnemosyne.jobs import RuntimeJobHandlers
 from mnemosyne.media import CommandMediaTextExtractor
 from mnemosyne.mental_model_refresh import MentalModelRefreshWorker
 from mnemosyne.mental_models import MentalModelService
-from mnemosyne.queue import QueueWorker
+from mnemosyne.queue import InProcessQueue, QueueWorker
 
 
 def _checkpoint_wal(engine, tenant_id):
@@ -45,6 +45,8 @@ def main():
             if hasattr(facade.engine, "expire_working"):
                 expired = facade.engine.expire_working(TENANT, expired_at=datetime.now(timezone.utc))
                 report["working_memory_expired"] = len(expired)
+            local_queue_state = (getattr(facade, "runtime_state", None)
+                                 if isinstance(facade.queue, InProcessQueue) else None)
             if getattr(facade, "queue", None) is not None:
                 report["stage"] = "consolidation_enqueue"
                 from mnemosyne.consolidation import enqueue_host_consolidation
@@ -57,6 +59,7 @@ def main():
                     user_id=USER,
                     checkpoint_path=STATE / "consolidation-watermark.json",
                     runtime=runtime,
+                    persist_queue=local_queue_state.save_queue if local_queue_state is not None else None,
                 )
             report["stage"] = "queued_work"
             handlers = RuntimeJobHandlers(
@@ -76,10 +79,8 @@ def main():
                 report["processed"].append({"id": job.id, "kind": job.kind, "status": job.status})
                 if job.kind in {"consolidate_evidence", "consolidate_sleep"}:
                     break
-            from mnemosyne.queue import InProcessQueue
-
-            if getattr(facade, "runtime_state", None) is not None and isinstance(facade.queue, InProcessQueue):
-                facade.runtime_state.save_queue(facade.queue)
+            if local_queue_state is not None:
+                local_queue_state.save_queue(facade.queue)
             report["queue"] = facade.queue.snapshot()
             report["stage"] = "project_memory"
             from mnemosyne.hosts.project_memory import advance_project_memory

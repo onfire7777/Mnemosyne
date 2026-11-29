@@ -8117,6 +8117,7 @@ def enqueue_host_consolidation(
     branch: str = "main",
     checkpoint_path: Path | str | None = None,
     runtime: Any | None = None,
+    persist_queue: Callable[[Any], None] | None = None,
     max_batch_size: int = 16,
     max_batches_per_tick: int = 4,
     scan_limit: int = 1024,
@@ -8162,7 +8163,9 @@ def enqueue_host_consolidation(
 
         # Inspect active queue jobs for deduplication.
         active_evidence_cids: set[str] = set()
+        active_capture_cids: dict[str, None] = {}
         sleep_active = False
+        latest_host_sleep = None
         raw_jobs = getattr(queue, "jobs", None)
         if isinstance(raw_jobs, Mapping):
             jobs_iter = raw_jobs.values()
@@ -8183,13 +8186,23 @@ def enqueue_host_consolidation(
                 for raw_cid in payload.get("source_evidence_cids") or []:
                     if raw_cid:
                         active_evidence_cids.add(str(raw_cid))
+                        if persist_queue and payload.get("trigger") == "capture_batch" and payload.get("user_id") == user_id:
+                            active_capture_cids[str(raw_cid)] = None
             elif kind == CONSOLIDATE_SLEEP_JOB:
                 payload_user = payload.get("user_id")
                 if not payload_user or str(payload_user) == user_id:
                     sleep_active = True
+                    if persist_queue and payload_user == user_id and payload.get("idempotency_fingerprint"):
+                        scheduled = parse_dt(str(payload.get("enqueued_at") or ""))
+                        if scheduled and (latest_host_sleep is None or scheduled > latest_host_sleep[0]):
+                            latest_host_sleep = (scheduled, payload["idempotency_fingerprint"])
 
         enqueued_cids_list: list[str] = list(state["enqueued_cids"])
-        seen_cids: set[str] = set(enqueued_cids_list) | settled_overflow_cids | active_evidence_cids
+        recorded = set(enqueued_cids_list) | settled_overflow_cids
+        # If the previous tick saved its queue but died before saving the watermark,
+        # adopt those pending jobs without scheduling them a second time.
+        recovered = [cid for cid in active_capture_cids if cid not in recorded]
+        seen_cids: set[str] = recorded | active_evidence_cids
         pending_live: list[str] = []
         newly_discovered_cids: list[str] = []
         discovered_evs: dict[str, Any] = {}
@@ -8341,21 +8354,10 @@ def enqueue_host_consolidation(
         unique_remaining = list(dict.fromkeys(remaining_pending))
         pending_truncated = len(unique_remaining) > _MAX_WATERMARK_ENQUEUED_CIDS
         state["pending_cids"] = unique_remaining[:_MAX_WATERMARK_ENQUEUED_CIDS]
-        if scan_complete and not state["pending_cids"] and not pending_truncated:
+        finished_scan = scan_complete and not state["pending_cids"] and not pending_truncated
+        if finished_scan:
             resolved_rev = state.get("scan_revision") if state.get("scan_revision") is not None else rev
             state["last_revision"] = resolved_rev
-            if not has_durable_sql_revision:
-                try:
-                    ephemeral_map = _EPHEMERAL_ENGINE_SCAN_REVISIONS.setdefault(engine, {})
-                    for stale_key in [
-                        k
-                        for k in ephemeral_map
-                        if len(k) >= 2 and k[0] == tenant_id and k[1] == branch and k != ephemeral_key
-                    ]:
-                        ephemeral_map.pop(stale_key, None)
-                    ephemeral_map[ephemeral_key] = resolved_rev
-                except TypeError:
-                    pass
 
         evidence_jobs_enqueued: list[str] = []
         enqueued_this_tick: list[str] = []
@@ -8387,21 +8389,21 @@ def enqueue_host_consolidation(
             evidence_jobs_enqueued.append(str(getattr(job, "id", "")))
             enqueued_this_tick.extend(batch_cids)
 
-        if enqueued_this_tick:
-            enqueued_cids_list.extend(enqueued_this_tick)
+        checkpointed_cids = recovered + enqueued_this_tick
+        evicted_cids = []
+        if checkpointed_cids:
+            enqueued_cids_list.extend(checkpointed_cids)
             unique_enqueued = list(dict.fromkeys(enqueued_cids_list))
             if len(unique_enqueued) > _MAX_WATERMARK_ENQUEUED_CIDS:
                 evicted_cids = unique_enqueued[:-_MAX_WATERMARK_ENQUEUED_CIDS]
-                _append_settled_overflow_cids(resolved_path, state["watermark_id"], evicted_cids)
-                state["has_settled_overflow"] = True
                 state["enqueued_cids"] = unique_enqueued[-_MAX_WATERMARK_ENQUEUED_CIDS:]
             else:
                 state["enqueued_cids"] = unique_enqueued
             recent_cap = max(64, int(sleep_item_limit) * 2)
-            recent = list(state["recent_user_cids"]) + enqueued_this_tick
+            recent = list(state["recent_user_cids"]) + checkpointed_cids
             state["recent_user_cids"] = list(dict.fromkeys(recent))[-recent_cap:]
             state["sleep"]["turns_since_sleep"] = (
-                int(state["sleep"].get("turns_since_sleep", 0)) + len(enqueued_this_tick)
+                int(state["sleep"].get("turns_since_sleep", 0)) + len(checkpointed_cids)
             )
             if state["sleep"].get("last_enqueued_at") is None and state["sleep"].get("anchor_at") is None:
                 state["sleep"]["anchor_at"] = clock_now.isoformat()
@@ -8409,6 +8411,13 @@ def enqueue_host_consolidation(
         # 4. Periodic CONSOLIDATE_SLEEP_JOB.
         sleep_job_id: str | None = None
         sleep_state = state["sleep"]
+        if latest_host_sleep is not None:
+            scheduled, fingerprint = latest_host_sleep
+            previous = parse_dt(sleep_state.get("last_enqueued_at")) if sleep_state.get("last_enqueued_at") else None
+            if fingerprint != sleep_state.get("last_fingerprint") and (previous is None or scheduled > previous):
+                sleep_state.update(last_enqueued_at=scheduled.isoformat(), anchor_at=scheduled.isoformat(),
+                                   last_fingerprint=fingerprint, turns_since_sleep=len(enqueued_this_tick),
+                                   tier_index=int(sleep_state.get("tier_index", 0)) + 1)
         turns_since_sleep = int(sleep_state.get("turns_since_sleep", 0))
         ref_iso = sleep_state.get("last_enqueued_at") or sleep_state.get("anchor_at")
         ref_dt = parse_dt(ref_iso) if isinstance(ref_iso, str) and ref_iso else None
@@ -8463,7 +8472,24 @@ def enqueue_host_consolidation(
                 sleep_state["turns_since_sleep"] = 0
                 sleep_state["tier_index"] = tier_index + 1
 
+        if persist_queue is not None and (checkpointed_cids or sleep_job_id is not None):
+            persist_queue(queue)
+        if evicted_cids:
+            _append_settled_overflow_cids(resolved_path, state["watermark_id"], evicted_cids)
+            state["has_settled_overflow"] = True
         _save_consolidation_watermark(resolved_path, state)
+        if finished_scan and not has_durable_sql_revision:
+            try:
+                ephemeral_map = _EPHEMERAL_ENGINE_SCAN_REVISIONS.setdefault(engine, {})
+                for stale_key in [
+                    k
+                    for k in ephemeral_map
+                    if len(k) >= 2 and k[0] == tenant_id and k[1] == branch and k != ephemeral_key
+                ]:
+                    ephemeral_map.pop(stale_key, None)
+                ephemeral_map[ephemeral_key] = resolved_rev
+            except TypeError:
+                pass
         return {
             "discovered": len(newly_discovered_cids),
             "enqueued_cids": len(enqueued_this_tick),
