@@ -1,0 +1,43 @@
+name: Compare the retrieval latency of the two releases
+on:
+  push:
+    branches: [codex/check-audit-repairs-20261129]
+permissions:
+  contents: read
+jobs:
+  timing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: c0bbfb2afaa3b98b0f1afd3e1a5b399248ab1774
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: python -m pip install uv==0.11.16
+      - run: uv sync --locked --extra mcp --group dev
+      - name: Compare identical ten-query latency checks on one runner
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/original" 403dd9d01dcf5d4bd37373172ca304704500d4e1
+          git worktree add --detach "$RUNNER_TEMP/previous" 4d88e7cef6e251c9f4f2c6d5b826d1ef0282e7ef
+          for run in 1 2 3 4 5 6 7; do
+            for revision in original previous repaired; do
+              checkout="$GITHUB_WORKSPACE"
+              if [ "$revision" = original ]; then checkout="$RUNNER_TEMP/original"; fi
+              if [ "$revision" = previous ]; then checkout="$RUNNER_TEMP/previous"; fi
+              (cd "$checkout"
+               PYTHONPATH="$checkout/src:$checkout" "$GITHUB_WORKSPACE/.venv/bin/python" - "$revision" "$run" <<'PY'
+          import json,sys
+          from tests.test_nfrs_and_schema import seeded_engine,TENANT
+          from mnemosyne.benchmarks import retrieval_latency_benchmark
+          engine=seeded_engine()
+          queries=["fast retrieval","benchmark budget"]*5
+          cold=retrieval_latency_benchmark(engine,TENANT,queries)
+          warm=retrieval_latency_benchmark(engine,TENANT,queries)
+          print("MEASURED",json.dumps(dict(revision=sys.argv[1],run=int(sys.argv[2]),cold=cold.to_dict(),warm=warm.to_dict())))
+          engine.close()
+          PY
+              )
+            done
+          done
