@@ -355,6 +355,18 @@ def test_grouped_cli_uses_persistent_service(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(CommandGroundedProvider, "from_environment", classmethod(factory))
 
+    # Keeping finished engines reachable makes this check independent of the
+    # garbage collector. The command itself owns and releases its writer.
+    engines = []
+    original_load = cli.load_engine
+
+    def remember_engine(args):
+        engine = original_load(args)
+        engines.append(engine)
+        return engine
+
+    monkeypatch.setattr(cli, "load_engine", remember_engine)
+
     def run(operation, *args):
         assert cli.main(["--store", str(path), "mental-model", operation,
                          "--tenant", "tenant-a", "--user", "user-a", *args]) == 0

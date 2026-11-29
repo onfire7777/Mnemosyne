@@ -605,6 +605,9 @@ def load_engine(args: argparse.Namespace) -> MemoryEngine:
             adapters=load_retrieval_adapters(args),
             read_only=bool(getattr(args, "evaluation_read_only", False)),
         )
+        lifetime = getattr(args, "engine_lifetime", None)
+        if lifetime is not None:
+            lifetime.callback(engine.close)
     if args.embedding_dims is None:
         from mnemosyne.retrieval import adopt_stored_embedding_dims
 
@@ -23789,10 +23792,11 @@ def main(argv: list[str] | None = None) -> int:
         apply_session_identity(args)
     from contextlib import ExitStack
 
-    with ExitStack() as store_hold:
+    with ExitStack() as store_hold, ExitStack() as engine_lifetime:
         # Long-running commands lock the local store per call or cycle, and soak spawns children on it.
         if args.command not in {"mcp-serve", "worker-run", "ops-metrics-push", "deployment-soak"}:
             args.store_hold = store_hold
+            args.engine_lifetime = engine_lifetime
         args.func(args)
     return 0
 
