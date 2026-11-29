@@ -13,6 +13,7 @@ from mnemosyne.ids import new_id
 
 from mnemosyne.models import Evidence
 from mnemosyne.learning import Trajectory
+from mnemosyne.retrieval import is_neural_rerank_metadata
 from .guards import require
 from .receipts import ContextReceipt, ROUTE_OF_CHANNEL, ServedItem, digest, source_segment_id
 from .signals import (
@@ -116,13 +117,14 @@ def _compact_episode_tool_event(event: dict, source_cid: str | None) -> dict:
 def _is_high_confidence_hit(hit: dict) -> bool:
     """Identify high-confidence cross-encoder hits that must not be withheld."""
     metadata = hit.get("metadata")
-    if not isinstance(metadata, dict) or metadata.get("reranker") != "http-reranker":
+    if not isinstance(metadata, dict) or not is_neural_rerank_metadata(metadata):
         return False
     kind = metadata.get("rerank_score_kind", "similarity")
-    if kind == "logit":
+    if kind == "logit" and metadata.get("rerank_raw_score") is not None:
         raw = metadata.get("rerank_raw_score")
         if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
             return float(raw) >= 0.85
+        return False
     score = metadata.get("rerank_score")
     if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
         return float(score) >= (0.85 if kind == "logit" else 0.70)
@@ -592,6 +594,39 @@ class LearningRuntime:
                 query, tenant_id=tenant_id, filt=retrieval_filter, record_access=True
             )
             hits = [hit.to_dict() for hit in retrieval.hits]
+            unhydrated = [
+                hit for hit in hits
+                if hit.get("kind") == "evidence"
+                and "memory_role" not in (hit.get("metadata") or {})
+            ]
+            if unhydrated:
+                meta_many = getattr(self.engine, "evidence_metadata_many", None)
+                hydrated_metas: dict[tuple[str, str], dict] = {}
+                if callable(meta_many):
+                    by_branch: dict[str, list[str]] = {}
+                    for hit in unhydrated:
+                        by_branch.setdefault(hit.get("branch") or "main", []).append(hit["id"])
+                    for b, cids in by_branch.items():
+                        unique_cids = list(dict.fromkeys(cids))
+                        metas = meta_many(tenant_id, unique_cids, branch=b) or {}
+                        for cid in unique_cids:
+                            meta = metas.get(cid)
+                            hydrated_metas[(b, cid)] = meta if isinstance(meta, dict) else {}
+                get_ev = getattr(self.engine, "get_evidence", None)
+                for hit in unhydrated:
+                    b = hit.get("branch") or "main"
+                    cid = hit["id"]
+                    meta = hydrated_metas.get((b, cid))
+                    if meta is None and callable(get_ev):
+                        source = get_ev(tenant_id, cid, branch=b)
+                        meta = source.metadata if source and isinstance(source.metadata, dict) else {}
+                    role = meta.get("memory_role") if isinstance(meta, dict) else None
+                    if role:
+                        hit_meta = hit.get("metadata")
+                        if not isinstance(hit_meta, dict):
+                            hit_meta = {}
+                            hit["metadata"] = hit_meta
+                        hit_meta["memory_role"] = role
             eligible_hits = list(hits)
             # Scoring occurs only after the engine's access, trust and tenant filters.
             if self._enabled(state, "items"):
@@ -1150,6 +1185,7 @@ class LearningRuntime:
         self,
         tenant_id: str,
         user_id: str,
+        session_id: str,
         actor: str,
         text: str,
         trust_tier: int,
@@ -1166,10 +1202,11 @@ class LearningRuntime:
                 rows = conn.execute(
                     "SELECT cid, metadata, access_policy FROM evidence "
                     "WHERE tenant_id = ? AND branch = 'main' AND user_id = ? "
+                    "AND session_id = ? "
                     "AND actor = ? AND source_type = 'learning_turn' "
                     "AND erased = 0 AND retired_at IS NULL AND trust_tier = ? "
                     "AND content = ? ORDER BY created_at DESC LIMIT 8",
-                    (tenant_id, user_id, actor, trust_tier, text),
+                    (tenant_id, user_id, session_id, actor, trust_tier, text),
                 ).fetchall()
             for cid, meta_raw, pol_raw in rows:
                 try:
@@ -1189,6 +1226,7 @@ class LearningRuntime:
                     if ev.tenant_id == tenant_id
                     and ev.branch == "main"
                     and ev.user_id == user_id
+                    and ev.session_id == session_id
                     and ev.actor == actor
                     and ev.source_type == "learning_turn"
                     and not ev.erased
@@ -1314,6 +1352,7 @@ class LearningRuntime:
                 self.resolve(tenant_id, episode["id"])
         cids = []
         turn_workspace = receipts[-1].get("workspace") if receipts else None
+        from mnemosyne.context_composer import is_conversational_request
         from mnemosyne.memory_formation import direct_user_clauses, restated_segment_id
         for actor, text in [("user", user_text), ("assistant", assistant_text)]:
             if not text:
@@ -1333,9 +1372,15 @@ class LearningRuntime:
             has_direct_clauses = bool(
                 actor == "user" and direct_user_clauses(text, include_directives=True)
             )
+            is_conv_request = bool(
+                actor == "user"
+                and not has_direct_clauses
+                and is_conversational_request(text)
+            )
             dedup_cid = self._find_existing_learning_turn(
                 tenant_id,
                 user_id,
+                session_id,
                 actor,
                 text,
                 trust_tier,
@@ -1358,6 +1403,7 @@ class LearningRuntime:
                             "reality_class": "grounded"
                             if actor == "user"
                             else "self_generated",
+                            **({"memory_role": "conversational_request"} if is_conv_request else {}),
                             **({"workspace": turn_workspace} if turn_workspace else {}),
                             **({"source_timezone": self.engine._learning_configuration["source_timezone"]}
                                if getattr(self.engine, "_learning_configuration", {}).get("source_timezone") else {}),

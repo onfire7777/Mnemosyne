@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from mnemosyne import text as text_kernels
+from mnemosyne._temporal_anchors import lexical_index_text_for_hit
 from mnemosyne.models import Hit, parse_dt
 from mnemosyne.text import TAXONOMIC_EXPANSIONS, damerau_levenshtein_at_most_one, tokenize
 
@@ -1647,7 +1648,7 @@ def rank_passages(
     passages = [hit for hit in candidates if is_passage(hit)]
     if not passages:
         return []
-    texts = [hit.text for hit in passages]
+    texts = [lexical_index_text_for_hit(hit) for hit in passages]
     session_ids = [hit.id for hit in passages]
     index = getattr(owner, "_passage_bm25_index", None)
 

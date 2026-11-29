@@ -2560,3 +2560,102 @@ def test_postgres_profile_writers_share_entries_without_app_delete_live() -> Non
         fresh._set_tenant(cur)
         cur.execute("SELECT summary FROM user_latent WHERE tenant_id = %s", (fresh.db_tenant_id,))
         assert "latent secret" not in str(cur.fetchall())
+
+
+def test_postgres_observation_reconcile_and_knowledge_page_in_guard_live() -> None:
+    from mnemosyne.knowledge_pages import KnowledgePage
+    from mnemosyne.observations import Observation, ProofQuote
+
+    dsn = live_dsn()
+    engine = PostgresEngine(dsn)
+    tenant = f"tenant-reconcile-live-{uuid4()}"
+    user = f"user-reconcile-live-{uuid4()}"
+
+    quote1 = "Release freeze begins on Friday at 18:00 UTC."
+    cid1 = engine.append_evidence(
+        Evidence(
+            tenant_id=tenant,
+            user_id=user,
+            actor="user",
+            source_type="release-note",
+            source_identity="note-1",
+            content=quote1,
+            trust_tier=0,
+            access_policy={"tenant": tenant},
+        )
+    )
+    obs1 = Observation(
+        tenant_id=tenant,
+        user_id=user,
+        subject="release",
+        topic="freeze_window",
+        content="Release freeze begins on Friday at 18:00 UTC.",
+        proof_quotes=[ProofQuote(cid=cid1, quote=quote1)],
+        source_evidence_cids=[cid1],
+        access_policy={"tenant": tenant},
+    )
+    reconciled1, is_contradiction1 = engine.observation_reconcile(tenant, observation=obs1)
+    assert is_contradiction1 is False
+    stored1 = engine.observation_get(tenant, reconciled1.observation_id)
+    assert stored1 is not None and stored1.status == "active"
+
+    quote2 = "Release freeze was moved to Monday at 09:00 UTC."
+    cid2 = engine.append_evidence(
+        Evidence(
+            tenant_id=tenant,
+            user_id=user,
+            actor="user",
+            source_type="release-note",
+            source_identity="note-2",
+            content=quote2,
+            trust_tier=0,
+            access_policy={"tenant": tenant},
+        )
+    )
+    obs2 = Observation(
+        tenant_id=tenant,
+        user_id=user,
+        subject="release",
+        topic="freeze_window",
+        content="Release freeze was moved to Monday at 09:00 UTC.",
+        proof_quotes=[ProofQuote(cid=cid2, quote=quote2)],
+        source_evidence_cids=[cid2],
+        access_policy={"tenant": tenant},
+    )
+    reconciled2, is_contradiction2 = engine.observation_reconcile(tenant, observation=obs2)
+    assert is_contradiction2 is True
+    assert reconciled2.observation_id == obs2.observation_id
+    prior = engine.observation_get(tenant, reconciled1.observation_id)
+    current = engine.observation_get(tenant, reconciled2.observation_id)
+    assert prior is not None and prior.status == "superseded"
+    assert current is not None and current.status == "active"
+
+    with engine.mental_model_guard(tenant):
+        kp_id = engine.knowledge_page_create(
+            KnowledgePage(
+                tenant_id=tenant,
+                user_id=user,
+                path="release/freeze",
+                title="Freeze Schedule",
+                content_markdown="# Freeze Schedule",
+                source_observation_ids=[reconciled2.observation_id],
+                source_evidence_cids=[cid2],
+                access_policy={"tenant": tenant},
+            )
+        )
+        updated_kp = engine.knowledge_page_update(
+            KnowledgePage(
+                page_id=kp_id,
+                tenant_id=tenant,
+                user_id=user,
+                path="release/freeze",
+                title="Freeze Schedule Updated",
+                content_markdown="# Freeze Schedule Updated",
+                source_observation_ids=[reconciled2.observation_id],
+                source_evidence_cids=[cid2],
+                access_policy={"tenant": tenant},
+            ),
+            expected_version=1,
+        )
+        assert updated_kp.version == 2
+    engine.close()

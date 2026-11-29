@@ -434,3 +434,272 @@ def test_file_uri_workspace_keeps_legacy_check_observation_usable(engine):
     [row] = rows(engine)
     assert row["scope"]["workspace"] == "/work/Atlas App"
     assert row["calibration"]["verification_contract"]["cwd"] == "/work/Atlas App"
+
+
+@pytest.mark.parametrize("command", [
+    "git diff",
+    "git diff --stat",
+    "git -C /work/Atlas diff",
+    "git --no-pager diff --cached",
+    "git show HEAD",
+    "git -C /work/Atlas show HEAD~1",
+    "git log -n 5",
+    "git -c color.ui=never log --oneline",
+    'bash -lc "git -C /work/Atlas diff"',
+])
+def test_volatile_git_diff_show_log_excluded_from_projection_and_pending_queue(engine, command):
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.project_observations import _independent_content
+
+    diff_output = (
+        "diff --git a/src/mnemosyne/context_composer.py b/src/mnemosyne/context_composer.py\n"
+        "index a1b2c3d..e4f5678 100644\n"
+        "--- a/src/mnemosyne/context_composer.py\n"
+        "+++ b/src/mnemosyne/context_composer.py\n"
+        "@@ -10,2 +10,3 @@\n"
+        "+Atlas runs Debian.\n"
+        " 1 file changed, 1 insertion(+)\n"
+        "src/mnemosyne/context_composer.py uses regex."
+    )
+    cid = capture(engine, diff_output, command=command)
+    result = project_observed_memory(
+        engine, "t", cid, proposer=lambda _: pytest.fail("volatile git command must not call proposer")
+    )
+    assert result["created_count"] == 0
+    assert rows(engine) == []
+    assert KnowledgeMaintenanceWorker(engine, context()).run_once()["created"] == 0
+
+    event = {"name": "exec_command", "source": "tool", "command": command,
+             "cwd": "/work/Atlas", "exit_code": 0, "status": "completed", "output": diff_output}
+    assert _independent_content(event) is False
+    engine._learning_configuration = {"project_observation_proposer": lambda _: pytest.fail("must not enqueue")}
+    runtime = LearningRuntime(engine)
+    turn = runtime.observe_turn(
+        "t", "alice", "s-git", "Check recent changes.", "Checked.",
+        tool_events=[event],
+    )
+    assert not any(proj.get("provider_pending") for proj in turn["memory_formation"] if isinstance(proj, dict))
+    episode = runtime.writer.read("t")["episodes"][turn["episode_id"]]
+    deferred = runtime._project_episode_memory("t", episode, provider_cids=set())
+    assert not any(proj.get("provider_pending") for proj in deferred if isinstance(proj, dict))
+
+
+def test_diff_outputs_and_diff_stat_predicates_blocked_across_read_provider_and_structured(engine):
+    diff_output = (
+        "diff --git a/src/mnemosyne/context_composer.py b/src/mnemosyne/context_composer.py\n"
+        "index a1b2c3d..e4f5678 100644\n"
+        "--- a/src/mnemosyne/context_composer.py\n"
+        "+++ b/src/mnemosyne/context_composer.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+Atlas runs Debian.\n"
+        " 1 file changed, 1 insertion(+)\n"
+    )
+    cat_diff = capture(engine, diff_output, command="cat changes.diff")
+    assert project_observed_memory(
+        engine, "t", cat_diff, proposer=lambda _: pytest.fail("diff file must not call proposer")
+    )["created_count"] == 0
+
+    read_diff = capture(
+        engine, diff_output,
+        event={"name": "read_file", "source": "tool", "path": "changes.patch",
+               "cwd": "/work/Atlas", "exit_code": 0, "output": diff_output},
+    )
+    assert project_observed_memory(
+        engine, "t", read_diff, proposer=lambda _: pytest.fail("patch file must not call proposer")
+    )["created_count"] == 0
+
+    prose_cid = capture(engine, "Atlas runs Debian.\nWorker runs Linux.\nExtra context for provider window length.")
+    def bad_proposer(payload):
+        span = payload["clauses"][0]
+        return {"claims": [
+            {"span": span, "subject": "Atlas", "predicate": "changed_lines", "object": "12",
+             "subject_quote": "Atlas", "predicate_quote": "runs", "object_quote": "Debian",
+             "epistemic_class": "observed_tool"},
+            {"span": span, "subject": "Atlas", "predicate": "index a..b", "object": "100644",
+             "subject_quote": "Atlas", "predicate_quote": "runs", "object_quote": "Debian",
+             "epistemic_class": "observed_tool"},
+            {"span": span, "subject": "src/mnemosyne/context_composer.py", "predicate": "uses", "object": "regex",
+             "subject_quote": "Atlas", "predicate_quote": "runs", "object_quote": "Debian",
+             "epistemic_class": "observed_tool"},
+        ]}
+    res = project_observed_memory(engine, "t", prose_cid, proposer=bad_proposer, reviewer=review)
+    assert len(res["rejected"]) == 3
+    assert all(row["predicate"] == "runs" for row in rows(engine))
+
+    structured = [
+        {"subject": "Atlas", "predicate": "changed_lines", "object": "12"},
+        {"subject": "Atlas", "predicate": "+++", "object": "b/foo.py"},
+        {"subject": "Atlas", "predicate": "runs", "object": "Debian"},
+    ]
+    content = "\n".join(json.dumps(item) for item in structured)
+    s_cid = capture(engine, content, event={
+        "name": "deployment_inventory", "source": "tool", "observations": structured, "output": content
+    })
+    assert project_observed_memory(engine, "t", s_cid)["created_count"] == 1
+    assert any(row["predicate"] == "runs" for row in rows(engine))
+    assert not any(row["predicate"] in {"changed_lines", "+++"} for row in rows(engine))
+
+
+def test_raw_repo_path_gating_allows_only_durable_decisions_or_failure_modes(engine):
+    from mnemosyne.project_observations import consolidated_fact_metadata
+
+    non_durable = capture(engine, "src/mnemosyne/context_composer.py uses regex.\ntests/test_x.py is slow.")
+    assert project_observed_memory(engine, "t", non_durable)["created_count"] == 0
+    assert rows(engine) == []
+
+    obs = [
+        {"subject": "src/mnemosyne/context_composer.py", "predicate": "uses", "object": "regex"},
+        {"subject": "src/mnemosyne/context_composer.py", "predicate": "decision", "object": "uses compact handles"},
+        {"subject": "tests/test_x.py", "predicate": "pitfall", "object": "caches stale vectors"},
+        {"subject": "CI/CD", "predicate": "runs", "object": "pytest"},
+    ]
+    content = "\n".join(json.dumps(item) for item in obs)
+    s_cid = capture(engine, content, event={
+        "name": "architecture_notes", "source": "tool", "observations": obs, "output": content
+    })
+    assert project_observed_memory(engine, "t", s_cid)["created_count"] == 3
+    by_subj = {row["subject"]: row for row in rows(engine)}
+    assert set(by_subj) == {"src/mnemosyne/context_composer.py", "tests/test_x.py", "CI/CD"}
+    assert by_subj["src/mnemosyne/context_composer.py"]["calibration"]["entity_mentions"] == ["src/mnemosyne/context_composer.py"]
+    assert by_subj["CI/CD"]["calibration"]["entity_mentions"] == ["CI/CD"]
+
+    assert KnowledgeMaintenanceWorker(engine, context()).run_once()["created"] == 2
+    assert read_knowledge_context(engine, context(), "context composer decision")
+
+    meta_nondurable = consolidated_fact_metadata(engine, "t", [s_cid], "main", "src/mnemosyne/foo.py", "uses", "regex")
+    assert meta_nondurable["calibration"]["entity_mentions"] == []
+    meta_durable = consolidated_fact_metadata(engine, "t", [s_cid], "main", "src/mnemosyne/foo.py", "decision", "strict")
+    assert meta_durable["calibration"]["entity_mentions"] == ["src/mnemosyne/foo.py"]
+
+
+def test_git_configuration_commands_remain_preserved(engine):
+    branch_cid = capture(engine, "main", command="git branch --show-current")
+    rev_cid = capture(engine, "403dd9d0", command="git rev-parse --short HEAD")
+    full_rev_cid = capture(engine, "403dd9d0" * 5, command="git rev-parse HEAD")
+    remote_cid = capture(engine, "https://github.com/example/mnemosyne.git", command="git remote get-url origin")
+    other_cid = capture(engine, "feature/other", command="git -C /other/Repo branch --show-current")
+    for cid in (branch_cid, rev_cid, full_rev_cid, remote_cid):
+        assert project_observed_memory(engine, "t", cid)["created_count"] == 1
+    assert project_observed_memory(engine, "t", other_cid)["created_count"] == 0
+    predicates = {(row["predicate"], row["object"]) for row in rows(engine)}
+    assert ("current_branch", "main") in predicates
+    assert ("current_revision", "403dd9d0") in predicates
+    assert ("repository_origin", "https://github.com/example/mnemosyne.git") in predicates
+
+    wrapped_cid = capture(engine, "feature/wrapped", command='sh -c "git branch --show-current"', minute=1)
+    assert project_observed_memory(engine, "t", wrapped_cid)["created_count"] == 1
+    assert any(row["predicate"] == "current_branch" and row["object"] == "feature/wrapped" for row in rows(engine))
+
+
+def test_legitimate_slash_and_brand_entities_preserved_to_knowledge_pages(engine):
+    entities = [
+        ("CI/CD", "runs", "pytest", "CI/CD runs pytest."),
+        ("TCP/IP", "supports", "streaming", "TCP/IP supports streaming."),
+        ("macOS/Linux", "runs", "Python", "macOS/Linux runs Python."),
+        ("React/Next.js", "uses", "JSX", "React/Next.js uses JSX."),
+        ("TypeScript/Node.js", "runs", "workers", "TypeScript/Node.js runs workers."),
+        ("Angular.js", "uses", "controllers", "Angular.js uses controllers."),
+    ]
+    for idx, (subj, pred, obj, sentence) in enumerate(entities):
+        p_cid = capture(engine, sentence, minute=idx)
+        assert project_observed_memory(engine, "t", p_cid)["created_count"] == 1
+        obs = [{"subject": subj, "predicate": pred, "object": f"{obj} v2"}]
+        content = json.dumps(obs[0])
+        s_cid = capture(engine, content, minute=idx + 1, event={
+            "name": "tech_inventory", "source": "tool", "observations": obs, "output": content,
+        })
+        assert project_observed_memory(engine, "t", s_cid)["created_count"] == 1
+
+    report = KnowledgeMaintenanceWorker(engine, context()).run_once()
+    assert report["created"] == len(entities)
+    titles = {p.title for p in engine.knowledge_page_list("t", tags=["automatic-knowledge"], status="active")}
+    assert titles == {e[0] for e in entities}
+    for subj, *_ in entities:
+        assert [p["title"] for p in read_knowledge_context(engine, context(), subj)] == [subj]
+
+
+def test_diff_predicate_tails_index_ab_noprefix_and_prose_path_variants_blocked(engine):
+    from mnemosyne.project_observations import _is_raw_repo_path
+
+    # 1. index a..b and noprefix headers without @@ blocked on cat/read_file
+    index_ab = "index a..b\nAtlas uses Postgres.\nWorker runs Linux.\nExtra context for length."
+    cat_ab = capture(engine, index_ab, command="cat index_ab.txt")
+    assert project_observed_memory(
+        engine, "t", cat_ab, proposer=lambda _: pytest.fail("index a..b must not call proposer")
+    )["created_count"] == 0
+
+    noprefix = "--- src/foo.py\n+++ src/foo.py\n+Atlas uses Postgres.\nWorker runs Linux."
+    read_noprefix = capture(
+        engine, noprefix,
+        event={"name": "read_file", "source": "tool", "path": "noprefix_no_hunk.txt",
+               "cwd": "/work/Atlas", "exit_code": 0, "output": noprefix},
+    )
+    assert project_observed_memory(
+        engine, "t", read_noprefix, proposer=lambda _: pytest.fail("noprefix diff must not call proposer")
+    )["created_count"] == 0
+
+    # 2. Mode/path/hunk-suffixed diff predicates and lines_added/deleted blocked in structured & proposer
+    bad_obs = [
+        {"subject": "Atlas", "predicate": "index a..b 100644", "object": "12"},
+        {"subject": "Atlas", "predicate": "index a1b2c3d..e4f5678 100644", "object": "12"},
+        {"subject": "Atlas", "predicate": "+++ b/foo.py", "object": "12"},
+        {"subject": "Atlas", "predicate": "--- a/foo.py", "object": "12"},
+        {"subject": "Atlas", "predicate": "@@ -10,2 +10,3 @@", "object": "12"},
+        {"subject": "Atlas", "predicate": "lines_added", "object": "12"},
+        {"subject": "Atlas", "predicate": "lines_deleted", "object": "4"},
+        {"subject": "Atlas", "predicate": "is", "object": "changed lines 12"},
+    ]
+    content = "\n".join(json.dumps(item) for item in bad_obs)
+    s_cid = capture(engine, content, event={
+        "name": "diff_inventory", "source": "tool", "observations": bad_obs, "output": content,
+    })
+    assert project_observed_memory(engine, "t", s_cid)["created_count"] == 0
+
+    prose_cid = capture(engine, "Atlas runs Debian.\nWorker runs Linux.\nExtra context for provider window length.")
+    def bad_proposer(payload):
+        span = payload["clauses"][0]
+        return {"claims": [
+            {"span": span, "subject": "Atlas", "predicate": "index a..b 100644", "object": "12",
+             "subject_quote": "Atlas", "predicate_quote": "runs", "object_quote": "Debian",
+             "epistemic_class": "observed_tool"},
+            {"span": span, "subject": "Atlas", "predicate": "+++ b/foo.py", "object": "12",
+             "subject_quote": "Atlas", "predicate_quote": "runs", "object_quote": "Debian",
+             "epistemic_class": "observed_tool"},
+            {"span": span, "subject": "Atlas", "predicate": "@@ -10,2 +10,3 @@", "object": "12",
+             "subject_quote": "Atlas", "predicate_quote": "runs", "object_quote": "Debian",
+             "epistemic_class": "observed_tool"},
+            {"span": span, "subject": "Atlas", "predicate": "lines_added", "object": "12",
+             "subject_quote": "Atlas", "predicate_quote": "runs", "object_quote": "Debian",
+             "epistemic_class": "observed_tool"},
+        ]}
+    res = project_observed_memory(engine, "t", prose_cid, proposer=bad_proposer, reviewer=review)
+    assert len(res["rejected"]) == 4
+
+    # 3. Multi-word prose path subjects, diff-stat prose object, and :line/#anchor suffixes blocked
+    prose_noise = capture(
+        engine,
+        "File config.py uses regex.\n"
+        "File config.py requires Python.\n"
+        "src/mnemosyne/context_composer.py decided to use regex.\n"
+        "Atlas is changed lines 12.",
+        minute=2,
+    )
+    assert project_observed_memory(engine, "t", prose_noise)["created_count"] == 0
+    assert KnowledgeMaintenanceWorker(engine, context()).run_once()["created"] == 0
+
+    for raw_path in (
+        "config.py:42", "config.py:42:10", "README.md#usage",
+        "src/Node.js", "tests/foo.py", "foo/bar.py", "a/b/c.py",
+        "mnemosyne/foo", "./bar/baz.py", "/bar/baz.py",
+        "File config.py", "src/mnemosyne/context_composer.py decided to",
+    ):
+        assert _is_raw_repo_path(raw_path) is True, raw_path
+
+    for non_path in (
+        "Atlas", "Atlas configuration", "Node.js", "PostgreSQL 16",
+        "React/Next.js", "TypeScript/Node.js", "Angular.js",
+        "CI/CD", "TCP/IP", "macOS/Linux", "v2.0",
+    ):
+        assert _is_raw_repo_path(non_path) is False, non_path
+
+

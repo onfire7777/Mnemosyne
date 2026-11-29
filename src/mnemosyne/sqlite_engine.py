@@ -55,7 +55,6 @@ import array
 import copy
 import hashlib
 import json
-import math
 import os
 import queue
 import re
@@ -64,7 +63,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -72,7 +71,16 @@ from typing import Any, Mapping, Sequence
 
 
 from mnemosyne import text as text_kernels
-from mnemosyne.assertion_semantics import assertion_predicate_key
+from mnemosyne.assertion_semantics import (
+    _PREDICATE_ALIASES,
+    assertion_predicate_key,
+)
+from mnemosyne._temporal_anchors import (
+    extract_iso_dates_from_text,
+    extract_write_time_temporal_anchors,
+    format_temporal_anchor_index_text,
+    lexical_index_text_for_hit,
+)
 from mnemosyne.access_policy import (
     VECTOR_PARTITION_NONE,
     VECTOR_PARTITION_PUBLIC,
@@ -85,37 +93,72 @@ from mnemosyne.access_policy import (
     validate_access_policy,
     vector_partition_for_item,
 )
-from mnemosyne.calibration import CalibrationSet
+from mnemosyne.algorithms import mmr_select
+from mnemosyne.calibration import CalibrationSet, IsotonicCalibrator
+from mnemosyne.canary_overlay import _relation_group_keys
 from mnemosyne.cid_lists import intern_cids
 from mnemosyne.engine import (
     _CANDIDATE_MEMO_SIZE,
     _clone_candidate_hit,
-    _to_utc_opt,
-    _evaluate_trigger,
-    Intention,
     LocalMemoryEngine,
-    ProspectiveOperatingPoint,
-    TriggerEvaluationContext,
-    WorkingMemoryItem,
     _candidate_memo_enabled,
     _merge_relation_overlap_component,
-    _normalise_privacy_tags,
-    _privacy_backfill_access_policy,
-    _privacy_backfill_controls,
-    _privacy_backfill_metadata,
-    _advance_intention_after_fire,
-    prepare_intention_cancel,
-    _is_replayed_evaluation,
-    prepare_intention_update,
+    reality_monitoring_report,
+    trimmed_calibration,
+)
+from mnemosyne._engine_common import (
+    _EngineCommonMixin,
+    _to_utc_opt,
+    add_preference_transition,
+    apply_retrieval_access_marks,
+    graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
+    graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
+    independent_corroboration_report_from_evidence,
+    register_entity_transition,
+    stored_embedding_from_record,
+    upsert_assertion_transition,
+)
+from mnemosyne._engine_custody import (
+    _EngineCustodyMixin,
+    derived_evidence_forget_plan,
+    filter_knowledge_pages,
+    normalise_privacy_tags as _normalise_privacy_tags,
+    normalize_knowledge_page_arg,
+    normalize_observation_arg,
+    observation_lost_custody,
+    prepare_observation_for_upsert,
+    prepare_privacy_backfill_plan,
+    resolve_knowledge_page_lookup,
+    retract_observation_for_custody,
+)
+from mnemosyne._engine_prospective import (
+    Intention,
+    ProspectiveOperatingPoint,
+    TriggerEvaluationContext,
+    build_cancel_audit_diff,
+    build_update_audit_diff,
     canonicalize_intention,
+    evaluate_due_intentions_core,
     intention_audit_context,
     intention_audit_diff,
-    validate_intention_retry,
-    intention_fire_receipt_id,
+    prepare_intention_cancel,
+    prepare_intention_update,
     validate_intention_dependencies,
     validate_intention_evaluation_inputs,
     validate_intention_provenance_claim,
-    trimmed_calibration,
+    validate_intention_retry,
+)
+from mnemosyne._engine_working_memory import (
+    _WORKING_FIELDS as _WORKING_FIELDS,
+    _WORKING_MEMORY_KINDS as _WORKING_MEMORY_KINDS,
+    WorkingMemoryItem as WorkingMemoryItem,
+    normalize_working_json as _normalize_working_json,  # noqa: F401
+    working_audit_diff,
+    working_datetime as _working_datetime,
+    working_from_payload as _working_from_payload,
+    working_from_values as _working_from_values,
+    working_payload as _working_payload,
+    working_snapshot as _working_snapshot,
 )
 from mnemosyne.erasure_ids import (
     build_erasure_placeholder_map,
@@ -151,28 +194,22 @@ from mnemosyne.models import (
     MergeReport,
     Preference,
     Relation,
-    RetrievalResult,
     dt_to_json,
     parse_dt,
     utc_now,
 )
 from mnemosyne.observations import (
     Observation,
-    compute_dynamic_standing,
-    compute_independent_source_count,
     reconcile_observation,
-    verify_observation_proof_quotes,
 )
 from mnemosyne.knowledge_pages import (
     CustodyNotFoundError,
     KnowledgePage,
     KnowledgePageConflict,
-    render_knowledge_page_markdown,
     validate_knowledge_page_path,
     verify_knowledge_page_acyclic_custody,
 )
 from mnemosyne.observability import MetricsRegistry
-from mnemosyne.pipeline import run_retrieval_pipeline
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.projections import ProjectionRegistry, ProjectionSpec
@@ -202,7 +239,6 @@ from mnemosyne.sqlite_schema import (
     unpack_embedding,
 )
 from mnemosyne.standing import (
-    SELF_GENERATED_CEILING,
     standing_erasure_cascade_report,
 )
 from mnemosyne.text import SparseCosine, cosine, tokenize
@@ -211,45 +247,11 @@ from mnemosyne.workspace import self_generation_budget_report, source_backed_sum
 
 LEXICAL_BACKEND = "sqlite-fts5"
 GRAPH_BACKEND = "sqlite-cached-ppr"
+_LOCAL_RECORD_RETRIEVAL_ACCESS = LocalMemoryEngine._record_retrieval_access
 
 # A query token is FTS5-safe when it is a bare word under the unicode61
 # tokenizer (which we configure with ``tokenchars '_'`` so ``_`` counts too).
 _FTS_SAFE_TOKEN = re.compile(r"[a-z0-9_]+")
-_WORKING_MEMORY_KINDS = {
-    "active_goal",
-    "current_plan",
-    "active_constraint",
-    "constraint",
-    "unresolved_question",
-    "tool_result",
-    "recent_tool_result",
-    "intermediate_conclusion",
-    "conversation_turn",
-}
-
-
-def _normalize_working_json(value: Any, *, path: str) -> Any:
-    """Return plain finite JSON data without invoking caller-defined hooks."""
-
-    if value is None or type(value) in {bool, int, str}:
-        return value
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise ValueError(f"{path} must contain finite JSON numbers")
-        return value
-    if type(value) is list:
-        return [
-            _normalize_working_json(item, path=f"{path}[{index}]")
-            for index, item in enumerate(value)
-        ]
-    if type(value) is dict:
-        normalized: dict[str, Any] = {}
-        for key, item in value.items():
-            if type(key) is not str:
-                raise ValueError(f"{path} keys must be strings")
-            normalized[key] = _normalize_working_json(item, path=f"{path}.{key}")
-        return normalized
-    raise ValueError(f"{path} must contain JSON data only")
 
 
 def fts_safe_query(tokens: list[str]) -> bool:
@@ -316,15 +318,12 @@ _SENSITIVE_EMBEDDING_CACHE_ENABLED = False
 def _graph_ppr_seed_hash(seed_set: set[str]) -> str:
     """Order-independent hash of a lowercased seed set — the cached-PPR key
     discipline mirrored from PostgresEngine's materialization path."""
-    payload = json.dumps(sorted(seed_set), separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return _shared_graph_ppr_seed_hash(seed_set)
 
 
 def _graph_ppr_as_of_key(as_of: datetime | None, moment: datetime) -> str:
-    """Cache partition key for the as-of dimension: ``"live"`` for a ``None``
-    as_of (the common ``now()`` traversal) else the fixed-width ``dt_to_json``
-    moment (never compared lexically as a window bound — the DATETIME HAZARD)."""
-    return "live" if as_of is None else dt_to_json(moment)
+    """Cache partition key for the as-of dimension."""
+    return _shared_graph_ppr_as_of_key(as_of, moment, none_key="live", fixed_width=True)
 
 
 def _metadata_patch_tightens_privacy(patch: dict[str, Any]) -> bool:
@@ -349,8 +348,9 @@ INSERT INTO evidence (
     tenant_id, branch, cid, user_id, actor, source_type, content,
     source_identity, session_id, metadata, content_pointer, modality,
     embedding, signed_provenance, trust_tier, capability_tags, sensitivity,
-    access_policy, created_at, erased, document_segment_id, retired_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    access_policy, created_at, erased, document_segment_id, retired_at,
+    temporal_anchors
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 # Branch row-copy variant: evidence keeps its cid, so an INSERT OR IGNORE on the
@@ -448,6 +448,14 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
     JSON columns via ``json_text``, timestamps via ``dt_to_json``)."""
     if not ev.cid:
         raise ValueError("sqlite evidence rows require a cid")
+    anchor_text = ""
+    if not ev.erased and ev.source_type != "learning_tool_result" and ev.content:
+        anchors = extract_write_time_temporal_anchors(
+            ev.content,
+            created_at=ev.created_at,
+            actor=ev.actor,
+        )
+        anchor_text = format_temporal_anchor_index_text(anchors)
     return (
         ev.tenant_id,
         ev.branch,
@@ -471,6 +479,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
         int(bool(ev.erased)),
         ev.document_segment_id,
         dt_to_json(ev.retired_at),
+        anchor_text,
     )
 
 
@@ -491,14 +500,14 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261121
+_SCHEMA_FAST_STAMP = 20261122
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
     "tenant_id, branch, cid, user_id, actor, source_type, content, "
     "source_identity, document_segment_id, retired_at, session_id, metadata, "
     "content_pointer, modality, NULL AS embedding, signed_provenance, trust_tier, "
-    "capability_tags, sensitivity, access_policy, created_at, erased"
+    "capability_tags, sensitivity, access_policy, created_at, erased, temporal_anchors"
 )
 
 
@@ -718,182 +727,6 @@ def _knowledge_page_from_row(row: sqlite3.Row) -> KnowledgePage:
     )
 
 
-_WORKING_FIELDS = (
-    "item_id",
-    "tenant_id",
-    "session_id",
-    "user_id",
-    "agent_id",
-    "kind",
-    "task_id",
-    "content",
-    "created_at",
-    "expires_at",
-    "evidence_ids",
-    "trust_tier",
-    "access_policy",
-    "metadata",
-    "capability_tags",
-    "sensitivity",
-    "salience",
-    "access_count",
-    "last_accessed_at",
-    "status",
-    "expired_at",
-    "superseded_by",
-)
-
-
-def _working_datetime(value: Any, field_name: str) -> datetime:
-    if not isinstance(value, datetime) or value.tzinfo is None:
-        raise ValueError(f"working-memory {field_name} must be timezone-aware")
-    return value.astimezone(UTC)
-
-
-def _working_payload(item: Any) -> dict[str, Any]:
-    """Extract and canonicalize a parent-lane WorkingMemoryItem for SQL."""
-    values = {name: getattr(item, name, None) for name in _WORKING_FIELDS}
-    required_strings = (
-        "item_id",
-        "tenant_id",
-        "session_id",
-        "user_id",
-        "agent_id",
-        "kind",
-        "task_id",
-        "content",
-    )
-    for name in required_strings:
-        if type(values[name]) is not str or not values[name].strip():
-            raise ValueError(f"working-memory {name} must be a non-empty string")
-    if type(values["kind"]) is not str or values["kind"] not in _WORKING_MEMORY_KINDS:
-        raise ValueError(f"unsupported working-memory kind: {values['kind']!r}")
-    created_at = _working_datetime(values["created_at"], "created_at")
-    expires_at = _working_datetime(values["expires_at"], "expires_at")
-    if expires_at <= created_at:
-        raise ValueError("working-memory expires_at must be after created_at")
-    if expires_at - created_at > timedelta(hours=24):
-        raise ValueError("working-memory TTL cannot exceed 24 hours")
-    status = values["status"]
-    if type(status) is not str:
-        raise ValueError(f"unsupported working-memory status: {status!r}")
-    if status not in {"active", "expired"}:
-        raise ValueError(f"unsupported working-memory status: {status!r}")
-    expired_at = values["expired_at"]
-    if expired_at is not None:
-        expired_at = _working_datetime(expired_at, "expired_at")
-    if status == "active" and expired_at is not None:
-        raise ValueError("active working items cannot have expired_at")
-    evidence_ids = values["evidence_ids"]
-    if type(evidence_ids) is not list or not evidence_ids:
-        raise ValueError("working-memory evidence_ids must be a non-empty list")
-    if any(type(cid) is not str or not cid.strip() for cid in evidence_ids):
-        raise ValueError("working-memory evidence_ids must contain non-empty strings")
-    if len(set(evidence_ids)) != len(evidence_ids):
-        raise ValueError("working-memory evidence_ids must not contain duplicates")
-    trust_tier = values["trust_tier"]
-    if type(trust_tier) is not int or isinstance(trust_tier, bool):
-        raise ValueError("working-memory trust_tier must be an integer")
-    if (
-        not int(TrustTier.DIRECT_USER)
-        <= trust_tier
-        <= int(TrustTier.UNTRUSTED_EXTERNAL)
-    ):
-        raise ValueError("working-memory trust_tier is out of range")
-    access_policy = validate_access_policy(
-        values["access_policy"],
-        tenant_id=values["tenant_id"],
-        location="working_memory.access_policy",
-    )
-    metadata = values["metadata"]
-    capability_tags = values["capability_tags"] or []
-    if type(capability_tags) is not list or any(
-        type(tag) is not str or not tag.strip() for tag in capability_tags
-    ):
-        raise ValueError(
-            "working-memory capability_tags must be a list of non-empty strings"
-        )
-    if len(set(capability_tags)) != len(capability_tags):
-        raise ValueError("working-memory capability_tags must not contain duplicates")
-    sensitivity = values["sensitivity"]
-    if type(sensitivity) is not int or isinstance(sensitivity, bool) or sensitivity < 0:
-        raise ValueError("working-memory sensitivity must be a non-negative integer")
-
-    salience = values.get("salience", 0.5)
-    if (
-        type(salience) not in {int, float}
-        or isinstance(salience, bool)
-        or not math.isfinite(float(salience))
-    ):
-        raise ValueError("working-memory salience must be a finite float")
-    if not (0.0 <= float(salience) <= 1.0):
-        raise ValueError("working-memory salience must be between 0.0 and 1.0")
-    salience = float(salience)
-
-    access_count = values.get("access_count", 0)
-    if (
-        type(access_count) is not int
-        or isinstance(access_count, bool)
-        or access_count < 0
-    ):
-        raise ValueError("working-memory access_count must be a non-negative integer")
-
-    last_accessed_at = values.get("last_accessed_at")
-    if last_accessed_at is not None:
-        last_accessed_at = _working_datetime(last_accessed_at, "last_accessed_at")
-        if last_accessed_at < created_at:
-            raise ValueError(
-                "working-memory last_accessed_at cannot precede created_at"
-            )
-        if last_accessed_at > expires_at:
-            raise ValueError("working-memory last_accessed_at cannot exceed expires_at")
-
-    superseded_by = values.get("superseded_by")
-    if superseded_by is not None:
-        if type(superseded_by) is not str or not superseded_by.strip():
-            raise ValueError("working-memory superseded_by must be a non-empty string")
-    if status == "active" and superseded_by is not None:
-        raise ValueError("active working items cannot have superseded_by")
-
-    evidence_ids = _normalize_working_json(
-        evidence_ids, path="working_memory.evidence_ids"
-    )
-    access_policy = _normalize_working_json(
-        access_policy, path="working_memory.access_policy"
-    )
-    metadata = _normalize_working_json(metadata, path="working_memory.metadata")
-    if type(evidence_ids) is not list or type(access_policy) is not dict:
-        raise ValueError(
-            "working-memory evidence_ids and access_policy have invalid JSON shapes"
-        )
-    if type(metadata) is not dict:
-        raise ValueError("working-memory metadata must be a JSON object")
-    return {
-        "item_id": values["item_id"],
-        "tenant_id": values["tenant_id"],
-        "session_id": values["session_id"],
-        "user_id": values["user_id"],
-        "agent_id": values["agent_id"],
-        "kind": values["kind"],
-        "task_id": values["task_id"],
-        "content": values["content"],
-        "created_at": created_at,
-        "expires_at": expires_at,
-        "evidence_ids": evidence_ids,
-        "trust_tier": trust_tier,
-        "access_policy": access_policy,
-        "metadata": metadata,
-        "capability_tags": list(capability_tags),
-        "sensitivity": sensitivity,
-        "salience": salience,
-        "access_count": access_count,
-        "last_accessed_at": last_accessed_at,
-        "status": status,
-        "expired_at": expired_at,
-        "superseded_by": superseded_by,
-    }
-
-
 def _working_from_row(row: sqlite3.Row) -> Any:
     keys = row.keys()
     salience = row["salience"] if "salience" in keys else 0.5
@@ -928,63 +761,17 @@ def _working_from_row(row: sqlite3.Row) -> Any:
     )
 
 
-def _working_from_payload(payload: dict[str, Any]) -> Any:
-    return WorkingMemoryItem.from_dict(copy.deepcopy(payload))
-
-
-def _working_from_values(values: dict[str, Any]) -> Any:
-    return _working_from_payload(
-        {
-            **_working_snapshot(values),
-            "status": values["status"],
-            "expired_at": dt_to_json(values["expired_at"]),
-            "superseded_by": values.get("superseded_by"),
-        }
-    )
-
-
-def _working_snapshot(values: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "item_id": values["item_id"],
-        "tenant_id": values["tenant_id"],
-        "session_id": values["session_id"],
-        "user_id": values["user_id"],
-        "agent_id": values["agent_id"],
-        "kind": values["kind"],
-        "task_id": values["task_id"],
-        "content": values["content"],
-        "created_at": values["created_at"].isoformat(),
-        "expires_at": values["expires_at"].isoformat(),
-        "evidence_ids": copy.deepcopy(values["evidence_ids"]),
-        "trust_tier": values["trust_tier"],
-        "access_policy": copy.deepcopy(values["access_policy"]),
-        "metadata": copy.deepcopy(values["metadata"]),
-        "capability_tags": list(values["capability_tags"]),
-        "sensitivity": values["sensitivity"],
-        "salience": float(values.get("salience", 0.5)),
-        "access_count": int(values.get("access_count", 0)),
-        "last_accessed_at": values["last_accessed_at"].isoformat()
-        if values.get("last_accessed_at")
-        else None,
-    }
-
-
 def _working_audit_diff(
     values: dict[str, Any], *, status: str, sweep: datetime | None = None
 ) -> dict[str, Any]:
-    snapshot = _working_snapshot(values)
-    diff: dict[str, Any] = {
-        "tenant_id": values["tenant_id"],
-        "item_id": values["item_id"],
-        "session_id": values["session_id"],
-        "deadline": values["expires_at"].isoformat(),
-        "status": status,
-        "evidence_ids": copy.deepcopy(values["evidence_ids"]),
-        "working_digest": content_cid("working_memory", snapshot),
-    }
-    if sweep is not None:
-        diff["sweep"] = sweep.isoformat()
-    return diff
+    return working_audit_diff(
+        values,
+        status=status,
+        sweep=sweep,
+        digest_key="working_digest",
+        redact_evidence_ids=False,
+        include_item_metadata=False,
+    )
 
 
 class _SourceConnection(sqlite3.Connection):
@@ -1045,7 +832,7 @@ class _SourceConnection(sqlite3.Connection):
             raise
 
 
-class SqliteEngine:
+class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
     """One-SQLite-file-per-tenant engine; LocalMemoryEngine is the parity oracle."""
 
     def __init__(
@@ -1260,8 +1047,34 @@ class SqliteEngine:
             SqliteEngine._validate_tenant_file_owner(conn, tenant_id)
             for statement in ENSURE_STATEMENTS:
                 conn.execute(statement)
+            evidence_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(evidence)")
+            }
+            if "document_segment_id" not in evidence_columns:
+                conn.execute("ALTER TABLE evidence ADD COLUMN document_segment_id TEXT")
+            if "retired_at" not in evidence_columns:
+                conn.execute("ALTER TABLE evidence ADD COLUMN retired_at TEXT")
+            if "temporal_anchors" not in evidence_columns:
+                conn.execute(
+                    "ALTER TABLE evidence ADD COLUMN temporal_anchors TEXT NOT NULL DEFAULT ''"
+                )
+                existing_rows = conn.execute(
+                    "SELECT rowid, content, created_at, actor FROM evidence "
+                    "WHERE source_type != 'learning_tool_result' AND erased = 0 AND content != ''"
+                ).fetchall()
+                for erow in existing_rows:
+                    anchors = extract_write_time_temporal_anchors(
+                        erow["content"] or "",
+                        created_at=erow["created_at"],
+                        actor=erow["actor"] or "user",
+                    )
+                    if anchors:
+                        conn.execute(
+                            "UPDATE evidence SET temporal_anchors = ? WHERE rowid = ?",
+                            (format_temporal_anchor_index_text(anchors), erow["rowid"]),
+                        )
             # Migrate legacy evidence_fts triggers so metadata-only updates do not
-            # re-index content and learning_tool_result operational rows stay excluded.
+            # re-index content and learning_tool_result/erased rows stay excluded.
             fts_triggers = {
                 row[0]: (row[1] or "")
                 for row in conn.execute(
@@ -1271,9 +1084,12 @@ class SqliteEngine:
             }
             if (
                 "learning_tool_result" not in fts_triggers.get("evidence_fts_ai", "")
+                or "new.erased = 0" not in fts_triggers.get("evidence_fts_ai", "")
                 or "learning_tool_result" not in fts_triggers.get("evidence_fts_ad", "")
                 or "learning_tool_result" not in fts_triggers.get("evidence_fts_au", "")
                 or "AFTER UPDATE OF" not in fts_triggers.get("evidence_fts_au", "")
+                or "temporal_anchors" not in fts_triggers.get("evidence_fts_au", "")
+                or "new.erased = 0" not in fts_triggers.get("evidence_fts_au", "")
             ):
                 conn.execute("DROP TRIGGER IF EXISTS evidence_fts_ai")
                 conn.execute("DROP TRIGGER IF EXISTS evidence_fts_ad")
@@ -1281,10 +1097,20 @@ class SqliteEngine:
                 conn.execute(
                     """
                     CREATE TRIGGER IF NOT EXISTS evidence_fts_ai AFTER INSERT ON evidence
-                    WHEN new.source_type != 'learning_tool_result'
+                    WHEN new.source_type != 'learning_tool_result' AND new.erased = 0
                     BEGIN
                         INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-                        VALUES (new.rowid, new.cid, new.tenant_id, new.branch, new.content);
+                        VALUES (
+                            new.rowid,
+                            new.cid,
+                            new.tenant_id,
+                            new.branch,
+                            CASE
+                                WHEN new.content != '' AND new.temporal_anchors != ''
+                                    THEN new.content || char(10) || new.temporal_anchors
+                                ELSE new.content
+                            END
+                        );
                     END
                     """
                 )
@@ -1300,18 +1126,42 @@ class SqliteEngine:
                 conn.execute(
                     """
                     CREATE TRIGGER IF NOT EXISTS evidence_fts_au
-                    AFTER UPDATE OF cid, tenant_id, branch, content, source_type ON evidence
+                    AFTER UPDATE OF cid, tenant_id, branch, content, source_type, erased, temporal_anchors ON evidence
                     BEGIN
                         DELETE FROM evidence_fts WHERE rowid = old.rowid;
                         INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-                        SELECT new.rowid, new.cid, new.tenant_id, new.branch, new.content
-                        WHERE new.source_type != 'learning_tool_result';
+                        SELECT
+                            new.rowid,
+                            new.cid,
+                            new.tenant_id,
+                            new.branch,
+                            CASE
+                                WHEN new.content != '' AND new.temporal_anchors != ''
+                                    THEN new.content || char(10) || new.temporal_anchors
+                                ELSE new.content
+                            END
+                        WHERE new.source_type != 'learning_tool_result' AND new.erased = 0;
                     END
                     """
                 )
+                conn.execute("DELETE FROM evidence_fts")
                 conn.execute(
-                    "DELETE FROM evidence_fts WHERE rowid IN "
-                    "(SELECT rowid FROM evidence WHERE source_type = 'learning_tool_result')"
+                    """
+                    INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
+                    SELECT
+                        rowid,
+                        cid,
+                        tenant_id,
+                        branch,
+                        CASE
+                            WHEN content != '' AND temporal_anchors != ''
+                                THEN content || char(10) || temporal_anchors
+                            ELSE content
+                        END
+                    FROM evidence
+                    WHERE tenant_id = ? AND source_type != 'learning_tool_result' AND erased = 0
+                    """,
+                    (tenant_id,),
                 )
             # Migrate legacy memory_source_relations_update trigger to skip no-op rewrites.
             rel_upd_row = conn.execute(
@@ -1361,13 +1211,6 @@ class SqliteEngine:
                 }
                 if "embedding" not in _cols:
                     conn.execute(f"ALTER TABLE {_emb_table} ADD COLUMN embedding BLOB")
-            evidence_columns = {
-                row[1] for row in conn.execute("PRAGMA table_info(evidence)")
-            }
-            if "document_segment_id" not in evidence_columns:
-                conn.execute("ALTER TABLE evidence ADD COLUMN document_segment_id TEXT")
-            if "retired_at" not in evidence_columns:
-                conn.execute("ALTER TABLE evidence ADD COLUMN retired_at TEXT")
             working_columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(working_memory)")
             }
@@ -2337,7 +2180,7 @@ class SqliteEngine:
             (tenant_id, branch),
         ):
             item = _evidence_from_row(row)
-            if LocalMemoryEngine._classify_evidence_reality(item) not in {
+            if self._classify_evidence_reality(item) not in {
                 "self_generated",
                 "simulated",
             }:
@@ -2349,7 +2192,7 @@ class SqliteEngine:
             if source_backed_summary(
                 item,
                 lambda cid: self.get_evidence(tenant_id, cid, branch),
-                LocalMemoryEngine._classify_evidence_reality,
+                self._classify_evidence_reality,
             ):
                 continue
             events += 1
@@ -2645,7 +2488,7 @@ class SqliteEngine:
                         cid = existing.cid
                         break
             existing = self._fetch_evidence(ev.tenant_id, cid, branch)
-            reality_class = LocalMemoryEngine._classify_evidence_reality(ev)
+            reality_class = self._classify_evidence_reality(ev)
             if existing is not None:
                 op = (
                     "append_evidence.blocked_erased_replay"
@@ -2676,7 +2519,7 @@ class SqliteEngine:
             } and not source_backed_summary(
                 ev,
                 lambda cid: self.get_evidence(ev.tenant_id, cid, branch),
-                LocalMemoryEngine._classify_evidence_reality,
+                self._classify_evidence_reality,
                 branch=branch,
             ):
                 current_events, current_bytes = self._self_generation_budget_usage(
@@ -2830,32 +2673,20 @@ class SqliteEngine:
                 ev = self._fetch_evidence(tenant_id, cid, branch)
                 if ev is None or ev.erased:
                     return False
-                before = _privacy_backfill_controls(
-                    ev.sensitivity, ev.access_policy, ev.metadata
-                )
-                target_sensitivity = max(
-                    int(ev.sensitivity),
-                    int(pii_sensitivity) if tags else int(ev.sensitivity),
-                )
-                access_policy = _privacy_backfill_access_policy(
-                    ev.access_policy,
+                plan = prepare_privacy_backfill_plan(
                     tenant_id=tenant_id,
-                    pii_tags=tags,
-                    target_sensitivity=target_sensitivity,
+                    branch=branch,
+                    source_type=ev.source_type,
+                    current_sensitivity=int(ev.sensitivity),
+                    current_access_policy=ev.access_policy,
+                    current_metadata=ev.metadata,
+                    tags=tags,
+                    pii_sensitivity=int(pii_sensitivity),
                 )
-                embedding_partition = vector_partition_for_item(
-                    sensitivity=target_sensitivity,
-                    access_policy=access_policy,
-                )
-                ev.sensitivity = target_sensitivity
-                ev.access_policy = access_policy
-                ev.metadata = _privacy_backfill_metadata(
-                    ev.metadata,
-                    access_policy=access_policy,
-                    pii_tags=tags,
-                    embedding_partition=embedding_partition,
-                )
-                if embedding_partition == "none":
+                ev.sensitivity = plan.target_sensitivity
+                ev.access_policy = plan.access_policy
+                ev.metadata = plan.metadata
+                if plan.clear_embedding:
                     ev.embedding = None
                 self._write_evidence_mutable(conn, ev)
                 self._scrub_automatic_knowledge(conn, tenant_id, branch, {cid})
@@ -2869,15 +2700,7 @@ class SqliteEngine:
                     actor,
                     "backfill_evidence_privacy",
                     cid,
-                    {
-                        "branch": branch,
-                        "pii_tags": tags,
-                        "before": before,
-                        "after": _privacy_backfill_controls(
-                            ev.sensitivity, ev.access_policy, ev.metadata
-                        ),
-                        "source_type": ev.source_type,
-                    },
+                    plan.audit_diff,
                     source=source,
                     trust_tier=ev.trust_tier,
                     capability_tags=ev.capability_tags,
@@ -2970,7 +2793,7 @@ class SqliteEngine:
         record: dict[str, Any],
         branch: str = "main",
         *,
-        expected_revision: int | None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         """Publish a manifest and retire removed sources in the caller's transaction."""
         with self._source_operation(tenant_id, branch):
@@ -4535,6 +4358,7 @@ class SqliteEngine:
         )
         cited_op: set[str] = entry["cited_operational_cids"]
         ev_rows_to_apply: list[tuple[str, Evidence | None, bytes | None, int | None]] = []
+        ev_anchors_to_apply: dict[str, list[str]] = {}
         a_rows_to_apply: list[tuple[str, Assertion | None, bytes | None, int | None]] = []
         p_rows_to_apply: list[tuple[str, Preference | None, bytes | None, int | None]] = []
         extra_cited_cids: set[str] = set()
@@ -4563,6 +4387,11 @@ class SqliteEngine:
                     if key not in oracle.evidence and rowid <= entry["max_ev_rowid"]:
                         return False
                     ev = _evidence_from_row_packed(row)
+                    ev_anchors_to_apply[key] = (
+                        extract_iso_dates_from_text(row["temporal_anchors"] or "")
+                        if "temporal_anchors" in row.keys()
+                        else []
+                    )
                     if getattr(oracle, "_embeddings_unpacked", False):
                         ev.embedding = unpack_embedding(row["embedding"])
                     ev_rows_to_apply.append((key, ev, row["embedding"], rowid))
@@ -4665,6 +4494,7 @@ class SqliteEngine:
         # in-place mutation of a previously returned oracle.
         next_ev = dict(oracle.evidence)
         next_blobs = dict(raw_blobs)
+        next_temporal_anchors = dict(oracle._temporal_anchors_cache())
         next_assertions = dict(oracle.assertions)
         next_prefs = dict(oracle.preferences)
         next_item_blobs = dict(old_item_blobs)
@@ -4676,10 +4506,13 @@ class SqliteEngine:
                 if key in next_ev:
                     del next_ev[key]
                     next_blobs.pop(key, None)
+                    next_temporal_anchors.pop(key, None)
                     mutated = True
             else:
                 next_ev[key] = ev
                 next_blobs[key] = blob
+                if key in ev_anchors_to_apply:
+                    next_temporal_anchors[key] = ev_anchors_to_apply[key]
                 if rowid is not None and rowid > entry["max_ev_rowid"]:
                     entry["max_ev_rowid"] = rowid
                 mutated = True
@@ -4733,6 +4566,7 @@ class SqliteEngine:
             new_oracle._embeddings_unpacked = unpacked
             new_oracle._packed_dense_cache = {}
             new_oracle._bm25_avgdl_cache = {}
+            new_oracle._temporal_anchors_cache().update(next_temporal_anchors)
             new_oracle.evidence.update(next_ev)
             new_oracle.assertions.update(next_assertions)
             new_oracle.preferences.update(next_prefs)
@@ -4871,6 +4705,11 @@ class SqliteEngine:
                 for row in ev_rows:
                     ev = _evidence_from_row_packed(row)
                     key = oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
+                    oracle._temporal_anchors_cache()[key] = (
+                        extract_iso_dates_from_text(row["temporal_anchors"] or "")
+                        if "temporal_anchors" in row.keys()
+                        else []
+                    )
                     oracle.evidence[key] = ev
                     raw_blobs[key] = row["embedding"]
                     rowid = int(row["rowid"])
@@ -4945,6 +4784,7 @@ class SqliteEngine:
                         for row in op_rows:
                             ev = _evidence_from_row_packed(row)
                             key = oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
+                            oracle._temporal_anchors_cache()[key] = []
                             oracle.evidence[key] = ev
                             raw_blobs[key] = None
                             if ev.cid:
@@ -5431,7 +5271,7 @@ class SqliteEngine:
                 hit.metadata["stored_embedding_used"] = stored_used
                 self._apply_dense_channel(hit, score)
                 hits.append(hit)
-            return LocalMemoryEngine._mark_retrieved_text_as_data(hits)
+            return self._mark_retrieved_text_as_data(hits)
 
         if text_kernels.NATIVE is not None:
             cache_dict = getattr(oracle, "_packed_dense_cache", None)
@@ -5531,12 +5371,12 @@ class SqliteEngine:
         if not self.adapters.embed_missing_on_read:
             from .dense_projection import expand_source_vectors
 
-            hits = LocalMemoryEngine._dedup_expanded_hits(
+            hits = self._dedup_expanded_hits(
                 expand_source_vectors(
                     self, query, hits, templates, k, filt, oracle=oracle
                 )
             )
-        return LocalMemoryEngine._mark_retrieved_text_as_data(
+        return self._mark_retrieved_text_as_data(
             sorted(hits, key=lambda item: item.score, reverse=True)[:k]
         )
 
@@ -5602,11 +5442,11 @@ class SqliteEngine:
                 hits, tenant_id=tenant_id, branch=branch, k=k, adapter_name="lexical"
             )
             hits = filter_derived_adapter_hits(self, hits, filt)
-            return LocalMemoryEngine._mark_retrieved_text_as_data(hits)
+            return self._mark_retrieved_text_as_data(hits)
         if filt.get("query_mode") == "passages":
             from mnemosyne.passages import rank_passages
 
-            return LocalMemoryEngine._mark_retrieved_text_as_data(
+            return self._mark_retrieved_text_as_data(
                 rank_passages(self, query, self.passage_candidates(filt), k)
             )
         oracle = self._scan_oracle(filt)
@@ -5632,7 +5472,7 @@ class SqliteEngine:
         if allowed_evidence_cids is None:
             scored_templates = templates
             scores = text_kernels.bm25_lexical_scan(
-                query, [template.text for template in templates]
+                query, [lexical_index_text_for_hit(template) for template in templates]
             )
         else:
             scored_templates = [
@@ -5649,13 +5489,13 @@ class SqliteEngine:
             avg_dl = avgdl_cache.get(id(templates)) if avgdl_cache is not None else None
             if avg_dl is None:
                 avg_dl = text_kernels.bm25_corpus_avg_doc_len(
-                    [template.text for template in templates]
+                    [lexical_index_text_for_hit(template) for template in templates]
                 )
                 if avgdl_cache is not None:
                     avgdl_cache[id(templates)] = avg_dl
             scores = text_kernels.bm25_lexical_scan(
                 query,
-                [template.text for template in scored_templates],
+                [lexical_index_text_for_hit(template) for template in scored_templates],
                 corpus_size=len(templates),
                 avg_doc_len=avg_dl,
             )
@@ -5673,7 +5513,7 @@ class SqliteEngine:
             hit.score = score
             hit.channel = scored_channel_for_hit(kind=hit.kind, base_channel="lexical")
             hits.append(hit)
-        return LocalMemoryEngine._mark_retrieved_text_as_data(hits)
+        return self._mark_retrieved_text_as_data(hits)
 
     def graph_ppr(
         self,
@@ -6107,13 +5947,16 @@ class SqliteEngine:
         conn = self._connect(tenant_id)
         with self._lock:
             rows = conn.execute(
-                "SELECT branch, cid, content FROM evidence "
+                "SELECT branch, cid, content, erased, temporal_anchors FROM evidence "
                 "WHERE tenant_id = ? AND source_type != 'learning_tool_result' "
                 "ORDER BY branch, cid",
                 (tenant_id,),
             ).fetchall()
         encoded = json.dumps(
-            [[row["branch"], row["cid"], row["content"]] for row in rows],
+            [
+                [row["branch"], row["cid"], row["content"], row["erased"], row["temporal_anchors"]]
+                for row in rows
+            ],
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -6128,8 +5971,14 @@ class SqliteEngine:
             conn.execute("DELETE FROM evidence_fts")
             conn.execute(
                 "INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content) "
-                "SELECT rowid, cid, tenant_id, branch, content FROM evidence "
-                "WHERE tenant_id = ? AND source_type != 'learning_tool_result'",
+                "SELECT rowid, cid, tenant_id, branch, "
+                "CASE "
+                "WHEN content != '' AND temporal_anchors != '' "
+                "THEN content || char(10) || temporal_anchors "
+                "ELSE content "
+                "END "
+                "FROM evidence "
+                "WHERE tenant_id = ? AND source_type != 'learning_tool_result' AND erased = 0",
                 (tenant_id,),
             )
 
@@ -6209,7 +6058,7 @@ class SqliteEngine:
         registry.register(
             ProjectionSpec(
                 name="evidence-fts",
-                version=1,
+                version=2,
                 fingerprint=lambda t=key: self._evidence_fts_fingerprint(t),
                 rebuild=lambda t=key: self._rebuild_evidence_fts(t),
             )
@@ -6297,23 +6146,16 @@ class SqliteEngine:
     def _assertion_oracle(
         self, conn: sqlite3.Connection, tenant_id: str, branch: str,
         incoming: Assertion | None = None,
-    ) -> LocalMemoryEngine:
-        """Hydrate an upsert-scope oracle: the tenant's branch registry (so
-        Local's own ``_require_branch`` passes), the evidence read by
-        projection-reality-monitoring + independent-corroboration, the
-        assertions that form the supersede/contest peer set, and the relations a
-        supersession closes. Keys match Local's internal keying exactly
-        (``_evidence_key`` / ``_branch_key``).
+    ) -> SimpleNamespace:
+        """Hydrate the assertion upsert scope from SQL.
 
-        With ``incoming`` the oracle holds only what that one upsert can read or
-        write, which is what Local itself reads: the current members of the
-        incoming fact's group (same subject and semantic predicate) and any row
-        already stored under its id; the evidence those facts cite, looked up by
-        cid; and, only when there is a member to supersede, the relations whose
-        source is that subject. Without it the whole (tenant, branch) is loaded,
-        which costs every write the size of the store; that form is kept as the
-        reference the scoped one is tested against."""
-        oracle = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
+        Keys match Local's internal keying (``(tenant_id, branch, id/cid)``)."""
+        scope = SimpleNamespace(
+            branches={},
+            evidence={},
+            assertions={},
+            relations={},
+        )
         with self._lock:
             branch_rows = conn.execute(
                 "SELECT name, from_branch, kind, created_at FROM branches "
@@ -6334,17 +6176,33 @@ class SqliteEngine:
                     (tenant_id, branch),
                 ).fetchall()
             else:
-                # A subject can carry thousands of attributes (a project's
-                # configuration). Read its predicate spellings from the index,
-                # keep those of the incoming attribute, and load only their rows.
                 group = assertion_predicate_key(incoming.predicate)[0]
+                alias_groups = frozenset(_PREDICATE_ALIASES.values())
+                like_clauses = ""
+                like_params: list[str] = []
+                if group not in alias_groups:
+                    ascii_parts = [
+                        part for part in group.split("_") if part and part.isascii()
+                    ]
+                    if ascii_parts:
+                        token = ascii_parts[-1]
+                        escaped = (
+                            token.replace("\\", "\\\\")
+                            .replace("%", "\\%")
+                            .replace("_", "\\_")
+                        )
+                        like_clauses = " AND LOWER(predicate) LIKE ? ESCAPE '\\'"
+                        like_params.append(f"%{escaped}%")
                 spellings = [
-                    row["predicate"] for row in conn.execute(
+                    row["predicate"]
+                    for row in conn.execute(
                         "SELECT DISTINCT predicate FROM assertions "
-                        "WHERE tenant_id = ? AND branch = ? AND subject = ?",
-                        (tenant_id, branch, incoming.subject),
+                        "WHERE tenant_id = ? AND branch = ? AND subject = ?"
+                        + like_clauses,
+                        (tenant_id, branch, incoming.subject, *like_params),
                     )
-                    if assertion_predicate_key(row["predicate"])[0] == group
+                    if row["predicate"] == incoming.predicate
+                    or assertion_predicate_key(row["predicate"])[0] == group
                 ]
                 found = {
                     row["id"]: row for row in self._rows_by_key(
@@ -6372,10 +6230,6 @@ class SqliteEngine:
                 if any(row["id"] != incoming.id for row in a_rows) or (
                     incoming.status == "superseded" and incoming.valid_to is not None
                 ):
-                    # A supersession closes the relations named after the fact,
-                    # and so does a fact that arrives already superseded.
-                    # Local matches them by normalized source, so match the same
-                    # way over the two columns it takes, then load the matches.
                     source = incoming.subject.strip().lower()
                     rel_rows = self._rows_by_key(
                         conn, "relations", "id", tenant_id, branch,
@@ -6389,27 +6243,21 @@ class SqliteEngine:
                         ],
                     )
         for row in branch_rows:
-            oracle.branches[row["name"]] = {
+            scope.branches[row["name"]] = {
                 "from": row["from_branch"],
                 "kind": row["kind"],
                 "created_at": row["created_at"],
             }
         for row in ev_rows:
             ev = _evidence_from_row(row)
-            oracle.evidence[
-                oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
-            ] = ev
+            scope.evidence[(ev.tenant_id, ev.branch, ev.cid or "")] = ev
         for row in a_rows:
             assertion = _assertion_from_row(row)
-            oracle.assertions[
-                oracle._branch_key(assertion.tenant_id, assertion.branch, assertion.id)
-            ] = assertion
+            scope.assertions[(assertion.tenant_id, assertion.branch, assertion.id)] = assertion
         for row in rel_rows:
             rel = _relation_from_row(row)
-            oracle.relations[oracle._branch_key(rel.tenant_id, rel.branch, rel.id)] = (
-                rel
-            )
-        return oracle
+            scope.relations[(rel.tenant_id, rel.branch, rel.id)] = rel
+        return scope
 
     @staticmethod
     def _rows_by_key(
@@ -6430,44 +6278,14 @@ class SqliteEngine:
 
     def _preference_oracle(
         self, conn: sqlite3.Connection, tenant_id: str
-    ) -> LocalMemoryEngine:
-        """Hydrate a preference-scope oracle: all of the tenant's preferences
-        (replay dedup is tenant/user/category/scope-scoped, never branch-scoped)."""
-        oracle = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
+    ) -> list[Preference]:
+        """Hydrate all preferences for a tenant (replay dedup is tenant-scoped)."""
         with self._lock:
             rows = conn.execute(
                 "SELECT record FROM preferences WHERE tenant_id = ? ORDER BY rowid",
                 (tenant_id,),
             ).fetchall()
-        for row in rows:
-            pref = Preference.from_dict(json.loads(row["record"]))
-            oracle.preferences[pref.id] = pref
-        return oracle
-
-    def _entity_oracle(
-        self, conn: sqlite3.Connection, tenant_id: str
-    ) -> LocalMemoryEngine:
-        """Hydrate an entity-scope oracle: all of the tenant's entities keyed
-        by (tenant_id, canonical) exactly as Local keys them."""
-        oracle = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
-        with self._lock:
-            rows = conn.execute(
-                "SELECT canonical, record FROM entities WHERE tenant_id = ? ORDER BY rowid",
-                (tenant_id,),
-            ).fetchall()
-        for row in rows:
-            oracle.entities[(tenant_id, row["canonical"])] = json.loads(row["record"])
-        return oracle
-
-    @staticmethod
-    def _replay_audit(conn: sqlite3.Connection, records: list[dict[str, Any]]) -> None:
-        """Persist the audit rows Local emitted (already in Local's exact shape)
-        verbatim, riding the caller's transaction."""
-        for record in records:
-            conn.execute(
-                "INSERT INTO audit_log(tenant_id, record) VALUES (?, ?)",
-                (record.get("tenant_id"), json_text(record)),
-            )
+        return [Preference.from_dict(json.loads(row["record"])) for row in rows]
 
     def _insert_assertion_row(
         self, conn: sqlite3.Connection, assertion: Assertion
@@ -6484,17 +6302,8 @@ class SqliteEngine:
         )
 
     def upsert_assertion(self, assertion: Assertion, branch: str = "main") -> str:
-        """Replay/supersede/contest over SQL, byte-parity with Local.
-
-        ``validate_access_policy`` (fail-closed, Local-parity error text) →
-        ``_require_branch`` (ValueError BEFORE the composite FK can fire) →
-        run ``LocalMemoryEngine.upsert_assertion`` over a scoped oracle (so the
-        projection-reality-monitoring + schema-fast-path calibration/status
-        mutations and the trust/valid_from resolution are byte-identical) →
-        write back the new/changed assertion rows and Local's emitted audit rows
-        in one transaction. Returns the same id Local returns (winner.id on the
-        reinforce path, incoming.id otherwise)."""
-        validate_access_policy(
+        """Replay/supersede/contest over SQL, byte-parity with Local."""
+        access_policy = validate_access_policy(
             assertion.access_policy,
             tenant_id=assertion.tenant_id,
             location="assertion.access_policy",
@@ -6505,13 +6314,150 @@ class SqliteEngine:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
                 self._require_branch(conn, assertion.tenant_id, branch)
-                oracle = self._assertion_oracle(conn, assertion.tenant_id, branch, assertion)
-                before = {item.id: item.to_dict() for item in oracle.assertions.values()}
+                scope = self._assertion_oracle(conn, assertion.tenant_id, branch, assertion)
+                before = {item.id: item.to_dict() for item in scope.assertions.values()}
                 before_relations = {
-                    item.id: item.to_dict() for item in oracle.relations.values()
+                    item.id: item.to_dict() for item in scope.relations.values()
                 }
-                result_id = oracle.upsert_assertion(copy.deepcopy(assertion), branch=branch)
-                for item in oracle.assertions.values():
+                incoming = copy.deepcopy(assertion)
+                incoming.access_policy = access_policy
+                incoming.branch = branch
+                incoming_group = assertion_predicate_key(incoming.predicate)[0]
+                holders = [
+                    item
+                    for item in scope.assertions.values()
+                    if item.tenant_id == incoming.tenant_id
+                    and item.branch == branch
+                    and item.subject == incoming.subject
+                    and assertion_predicate_key(item.predicate)[0] == incoming_group
+                    and item.user_id == incoming.user_id
+                    and item.scope == incoming.scope
+                    and item.status in {"active", "contested"}
+                ]
+
+                def _apply_rm(item: Assertion) -> None:
+                    source_classes: dict[str, str] = {}
+                    for src_cid in sorted({str(c) for c in item.source_evidence_cids if c}):
+                        ev = scope.evidence.get((item.tenant_id, item.branch, src_cid))
+                        source_classes[src_cid] = (
+                            self._classify_evidence_reality(ev)
+                            if ev is not None and not ev.erased
+                            else "unknown"
+                        )
+                    monitoring = reality_monitoring_report(source_classes)
+                    calibration = dict(item.calibration)
+                    calibration["reality_monitoring"] = monitoring
+                    calibration["reality_class"] = monitoring["reality_class"]
+                    item.calibration = calibration
+
+                def _apply_sfp(item: Assertion, requested_status: str) -> None:
+                    if not bool(getattr(self.policy, "schema_fast_path_enabled", True)):
+                        return
+                    if requested_status not in {"candidate", "active"}:
+                        return
+                    calibration = dict(item.calibration)
+                    schema_fast_path = calibration.get("schema_fast_path")
+                    schema_fast_path = (
+                        dict(schema_fast_path) if isinstance(schema_fast_path, dict) else {}
+                    )
+                    sc = item.scope if isinstance(item.scope, dict) else {}
+                    congruent = bool(
+                        calibration.get("schema_congruent")
+                        or schema_fast_path.get("schema_congruent")
+                        or sc.get("schema_congruent")
+                        or sc.get("schema_fast_path")
+                    )
+                    if not congruent:
+                        return
+                    minimum = max(
+                        1, int(getattr(self.policy, "schema_fast_path_min_corroboration", 2))
+                    )
+                    cids = sorted({str(c) for c in item.source_evidence_cids if c})
+                    rows: list[Evidence] = []
+                    missing: list[str] = []
+                    for c in cids:
+                        ev = scope.evidence.get((item.tenant_id, item.branch, c))
+                        if ev is not None:
+                            rows.append(ev)
+                        else:
+                            missing.append(c)
+                    corroboration_report = independent_corroboration_report_from_evidence(
+                        rows, missing_cids=missing
+                    )
+                    corroboration = int(corroboration_report["independent_corroboration_count"])
+                    schema_fast_path.update(
+                        {
+                            "schema_congruent": True,
+                            "corroboration_count": corroboration,
+                            "raw_source_count": len(
+                                {c for c in item.source_evidence_cids if c}
+                            ),
+                            "independent_corroboration_weight": corroboration_report[
+                                "independent_corroboration_weight"
+                            ],
+                            "rejected_corroboration_count": corroboration_report[
+                                "rejected_corroboration_count"
+                            ],
+                            "rejected_corroborators": corroboration_report[
+                                "rejected_corroborators"
+                            ],
+                            "min_corroboration": minimum,
+                        }
+                    )
+                    if corroboration < minimum:
+                        item.status = "contested"
+                        schema_fast_path["reason"] = "uncorroborated_but_congruent"
+                    else:
+                        schema_fast_path["reason"] = "corroborated_schema_fast_path"
+                    calibration["schema_fast_path"] = schema_fast_path
+                    item.calibration = calibration
+
+                def _sync_relations(
+                    subj: str,
+                    pred: str,
+                    obj: str,
+                    valid_to: datetime | None,
+                    src_cids: Sequence[str] | None = None,
+                ) -> None:
+                    if valid_to is None:
+                        return
+                    obj_low = obj.strip().lower()
+                    relation_groups = _relation_group_keys(subj, pred)
+                    for rel in scope.relations.values():
+                        if rel.tenant_id != incoming.tenant_id or rel.branch != branch:
+                            continue
+                        if src_cids is not None and not set(src_cids).intersection(
+                            rel.source_evidence_cids
+                        ):
+                            continue
+                        if (
+                            rel.source.strip().lower(),
+                            rel.predicate.strip().lower(),
+                        ) not in relation_groups:
+                            continue
+                        if rel.target.strip().lower() != obj_low:
+                            continue
+                        rel_vt = _to_utc_opt(rel.valid_to)
+                        tgt_vt = _to_utc_opt(valid_to)
+                        rel_vf = _to_utc_opt(rel.valid_from)
+                        if rel_vf is not None and tgt_vt is not None and rel_vf >= tgt_vt:
+                            continue
+                        if rel.valid_to is None or (
+                            rel_vt is not None and tgt_vt is not None and rel_vt > tgt_vt
+                        ):
+                            rel.valid_to = valid_to
+
+                result_id, inserted, emitted_audits = upsert_assertion_transition(
+                    incoming,
+                    branch,
+                    holders=holders,
+                    sync_relations=_sync_relations,
+                    apply_reality_monitoring=_apply_rm,
+                    apply_schema_fast_path=_apply_sfp,
+                )
+                if inserted is not None:
+                    scope.assertions[(inserted.tenant_id, branch, inserted.id)] = inserted
+                for item in scope.assertions.values():
                     if item.tenant_id != assertion.tenant_id or item.branch != branch:
                         continue
                     snapshot = before.get(item.id)
@@ -6519,13 +6465,23 @@ class SqliteEngine:
                         self._insert_assertion_row(conn, item)
                     elif item.to_dict() != snapshot:
                         self._update_assertion_row(conn, item)
-                for rel in oracle.relations.values():
+                for rel in scope.relations.values():
                     if rel.tenant_id != assertion.tenant_id or rel.branch != branch:
                         continue
                     snapshot_rel = before_relations.get(rel.id)
                     if snapshot_rel is not None and rel.to_dict() != snapshot_rel:
                         conn.execute(_RELATION_UPSERT, _relation_insert_values(rel))
-                self._replay_audit(conn, oracle.audit_log)
+                for op, target_id, diff, trust_tier in emitted_audits:
+                    self._audit_row(
+                        conn,
+                        incoming.tenant_id,
+                        "engine",
+                        op,
+                        target_id,
+                        diff,
+                        source="assertion",
+                        trust_tier=trust_tier,
+                    )
             return result_id
 
     def _sync_relation_supersession(
@@ -6679,43 +6635,41 @@ class SqliteEngine:
                 )
             return item.id
 
-    def to_json(self) -> str:
-        """Full-store JSON export, byte-shape-identical to
-        ``LocalMemoryEngine.to_json`` (``export_all`` + sorted-key indent)."""
-        return json.dumps(self.export_all(), indent=2, sort_keys=True)
-
     def add_preference(self, preference: Preference) -> str:
-        """Tenant-scoped preference write, byte-parity with Local.
-
-        Runs ``LocalMemoryEngine.add_preference`` (preferences coexist; an
-        exact replay reuses the stored row) over an oracle hydrated from every
-        tenant preference, then persists the new or changed row (record JSON,
-        rowid preserved) plus Local's audit rows in one transaction."""
+        """Tenant-scoped preference write, byte-parity with Local."""
         with self._lock:
             conn = self._connect(preference.tenant_id)
             with conn:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
-                oracle = self._preference_oracle(conn, preference.tenant_id)
-                before = {pref.id: pref.to_dict() for pref in oracle.preferences.values()}
-                result_id = oracle.add_preference(copy.deepcopy(preference))
-                for pref in oracle.preferences.values():
-                    if pref.tenant_id != preference.tenant_id:
-                        continue
-                    current = pref.to_dict()
-                    snapshot = before.get(pref.id)
-                    if snapshot is None:
-                        conn.execute(
-                            "INSERT INTO preferences(id, tenant_id, record) VALUES (?, ?, ?)",
-                            (pref.id, pref.tenant_id, json_text(current)),
-                        )
-                    elif current != snapshot:
-                        conn.execute(
-                            "UPDATE preferences SET record = ? WHERE id = ?",
-                            (json_text(current), pref.id),
-                        )
-                self._replay_audit(conn, oracle.audit_log)
-            return result_id
+                existing_prefs = self._preference_oracle(conn, preference.tenant_id)
+                before = {pref.id: pref.to_dict() for pref in existing_prefs}
+                pref, audit_diff = add_preference_transition(
+                    preference, existing_prefs
+                )
+                current = pref.to_dict()
+                snapshot = before.get(pref.id)
+                if snapshot is None:
+                    conn.execute(
+                        "INSERT INTO preferences(id, tenant_id, record) VALUES (?, ?, ?)",
+                        (pref.id, pref.tenant_id, json_text(current)),
+                    )
+                elif current != snapshot:
+                    conn.execute(
+                        "UPDATE preferences SET record = ? WHERE id = ?",
+                        (json_text(current), pref.id),
+                    )
+                self._audit_row(
+                    conn,
+                    pref.tenant_id,
+                    "engine",
+                    "add_preference",
+                    pref.id,
+                    audit_diff,
+                    source="preference",
+                    trust_tier=0 if pref.explicit else None,
+                )
+            return pref.id
 
     def as_of(
         self,
@@ -6835,6 +6789,60 @@ class SqliteEngine:
             return None
         return CalibrationSet(**json.loads(row["record"]))
 
+    def set_isotonic_calibrator(
+        self,
+        tenant_id: str,
+        calibrator: IsotonicCalibrator,
+        *,
+        memory_type: str = "fact",
+    ) -> None:
+        if not isinstance(calibrator, IsotonicCalibrator):
+            raise TypeError("calibrator must be an IsotonicCalibrator")
+        tid = str(tenant_id)
+        mt = str(memory_type or "fact")
+        stored = copy.deepcopy(calibrator)
+        with self._lock:
+            conn = self._connect(tid)
+            with conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS isotonic_calibrators ("
+                    "tenant_id TEXT NOT NULL, memory_type TEXT NOT NULL, record TEXT NOT NULL, "
+                    "PRIMARY KEY (tenant_id, memory_type))"
+                )
+                conn.execute(
+                    "INSERT INTO isotonic_calibrators(tenant_id, memory_type, record) VALUES (?, ?, ?) "
+                    "ON CONFLICT(tenant_id, memory_type) DO UPDATE SET record = excluded.record",
+                    (tid, mt, json_text(stored.to_dict())),
+                )
+                self._audit_row(
+                    conn,
+                    tid,
+                    "engine",
+                    "set_isotonic_calibrator",
+                    mt,
+                    {"knots": len(stored.knots_x)},
+                )
+
+    def _isotonic_for(
+        self, tenant_id: str, memory_type: str = "fact"
+    ) -> IsotonicCalibrator | None:
+        tid = str(tenant_id)
+        mt = str(memory_type or "fact")
+        with self._lock:
+            conn = self._connect(tid)
+            table_row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'isotonic_calibrators'"
+            ).fetchone()
+            if table_row is None:
+                return None
+            row = conn.execute(
+                "SELECT record FROM isotonic_calibrators WHERE tenant_id = ? AND memory_type = ?",
+                (tid, mt),
+            ).fetchone()
+        if row is None:
+            return None
+        return IsotonicCalibrator.from_dict(json.loads(row["record"]))
+
     def register_entity(
         self,
         tenant_id: str,
@@ -6846,103 +6854,46 @@ class SqliteEngine:
         source_evidence_cids: list[str] | None = None,
         access_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Entity upsert at PK(tenant_id, canonical), byte-parity with Local.
-
-        Runs ``LocalMemoryEngine.register_entity`` (canonical normalisation,
-        alias/source-cid union, access-policy merge on repeat) over an
-        entity-scope oracle, persists the resulting record (rowid preserved on
-        update via ON CONFLICT DO UPDATE) plus Local's audit, and returns the
-        same ``dict`` shape Local returns."""
+        """Entity upsert at PK(tenant_id, canonical), byte-parity with Local."""
+        norm_canonical = canonical.strip() or "unknown-entity"
         with self._lock:
             conn = self._connect(tenant_id)
             with conn:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
-                oracle = self._entity_oracle(conn, tenant_id)
-                row = oracle.register_entity(
+                existing_row = conn.execute(
+                    "SELECT record FROM entities WHERE tenant_id = ? AND canonical = ?",
+                    (tenant_id, norm_canonical),
+                ).fetchone()
+                existing = (
+                    json.loads(existing_row["record"])
+                    if existing_row is not None
+                    else None
+                )
+                norm_canonical, record, audit_diff = register_entity_transition(
                     tenant_id,
-                    canonical,
+                    norm_canonical,
+                    existing,
                     alias=alias,
                     entity_type=entity_type,
                     summary=summary,
                     source_evidence_cids=source_evidence_cids,
                     access_policy=access_policy,
                 )
-                key = (tenant_id, canonical.strip() or "unknown-entity")
-                record = oracle.entities[key]
                 conn.execute(
                     "INSERT INTO entities(tenant_id, canonical, record) VALUES (?, ?, ?) "
                     "ON CONFLICT(tenant_id, canonical) DO UPDATE SET record = excluded.record",
-                    (key[0], key[1], json_text(record)),
+                    (tenant_id, norm_canonical, json_text(record)),
                 )
-                self._replay_audit(conn, oracle.audit_log)
-            return row
-
-    def deep_search(
-        self,
-        query: str,
-        tenant_id: str,
-        branch: str = "main",
-        filt: dict[str, Any] | None = None,
-    ) -> RetrievalResult:
-        """Thin delegator to :meth:`retrieve` (deep=True), identical to
-        ``LocalMemoryEngine.deep_search``. Full behaviour arrives with the
-        ``retrieve()`` pipeline in Phase-2 Task 7; until then this raises
-        ``NotImplementedError`` transitively (never as a separate stub)."""
-        return self.retrieve(
-            query=query, tenant_id=tenant_id, branch=branch, deep=True, filt=filt
-        )
-
-    def explain(
-        self, query: str, tenant_id: str, branch: str = "main"
-    ) -> dict[str, Any]:
-        """Thin delegator to :meth:`retrieve` (deep=True) → ``to_dict()``,
-        identical to ``LocalMemoryEngine.explain``. Full behaviour arrives with
-        the ``retrieve()`` pipeline in Phase-2 Task 7."""
-        return self.retrieve(
-            query=query, tenant_id=tenant_id, branch=branch, deep=True
-        ).to_dict()
-
-    def correct(
-        self,
-        tenant_id: str,
-        user_id: str,
-        subject: str,
-        predicate: str,
-        object_value: str,
-        correction_text: str,
-        branch: str = "main",
-        confidence: float = 0.95,
-    ) -> str:
-        """Append corrective evidence then upsert the corrected assertion —
-        Local's exact body over the now-implemented ledger + assertion writes."""
-        cid = self.append_evidence(
-            Evidence(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                actor="user",
-                source_type="correction",
-                content=correction_text,
-                trust_tier=0,
-                access_policy={"tenant": tenant_id},
-            ),
-            branch=branch,
-        )
-        return self.upsert_assertion(
-            Assertion(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                subject=subject,
-                predicate=predicate,
-                object=object_value,
-                confidence=confidence,
-                source_evidence_cids=[cid],
-                status="active",
-                trust_tier=0,
-                access_policy={"tenant": tenant_id},
-            ),
-            branch=branch,
-        )
+                self._audit_row(
+                    conn,
+                    tenant_id,
+                    "engine",
+                    "register_entity",
+                    norm_canonical,
+                    audit_diff,
+                )
+            return copy.deepcopy(record)
 
     # --- branch / merge / discard (Task 6) -----------------------------------
     #
@@ -7432,69 +7383,62 @@ class SqliteEngine:
         "graph_ppr",
     )
 
-    # Pure pipeline helpers reused VERBATIM from LocalMemoryEngine (same code,
-    # not a re-implementation): _rrf/_calibration_explain are plain methods whose
-    # only ``self`` access is ``self.policy`` (present on SqliteEngine) / none;
-    # the rest are staticmethods.
-    _rrf = LocalMemoryEngine._rrf
-    _calibration_explain = LocalMemoryEngine._calibration_explain
-    _u_curve_order = staticmethod(LocalMemoryEngine._u_curve_order)
-    _fit_budget = staticmethod(LocalMemoryEngine._fit_budget)
-    _confidence = staticmethod(LocalMemoryEngine._confidence)
-    _prediction_set_size = staticmethod(LocalMemoryEngine._prediction_set_size)
-    _mark_retrieved_text_as_data = staticmethod(
-        LocalMemoryEngine._mark_retrieved_text_as_data
-    )
-    _merge_schema_fast_path_reports = staticmethod(
-        LocalMemoryEngine._merge_schema_fast_path_reports
-    )
+    def _corroboration_for_hit_sources(
+        self,
+        *,
+        tenant_id: str,
+        branch: str,
+        source_evidence_cids: Sequence[str],
+    ) -> dict[str, Any]:
+        cids = sorted({str(cid) for cid in source_evidence_cids if cid})
+        if not cids or not tenant_id:
+            return self._independent_corroboration_report_from_evidence([])
+        conn = self._connect(tenant_id)
+        found: dict[str, Evidence] = {}
+        with self._lock:
+            for row in self._rows_by_key(conn, "evidence", "cid", tenant_id, branch, cids):
+                ev = _evidence_from_row(row)
+                if ev.cid:
+                    found[ev.cid] = ev
+        rows = [found[cid] for cid in cids if cid in found]
+        missing = [cid for cid in cids if cid not in found]
+        return self._independent_corroboration_report_from_evidence(
+            rows, missing_cids=missing
+        )
 
-    def _hits_oracle(self, hits: list[Hit]) -> LocalMemoryEngine:
-        """Hydrate a minimal oracle with ONLY the rows the given hits reference
-        (batched SQL ``IN (...)`` queries, O(hits), never O(tenant-rows)):
-        evidence by cid/provenance plus assertion/preference/observation/page
-        rows and stored embeddings so ``_mmr``, ``_apply_standing_scores``, and
-        ``_reality_monitoring_report`` reuse Local's exact bodies with byte parity."""
-        oracle = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
+    def _mmr(
+        self,
+        query: str,
+        hits: list[Hit],
+        k: int,
+        filt: dict[str, Any] | None = None,
+    ) -> list[Hit]:
+        """Security-gated MMR over hits using batched SQL loads (zero Local oracle)."""
         wanted_ev: dict[str, dict[str, set[str]]] = {}
         wanted_assertions: dict[str, dict[str, set[str]]] = {}
         wanted_prefs: dict[str, set[str]] = {}
         wanted_obs: dict[str, dict[str, set[str]]] = {}
         wanted_kps: dict[str, dict[str, set[str]]] = {}
         for hit in hits:
-            cids: set[str] = set()
-            if hit.kind == "evidence" and hit.id:
-                cids.add(str(hit.id))
-            elif hit.kind == "assertion" and hit.id and hit.tenant_id:
-                wanted_assertions.setdefault(hit.tenant_id, {}).setdefault(
-                    hit.branch, set()
-                ).add(str(hit.id))
-            elif hit.kind == "preference" and hit.id and hit.tenant_id:
+            if not hit.tenant_id or not hit.id:
+                continue
+            if hit.kind == "evidence":
+                wanted_ev.setdefault(hit.tenant_id, {}).setdefault(hit.branch, set()).add(str(hit.id))
+            elif hit.kind == "assertion":
+                wanted_assertions.setdefault(hit.tenant_id, {}).setdefault(hit.branch, set()).add(str(hit.id))
+            elif hit.kind == "preference":
                 wanted_prefs.setdefault(hit.tenant_id, set()).add(str(hit.id))
-            elif hit.kind == "observation" and hit.id and hit.tenant_id:
-                wanted_obs.setdefault(hit.tenant_id, {}).setdefault(
-                    hit.branch, set()
-                ).add(str(hit.id))
-            elif hit.kind == "knowledge_page" and hit.id and hit.tenant_id:
-                wanted_kps.setdefault(hit.tenant_id, {}).setdefault(
-                    hit.branch, set()
-                ).add(str(hit.id))
-            for cid in hit.provenance:
-                if cid:
-                    cids.add(str(cid))
-            raw = (
-                hit.metadata.get("source_evidence_cids")
-                if isinstance(hit.metadata, dict)
-                else None
-            )
-            if isinstance(raw, list | tuple):
-                cids.update(str(c) for c in raw if c)
-            elif isinstance(raw, str) and raw:
-                cids.add(raw)
-            if cids and hit.tenant_id:
-                wanted_ev.setdefault(hit.tenant_id, {}).setdefault(
-                    hit.branch, set()
-                ).update(cids)
+            elif hit.kind == "observation":
+                wanted_obs.setdefault(hit.tenant_id, {}).setdefault(hit.branch, set()).add(str(hit.id))
+            elif hit.kind == "knowledge_page":
+                wanted_kps.setdefault(hit.tenant_id, {}).setdefault(hit.branch, set()).add(str(hit.id))
+
+        ev_map: dict[tuple[str, str, str], Evidence] = {}
+        a_map: dict[tuple[str, str, str], tuple[Assertion, list[float] | None]] = {}
+        pref_map: dict[tuple[str, str], tuple[Preference, list[float] | None]] = {}
+        obs_map: dict[tuple[str, str, str], tuple[dict[str, Any], list[float] | None]] = {}
+        kp_map: dict[tuple[str, str, str], tuple[dict[str, Any], list[float] | None]] = {}
+
         all_tenants = (
             set(wanted_ev)
             | set(wanted_assertions)
@@ -7506,40 +7450,16 @@ class SqliteEngine:
             conn = self._connect(tenant_id)
             with self._lock:
                 for branch, cids in wanted_ev.get(tenant_id, {}).items():
-                    cid_list = sorted(cids)
-                    for start in range(0, len(cid_list), 500):
-                        batch = cid_list[start : start + 500]
-                        placeholders = ",".join("?" for _ in batch)
-                        for row in conn.execute(
-                            f"SELECT * FROM evidence WHERE tenant_id = ? AND branch = ? AND cid IN ({placeholders})",
-                            (tenant_id, branch, *batch),
-                        ).fetchall():
-                            ev = _evidence_from_row(row)
-                            oracle.evidence[
-                                oracle._evidence_key(
-                                    ev.tenant_id, ev.branch, ev.cid or ""
-                                )
-                            ] = ev
+                    for row in self._rows_by_key(conn, "evidence", "cid", tenant_id, branch, sorted(cids)):
+                        ev = _evidence_from_row(row)
+                        if ev.cid:
+                            ev_map[(tenant_id, branch, ev.cid)] = ev
                 for branch, aids in wanted_assertions.get(tenant_id, {}).items():
-                    aid_list = sorted(aids)
-                    for start in range(0, len(aid_list), 500):
-                        batch = aid_list[start : start + 500]
-                        placeholders = ",".join("?" for _ in batch)
-                        for row in conn.execute(
-                            f"SELECT * FROM assertions WHERE tenant_id = ? AND branch = ? AND id IN ({placeholders})",
-                            (tenant_id, branch, *batch),
-                        ).fetchall():
-                            a = _assertion_from_row(row)
-                            oracle.assertions[
-                                oracle._branch_key(a.tenant_id, a.branch, a.id)
-                            ] = a
-                            a_blob = row["embedding"] if "embedding" in row.keys() else None
-                            if a_blob is not None:
-                                vec = unpack_embedding(a_blob)
-                                if vec is not None:
-                                    oracle._item_embeddings[
-                                        ("assertion", a.tenant_id, a.branch, a.id)
-                                    ] = vec
+                    for row in self._rows_by_key(conn, "assertions", "id", tenant_id, branch, sorted(aids)):
+                        a = _assertion_from_row(row)
+                        a_blob = row["embedding"] if "embedding" in row.keys() else None
+                        vec = unpack_embedding(a_blob) if a_blob is not None else None
+                        a_map[(tenant_id, branch, a.id)] = (a, vec)
                 pids = wanted_prefs.get(tenant_id)
                 if pids:
                     pid_list = sorted(pids)
@@ -7551,77 +7471,142 @@ class SqliteEngine:
                             (tenant_id, *batch),
                         ).fetchall():
                             pref = Preference.from_dict(json.loads(row["record"]))
-                            oracle.preferences[pref.id] = pref
                             p_blob = row["embedding"] if "embedding" in row.keys() else None
-                            if p_blob is not None:
-                                vec = unpack_embedding(p_blob)
-                                if vec is not None:
-                                    oracle._item_embeddings[
-                                        ("preference", tenant_id, "*", pref.id)
-                                    ] = vec
+                            vec = unpack_embedding(p_blob) if p_blob is not None else None
+                            pref_map[(tenant_id, pref.id)] = (pref, vec)
                 for branch, oids in wanted_obs.get(tenant_id, {}).items():
-                    oid_list = sorted(oids)
-                    for start in range(0, len(oid_list), 500):
-                        batch = oid_list[start : start + 500]
-                        placeholders = ",".join("?" for _ in batch)
-                        for row in conn.execute(
-                            f"SELECT * FROM observations WHERE tenant_id = ? AND branch = ? AND observation_id IN ({placeholders})",
-                            (tenant_id, branch, *batch),
-                        ).fetchall():
-                            obs_dict = _observation_from_row(row).to_dict()
-                            oid = obs_dict["observation_id"]
-                            oracle.observations[(tenant_id, oid, branch)] = obs_dict
-                            o_blob = row["embedding"] if "embedding" in row.keys() else None
-                            if o_blob is not None:
-                                vec = unpack_embedding(o_blob)
-                                if vec is not None:
-                                    oracle._item_embeddings[
-                                        ("observation", tenant_id, branch, oid)
-                                    ] = vec
+                    for row in self._rows_by_key(conn, "observations", "observation_id", tenant_id, branch, sorted(oids)):
+                        obs_dict = _observation_from_row(row).to_dict()
+                        o_blob = row["embedding"] if "embedding" in row.keys() else None
+                        vec = unpack_embedding(o_blob) if o_blob is not None else None
+                        obs_map[(tenant_id, branch, obs_dict["observation_id"])] = (obs_dict, vec)
                 for branch, kpids in wanted_kps.get(tenant_id, {}).items():
-                    kpid_list = sorted(kpids)
-                    for start in range(0, len(kpid_list), 500):
-                        batch = kpid_list[start : start + 500]
-                        placeholders = ",".join("?" for _ in batch)
-                        for row in conn.execute(
-                            f"SELECT * FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND page_id IN ({placeholders})",
-                            (tenant_id, branch, *batch),
-                        ).fetchall():
-                            kp_dict = _knowledge_page_from_row(row).to_dict()
-                            pid = kp_dict["page_id"]
-                            oracle.knowledge_pages[(tenant_id, pid, branch)] = kp_dict
-                            k_blob = row["embedding"] if "embedding" in row.keys() else None
-                            if k_blob is not None:
-                                vec = unpack_embedding(k_blob)
-                                if vec is not None:
-                                    oracle._item_embeddings[
-                                        ("knowledge_page", tenant_id, branch, pid)
-                                    ] = vec
-        return oracle
+                    for row in self._rows_by_key(conn, "knowledge_pages", "page_id", tenant_id, branch, sorted(kpids)):
+                        kp_dict = _knowledge_page_from_row(row).to_dict()
+                        k_blob = row["embedding"] if "embedding" in row.keys() else None
+                        vec = unpack_embedding(k_blob) if k_blob is not None else None
+                        kp_map[(tenant_id, branch, kp_dict["page_id"])] = (kp_dict, vec)
 
-    def _mmr(
-        self,
-        query: str,
-        hits: list[Hit],
-        k: int,
-        filt: dict[str, Any] | None = None,
-    ) -> list[Hit]:
-        """Security-gated MMR (spec §4.0): Local's ACTUAL ``_mmr`` over a hits-
-        scoped oracle so the embedding sourcing (``_embedding_for_hit``,
-        stored-embedding gating + metadata side-effects) is byte-identical."""
-        return LocalMemoryEngine._mmr(self._hits_oracle(hits), query, hits, k, filt)
+        embedder = self.adapters.embedding
 
-    def _apply_standing_scores(self, hits: list[Hit]) -> list[Hit]:
-        """Standing re-rank (spec §4.1): Local's ACTUAL body over a hits-scoped
-        oracle (independent-corroboration reads only referenced evidence),
-        byte-identical to Local."""
-        return LocalMemoryEngine._apply_standing_scores(self._hits_oracle(hits), hits)
+        def _stored_vec(hit: Hit) -> list[float] | None:
+            if hit.kind == "evidence":
+                ev = ev_map.get((hit.tenant_id, hit.branch, hit.id))
+                if ev is not None and ev.embedding and evidence_current_for_context(ev, filt):
+                    return stored_embedding_from_record(
+                        item_tenant_id=ev.tenant_id,
+                        sensitivity=int(ev.sensitivity),
+                        access_policy=ev.access_policy,
+                        status="active",
+                        erased=ev.erased,
+                        embedding=ev.embedding,
+                        embedding_partition=ev.metadata.get("embedding_partition"),
+                        media_embedding=bool(ev.metadata.get("media_embedding")),
+                        filt=filt,
+                        policy_max_sensitivity=self.policy.max_sensitivity,
+                        embedder=embedder,
+                    )
+                return None
+            if hit.kind == "assertion":
+                entry = a_map.get((hit.tenant_id, hit.branch, hit.id))
+                if entry is None:
+                    return None
+                a, vec = entry
+                if a.status not in {"active", "contested"}:
+                    return None
+                return stored_embedding_from_record(
+                    item_tenant_id=a.tenant_id,
+                    sensitivity=int(a.sensitivity),
+                    access_policy=a.access_policy,
+                    status=a.status,
+                    erased=False,
+                    embedding=vec,
+                    filt=filt,
+                    policy_max_sensitivity=self.policy.max_sensitivity,
+                    embedder=embedder,
+                )
+            if hit.kind == "preference":
+                entry_p = pref_map.get((hit.tenant_id, hit.id))
+                if entry_p is None:
+                    return None
+                pref, vec = entry_p
+                if pref.status != "active":
+                    return None
+                return stored_embedding_from_record(
+                    item_tenant_id=pref.tenant_id,
+                    sensitivity=0,
+                    access_policy=pref.access_policy,
+                    status=pref.status,
+                    erased=False,
+                    embedding=vec,
+                    filt=filt,
+                    policy_max_sensitivity=self.policy.max_sensitivity,
+                    embedder=embedder,
+                )
+            if hit.kind == "observation":
+                entry_o = obs_map.get((hit.tenant_id, hit.branch, hit.id))
+                if entry_o is None:
+                    return None
+                obs_dict, vec = entry_o
+                if str(obs_dict.get("status", "active")) != "active":
+                    return None
+                return stored_embedding_from_record(
+                    item_tenant_id=hit.tenant_id,
+                    sensitivity=int(obs_dict.get("sensitivity", 0) or 0),
+                    access_policy=obs_dict.get("access_policy"),
+                    status="active",
+                    erased=False,
+                    embedding=vec,
+                    filt=filt,
+                    policy_max_sensitivity=self.policy.max_sensitivity,
+                    embedder=embedder,
+                )
+            if hit.kind == "knowledge_page":
+                entry_k = kp_map.get((hit.tenant_id, hit.branch, hit.id))
+                if entry_k is None:
+                    return None
+                kp_dict, vec = entry_k
+                if str(kp_dict.get("status", "active")) != "active":
+                    return None
+                if not vec:
+                    maint = kp_dict.get("maintenance")
+                    if isinstance(maint, dict) and isinstance(maint.get("embedding"), list) and maint["embedding"]:
+                        vec = maint["embedding"]
+                return stored_embedding_from_record(
+                    item_tenant_id=hit.tenant_id,
+                    sensitivity=int(kp_dict.get("sensitivity", 0) or 0),
+                    access_policy=kp_dict.get("access_policy"),
+                    status="active",
+                    erased=False,
+                    embedding=vec,
+                    filt=filt,
+                    policy_max_sensitivity=self.policy.max_sensitivity,
+                    embedder=embedder,
+                )
+            return None
 
-    def _reality_monitoring_report(self, hits: list[Hit]) -> dict[str, Any]:
-        """Reality-monitoring + standing abstention report: Local's ACTUAL body
-        over a hits-scoped oracle, byte-identical to Local."""
-        return LocalMemoryEngine._reality_monitoring_report(
-            self._hits_oracle(hits), hits
+        def _embed_hit(hit: Hit) -> list[float] | None:
+            stored = _stored_vec(hit)
+            if stored is not None:
+                hit.metadata["stored_embedding_used"] = True
+                return stored
+            if not self.adapters.embed_missing_on_read:
+                return None
+            partition = str(
+                hit.metadata.get("embedding_partition") or VECTOR_PARTITION_PUBLIC
+            )
+            if partition == "none":
+                return None
+            hit.metadata["stored_embedding_used"] = False
+            return embedder.embed(hit.text)
+
+        return mmr_select(
+            hits,
+            k,
+            query_vec=embed_query(embedder, query),
+            embed_hit=_embed_hit,
+            mmr_lambda=self.policy.mmr_lambda,
+            embed_once=type(embedder) is HashingEmbeddingProvider,
         )
 
     def _async_access_worker_loop(
@@ -7719,17 +7704,11 @@ class SqliteEngine:
         return self._record_retrieval_access_sync(hits)
 
     def _record_retrieval_access_sync(self, hits: list[Hit]) -> dict[str, int]:
-        """SYNCHRONOUS write-on-read, byte-parity with
-        ``LocalMemoryEngine._record_retrieval_access``. Run Local's ACTUAL body
-        over an oracle hydrated with ONLY the assertions and evidence the hits
-        reference (O(hits), not O(tenant-rows)), then persist the touched
-        assertion lifecycle fields + evidence lifecycle metadata back to SQLite
-        and return Local's counts verbatim."""
+        """SYNCHRONOUS write-on-read via shared ``apply_retrieval_access_marks``."""
         if not hits:
             return {"assertions": 0, "evidence": 0}
-        oracle = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
-        # 1. assertions referenced by assertion hits, keyed EXACTLY as Local keys
-        #    them so oracle.assertions.get(_branch_key(...)) resolves.
+        assertions_map: dict[tuple[str, str, str], Assertion] = {}
+        evidence_map: dict[tuple[str, str, str], Evidence] = {}
         assertion_refs: dict[str, set[tuple[str, str]]] = {}
         for hit in hits:
             if hit.kind == "working":
@@ -7738,7 +7717,6 @@ class SqliteEngine:
                 assertion_refs.setdefault(hit.tenant_id, set()).add(
                     (hit.branch, hit.id)
                 )
-        # 2. evidence refs from hits + hydrated assertions' source cids.
         ev_refs: dict[str, set[tuple[str, str]]] = {}
 
         def _want(tenant: str, branch: str, cid: Any) -> None:
@@ -7752,8 +7730,6 @@ class SqliteEngine:
                 _want(hit.tenant_id, hit.branch, hit.id)
             for cid in hit.provenance:
                 _want(hit.tenant_id, hit.branch, cid)
-        # Take each tenant's write lock BEFORE the first read: a forget or correction
-        # committed between the read and the write-back would be overwritten by it.
         with self._lock, ExitStack() as txns:
             for tenant_id in sorted({*assertion_refs, *ev_refs}):
                 conn = self._connect(tenant_id)
@@ -7769,10 +7745,8 @@ class SqliteEngine:
                     ).fetchone()
                     if row is not None:
                         a = _assertion_from_row(row)
-                        oracle.assertions[
-                            oracle._branch_key(a.tenant_id, a.branch, a.id)
-                        ] = a
-            for a in oracle.assertions.values():
+                        assertions_map[(a.tenant_id, a.branch, a.id)] = a
+            for a in assertions_map.values():
                 for cid in a.source_evidence_cids:
                     _want(a.tenant_id, a.branch, cid)
             for tenant_id, refs in ev_refs.items():
@@ -7784,55 +7758,36 @@ class SqliteEngine:
                     ).fetchone()
                     if row is not None:
                         ev = _evidence_from_row(row)
-                        oracle.evidence[
-                            oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
-                        ] = ev
-            # 3. Local's exact body mutates the oracle dicts in place (its _persist is
-            #    a no-op with no store_path); snapshot for the write-back delta.
-            a_before = {key: item.to_dict() for key, item in oracle.assertions.items()}
-            ev_before = {key: item.to_dict() for key, item in oracle.evidence.items()}
-            result = LocalMemoryEngine._record_retrieval_access(oracle, hits)
-            # 4. persist only the genuinely-changed rows; the open transactions commit on exit.
+                        evidence_map[(ev.tenant_id, ev.branch, ev.cid or "")] = ev
+            a_before = {key: item.to_dict() for key, item in assertions_map.items()}
+            ev_before = {key: item.to_dict() for key, item in evidence_map.items()}
+            if LocalMemoryEngine._record_retrieval_access is not _LOCAL_RECORD_RETRIEVAL_ACCESS:
+                shim = SimpleNamespace(
+                    _overlays=None,
+                    _read_only=False,
+                    _lock=nullcontext(),
+                    assertions=assertions_map,
+                    evidence=evidence_map,
+                    _branch_key=lambda t, b, i: (t, b, i),
+                    _evidence_row=lambda t, b, c: evidence_map.get((t, b, c)),
+                    _persist=lambda: None,
+                )
+                result = LocalMemoryEngine._record_retrieval_access(shim, hits)
+            else:
+                result = apply_retrieval_access_marks(hits, assertions_map, evidence_map)
             for tenant_id in {*assertion_refs, *ev_refs}:
                 conn = self._connect(tenant_id)
-                for key, item in oracle.assertions.items():
+                for key, item in assertions_map.items():
                     if item.tenant_id == tenant_id and item.to_dict() != a_before.get(
                         key
                     ):
                         self._update_assertion_row(conn, item)
-                for key, item in oracle.evidence.items():
+                for key, item in evidence_map.items():
                     if item.tenant_id == tenant_id and item.to_dict() != ev_before.get(
                         key
                     ):
                         self._write_evidence_mutable(conn, item)
         return result
-
-    def retrieve(
-        self,
-        query: str,
-        tenant_id: str,
-        branch: str = "main",
-        deep: bool = False,
-        filt: dict[str, Any] | None = None,
-        *,
-        record_access: bool = True,
-    ) -> RetrievalResult:
-        """Delegate to the engine-agnostic shared pipeline exactly as
-        ``LocalMemoryEngine.retrieve`` does (spec §4.0). SqliteEngine implements
-        ``RetrievalPipelineOps`` via the SQL-pushdown channel searches + the ops
-        members above; the workspace strip, activation, u-curve, budget,
-        calibration/abstention and explain assembly all live in the shared
-        orchestrator."""
-        return run_retrieval_pipeline(
-            self,
-            query=query,
-            tenant_id=tenant_id,
-            branch=branch,
-            deep=deep,
-            filt=filt,
-            policy=self.policy,
-            record_access=record_access,
-        )
 
     @staticmethod
     def _redact_working_digests(value: Any, placeholder_map: dict[str, str]) -> Any:
@@ -7917,8 +7872,8 @@ class SqliteEngine:
         """Erase evidence + cascade, byte-parity with ``LocalMemoryEngine.forget``.
 
         A direct SQL port of ``PostgresEngine.forget`` (the derived-evidence plan is
-        the shared engine-independent ``postgres_engine._derived_evidence_forget_plan``
-        — imported here, ``legal_blind=True`` on a legal shred):
+        the shared engine-independent ``_engine_custody.derived_evidence_forget_plan``
+        with ``legal_blind=True`` on a legal shred):
 
         * ``tombstone_recompute`` — ``UPDATE evidence SET content='', erased=1`` on the
           target + its derived footprint (every other column, incl. the cid, is kept;
@@ -7944,11 +7899,6 @@ class SqliteEngine:
         report."""
         self._passage_bm25_index = None
         mode = ErasureMode(erasure_mode)
-        from mnemosyne.postgres_engine import (
-            _bytes_to_cid,
-            _cid_to_bytes,
-            _derived_evidence_forget_plan,
-        )
 
         propagated: dict[str, Any] = {
             "retracted_assertions": [],
@@ -7984,7 +7934,7 @@ class SqliteEngine:
                     (tenant_id, branch, cid),
                 ).fetchall()
                 candidates = [
-                    (_cid_to_bytes(row["cid"]), json.loads(row["metadata"] or "{}"))
+                    (row["cid"], json.loads(row["metadata"] or "{}"))
                     for row in candidate_rows
                 ]
                 cascade_metadata: dict[str, dict[str, Any]] = {
@@ -8001,29 +7951,15 @@ class SqliteEngine:
                 legal_blind = (
                     mode is ErasureMode.HARD_DELETE_LEGAL and requested_by == "legal"
                 )
-                if legal_blind:
-                    _derived_bytes, derived_cids, retained_metadata = (
-                        _derived_evidence_forget_plan(
-                            cid,
-                            candidates,
-                            legal_blind=True,
-                            source_types={
-                                key: str(value.get("source_type") or "")
-                                for key, value in cascade_metadata.items()
-                            },
-                        )
-                    )
-                else:
-                    _derived_bytes, derived_cids, retained_metadata = (
-                        _derived_evidence_forget_plan(
-                            cid,
-                            candidates,
-                            source_types={
-                                key: str(value.get("source_type") or "")
-                                for key, value in cascade_metadata.items()
-                            },
-                        )
-                    )
+                derived_cids, retained_metadata = derived_evidence_forget_plan(
+                    cid,
+                    candidates,
+                    legal_blind=legal_blind,
+                    source_types={
+                        key: str(value.get("source_type") or "")
+                        for key, value in cascade_metadata.items()
+                    },
+                )
                 affected_cids = {cid, *derived_cids}
                 propagated["erased_derived_evidence"] = derived_cids
                 if mode is ErasureMode.HARD_DELETE_LEGAL and requested_by != "legal":
@@ -8080,20 +8016,18 @@ class SqliteEngine:
                 propagated["trimmed_working_items"] = [
                     descriptor for descriptor, _ in working_trims
                 ]
-                propagated["retained_derived_evidence"] = sorted(
-                    _bytes_to_cid(item) for item in retained_metadata
-                )
+                propagated["retained_derived_evidence"] = sorted(retained_metadata)
                 propagated["trimmed_derived_evidence"] = list(
                     propagated["retained_derived_evidence"]
                 )
                 retained_cascade_metadata = {
-                    _bytes_to_cid(retained_bytes): {
+                    retained_cid: {
                         **dict(metadata),
-                        "source_type": cascade_metadata.get(
-                            _bytes_to_cid(retained_bytes), {}
-                        ).get("source_type", ""),
+                        "source_type": cascade_metadata.get(retained_cid, {}).get(
+                            "source_type", ""
+                        ),
                     }
-                    for retained_bytes, metadata in retained_metadata.items()
+                    for retained_cid, metadata in retained_metadata.items()
                 }
                 propagated["standing_cascade"] = standing_erasure_cascade_report(
                     source_cid=cid,
@@ -8128,18 +8062,18 @@ class SqliteEngine:
                 else:
                     for affected_cid in affected_order:
                         conn.execute(
-                            "UPDATE evidence SET content = '', erased = 1, embedding = NULL "
+                            "UPDATE evidence SET content = '', erased = 1, embedding = NULL, temporal_anchors = '' "
                             "WHERE tenant_id = ? AND branch = ? AND cid = ?",
                             (tenant_id, branch, affected_cid),
                         )
-                for retained_bytes, metadata in retained_metadata.items():
+                for retained_cid, metadata in retained_metadata.items():
                     conn.execute(
                         "UPDATE evidence SET metadata = ? WHERE tenant_id = ? AND branch = ? AND cid = ?",
                         (
                             json_text(metadata),
                             tenant_id,
                             branch,
-                            _bytes_to_cid(retained_bytes),
+                            retained_cid,
                         ),
                     )
                 # Assertions (branch-scoped): trim surviving sources or retract.
@@ -8711,14 +8645,7 @@ class SqliteEngine:
                         cancelled_by,
                         "cancel_intention",
                         intention_id,
-                        {
-                            **intention_audit_diff(intention, status="cancelled"),
-                            **(
-                                {"cancel_request": receipt}
-                                if receipt is not None
-                                else {}
-                            ),
-                        },
+                        build_cancel_audit_diff(intention, receipt),
                         source="prospective_memory",
                         trust_tier=trust_tier,
                         capability_tags=capability_tags,
@@ -8800,10 +8727,7 @@ class SqliteEngine:
                     user_id,
                     "update_intention",
                     intention_id,
-                    {
-                        **intention_audit_diff(updated, status="scheduled"),
-                        **({"update_request": receipt} if receipt is not None else {}),
-                    },
+                    build_update_audit_diff(updated, receipt),
                     source="prospective_memory",
                     trust_tier=trust_tier,
                     capability_tags=capability_tags,
@@ -8813,6 +8737,25 @@ class SqliteEngine:
             except BaseException:
                 conn.rollback()
                 raise
+
+    def _has_retired_intention_sources(
+        self, conn: sqlite3.Connection, tenant_id: str, item: Intention
+    ) -> bool:
+        for cid in item.evidence_ids:
+            row = conn.execute(
+                "SELECT retired_at, document_segment_id, erased, user_id FROM evidence "
+                "WHERE tenant_id = ? AND branch = 'main' AND cid = ?",
+                (tenant_id, cid),
+            ).fetchone()
+            if row is not None and (
+                row["retired_at"] is not None
+                or (
+                    row["document_segment_id"] is not None
+                    and (row["erased"] or row["user_id"] != item.user_id)
+                )
+            ):
+                return True
+        return False
 
     def evaluate_due_intentions(
         self,
@@ -8835,43 +8778,16 @@ class SqliteEngine:
             try:
                 tenant_intentions = self._intention_rows(conn, tenant_id)
                 evaluated_at_utc = evaluated_at
-                candidate_results: list[tuple[Intention, dict[str, Any]]] = []
-                for intention in tenant_intentions.values():
-                    if intention.status != "scheduled" or _is_replayed_evaluation(
-                        intention, evaluated_at_utc
-                    ):
-                        continue
-                    fires, signal = _evaluate_trigger(
-                        intention,
-                        evaluated_at=evaluated_at_utc,
-                        context=trigger_context,
-                        operating_point=operating_point,
-                        tenant_intentions=tenant_intentions,
-                    )
-                    if fires:
-                        candidate_results.append((intention, signal))
-                candidate_results.sort(
-                    key=lambda result: (result[0].due_at, result[0].intention_id)
-                )
-                audit_contexts = [
-                    intention_audit_context(
-                        self._intention_provenance_rows(conn, intention)
-                    )
-                    for intention, _signal in candidate_results
-                ]
-                fired: list[Intention] = []
-                for (intention, signal), (trust_tier, capability_tags) in zip(
-                    candidate_results, audit_contexts, strict=True
-                ):
-                    occurrence = intention.recurrence_state["occurrence"]
-                    fired_occurrence, stored = _advance_intention_after_fire(
-                        intention,
-                        evaluated_at=evaluated_at_utc,
-                        matched_signal=signal,
-                    )
-                    event_id = intention_fire_receipt_id(
-                        tenant_id, intention.intention_id, occurrence
-                    )
+
+                def _apply_fire(
+                    fired_occurrence: Intention,
+                    stored: Intention,
+                    occurrence: int,
+                    fire_diff: dict[str, Any],
+                    event_id: str,
+                    trust_tier: int | None,
+                    capability_tags: list[str],
+                ) -> bool:
                     cursor = conn.execute(
                         "UPDATE intentions SET status = ?, due_at = ?, record = ? "
                         "WHERE tenant_id = ? AND intention_id = ? AND status = 'scheduled'",
@@ -8880,7 +8796,7 @@ class SqliteEngine:
                             dt_to_json(stored.due_at),
                             json_text(stored.to_dict()),
                             tenant_id,
-                            intention.intention_id,
+                            fired_occurrence.intention_id,
                         ),
                     )
                     if cursor.rowcount != 1:
@@ -8893,26 +8809,16 @@ class SqliteEngine:
                         (
                             event_id,
                             tenant_id,
-                            intention.intention_id,
+                            fired_occurrence.intention_id,
                             dt_to_json(evaluated_at_utc),
                         ),
                     )
-                    fire_diff = {
-                        **intention_audit_diff(fired_occurrence, status="fired"),
-                        "evaluated_at": evaluated_at_utc.isoformat(),
-                        "operating_point": operating_point.to_dict(),
-                        "occurrence": occurrence,
-                    }
-                    if "event_id" in signal:
-                        fire_diff["matched_event_id"] = signal["event_id"]
-                    if "condition_id" in signal:
-                        fire_diff["matched_condition_id"] = signal["condition_id"]
                     self._audit_row(
                         conn,
                         tenant_id,
-                        intention.agent_id,
+                        fired_occurrence.agent_id,
                         "fire_intention",
-                        intention.intention_id,
+                        fired_occurrence.intention_id,
                         fire_diff,
                         source="prospective_memory",
                         trust_tier=trust_tier,
@@ -8920,7 +8826,23 @@ class SqliteEngine:
                         event_id=event_id,
                         occurred_at=evaluated_at_utc,
                     )
-                    fired.append(fired_occurrence)
+                    return True
+
+                fired = evaluate_due_intentions_core(
+                    tenant_id,
+                    evaluated_at_utc=evaluated_at_utc,
+                    trigger_context=trigger_context,
+                    operating_point=operating_point,
+                    candidates=list(tenant_intentions.values()),
+                    tenant_intentions=tenant_intentions,
+                    has_retired_sources=lambda item: self._has_retired_intention_sources(
+                        conn, tenant_id, item
+                    ),
+                    load_provenance=lambda intention: self._intention_provenance_rows(
+                        conn, intention
+                    ),
+                    apply_fire=_apply_fire,
+                )
                 conn.commit()
             except BaseException:
                 conn.rollback()
@@ -8934,7 +8856,13 @@ class SqliteEngine:
                 "SELECT record FROM intentions WHERE tenant_id = ? ORDER BY intention_id",
                 (tenant_id,),
             ).fetchall()
-            return [Intention.from_dict(json.loads(row["record"])) for row in rows]
+            items: list[Intention] = []
+            for row in rows:
+                item = Intention.from_dict(json.loads(row["record"]))
+                if self._has_retired_intention_sources(conn, tenant_id, item):
+                    continue
+                items.append(item)
+            return items
 
     # --- observations & knowledge pages (Milestone 2) ------------------------
 
@@ -8944,44 +8872,15 @@ class SqliteEngine:
         observation: Observation | dict[str, Any] | None = None,
         branch: str = "main",
     ) -> str:
-        if isinstance(observation_or_tenant, str) and observation is not None:
-            tenant_id = observation_or_tenant
-            obs = (
-                Observation.from_dict(observation)
-                if isinstance(observation, dict)
-                else observation
-            )
-        else:
-            obs = (
-                Observation.from_dict(observation_or_tenant)
-                if isinstance(observation_or_tenant, dict)
-                else observation_or_tenant
-            )
-            tenant_id = obs.tenant_id
-        if branch == "main" and getattr(obs, "branch", None):
-            branch = obs.branch
-        else:
-            obs.branch = branch
-
+        tenant_id, obs, branch = normalize_observation_arg(
+            observation_or_tenant, observation, branch=branch
+        )
         with self._lock:
             conn = self._connect(tenant_id)
             self._require_branch(conn, tenant_id, branch)
-            verify_observation_proof_quotes(
+            prepare_observation_for_upsert(
                 obs,
-                lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
-            )
-            ev_rows = [
-                self.get_evidence(tenant_id, cid, branch=branch)
-                for cid in obs.source_evidence_cids
-            ]
-            obs.independent_source_count = compute_independent_source_count(
-                r for r in ev_rows if r is not None
-            )
-            obs.standing = compute_dynamic_standing(
-                independent_source_count=obs.independent_source_count,
-                corroboration_velocity=obs.corroboration_velocity,
-                contradiction_count=len(obs.contradiction_history),
-                access_velocity=obs.access_velocity,
+                get_evidence=lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
             )
             row = conn.execute(
                 "SELECT * FROM observations WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
@@ -9132,46 +9031,37 @@ class SqliteEngine:
             if row is None:
                 return None
             obs = _observation_from_row(row)
-            if validate_custody and obs.status == "active":
-                erased_any = False
-                for cid in obs.source_evidence_cids:
-                    ev = self.get_evidence(tenant_id, cid, branch=branch)
-                    if (
-                        ev is None
-                        or getattr(ev, "erased", False)
-                        or getattr(ev, "retired_at", None) is not None
-                    ):
-                        erased_any = True
-                        break
-                if erased_any:
-                    obs.status = "retracted"
-                    obs.standing = min(SELF_GENERATED_CEILING, 0.20)
-                    obs.updated_at = dt_to_json(utc_now())
-                    conn.execute(
-                        "UPDATE observations SET status = 'retracted', standing = ?, updated_at = ? "
-                        "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
-                        (
-                            obs.standing,
-                            obs.updated_at,
-                            tenant_id,
-                            branch,
-                            observation_id,
-                        ),
-                    )
-                    self._audit_row(
-                        conn,
+            if validate_custody and obs.status == "active" and observation_lost_custody(
+                obs,
+                get_evidence=lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
+            ):
+                retract_observation_for_custody(obs)
+                obs.updated_at = dt_to_json(utc_now())
+                conn.execute(
+                    "UPDATE observations SET status = 'retracted', standing = ?, updated_at = ? "
+                    "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
+                    (
+                        obs.standing,
+                        obs.updated_at,
                         tenant_id,
-                        "system",
-                        "retract_observation",
+                        branch,
                         observation_id,
-                        {
-                            "reason": "transitive_custody_erasure",
-                            "status": "retracted",
-                            "standing": obs.standing,
-                        },
-                        source="transitive_custody",
-                    )
-                    conn.commit()
+                    ),
+                )
+                self._audit_row(
+                    conn,
+                    tenant_id,
+                    "system",
+                    "retract_observation",
+                    observation_id,
+                    {
+                        "reason": "transitive_custody_erasure",
+                        "status": "retracted",
+                        "standing": obs.standing,
+                    },
+                    source="transitive_custody",
+                )
+                conn.commit()
             return obs
 
     def observation_list(
@@ -9291,58 +9181,6 @@ class SqliteEngine:
             conn.commit()
             return True
 
-    def get_observation_record(
-        self, tenant_id: str, observation_id: str, branch: str = "main"
-    ) -> dict[str, Any] | None:
-        obs = self.observation_get(tenant_id, observation_id, branch=branch)
-        return obs.to_dict() if obs is not None else None
-
-    def list_observation_records(
-        self,
-        tenant_id: str,
-        branch: str = "main",
-        *,
-        subject: str | None = None,
-        topic: str | None = None,
-        status: str | None = None,
-    ) -> list[dict[str, Any]]:
-        return [
-            obs.to_dict()
-            for obs in self.observation_list(
-                tenant_id,
-                branch=branch,
-                subject=subject,
-                topic=topic,
-                status=status or "all",
-            )
-        ]
-
-    def save_observation_record(
-        self,
-        tenant_id: str,
-        observation_id: str,
-        record: dict[str, Any],
-        *,
-        branch: str = "main",
-        expected_version: int | None = None,
-    ) -> dict[str, Any]:
-        with self._lock:
-            existing = self.observation_get(tenant_id, observation_id, branch=branch)
-            if expected_version is not None:
-                current_ver = existing.version if existing is not None else 0
-                if current_ver != expected_version:
-                    raise ValueError(
-                        f"Version conflict: expected {expected_version}, got {current_ver}"
-                    )
-            data = dict(record)
-            data["tenant_id"] = tenant_id
-            data["branch"] = branch
-            data["observation_id"] = observation_id
-            obs = Observation.from_dict(data)
-            self.observation_upsert(obs, branch=branch)
-            saved = self.observation_get(tenant_id, observation_id, branch=branch)
-            return saved.to_dict() if saved is not None else record
-
     @staticmethod
     def _scrub_automatic_knowledge(conn: sqlite3.Connection, tenant_id: str, branch: str,
                                    affected_cids: set[str] | None = None) -> None:
@@ -9385,21 +9223,9 @@ class SqliteEngine:
         page: KnowledgePage | dict[str, Any] | None = None,
         branch: str = "main",
     ) -> str:
-        if isinstance(page_or_tenant, str) and page is not None:
-            tenant_id = page_or_tenant
-            kp = KnowledgePage.from_dict(page) if isinstance(page, dict) else page
-        else:
-            kp = (
-                KnowledgePage.from_dict(page_or_tenant)
-                if isinstance(page_or_tenant, dict)
-                else page_or_tenant
-            )
-            tenant_id = kp.tenant_id
-        if branch == "main" and getattr(kp, "branch", None):
-            branch = kp.branch
-        else:
-            kp.branch = branch
-
+        tenant_id, kp, branch = normalize_knowledge_page_arg(
+            page_or_tenant, page, branch=branch
+        )
         validate_knowledge_page_path(kp.path)
         with self._lock:
             conn = self._connect(tenant_id)
@@ -9488,21 +9314,9 @@ class SqliteEngine:
         *,
         expected_version: int | None = None,
     ) -> KnowledgePage:
-        if isinstance(page_or_tenant, str) and page is not None:
-            tenant_id = page_or_tenant
-            kp = KnowledgePage.from_dict(page) if isinstance(page, dict) else page
-        else:
-            kp = (
-                KnowledgePage.from_dict(page_or_tenant)
-                if isinstance(page_or_tenant, dict)
-                else page_or_tenant
-            )
-            tenant_id = kp.tenant_id
-        if branch == "main" and getattr(kp, "branch", None):
-            branch = kp.branch
-        else:
-            kp.branch = branch
-
+        tenant_id, kp, branch = normalize_knowledge_page_arg(
+            page_or_tenant, page, branch=branch
+        )
         validate_knowledge_page_path(kp.path)
         with self._lock:
             conn = self._connect(tenant_id)
@@ -9610,18 +9424,12 @@ class SqliteEngine:
         path: str | None = None,
         validate_custody: bool = True,
     ) -> KnowledgePage | None:
-        actual_branch = branch
-        actual_page_id = page_id
-        actual_path = path
-
-        if page_id_or_path_or_branch is not None:
-            if page_id is not None or path is not None:
-                actual_branch = page_id_or_path_or_branch
-            else:
-                if "/" in page_id_or_path_or_branch:
-                    actual_path = page_id_or_path_or_branch
-                else:
-                    actual_page_id = page_id_or_path_or_branch
+        actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
+            page_id_or_path_or_branch,
+            branch=branch,
+            page_id=page_id,
+            path=path,
+        )
 
         with self._lock:
             conn = self._connect(tenant_id)
@@ -9689,54 +9497,14 @@ class SqliteEngine:
             params.append(limit)
             rows = conn.execute(query, tuple(params)).fetchall()
             pages = [_knowledge_page_from_row(r) for r in rows]
-            prefix = path_prefix or folder
-            if prefix is not None:
-                norm_prefix = prefix.strip().lower().rstrip("/") + "/"
-                pages = [
-                    p
-                    for p in pages
-                    if p.path.startswith(norm_prefix)
-                    or p.path == prefix.strip().lower()
-                ]
-            if tags:
-                tag_set = set(tags)
-                pages = [p for p in pages if tag_set.issubset(set(p.tags))]
-            if status == "active":
-                from mnemosyne.knowledge_maintenance import automatic_page_current
-                pages = [p for p in pages if automatic_page_current(self, p)]
-            return pages
-
-    def knowledge_page_render_markdown(
-        self,
-        tenant_id: str,
-        page_id_or_path_or_branch: str | None = None,
-        branch: str = "main",
-        *,
-        page_id: str | None = None,
-        path: str | None = None,
-        include_frontmatter: bool = True,
-        include_citations_ledger: bool = True,
-    ) -> str:
-        page = self.knowledge_page_get(
-            tenant_id,
-            page_id_or_path_or_branch,
-            branch=branch,
-            page_id=page_id,
-            path=path,
-            validate_custody=False,
-        )
-        if page is None:
-            ident = page_id or path or page_id_or_path_or_branch
-            raise CustodyNotFoundError(f"KnowledgePage '{ident}' not found")
-        return render_knowledge_page_markdown(
-            page,
-            get_observation=lambda oid: self.observation_get(
-                tenant_id, oid, branch=branch, validate_custody=False
-            ),
-            get_evidence=lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
-            include_frontmatter=include_frontmatter,
-            include_citations_ledger=include_citations_ledger,
-        )
+            return filter_knowledge_pages(
+                pages,
+                engine=self,
+                path_prefix=path_prefix,
+                folder=folder,
+                tags=tags,
+                status=status,
+            )
 
     def knowledge_page_archive(
         self,
@@ -9779,67 +9547,3 @@ class SqliteEngine:
             )
             conn.commit()
             return True
-
-    def knowledge_page_refresh(
-        self,
-        tenant_id: str,
-        page_id_or_path_or_branch: str | None = None,
-        branch: str = "main",
-        *,
-        page_id: str | None = None,
-        path: str | None = None,
-    ) -> KnowledgePage | None:
-        return self.knowledge_page_get(
-            tenant_id,
-            page_id_or_path_or_branch,
-            branch=branch,
-            page_id=page_id,
-            path=path,
-            validate_custody=True,
-        )
-
-    def get_knowledge_page_record(
-        self, tenant_id: str, page_id_or_path: str, branch: str = "main"
-    ) -> dict[str, Any] | None:
-        page = self.knowledge_page_get(
-            tenant_id, page_id_or_path, branch=branch, validate_custody=False
-        )
-        return page.to_dict() if page is not None else None
-
-    def list_knowledge_page_records(
-        self, tenant_id: str, branch: str = "main"
-    ) -> list[dict[str, Any]]:
-        return [
-            p.to_dict()
-            for p in self.knowledge_page_list(tenant_id, branch=branch, status="all")
-        ]
-
-    def save_knowledge_page_record(
-        self,
-        tenant_id: str,
-        page_id: str,
-        record: dict[str, Any],
-        *,
-        branch: str = "main",
-        expected_version: int | None = None,
-    ) -> dict[str, Any]:
-        with self._lock:
-            existing = self.knowledge_page_get(
-                tenant_id, page_id, branch=branch, validate_custody=False
-            )
-            data = dict(record)
-            data["tenant_id"] = tenant_id
-            data["branch"] = branch
-            data["page_id"] = page_id
-            page = KnowledgePage.from_dict(data)
-            if existing is None:
-                self.knowledge_page_create(page, branch=branch)
-                saved = self.knowledge_page_get(
-                    tenant_id, page_id, branch=branch, validate_custody=False
-                )
-                return saved.to_dict() if saved is not None else record
-            else:
-                saved = self.knowledge_page_update(
-                    page, branch=branch, expected_version=expected_version
-                )
-                return saved.to_dict()

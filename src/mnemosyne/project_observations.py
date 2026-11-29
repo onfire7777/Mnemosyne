@@ -36,6 +36,169 @@ _TRUNCATION_MARKER = re.compile(
     r"(?:…|\.\.\.)\s*\d+ (?:tokens|chars|characters|bytes|lines) truncated"
     r"|\[\.\.\. omitted \d+ of \d+ lines \.\.\.\]|(?m:^Total output lines: \d+$)")
 
+_VOLATILE_GIT_SUBCOMMANDS = frozenset({
+    "diff", "show", "log", "status", "whatchanged", "shortlog",
+    "blame", "reflog", "stash", "diff-tree", "diff-files", "diff-index",
+})
+_GIT_OPTIONS_WITH_ARG = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+    "--super-prefix", "--exec-path", "--config-env", "--list-cmds",
+})
+_GIT_INLINE_VALUE_PREFIXES = (
+    "-C", "-c", "--git-dir=", "--work-tree=", "--namespace=",
+    "--super-prefix=", "--exec-path=", "--config-env=", "--list-cmds=",
+)
+
+_DIFF_LINE_PATTERNS = (
+    re.compile(r"^diff --git\s+a/\S+\s+b/\S+"),
+    re.compile(r"^index\s+(?:[0-9a-f]{4,}\.\.[0-9a-f]{4,}|a\.\.b)(?:\s+\d{6})?$", re.I),
+    re.compile(r"^(?:---|\+\+\+)\s+(?:[ab]/\S+|/dev/null)$"),
+    re.compile(r"^(?:---|\+\+\+|@@)$"),
+    re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@"),
+    re.compile(r"^(?:new|deleted)\s+file\s+mode\s+\d{6}$"),
+    re.compile(r"^(?:old|new)\s+mode\s+\d{6}$"),
+    re.compile(r"^(?:rename|copy)\s+(?:from|to)\s+\S+$"),
+    re.compile(r"^(?:similarity|dissimilarity)\s+index\s+\d+%$"),
+    re.compile(r"^\s*\d+\s+files?\s+changed(?:,\s+\d+\s+insertions?\(\+\))?(?:,\s+\d+\s+deletions?\(-\))?"),
+    re.compile(r"^\s*\S+\s+\|\s+\d+\s+[+-]+\s*$"),
+    re.compile(r"^commit\s+[0-9a-f]{7,40}(?:\s+\([^)]+\))?$"),
+)
+
+_DIFF_OUTPUT_PATTERNS = (
+    re.compile(r"^diff --git\s+", re.M),
+    re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@", re.M),
+    re.compile(r"^index\s+(?:[0-9a-f]{4,}\.\.[0-9a-f]{4,}|a\.\.b)(?:\s+\d{6})?$", re.M | re.I),
+    re.compile(r"^\s*\d+\s+files?\s+changed(?:,|\s*$)", re.M),
+    re.compile(r"^commit\s+[0-9a-f]{7,40}(?:\s+\([^)]+\))?\n(?:Merge:.*\n)?Author:\s+", re.M),
+)
+
+_DIFF_STAT_PREDICATES = frozenset({
+    "changed lines", "lines changed", "added lines", "deleted lines",
+    "removed lines", "modified lines", "inserted lines", "line changes",
+    "lines added", "lines deleted", "lines removed", "lines inserted", "lines modified",
+    "files changed", "changed files", "modified files", "diff stat",
+    "diffstat", "diff hunk", "hunk", "hunk header", "insertions",
+    "deletions", "file mode", "old mode", "new mode",
+    "deleted file mode", "new file mode", "rename from", "rename to",
+    "renamed from", "renamed to", "copy from", "copy to",
+    "rename stat", "rename stats", "similarity index", "dissimilarity index",
+    "diff index", "index range", "blob index", "index a b",
+})
+
+_REPO_PATH_PREFIXES = (
+    "./", "../", "~/", "src/", "test/", "tests/", "integrations/", "eval/",
+    "docs/", "doc/", "sql/", "infra/", "scripts/", "lib/", "app/", "pkg/",
+    "cmd/", "internal/", "config/", "configs/", ".github/", ".agents/",
+    "mnemosyne/", "a/", "b/",
+)
+_CODE_CONFIG_EXT_RE = re.compile(
+    r"\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|rs|go|sql|md|rst|json|toml|yaml|yml|ini|cfg|sh|zsh|bash|c|cc|cpp|h|hpp|java|kt|swift|rb|php|css|scss|html|xml|lock|txt|csv|diff|patch)$",
+    re.I,
+)
+_BRAND_DOT_NAMES = frozenset({
+    "node.js", "next.js", "vue.js", "react.js", "nuxt.js", "three.js",
+    "d3.js", "express.js", "bun.sh", "angular.js", "backbone.js",
+    "ember.js", "svelte.js", "solid.js", "alpine.js", "chart.js",
+    "p5.js", "pixi.js", "babylon.js", "reveal.js", "pdf.js",
+    "meteor.js", "preact.js", "lit.js", "mithril.js", "koa.js",
+})
+_DURABLE_DECISION_OR_FAILURE_TOKENS = frozenset({
+    "decide", "decides", "decided", "deciding", "decision", "decisions",
+    "chose", "chosen", "rationale",
+    "failure", "failures", "fails", "failed",
+    "pitfall", "pitfalls", "workaround", "workarounds", "avoid", "avoids",
+})
+
+
+def _is_diff_line(text):
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return any(pattern.search(stripped) for pattern in _DIFF_LINE_PATTERNS)
+
+
+def _is_diff_output(text, path=None):
+    if path and PurePath(str(path)).suffix.lower() in {".diff", ".patch"}:
+        return True
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if any(pattern.search(text) for pattern in _DIFF_OUTPUT_PATTERNS):
+        return True
+    has_old = bool(re.search(r"^---[ \t]+\S+", text, re.M))
+    has_new = bool(re.search(r"^\+\+\+[ \t]+\S+", text, re.M))
+    return has_old and has_new
+
+
+def _is_diff_stat_predicate(predicate):
+    if not isinstance(predicate, str):
+        return False
+    raw = " ".join(predicate.casefold().split())
+    if not raw:
+        return False
+    if (
+        re.fullmatch(r"index\s+(?:[0-9a-f]+\.\.[0-9a-f]+|a\.\.b)(?:\s+\d{6})?", raw)
+        or re.fullmatch(r"(?:\+\+\+|---)(?:\s+\S+)?", raw)
+        or re.fullmatch(r"@@(?:\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@.*)?", raw)
+    ):
+        return True
+    norm = " ".join(re.findall(r"[a-z0-9]+", raw))
+    return norm in _DIFF_STAT_PREDICATES
+
+
+def _is_diff_stat_object(value):
+    if not isinstance(value, str):
+        return False
+    if _is_diff_stat_predicate(value):
+        return True
+    norm = " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    if not norm:
+        return False
+    return any(
+        norm == term or norm.startswith(term + " ")
+        for term in _DIFF_STAT_PREDICATES
+    )
+
+
+def _is_raw_repo_path(value):
+    if not isinstance(value, str):
+        return False
+    s = " ".join(value.split()).lstrip(" `'\"?!,;").rstrip(" `'\"?!,;:")
+    if s.endswith(".") and not s.endswith(".."):
+        s = s.rstrip(".")
+    if not s or "://" in s or s.startswith("git@") or not any(ch.isalnum() for ch in s):
+        return False
+    if any(ch.isspace() for ch in s):
+        tokens = s.split()
+        return 1 <= len(tokens) <= 5 and any(_is_raw_repo_path(tok) for tok in tokens)
+    if "\\" in s:
+        return True
+    base = re.sub(r"(?::\d+(?::\d+)?|#[\w.-]+)$", "", s)
+    if "/" in base:
+        lower = base.casefold()
+        if base.startswith(("/", "./", "../", "~/")) or lower.startswith(_REPO_PATH_PREFIXES):
+            return True
+        if base.count("/") >= 2 or "_" in base:
+            return True
+        segs = [seg for seg in base.split("/") if seg]
+        for seg in segs:
+            seg_cf = seg.casefold()
+            if seg_cf in _BRAND_DOT_NAMES or re.fullmatch(r"v?\d+(?:\.\d+)+", seg, re.I):
+                continue
+            if seg.islower() or _CODE_CONFIG_EXT_RE.search(seg):
+                return True
+        return False
+    if _CODE_CONFIG_EXT_RE.search(base) and base.casefold() not in _BRAND_DOT_NAMES:
+        return not re.fullmatch(r"v?\d+(?:\.\d+)+", base, re.I)
+    return False
+
+
+def _is_durable_decision_or_failure_mode(predicate, extra=""):
+    text = f"{predicate or ''} {extra or ''}".casefold().replace("_", " ")
+    tokens = set(re.findall(r"\w+", text))
+    return bool(tokens & _DURABLE_DECISION_OR_FAILURE_TOKENS)
+
 
 def _sensitive(text):
     return bool(_SECRET_VALUE.search(text) or _SECRET_KEY.search(re.sub(r"[^\w.-]+", ".", text)))
@@ -132,23 +295,65 @@ def _check_command(argv, event):
     return False
 
 
-def _read_command(argv):
-    """Recognize filesystem reads, never interpreter-generated console prose."""
+def _unwrap_shell(argv):
     if not argv:
         return []
     if PurePath(argv[0]).name in {"sh", "bash", "zsh"} and len(argv) == 3 and argv[1] in {"-c", "-lc"}:
         try:
-            argv = shlex.split(argv[2])
+            return shlex.split(argv[2])
         except ValueError:
             return []
+    return argv
+
+
+def _git_subcommand(argv):
+    if not argv or PurePath(argv[0]).name != "git":
+        return None, [], []
+    i = 1
+    global_flags = []
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            return None, argv[i + 1:], global_flags
+        if token in _GIT_OPTIONS_WITH_ARG:
+            global_flags.append(token)
+            if i + 1 < len(argv):
+                global_flags.append(argv[i + 1])
+                i += 2
+            else:
+                return None, [], global_flags
+            continue
+        if token.startswith(_GIT_INLINE_VALUE_PREFIXES) or token.startswith("-"):
+            global_flags.append(token)
+            i += 1
+            continue
+        return token, argv[i + 1:], global_flags
+    return None, [], global_flags
+
+
+def _is_volatile_git_command(argv):
+    unwrapped = _unwrap_shell(argv)
+    if not unwrapped:
+        return False
+    subcommand, _, _ = _git_subcommand(unwrapped)
+    return subcommand in _VOLATILE_GIT_SUBCOMMANDS
+
+
+def _read_command(argv):
+    """Recognize filesystem reads, never interpreter-generated console prose."""
+    if not argv:
+        return []
+    argv = _unwrap_shell(argv)
+    if not argv:
+        return []
     if any(re.search(r"[\n\r`;|<>&$()]", part) for part in argv):
         return []
     command = PurePath(argv[0]).name
+    if command == "git":
+        return []
     if command in {"cat", "head", "tail", "rg", "grep"}:
         return argv
     if command == "sed" and len(argv) >= 3 and re.fullmatch(r"\d+(?:,\d+)?p", argv[-2].strip("'\"")):
-        return argv
-    if command == "git" and len(argv) >= 2 and argv[1] in {"show", "log", "diff"}:
         return argv
     return []
 
@@ -158,6 +363,8 @@ def _independent_content(event):
         return False
     argv = _argv(event)
     if argv:
+        if _is_volatile_git_command(argv):
+            return False
         return bool(_read_command(argv)) and event.get("exit_code") == 0
     name = re.split(r"\.|__", str(event.get("name", "")).lower())[-1]
     return name in {"read", "read_file", "readfile", "open_file", "get_file_contents", "fetch", "fetch_url", "web_fetch"}
@@ -307,13 +514,20 @@ def _config_claims(source, output, path, project, scope):
 
 
 def _prose_claims(source, output, scope):
+    if _is_diff_output(output, scope.get("file")):
+        return []
     claims = []
     for raw in re.split(r"(?<=[.!?])\s+|\n+", output):
         text = raw.strip()
-        if not text or len(text) > 1200 or text.startswith((">", "#", "```")) or _UNSAFE.search(text) or _sensitive(text):
+        if (not text or len(text) > 1200 or text.startswith((">", "#", "```"))
+                or _UNSAFE.search(text) or _sensitive(text) or _is_diff_line(text)):
             continue
         match = _PROSE.fullmatch(text)
         if not match or match["subject"].casefold() in _COMMAND_WORDS:
+            continue
+        if _is_diff_stat_predicate(match["predicate"]) or _is_diff_line(match["object"]) or _is_diff_stat_object(match["object"]):
+            continue
+        if _is_raw_repo_path(match["subject"]) and not _is_durable_decision_or_failure_mode(match["predicate"]):
             continue
         span = _span(source, text)
         if span:
@@ -338,6 +552,10 @@ def _structured_claims(source, event, scope):
         if not all(isinstance(value, str) and 0 < len(value) <= 500 for value in values):
             continue
         if any(_SECRET_VALUE.search(value) for value in values) or _SECRET_KEY.search(row["predicate"]):
+            continue
+        if _is_diff_stat_predicate(row["predicate"]) or _is_diff_line(row["object"]) or _is_diff_output(row["object"]) or _is_diff_stat_object(row["object"]):
+            continue
+        if _is_raw_repo_path(row["subject"]) and not _is_durable_decision_or_failure_mode(row["predicate"]):
             continue
         # Each value is independently present in retained typed output. Use a
         # complete bounded source record, not fabricated concatenated quotes.
@@ -375,18 +593,37 @@ def extract_observed_claims(source, *, event=None, workspace=None):
                 {"kind": "command_observation", "argv": argv, "cwd": scope["workspace"],
                  "expected_exit_code": code, "source_cid": source.cid}))
     if argv and code == 0 and output.strip() and scope.get("workspace"):
-        command = [PurePath(argv[0]).name, *argv[1:]]
-        field = None
-        if command == ["git", "branch", "--show-current"]:
-            field = "current_branch"
-        elif command in (["git", "rev-parse", "HEAD"], ["git", "rev-parse", "--short", "HEAD"]):
-            field = "current_revision"
-        elif command == ["git", "remote", "get-url", "origin"]:
-            field = "repository_origin"
-        if field and "\n" not in output.strip() and len(output.strip()) <= 500 and not _SECRET_VALUE.search(output):
-            span = _span(source, output.strip())
-            if span:
-                claims.append(ObservedClaim(project, field, output.strip(), span, dict(scope), "configuration"))
+        git_argv = _unwrap_shell(argv)
+        if git_argv and not any(re.search(r"[\n\r`;|<>&$()]", part) for part in git_argv):
+            subcommand, sub_argv, global_flags = _git_subcommand(git_argv)
+            c_dir = None
+            i = 0
+            while i < len(global_flags):
+                flag = global_flags[i]
+                if flag == "-C" and i + 1 < len(global_flags):
+                    c_dir = global_flags[i + 1]
+                    i += 2
+                    continue
+                if flag.startswith("-C") and len(flag) > 2:
+                    c_dir = flag[2:]
+                i += 1
+            same_workspace = True
+            if c_dir is not None:
+                from mnemosyne.local_paths import normalize_workspace
+                resolved_c = os.path.normpath(c_dir if os.path.isabs(c_dir) else os.path.join(scope["workspace"], c_dir))
+                same_workspace = normalize_workspace(resolved_c) == scope["workspace"]
+            field = None
+            if subcommand and same_workspace and not any(f.startswith(("--git-dir", "--work-tree")) for f in global_flags):
+                if subcommand == "branch" and sub_argv == ["--show-current"]:
+                    field = "current_branch"
+                elif subcommand == "rev-parse" and sub_argv in (["HEAD"], ["--short", "HEAD"]):
+                    field = "current_revision"
+                elif subcommand == "remote" and sub_argv == ["get-url", "origin"]:
+                    field = "repository_origin"
+            if field and "\n" not in output.strip() and len(output.strip()) <= 500 and not _SECRET_VALUE.search(output):
+                span = _span(source, output.strip())
+                if span:
+                    claims.append(ObservedClaim(project, field, output.strip(), span, dict(scope), "configuration"))
     return list({(claim.subject, claim.predicate, claim.object, json.dumps(claim.scope, sort_keys=True)): claim for claim in claims}.values())
 
 
@@ -397,10 +634,17 @@ def _provider_claims(source, event, workspace, proposer, reviewer, *, synthesis=
 
     if proposer is None or not _independent_content(event):
         return [], [], {"provider_pending": False}
+    argv = _argv(event)
+    if _is_volatile_git_command(argv):
+        return [], [], {"provider_pending": False, "coverage_complete": True}
     output = _output(source, event)
     stripped_out = output.strip()
     if len(stripped_out) < 40:
         return [], [], {"provider_pending": False}
+    scope_preview = _scope(source, event, workspace)
+    file_path = _file(event, argv, scope_preview)
+    if _is_diff_output(stripped_out, file_path):
+        return [], [], {"provider_pending": False, "coverage_complete": True}
     # Skip zero-claim operational boilerplate (clean git status, bare progress bars, hex-only dumps)
     # so background provider queues do not burn LLM calls on non-semantic tool noise.
     if re.fullmatch(
@@ -467,7 +711,11 @@ def _provider_claims(source, event, workspace, proposer, reviewer, *, synthesis=
             continue
         if (not all(isinstance(row.get(key), str) and 0 < len(row[key]) <= 500 for key in ("subject", "predicate", "object"))
                 or row.get("epistemic_class") != "observed_tool" or _SECRET_VALUE.search(str(row))
-                or _SECRET_KEY.search(row["predicate"]) or _UNSAFE.search(data["quote"])):
+                or _SECRET_KEY.search(row["predicate"]) or _UNSAFE.search(data["quote"])
+                or _is_diff_stat_predicate(row["predicate"])
+                or _is_diff_line(data["quote"]) or _is_diff_line(row["object"])
+                or _is_diff_output(data["quote"]) or _is_diff_stat_object(row["object"])
+                or (_is_raw_repo_path(row["subject"]) and not _is_durable_decision_or_failure_mode(row["predicate"]))):
             rejected.append({"reason": "invalid_observed_claim"})
             continue
         valid_candidates.append((row, SourceSpan(**data), data))
@@ -589,7 +837,14 @@ def project_observed_memory(engine, tenant_id, source_cid, branch="main", *, eve
     event = _event(source, event)
     claims = extract_observed_claims(source, event=event, workspace=workspace)
     snapshot = _complete_config_snapshot(source, event, workspace)
-    can_propose = proposer is not None and _independent_content(event) and len(_output(source, event).strip()) >= 40
+    output = _output(source, event)
+    path = _file(event, _argv(event), _scope(source, event, workspace))
+    can_propose = (
+        proposer is not None
+        and _independent_content(event)
+        and len(output.strip()) >= 40
+        and not _is_diff_output(output, path)
+    )
     if not claims and not can_propose and snapshot is None:
         report["reason"] = "no_supported_project_observation"
         return report
@@ -640,6 +895,11 @@ def _persist_claims(engine, source, branch, claims, report, retained, event=None
                  and row.get("trust_tier", 5) <= source.trust_tier
                  and parse_dt(row["valid_from"]) >= source.created_at]
     for claim in claims:
+        if claim.kind != "configuration" and (
+                _is_diff_stat_predicate(claim.predicate)
+                or _is_diff_stat_object(claim.object)
+                or (_is_raw_repo_path(claim.subject) and not _is_durable_decision_or_failure_mode(claim.predicate))):
+            continue
         if claim.predicate.startswith("configuration.") and any(
                 row.get("scope") == claim.scope
                 and claim.predicate not in row["calibration"].get("configuration_keys", [])
@@ -659,6 +919,9 @@ def _persist_claims(engine, source, branch, claims, report, retained, event=None
         contract = claim.verification or {"kind": "structured_observation", "subject": claim.subject,
             "predicate": claim.predicate, "object": claim.object, "workspace": claim.scope.get("workspace"),
             "file": claim.scope.get("file"), "source_cid": source.cid}
+        mentions = ([] if (_is_raw_repo_path(claim.subject)
+                           and not _is_durable_decision_or_failure_mode(claim.predicate))
+                    else [claim.subject])
         assertion = Assertion(tenant_id, claim.subject, claim.predicate, claim.object, user_id=source.user_id,
             branch=branch, scope=claim.scope, source_evidence_cids=[source.cid], status="active",
             confidence=1.0 if claim.kind == "command_outcome" else 0.85, valid_from=source.created_at,
@@ -667,7 +930,7 @@ def _persist_claims(engine, source, branch, claims, report, retained, event=None
                 "epistemic_class": "observed_tool", "observation_kind": claim.kind,
                 "source_quote": claim.span["quote"], "source_spans": [claim.span],
                 "source_dependency_mode": "all", "observed_at": source.created_at.isoformat(),
-                "entity_mentions": [claim.subject], "verification_contract": contract,
+                "entity_mentions": mentions, "verification_contract": contract,
                 "entailment_review": claim.review,
                 "event_time": {"status": "resolved", "precision": "instant", "start": source.created_at.isoformat()},
                 "tool_call_id": _event(source, event).get("call_id")})
@@ -832,11 +1095,14 @@ def consolidated_fact_metadata(engine, tenant_id, source_cids, branch, subject, 
     scope = {"workspace": workspaces[0]} if len(workspaces) == 1 else {"workspaces": workspaces} if workspaces else {}
     if any(source.actor == "tool" for source in sources):
         scope["epistemic_class"] = "consolidated_evidence"
+    mentions = ([] if (_is_raw_repo_path(subject)
+                       and not _is_durable_decision_or_failure_mode(predicate))
+                else [subject])
     return {"user_id": next(iter(owners)), "scope": scope, "calibration": {
         "projection_kind": "consolidated_fact", "derivation_version": DERIVATION_VERSION,
         "epistemic_class": "consolidated_evidence" if grounded else "inferred_proposal",
         "source_spans": spans, "source_quote": " ".join(span["quote"] for span in spans),
-        "entity_mentions": [subject], "observed_at": max(source.created_at for source in sources).isoformat(),
+        "entity_mentions": mentions, "observed_at": max(source.created_at for source in sources).isoformat(),
         "source_dependency_mode": "all", "grounding": "source_proposition" if grounded else "promotion_gate_only",
         "verification_contract": {"kind": "structured_observation", "subject": subject,
                                   "predicate": predicate, "object": object_value,

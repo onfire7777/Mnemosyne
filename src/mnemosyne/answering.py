@@ -1252,7 +1252,10 @@ class GroundedAnswerOrchestrator:
                 continue
             if hit.kind not in {"assertion", "relation", "preference"}:
                 raise ValueError("retrieval returned an unknown hit kind")
-            source_cids = _strict_source_cids(hit.metadata.get("source_evidence_cids"))
+            raw_source_cids = hit.metadata.get("source_evidence_cids")
+            source_cids = _strict_source_cids(
+                raw_source_cids if raw_source_cids is not None else hit.provenance
+            )
             if set(str(cid) for cid in hit.provenance) != set(source_cids):
                 raise ValueError("projection hit provenance is inconsistent")
             referenced.update(source_cids)

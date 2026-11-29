@@ -351,3 +351,97 @@ def test_due_batch_limit_does_not_starve_remaining_models(setup):
     first, second = worker.run_once(), worker.run_once()
     assert first["refreshed"] == second["refreshed"] == 1
     assert first["models"][0]["model_id"] != second["models"][0]["model_id"]
+
+
+def test_mental_model_refresh_grounds_assertion_and_preference_provenance_and_fails_closed(tmp_path):
+    import os
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from mnemosyne.answering import AnswerRequest, GroundedAnswerOrchestrator
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.models import Assertion, Hit
+
+    class _FactProvider:
+        disclosure = {"query_decomposer": {"model": "fixture"}, "grounded_reader": {"model": "fixture"}}
+
+        def decompose(self, payload):
+            return ExtractiveQueryDecomposer().decompose(payload)
+
+        def read(self, payload):
+            for row in payload["evidence"]:
+                if "PostgreSQL" in row["content"]:
+                    return {"claims": [{"spans": [{"cid": row["cid"], "quote": "PostgreSQL"}]}], "unresolved": False}
+            return {"claims": [], "unresolved": True}
+
+    backends: list[tuple[str, object, str]] = [
+        ("local", LocalMemoryEngine(tmp_path / "mm_assert_local.json"), "t-mm-assert"),
+        ("sqlite", SqliteEngine(tmp_path / "mm_assert_sqlite"), "t-mm-assert"),
+    ]
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if dsn:
+        from mnemosyne.postgres_engine import PostgresEngine
+
+        backends.append(("postgres", PostgresEngine(dsn, require_safe_role=True), f"mm-assert-pg-{uuid4().hex}"))
+
+    for kind, engine, tid in backends:
+        try:
+            ctx = AnswerReadContext(tenant_id=tid, user_id="u", role="operator", max_sensitivity=0)
+            rt = LearningRuntime(engine)
+            rt.observe_turn(tid, "u", "s-1", "Apollo uses PostgreSQL.", "Noted Apollo.")
+            service = MentalModelService(engine, lambda: _FactProvider())
+            mid = service.create(ctx, "Apollo DB", "What database does Apollo use?")["model_id"]
+            service.schedule(ctx, mid, interval_seconds=60)
+            report = MentalModelRefreshWorker(service, ctx, max_batch=1, check_changes=True).run_once()
+            assert report["refreshed"] == 1, kind
+            view = service.get(ctx, mid)
+            assert view["status"] == "ready"
+            assert view["answer"] == "PostgreSQL"
+        finally:
+            if kind == "postgres":
+                engine.close_connections()
+            else:
+                engine.close()
+
+    # Direct GroundedAnswerOrchestrator negative & positive checks for assertion/preference provenance.
+    local = LocalMemoryEngine()
+    cid = local.append_evidence(
+        Evidence(
+            tenant_id="t",
+            user_id="u",
+            actor="user",
+            source_type="learning_turn",
+            content="Apollo uses PostgreSQL.",
+            access_policy={"tenant": "t", "allow_principals": ["u"]},
+        )
+    )
+    local.upsert_assertion(
+        Assertion(
+            tenant_id="t",
+            user_id="u",
+            subject="apollo",
+            predicate="uses",
+            object="PostgreSQL",
+            source_evidence_cids=[cid],
+            access_policy={"tenant": "t", "allow_principals": ["u"]},
+        )
+    )
+    orch = GroundedAnswerOrchestrator(local, _FactProvider())
+    ok = orch.answer(AnswerRequest(question="What database does Apollo use?", context=CTX), _FactProvider())
+    assert ok.failure_kind is None and not ok.abstained and ok.answer == "PostgreSQL"
+
+    # Negative fail-closed cases: empty provenance, explicit empty source_evidence_cids, mismatched metadata.
+    orig_retrieve = local.retrieve
+    for hit_case in (
+        Hit(id="a1", tenant_id="t", branch="main", kind="assertion", text="Apollo uses PostgreSQL.", score=1.0, channel="lexical", provenance=[], metadata={}),
+        Hit(id="a2", tenant_id="t", branch="main", kind="assertion", text="Apollo uses PostgreSQL.", score=1.0, channel="lexical", provenance=[cid], metadata={"source_evidence_cids": []}),
+        Hit(id="a3", tenant_id="t", branch="main", kind="preference", text="Apollo uses PostgreSQL.", score=1.0, channel="lexical", provenance=[cid], metadata={"source_evidence_cids": ["0" * 64]}),
+    ):
+        local.retrieve = lambda *_args, _h=hit_case, **_kwargs: SimpleNamespace(  # type: ignore[method-assign]
+            hits=[_h],
+            abstained=False,
+            explain={"confidence": {"query_support": True}},
+        )
+        bad = orch.answer(AnswerRequest(question="What database does Apollo use?", context=CTX), _FactProvider())
+        assert bad.abstained is True
+        assert bad.failure_kind == "assembly_error"
+    local.retrieve = orig_retrieve  # type: ignore[method-assign]

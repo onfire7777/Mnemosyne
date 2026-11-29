@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 import os
 import secrets
 import threading
@@ -13,15 +12,14 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Iterator, Mapping
 from functools import lru_cache
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, Sequence, runtime_checkable
 
 from mnemosyne import text as text_kernels
 from mnemosyne.assertion_semantics import (
-    assertion_predicate_key, assertion_replacement_id, assertions_same_value, assertions_conflict,
+    assertion_predicate_key,
 )
 from mnemosyne.access_policy import (
     VECTOR_PARTITION_PUBLIC,
@@ -30,7 +28,6 @@ from mnemosyne.access_policy import (
     apply_text_redactions,
     effective_max_sensitivity,
     evidence_expiry_deadline,
-    filter_export_for_context,
     may_embed_item,
     may_read_item,
     may_use_stored_embedding,
@@ -39,19 +36,19 @@ from mnemosyne.access_policy import (
     vector_partition_for_item,
 )
 from mnemosyne.algorithms import (
-    fit_budget,
     mmr_select,
     ppr_power_iteration,
-    rrf_fuse,
-    u_curve_order,
 )
 from mnemosyne.calibration import (
     CalibrationSet,
-    conformal_prediction_set_size_for_hits,
+    IsotonicCalibrator,
     copy_confidence_metadata,
-    fuse_calibrated_confidence_from_hit,
 )
-from mnemosyne.consciousness import RealityMonitor
+from mnemosyne._temporal_anchors import (
+    extract_write_time_temporal_anchors,
+    lexical_index_text_for_hit,
+    normalize_temporal_anchors,
+)
 from mnemosyne.branch_index import BranchIndexedStore, indexed
 from mnemosyne.canary_overlay import CanaryOverlayMixin, _relation_group_keys
 from mnemosyne.cid_lists import (
@@ -100,56 +97,37 @@ from mnemosyne.models import (
 )
 from mnemosyne.observations import (
     Observation,
-    ObservationConflict,
-    compute_dynamic_standing,
-    compute_independent_source_count,
     reconcile_observation,
-    verify_observation_proof_quotes,
 )
 from mnemosyne.knowledge_pages import (
     CustodyNotFoundError,
     KnowledgePage,
     KnowledgePageConflict,
-    render_knowledge_page_markdown,
     validate_knowledge_page_path,
     verify_knowledge_page_acyclic_custody,
 )
-from mnemosyne.pipeline import run_retrieval_pipeline
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
-    _bounded_float,
     _spans_calendar_period,
     derived_evidence_readable,
     evidence_current_for_context,
-    derived_source_cids,
     projection_sources_readable,
-    trim_derived_source_cids,
     filter_derived_adapter_hits,
     is_derived_evidence,
     read_evidence_for_context,
-    GLOBAL_SENSEMAKING_MODE,
-    MEMORY_CHANNELS,
     HashingEmbeddingProvider,
     LocalSimilarityReranker,
-    QUERY_SUPPORT_THRESHOLD,
     RetrievalAdapters,
     embed_query,
     is_raptor_summary_item,
     is_retired_summary_metadata,
-    marginal_gain_cutoff,
-    query_mode_from_filter,
-    query_support,
     scored_channel_for_hit,
     validate_adapter_hit_scope,
-    workspace_broadcast_from_context,
 )
 from mnemosyne.security import (
     TrustTier,
-    assemble_system_prompt as assemble_guarded_system_prompt,
     is_write_tainted,
-    more_trusted,
-    sanitize_retrieved_text,
     trust_weight,
 )
 from mnemosyne.erasure_ids import (
@@ -159,1602 +137,92 @@ from mnemosyne.erasure_ids import (
     redact_erased_cids,
 )
 from mnemosyne.standing import (
-    SELF_GENERATED_CEILING,
-    standing,
-    standing_abstention_report,
     standing_erasure_cascade_report,
-    standing_observability_record,
 )
 from mnemosyne.text import SparseCosine, cosine, tokenize
 from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
-
-
-def _normalize_json_value(value: Any, *, path: str) -> Any:
-    """Return a plain JSON value without invoking caller-defined copy hooks."""
-
-    if value is None or type(value) in {bool, int, str}:
-        return value
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise ValueError(f"{path} must contain finite JSON numbers")
-        return value
-    if type(value) is list:
-        return [
-            _normalize_json_value(item, path=f"{path}[{index}]")
-            for index, item in enumerate(value)
-        ]
-    if type(value) is dict:
-        normalized: dict[str, Any] = {}
-        for key, item in value.items():
-            if type(key) is not str:
-                raise ValueError(f"{path} keys must be strings")
-            normalized[key] = _normalize_json_value(item, path=f"{path}.{key}")
-        return normalized
-    raise ValueError(f"{path} must contain JSON data only")
-
-
-_TRIGGER_TYPES: frozenset[str] = frozenset(
-    {"exact_time", "time_window", "event", "condition", "dependency_completion"}
+from mnemosyne._engine_common import (
+    RoutePlan as RoutePlan,
+    _EngineCommonMixin,
+    _shared_or_copy,
+    _to_utc_opt,
+    add_preference_transition,
+    apply_retrieval_access_marks,
+    register_entity_transition,
+    route as route,
+    upsert_assertion_transition,
 )
-
-_CONDITION_OPERATORS: frozenset[str] = frozenset(
-    {"eq", "ne", "lt", "lte", "gt", "gte", "in"}
+from mnemosyne._engine_custody import (
+    _EngineCustodyMixin,
+    check_embedding_policy as check_embedding_policy,
+    derived_evidence_forget_plan,
+    filter_knowledge_pages,
+    format_unembedded_target,
+    merge_relation_overlap_component as _merge_relation_overlap_component_impl,
+    merge_relation_state as _merge_relation_state_impl,
+    metadata_source_cids,
+    normalise_privacy_tags as _normalise_privacy_tags,
+    normalize_knowledge_page_arg,
+    normalize_observation_arg,
+    observation_lost_custody,
+    prepare_observation_for_upsert,
+    prepare_privacy_backfill_plan,
+    privacy_backfill_access_policy as _privacy_backfill_access_policy,  # noqa: F401
+    privacy_backfill_controls as _privacy_backfill_controls,  # noqa: F401
+    privacy_backfill_metadata as _privacy_backfill_metadata,  # noqa: F401
+    resolve_knowledge_page_lookup,
+    retract_observation_for_custody,
+    sources_allow_embedding as sources_allow_embedding,
+    trim_metadata_source_cids,
 )
-
-
-def _parse_aware_iso(value: Any, *, field: str) -> datetime:
-    if type(value) is not str:
-        raise ValueError(f"{field} must be an ISO-8601 string")
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as exc:
-        raise ValueError(f"{field} must be ISO-8601") from exc
-    if parsed.tzinfo is None:
-        raise ValueError(f"{field} must be timezone-aware")
-    return parsed.astimezone(UTC)
-
-
-def _to_utc_opt(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
-
-
-@dataclass(frozen=True, slots=True)
-class ProspectiveOperatingPoint:
-    """A caller-supplied precision/recall operating point for trigger evaluation.
-
-    There is no constructor, engine, CLI, or MCP default. A caller must supply
-    this object on every evaluation; invalid or missing values fail before
-    state mutation. The ``threshold`` gates event/condition signal confidence;
-    deterministic time/dependency triggers do not trade correctness for
-    threshold, but the supplied operating point is still recorded in the
-    firing audit.
-    """
-
-    operating_point_id: str
-    threshold: float
-    measured_precision: float
-    measured_recall: float
-    measurement_cid: str
-
-    def __post_init__(self) -> None:
-        if (
-            type(self.operating_point_id) is not str
-            or not self.operating_point_id.strip()
-        ):
-            raise ValueError("operating_point_id must be a non-empty string")
-        if type(self.measurement_cid) is not str or not self.measurement_cid.strip():
-            raise ValueError("measurement_cid must be a non-empty string")
-        for name in ("threshold", "measured_precision", "measured_recall"):
-            value = getattr(self, name)
-            if type(value) is not float or not math.isfinite(value):
-                raise ValueError(f"{name} must be a finite number expressed as float")
-            if not (0.0 <= value <= 1.0):
-                raise ValueError(f"{name} must be in [0, 1]")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "operating_point_id": self.operating_point_id,
-            "threshold": self.threshold,
-            "measured_precision": self.measured_precision,
-            "measured_recall": self.measured_recall,
-            "measurement_cid": self.measurement_cid,
-        }
-
-
-@dataclass(slots=True)
-class TriggerEvaluationContext:
-    """A data-only, prevalidated context for evaluating due intentions.
-
-    ``events`` is a sequence of JSON objects with ``event_id`` (non-empty,
-    unique within context), ``event_type``, ``occurred_at`` (aware ISO-8601),
-    ``payload`` (JSON object), and ``confidence`` in [0, 1].
-    ``conditions`` maps ``condition_id`` to a JSON object with ``value``,
-    ``observed_at`` (aware ISO-8601), and ``confidence`` in [0, 1].
-    Malformed, naive-time, cross-tenant, or non-JSON input fails closed.
-    """
-
-    infrastructure_available: bool
-    tenant_id: str
-    events: list[dict[str, Any]]
-    conditions: dict[str, dict[str, Any]]
-
-    def __post_init__(self) -> None:
-        if type(self.infrastructure_available) is not bool:
-            raise ValueError("infrastructure_available must be a bool")
-        if type(self.tenant_id) is not str or not self.tenant_id.strip():
-            raise ValueError("tenant_id must be a non-empty string")
-        if type(self.events) is not list:
-            raise ValueError("events must be a list of JSON objects")
-        if type(self.conditions) is not dict:
-            raise ValueError(
-                "conditions must be a mapping of condition_id -> JSON object"
-            )
-        seen_event_ids: set[str] = set()
-        normalized_events: list[dict[str, Any]] = []
-        for index, event in enumerate(self.events):
-            if type(event) is not dict:
-                raise ValueError(f"events[{index}] must be a JSON object")
-            event = _normalize_json_value(event, path=f"events[{index}]")
-            unknown_keys = set(event) - {
-                "event_id",
-                "event_type",
-                "occurred_at",
-                "payload",
-                "confidence",
-                "tenant_id",
-            }
-            if unknown_keys:
-                raise ValueError(
-                    f"events[{index}] contains unknown keys: {sorted(unknown_keys)}"
-                )
-            event_id = event.get("event_id")
-            if type(event_id) is not str or not event_id.strip():
-                raise ValueError(f"events[{index}].event_id must be a non-empty string")
-            if event_id in seen_event_ids:
-                raise ValueError(
-                    f"events[{index}].event_id must be unique within context"
-                )
-            seen_event_ids.add(event_id)
-            event_tenant_id = event.get("tenant_id")
-            if type(event_tenant_id) is not str or not event_tenant_id.strip():
-                raise ValueError(
-                    f"events[{index}].tenant_id must be a non-empty string"
-                )
-            if event_tenant_id != self.tenant_id:
-                raise ValueError(
-                    f"events[{index}].tenant_id must match context tenant_id"
-                )
-            event["tenant_id"] = event_tenant_id
-            event_type = event.get("event_type")
-            if type(event_type) is not str or not event_type.strip():
-                raise ValueError(
-                    f"events[{index}].event_type must be a non-empty string"
-                )
-            occurred_at = event.get("occurred_at")
-            if type(occurred_at) is not str:
-                raise ValueError(
-                    f"events[{index}].occurred_at must be an ISO-8601 string"
-                )
-            try:
-                parsed = datetime.fromisoformat(occurred_at)
-            except ValueError as exc:
-                raise ValueError(
-                    f"events[{index}].occurred_at must be ISO-8601"
-                ) from exc
-            if parsed.tzinfo is None:
-                raise ValueError(f"events[{index}].occurred_at must be timezone-aware")
-            event["occurred_at"] = parsed.astimezone(UTC).isoformat()
-            payload = event.get("payload")
-            if type(payload) is not dict:
-                raise ValueError(f"events[{index}].payload must be a JSON object")
-            payload_tenant_id = payload.get("tenant_id")
-            if payload_tenant_id is not None and payload_tenant_id != self.tenant_id:
-                raise ValueError(
-                    f"events[{index}].payload tenant_id must match context tenant_id"
-                )
-            event["payload"] = _normalize_json_value(
-                payload, path=f"events[{index}].payload"
-            )
-            confidence = event.get("confidence")
-            if type(confidence) not in {int, float} or not math.isfinite(
-                float(confidence)
-            ):
-                raise ValueError(f"events[{index}].confidence must be a finite number")
-            if not (0.0 <= float(confidence) <= 1.0):
-                raise ValueError(f"events[{index}].confidence must be in [0, 1]")
-            event["confidence"] = float(confidence)
-            normalized_events.append(event)
-        self.events = normalized_events
-        normalized_conditions: dict[str, dict[str, Any]] = {}
-        for condition_id, observation in self.conditions.items():
-            if type(condition_id) is not str or not condition_id.strip():
-                raise ValueError("conditions keys must be non-empty strings")
-            if type(observation) is not dict:
-                raise ValueError(f"conditions[{condition_id}] must be a JSON object")
-            observation = _normalize_json_value(
-                observation, path=f"conditions[{condition_id}]"
-            )
-            unknown_keys = set(observation) - {
-                "value",
-                "observed_at",
-                "confidence",
-                "tenant_id",
-            }
-            if unknown_keys:
-                raise ValueError(
-                    f"conditions[{condition_id}] contains unknown keys: "
-                    f"{sorted(unknown_keys)}"
-                )
-            if "value" not in observation:
-                raise ValueError(f"conditions[{condition_id}].value is required")
-            observation_tenant_id = observation.get("tenant_id")
-            if (
-                type(observation_tenant_id) is not str
-                or not observation_tenant_id.strip()
-            ):
-                raise ValueError(
-                    f"conditions[{condition_id}].tenant_id must be a non-empty string"
-                )
-            if observation_tenant_id != self.tenant_id:
-                raise ValueError(
-                    f"conditions[{condition_id}].tenant_id must match context tenant_id"
-                )
-            observation["tenant_id"] = observation_tenant_id
-            observed_at = observation.get("observed_at")
-            if type(observed_at) is not str:
-                raise ValueError(
-                    f"conditions[{condition_id}].observed_at must be an ISO-8601 string"
-                )
-            try:
-                parsed = datetime.fromisoformat(observed_at)
-            except ValueError as exc:
-                raise ValueError(
-                    f"conditions[{condition_id}].observed_at must be ISO-8601"
-                ) from exc
-            if parsed.tzinfo is None:
-                raise ValueError(
-                    f"conditions[{condition_id}].observed_at must be timezone-aware"
-                )
-            observation["observed_at"] = parsed.astimezone(UTC).isoformat()
-            confidence = observation.get("confidence")
-            if type(confidence) not in {int, float} or not math.isfinite(
-                float(confidence)
-            ):
-                raise ValueError(
-                    f"conditions[{condition_id}].confidence must be a finite number"
-                )
-            if not (0.0 <= float(confidence) <= 1.0):
-                raise ValueError(
-                    f"conditions[{condition_id}].confidence must be in [0, 1]"
-                )
-            observation["confidence"] = float(confidence)
-            normalized_conditions[condition_id] = observation
-        self.conditions = normalized_conditions
-
-
-@dataclass(slots=True)
-class Intention:
-    """A data-only prospective-memory record evaluated by an explicit clock."""
-
-    intention_id: str
-    tenant_id: str
-    user_id: str
-    agent_id: str
-    trigger_type: str
-    trigger_expression: dict[str, Any]
-    action: dict[str, Any]
-    due_at: datetime
-    status: str = "scheduled"
-    priority: str = "normal"
-    dependencies: list[str] = field(default_factory=list)
-    reschedule_history: list[dict[str, Any]] = field(default_factory=list)
-    cancellation_state: dict[str, Any] | None = None
-    evidence_ids: list[str] = field(default_factory=list)
-    session_id: str | None = None
-    recurrence_policy: dict[str, Any] = field(default_factory=lambda: {"type": "none"})
-    recurrence_state: dict[str, Any] = field(default_factory=lambda: {"occurrence": 0})
-
-    def __post_init__(self) -> None:
-        for name in ("intention_id", "tenant_id", "user_id", "agent_id"):
-            value = getattr(self, name)
-            if type(value) is not str or not value.strip():
-                raise ValueError(f"{name} must be a non-empty string")
-        if (
-            type(self.trigger_type) is not str
-            or self.trigger_type not in _TRIGGER_TYPES
-        ):
-            raise ValueError(f"trigger_type must be one of {sorted(_TRIGGER_TYPES)}")
-        if type(self.status) is not str or self.status != "scheduled":
-            raise ValueError("new intentions must be scheduled")
-        if type(self.priority) is not str or not self.priority.strip():
-            raise ValueError("priority must be a non-empty string")
-        if not isinstance(self.due_at, datetime) or self.due_at.tzinfo is None:
-            raise ValueError("due_at must be timezone-aware")
-        if type(self.trigger_expression) is not dict:
-            raise ValueError("trigger_expression must be a JSON object")
-        if type(self.action) is not dict:
-            raise ValueError("action must be a JSON object")
-        self.trigger_expression = _normalize_json_value(
-            self.trigger_expression, path="trigger_expression"
-        )
-        self.action = _normalize_json_value(self.action, path="action")
-        due_at = self.due_at.astimezone(UTC)
-        self.due_at = due_at
-        self._validate_trigger_expression(due_at)
-        if type(self.dependencies) is not list or any(
-            type(item) is not str or not item.strip() for item in self.dependencies
-        ):
-            raise ValueError("dependencies must be a list of non-empty strings")
-        if self.dependencies and self.trigger_type != "dependency_completion":
-            raise ValueError(
-                "dependencies are only valid for dependency_completion triggers"
-            )
-        if self.trigger_type == "dependency_completion":
-            if not self.dependencies:
-                raise ValueError(
-                    "dependency_completion trigger requires non-empty dependencies"
-                )
-            if len(set(self.dependencies)) != len(self.dependencies):
-                raise ValueError("dependencies must not contain duplicates")
-            if self.intention_id in self.dependencies:
-                raise ValueError("an intention cannot depend on itself")
-        if type(self.reschedule_history) is not list:
-            raise ValueError("reschedule_history must be a list of JSON objects")
-        normalized_history: list[dict[str, Any]] = []
-        for index, item in enumerate(self.reschedule_history):
-            if type(item) is not dict:
-                raise ValueError("reschedule_history must be a list of JSON objects")
-            normalized_history.append(
-                _normalize_json_value(item, path=f"reschedule_history[{index}]")
-            )
-        self.reschedule_history = normalized_history
-        if self.cancellation_state is not None:
-            raise ValueError("new scheduled intentions cannot have cancellation state")
-        if type(self.evidence_ids) is not list or not self.evidence_ids:
-            raise ValueError("evidence_ids must contain originating evidence")
-        if any(type(item) is not str or not item.strip() for item in self.evidence_ids):
-            raise ValueError("evidence_ids must contain non-empty strings")
-        if len(set(self.evidence_ids)) != len(self.evidence_ids):
-            raise ValueError("evidence_ids must not contain duplicates")
-        if self.session_id is not None and (
-            type(self.session_id) is not str or not self.session_id.strip()
-        ):
-            raise ValueError("session_id must be a non-empty string when provided")
-        self.recurrence_policy = _normalize_recurrence_policy(self.recurrence_policy)
-        self.recurrence_state = _normalize_recurrence_state(self.recurrence_state)
-        watermark = self.recurrence_state.get("consumed_signal")
-        if watermark is not None:
-            expected_key = {"event": "event_id", "condition": "condition_id"}.get(
-                self.trigger_type
-            )
-            if expected_key is None or expected_key not in watermark:
-                raise ValueError(
-                    "recurrence_state.consumed_signal does not match trigger_type"
-                )
-        maximum = self.recurrence_policy.get("max_occurrences")
-        if maximum is not None and self.recurrence_state["occurrence"] >= maximum:
-            raise ValueError(
-                "recurrence_state.occurrence must be below max_occurrences"
-            )
-
-    def _validate_trigger_expression(self, due_at: datetime) -> None:
-        expr = self.trigger_expression
-        if self.trigger_type == "exact_time":
-            at_raw = expr.get("at")
-            if type(at_raw) is not str:
-                raise ValueError(
-                    "exact_time trigger_expression.at must be an ISO-8601 string"
-                )
-            trigger_at = _parse_aware_iso(at_raw, field="exact_time.at")
-            if trigger_at != due_at:
-                raise ValueError(
-                    "trigger_expression.at must identify the same instant as due_at"
-                )
-            self.trigger_expression["at"] = due_at.isoformat()
-        elif self.trigger_type == "time_window":
-            start_raw = expr.get("start")
-            end_raw = expr.get("end")
-            if type(start_raw) is not str:
-                raise ValueError(
-                    "time_window trigger_expression.start must be an ISO-8601 string"
-                )
-            if type(end_raw) is not str:
-                raise ValueError(
-                    "time_window trigger_expression.end must be an ISO-8601 string"
-                )
-            start = _parse_aware_iso(start_raw, field="time_window.start")
-            end = _parse_aware_iso(end_raw, field="time_window.end")
-            if start >= end:
-                raise ValueError("time_window start must precede end")
-            if start != due_at:
-                raise ValueError(
-                    "time_window.start must identify the same instant as due_at"
-                )
-            self.trigger_expression["start"] = start.isoformat()
-            self.trigger_expression["end"] = end.isoformat()
-        elif self.trigger_type == "event":
-            event_type = expr.get("event_type")
-            if type(event_type) is not str or not event_type.strip():
-                raise ValueError(
-                    "event trigger_expression.event_type must be a non-empty string"
-                )
-            if "match" not in expr:
-                raise ValueError("event trigger_expression.match is required")
-            match = expr["match"]
-            if type(match) is not dict:
-                raise ValueError("event trigger_expression.match must be a JSON object")
-        elif self.trigger_type == "condition":
-            condition_id = expr.get("condition_id")
-            if type(condition_id) is not str or not condition_id.strip():
-                raise ValueError(
-                    "condition trigger_expression.condition_id must be a non-empty string"
-                )
-            operator = expr.get("operator")
-            if type(operator) is not str or operator not in _CONDITION_OPERATORS:
-                raise ValueError(
-                    f"condition trigger_expression.operator must be one of "
-                    f"{sorted(_CONDITION_OPERATORS)}"
-                )
-            if "value" not in expr:
-                raise ValueError("condition trigger_expression.value is required")
-        elif self.trigger_type == "dependency_completion":
-            require = expr.get("require")
-            if require != "all":
-                raise ValueError(
-                    "dependency_completion trigger_expression.require must be 'all'"
-                )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "intention_id": self.intention_id,
-            "tenant_id": self.tenant_id,
-            "user_id": self.user_id,
-            "agent_id": self.agent_id,
-            "trigger_type": self.trigger_type,
-            "trigger_expression": copy.deepcopy(self.trigger_expression),
-            "action": copy.deepcopy(self.action),
-            "due_at": self.due_at.isoformat(),
-            "status": self.status,
-            "priority": self.priority,
-            "dependencies": list(self.dependencies),
-            "reschedule_history": copy.deepcopy(self.reschedule_history),
-            "cancellation_state": copy.deepcopy(self.cancellation_state),
-            "evidence_ids": list(self.evidence_ids),
-            "session_id": self.session_id,
-            "recurrence_policy": copy.deepcopy(self.recurrence_policy),
-            "recurrence_state": copy.deepcopy(self.recurrence_state),
-        }
-
-    @classmethod
-    def from_dict(cls, row: dict[str, Any]) -> Intention:
-        if type(row) is not dict:
-            raise ValueError("stored intention must be a JSON object")
-        status = row.get("status", "scheduled")
-        if type(status) is not str or status not in {"scheduled", "cancelled", "fired"}:
-            raise ValueError(f"unsupported stored intention status: {status!r}")
-        due_at = row.get("due_at")
-        if type(due_at) is not str:
-            raise ValueError("stored intention due_at must be an ISO-8601 string")
-        dependencies = row.get("dependencies", [])
-        reschedule_history = row.get("reschedule_history", [])
-        evidence_ids = row.get("evidence_ids", [])
-        if type(dependencies) is not list:
-            raise ValueError("stored intention dependencies must be a list")
-        if type(reschedule_history) is not list:
-            raise ValueError("stored intention reschedule_history must be a list")
-        if type(evidence_ids) is not list:
-            raise ValueError("stored intention evidence_ids must be a list")
-        cancellation_state = copy.deepcopy(row.get("cancellation_state"))
-        record = cls(
-            intention_id=row["intention_id"],
-            tenant_id=row["tenant_id"],
-            user_id=row["user_id"],
-            agent_id=row["agent_id"],
-            trigger_type=row["trigger_type"],
-            trigger_expression=copy.deepcopy(row["trigger_expression"]),
-            action=copy.deepcopy(row["action"]),
-            due_at=datetime.fromisoformat(due_at),
-            status="scheduled",
-            priority=row.get("priority", "normal"),
-            dependencies=copy.deepcopy(dependencies),
-            reschedule_history=copy.deepcopy(reschedule_history),
-            cancellation_state=None,
-            evidence_ids=copy.deepcopy(evidence_ids),
-            session_id=row.get("session_id"),
-            recurrence_policy=copy.deepcopy(
-                row.get("recurrence_policy", {"type": "none"})
-            ),
-            recurrence_state=copy.deepcopy(
-                row.get("recurrence_state", {"occurrence": 0})
-            ),
-        )
-        record.status = status
-        if status == "cancelled":
-            if type(cancellation_state) is not dict:
-                raise ValueError("cancelled intentions require cancellation state")
-            record.cancellation_state = _normalize_json_value(
-                cancellation_state, path="cancellation_state"
-            )
-            cancelled_by = record.cancellation_state.get("cancelled_by")
-            if (
-                type(cancelled_by) is not str
-                or not cancelled_by.strip()
-                or cancelled_by not in {record.user_id, record.agent_id}
-            ):
-                raise ValueError(
-                    "cancelled intention state must identify its owning user or agent"
-                )
-        elif cancellation_state is not None:
-            raise ValueError("only cancelled intentions may carry cancellation state")
-        return record
-
-
-# Bounds due-date arithmetic (~31.7 years) so one oversized interval cannot
-# overflow datetime math during firing and poison tenant-wide evaluation.
-_MAX_RECURRENCE_INTERVAL_SECONDS = 10**9
-
-
-def _normalize_recurrence_policy(value: Any) -> dict[str, Any]:
-    if type(value) is not dict:
-        raise ValueError("recurrence_policy must be a JSON object")
-    normalized = _normalize_json_value(value, path="recurrence_policy")
-    recurrence_type = normalized.get("type", "none")
-    if recurrence_type == "none":
-        if set(normalized) - {"type"}:
-            raise ValueError("non-recurring policy only accepts type")
-        return {"type": "none"}
-    if recurrence_type != "interval":
-        raise ValueError("recurrence_policy.type must be 'none' or 'interval'")
-    seconds = normalized.get("interval_seconds")
-    if type(seconds) is not int or seconds <= 0:
-        raise ValueError(
-            "recurrence_policy.interval_seconds must be a positive integer"
-        )
-    if seconds > _MAX_RECURRENCE_INTERVAL_SECONDS:
-        raise ValueError(
-            "recurrence_policy.interval_seconds must not exceed "
-            f"{_MAX_RECURRENCE_INTERVAL_SECONDS}"
-        )
-    maximum = normalized.get("max_occurrences")
-    if maximum is not None and (type(maximum) is not int or maximum <= 0):
-        raise ValueError("recurrence_policy.max_occurrences must be a positive integer")
-    if set(normalized) - {"type", "interval_seconds", "max_occurrences"}:
-        raise ValueError("recurrence_policy contains unsupported fields")
-    if maximum is None:
-        # An explicit null and an absent key are the same policy; keep one
-        # canonical shape so audit digests and no-op detection stay stable.
-        normalized.pop("max_occurrences", None)
-    return normalized
-
-
-def _normalize_recurrence_state(value: Any) -> dict[str, Any]:
-    if type(value) is not dict or set(value) - {
-        "occurrence",
-        "last_evaluated_at",
-        "consumed_signal",
-        "consumed_signals",
-    }:
-        raise ValueError("recurrence_state contains unsupported fields")
-    occurrence = value.get("occurrence")
-    if type(occurrence) is not int or occurrence < 0:
-        raise ValueError("recurrence_state.occurrence must be a non-negative integer")
-    normalized: dict[str, Any] = {"occurrence": occurrence}
-    last_evaluated_at = value.get("last_evaluated_at")
-    if last_evaluated_at is not None:
-        if type(last_evaluated_at) is not str:
-            raise ValueError("recurrence_state.last_evaluated_at must be ISO-8601")
-        normalized["last_evaluated_at"] = _parse_aware_iso(
-            last_evaluated_at, field="recurrence_state.last_evaluated_at"
-        ).isoformat()
-    if "consumed_signal" in value and "consumed_signals" in value:
-        raise ValueError("recurrence_state contains mixed consumed signal shapes")
-    if "consumed_signals" in value:
-        if type(value["consumed_signals"]) is not list:
-            raise ValueError("recurrence_state.consumed_signals must be a JSON array")
-        raw_signals = value["consumed_signals"]
-    elif "consumed_signal" in value:
-        raw_signals = [value["consumed_signal"]]
-    else:
-        raw_signals = []
-    normalized_signals: list[dict[str, Any]] = []
-    signal_shapes: set[str] = set()
-    for consumed_signal in raw_signals:
-        if type(consumed_signal) is not dict:
-            raise ValueError("recurrence_state.consumed_signal is invalid")
-        keys = set(consumed_signal)
-        if keys == {"event_id"}:
-            shape = "legacy_event"
-        elif keys == {"event_id", "occurred_at"}:
-            shape = "event"
-        elif keys == {"condition_id", "observed_at"}:
-            shape = "condition"
-        else:
-            raise ValueError("recurrence_state.consumed_signal is invalid")
-        signal_shapes.add(shape)
-        normalized_signal = _normalize_json_value(
-            consumed_signal, path="recurrence_state.consumed_signal"
-        )
-        id_key = "event_id" if "event_id" in normalized_signal else "condition_id"
-        if (
-            type(normalized_signal[id_key]) is not str
-            or not normalized_signal[id_key].strip()
-        ):
-            raise ValueError(f"recurrence_state.consumed_signal.{id_key} is invalid")
-        if shape == "legacy_event":
-            if last_evaluated_at is None:
-                raise ValueError(
-                    "legacy event signal requires recurrence_state.last_evaluated_at"
-                )
-            normalized_signal["occurred_at"] = normalized["last_evaluated_at"]
-        else:
-            time_key = "occurred_at" if shape == "event" else "observed_at"
-            normalized_signal[time_key] = _parse_aware_iso(
-                normalized_signal[time_key],
-                field=f"recurrence_state.consumed_signal.{time_key}",
-            ).isoformat()
-        normalized_signals.append(normalized_signal)
-    if len(signal_shapes) > 1:
-        raise ValueError("recurrence_state consumed signal history is ambiguous")
-    if normalized_signals:
-        if last_evaluated_at is None:
-            raise ValueError(
-                "recurrence_state consumed signal requires last_evaluated_at"
-            )
-        watermark = max(normalized_signals, key=_signal_cursor_key)
-        if _signal_cursor_key(watermark)[0] > _parse_aware_iso(
-            normalized["last_evaluated_at"], field="recurrence_state.last_evaluated_at"
-        ):
-            raise ValueError(
-                "recurrence_state consumed signal is after last_evaluated_at"
-            )
-        normalized["consumed_signal"] = watermark
-    return normalized
-
-
-def _signal_cursor_key(signal: dict[str, Any]) -> tuple[datetime, str]:
-    if "event_id" in signal:
-        return (
-            _parse_aware_iso(signal["occurred_at"], field="signal.occurred_at"),
-            signal["event_id"],
-        )
-    return (
-        _parse_aware_iso(signal["observed_at"], field="signal.observed_at"),
-        signal["condition_id"],
-    )
-
-
-def _authorize_intention_update(
-    current: Intention, *, user_id: str, agent_id: str, session_id: str
-) -> None:
-    if type(session_id) is not str or not session_id.strip():
-        raise ValueError("session_id must be a non-empty string")
-    if user_id != current.user_id or agent_id != current.agent_id:
-        raise PermissionError("only the owning user and agent may update an intention")
-    if current.session_id is not None and session_id != current.session_id:
-        raise PermissionError("intention session does not match authenticated session")
-
-
-def validate_intention_idempotency_key(key: str | None) -> None:
-    if (
-        type(key) is not str
-        or not 1 <= len(key) <= 128
-        or any(not 33 <= ord(char) <= 126 for char in key)
-    ):
-        raise ValueError(
-            "idempotency_key must contain 1-128 printable non-space ASCII characters"
-        )
-
-
-def intention_revision(intention: Intention) -> str:
-    """Content revision (ETag), not a monotonic edit counter."""
-    return content_cid("prospective_intention_state/v1", intention.to_dict())
-
-
-def _intention_request_receipt(
-    current: Intention,
-    *,
-    operation: str,
-    scope: dict[str, str],
-    patch: dict[str, Any],
-    expected_revision: str | None,
-    idempotency_key: str | None,
-    previous_diffs: list[dict[str, Any]],
-) -> tuple[dict[str, str] | None, bool]:
-    """Check a locked current-state precondition or recognize a durable request."""
-    if idempotency_key is None and expected_revision is None:
-        return None, False
-    validate_intention_idempotency_key(idempotency_key)
-    if (
-        type(expected_revision) is not str
-        or len(expected_revision) != 64
-        or any(char not in "0123456789abcdef" for char in expected_revision)
-    ):
-        raise ValueError(
-            "expected_revision must be a 64-character lowercase SHA-256 token"
-        )
-    key_digest = content_cid(
-        f"intention_{operation}_key/v1", {**scope, "key": idempotency_key}
-    )
-    request_digest = content_cid(
-        f"intention_{operation}_request/v1",
-        {
-            **scope,
-            "expected_revision": expected_revision,
-            **patch,
-        },
-    )
-    field = f"{operation}_request"
-    matching = [
-        diff[field]
-        for diff in previous_diffs
-        if isinstance(diff.get(field), dict)
-        and diff[field].get("key_digest") == key_digest
-    ]
-    if matching:
-        if (
-            len(matching) != 1
-            or matching[0].get("request_digest") != request_digest
-            or set(matching[0]) != {"key_digest", "request_digest", "result_revision"}
-            or type(matching[0]["result_revision"]) is not str
-            or len(matching[0]["result_revision"]) != 64
-            or any(
-                char not in "0123456789abcdef"
-                for char in matching[0]["result_revision"]
-            )
-        ):
-            raise ValueError(f"intention {operation} idempotency conflict")
-        return None, True
-    if expected_revision != intention_revision(current):
-        raise ValueError("intention revision conflict")
-    return {"key_digest": key_digest, "request_digest": request_digest}, False
-
-
-def prepare_intention_update(
-    current: Intention,
-    *,
-    user_id: str,
-    agent_id: str,
-    session_id: str,
-    due_at: datetime | None,
-    action: dict[str, Any] | None,
-    recurrence_policy: dict[str, Any] | None,
-    expected_revision: str | None,
-    idempotency_key: str | None,
-    previous_diffs: list[dict[str, Any]],
-) -> tuple[Intention, dict[str, str] | None, bool]:
-    """Prepare a locked mutation/replay; caller checks provenance and commits its receipt."""
-    _authorize_intention_update(
-        current, user_id=user_id, agent_id=agent_id, session_id=session_id
-    )
-    if due_at is not None and (
-        not isinstance(due_at, datetime) or due_at.tzinfo is None
-    ):
-        raise ValueError("due_at must be timezone-aware")
-    receipt, replay = _intention_request_receipt(
-        current,
-        operation="update",
-        scope=dict(
-            tenant_id=current.tenant_id,
-            intention_id=current.intention_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            session_id=session_id,
-        ),
-        patch={
-            "due_at": due_at.astimezone(UTC).isoformat()
-            if due_at is not None
-            else None,
-            "action": action,
-            "recurrence_policy": recurrence_policy,
-        },
-        expected_revision=expected_revision,
-        idempotency_key=idempotency_key,
-        previous_diffs=previous_diffs,
-    )
-    if replay:
-        return copy.deepcopy(current), None, True
-    updated = _updated_intention(
-        current,
-        user_id=user_id,
-        agent_id=agent_id,
-        session_id=session_id,
-        due_at=due_at,
-        action=action,
-        recurrence_policy=recurrence_policy,
-    )
-    if receipt is not None:
-        receipt["result_revision"] = intention_revision(updated)
-    return updated, receipt, False
-
-
-def prepare_intention_cancel(
-    current: Intention,
-    *,
-    cancelled_by: str,
-    session_id: str,
-    expected_revision: str | None,
-    idempotency_key: str | None,
-    previous_diffs: list[dict[str, Any]],
-) -> tuple[Intention, dict[str, str] | None, bool]:
-    """Preserve cancellation authority and terminality for keyed retries."""
-    cancelled = _cancelled_intention(
-        current, cancelled_by=cancelled_by, session_id=session_id
-    )
-    receipt, replay = _intention_request_receipt(
-        current,
-        operation="cancel",
-        scope=dict(
-            tenant_id=current.tenant_id,
-            intention_id=current.intention_id,
-            cancelled_by=cancelled_by,
-            session_id=session_id,
-        ),
-        patch={},
-        expected_revision=expected_revision,
-        idempotency_key=idempotency_key,
-        previous_diffs=previous_diffs,
-    )
-    if replay:
-        if current.status != "cancelled":
-            raise ValueError("cancellation receipt conflicts with current state")
-        return copy.deepcopy(current), None, True
-    if receipt is not None:
-        receipt["result_revision"] = intention_revision(cancelled)
-    return cancelled, receipt, False
-
-
-def _updated_intention(
-    current: Intention,
-    *,
-    user_id: str,
-    agent_id: str,
-    session_id: str,
-    due_at: datetime | None,
-    action: dict[str, Any] | None,
-    recurrence_policy: dict[str, Any] | None,
-) -> Intention:
-    """Validate and build one detached scheduled-intention mutation."""
-    _authorize_intention_update(
-        current, user_id=user_id, agent_id=agent_id, session_id=session_id
-    )
-    if current.status != "scheduled":
-        raise ValueError("only scheduled intentions may be updated")
-    if due_at is None and action is None and recurrence_policy is None:
-        raise ValueError("an intention update requires at least one change")
-    if due_at is not None and (
-        not isinstance(due_at, datetime) or due_at.tzinfo is None
-    ):
-        raise ValueError("due_at must be timezone-aware")
-    if action is not None and type(action) is not dict:
-        raise ValueError("action must be a JSON object")
-    row = current.to_dict()
-    row["status"] = "scheduled"
-    row["session_id"] = session_id
-    if due_at is not None and due_at.astimezone(UTC) != current.due_at:
-        normalized_due = due_at.astimezone(UTC)
-        row["reschedule_history"] = [
-            *current.reschedule_history,
-            {"from": current.due_at.isoformat(), "to": normalized_due.isoformat()},
-        ]
-        row["due_at"] = normalized_due.isoformat()
-        if current.trigger_type == "exact_time":
-            row["trigger_expression"]["at"] = normalized_due.isoformat()
-        elif current.trigger_type == "time_window":
-            old_end = _parse_aware_iso(
-                current.trigger_expression["end"], field="time_window.end"
-            )
-            duration = old_end - current.due_at
-            try:
-                new_end = (normalized_due + duration).isoformat()
-            except OverflowError:
-                raise ValueError(
-                    "rescheduled time_window exceeds the representable datetime range"
-                ) from None
-            row["trigger_expression"]["start"] = normalized_due.isoformat()
-            row["trigger_expression"]["end"] = new_end
-    if action is not None:
-        row["action"] = copy.deepcopy(action)
-    if recurrence_policy is not None:
-        row["recurrence_policy"] = copy.deepcopy(recurrence_policy)
-    return Intention.from_dict(row)
-
-
-def _cancelled_intention(
-    current: Intention, *, cancelled_by: str, session_id: str
-) -> Intention:
-    """Validate and build one detached intention cancellation."""
-    if type(cancelled_by) is not str or not cancelled_by.strip():
-        raise ValueError("cancelled_by must be a non-empty string")
-    if type(session_id) is not str or not session_id.strip():
-        raise ValueError("session_id must be a non-empty string")
-    if cancelled_by not in {current.user_id, current.agent_id}:
-        raise PermissionError("only the owning user or agent may cancel an intention")
-    if current.session_id is not None and session_id != current.session_id:
-        raise PermissionError("intention session does not match authenticated session")
-    if current.status == "fired":
-        raise ValueError("a fired intention cannot be cancelled")
-    if current.status == "cancelled":
-        # Idempotent no-op: a terminal record never rebinds its session.
-        return copy.deepcopy(current)
-    row = current.to_dict()
-    row["session_id"] = session_id
-    row["status"] = "cancelled"
-    row["cancellation_state"] = {"cancelled_by": cancelled_by}
-    return Intention.from_dict(row)
-
-
-_RECURRENCE_HISTORY_LIMIT = 50
-
-
-def _bounded_reschedule_history(
-    history: list[dict[str, Any]], entry: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Append one recurrence entry, keeping only the newest recurrence entries.
-
-    Infinite recurrences would otherwise grow the stored record (and every
-    audit diff embedding it) without bound. Caller-driven reschedule entries
-    are never dropped; each surviving recurrence entry keeps its occurrence
-    number, so trimmed prefixes stay reconstructible.
-    """
-    combined = [*history, entry]
-    surplus = (
-        sum(
-            1
-            for item in combined
-            if isinstance(item, dict) and item.get("reason") == "recurrence"
-        )
-        - _RECURRENCE_HISTORY_LIMIT
-    )
-    if surplus <= 0:
-        return combined
-    bounded: list[dict[str, Any]] = []
-    for item in combined:
-        if surplus and isinstance(item, dict) and item.get("reason") == "recurrence":
-            surplus -= 1
-            continue
-        bounded.append(item)
-    return bounded
-
-
-def _advance_intention_after_fire(
-    intention: Intention, *, evaluated_at: datetime, matched_signal: dict[str, Any]
-) -> tuple[Intention, Intention]:
-    """Return the detached fired occurrence and atomically stored next state."""
-    fired = copy.deepcopy(intention)
-    fired.status = "fired"
-    policy = intention.recurrence_policy
-    if policy["type"] == "none":
-        return fired, copy.deepcopy(fired)
-    occurrence = intention.recurrence_state["occurrence"]
-    maximum = policy.get("max_occurrences")
-    next_state: dict[str, Any] = {
-        "occurrence": occurrence,
-        "last_evaluated_at": evaluated_at.isoformat(),
-    }
-    if matched_signal:
-        next_state["consumed_signal"] = copy.deepcopy(matched_signal)
-    # Every fired occurrence snapshot carries the same recurrence_state shape:
-    # this evaluation's watermark at the occurrence that fired.
-    fired.recurrence_state = copy.deepcopy(next_state)
-    if maximum is not None and occurrence + 1 >= maximum:
-        return copy.deepcopy(fired), fired
-    try:
-        next_due = intention.due_at + timedelta(seconds=policy["interval_seconds"])
-        if intention.trigger_type == "time_window":
-            end = _parse_aware_iso(
-                intention.trigger_expression["end"], field="time_window.end"
-            )
-            next_end = next_due + (end - intention.due_at)
-    except OverflowError:
-        # The next occurrence is beyond the representable datetime range; end
-        # the recurrence at this final fired occurrence instead of aborting
-        # (and thereby permanently poisoning) tenant-wide evaluation.
-        return copy.deepcopy(fired), fired
-    row = intention.to_dict()
-    row["due_at"] = next_due.isoformat()
-    next_state["occurrence"] = occurrence + 1
-    row["recurrence_state"] = next_state
-    row["reschedule_history"] = _bounded_reschedule_history(
-        intention.reschedule_history,
-        {
-            "from": intention.due_at.isoformat(),
-            "to": next_due.isoformat(),
-            "reason": "recurrence",
-            "occurrence": occurrence + 1,
-        },
-    )
-    if intention.trigger_type == "exact_time":
-        row["trigger_expression"]["at"] = next_due.isoformat()
-    elif intention.trigger_type == "time_window":
-        row["trigger_expression"]["start"] = next_due.isoformat()
-        row["trigger_expression"]["end"] = next_end.isoformat()
-    return fired, Intention.from_dict(row)
-
-
-def _is_replayed_evaluation(intention: Intention, evaluated_at: datetime) -> bool:
-    last_raw = intention.recurrence_state.get("last_evaluated_at")
-    if last_raw is None:
-        return False
-    last = _parse_aware_iso(
-        last_raw, field="recurrence_state.last_evaluated_at"
-    ).astimezone(UTC)
-    current = evaluated_at.astimezone(UTC)
-    if current < last:
-        raise ValueError("evaluated_at cannot move backwards")
-    return current == last
-
-
-def _json_deep_contains(haystack: Any, needle: Any) -> bool:
-    """Return True if ``haystack`` deeply equals ``needle`` for every key in needle."""
-    if type(needle) is dict:
-        if type(haystack) is not dict:
-            return False
-        for key, value in needle.items():
-            if key not in haystack or not _json_deep_contains(haystack[key], value):
-                return False
-        return True
-    if type(needle) is list:
-        if type(haystack) is not list:
-            return False
-        return len(needle) == len(haystack) and all(
-            _json_deep_contains(haystack[i], needle[i]) for i in range(len(needle))
-        )
-    return type(haystack) is type(needle) and haystack == needle
-
-
-_WORKING_MEMORY_KINDS = {
-    "active_goal",
-    "current_plan",
-    "active_constraint",
-    "constraint",
-    "unresolved_question",
-    "tool_result",
-    "recent_tool_result",
-    "intermediate_conclusion",
-    # One spoken or written turn of a live conversation - what was just said,
-    # by whom - so an agent's short-term memory of a dialogue can live here
-    # rather than in a context window of its own.
-    "conversation_turn",
-}
-
-PINNED_WORKING_KINDS: frozenset[str] = frozenset(
-    {"active_goal", "active_constraint", "current_plan"}
+from mnemosyne._engine_prospective import (
+    _CONDITION_OPERATORS as _CONDITION_OPERATORS,
+    _MAX_RECURRENCE_INTERVAL_SECONDS as _MAX_RECURRENCE_INTERVAL_SECONDS,
+    _RECURRENCE_HISTORY_LIMIT as _RECURRENCE_HISTORY_LIMIT,
+    _TRIGGER_TYPES as _TRIGGER_TYPES,
+    Intention as Intention,
+    ProspectiveOperatingPoint as ProspectiveOperatingPoint,
+    TriggerEvaluationContext as TriggerEvaluationContext,
+    _advance_intention_after_fire as _advance_intention_after_fire,
+    _authorize_intention_update as _authorize_intention_update,
+    _bounded_reschedule_history as _bounded_reschedule_history,
+    _cancelled_intention as _cancelled_intention,
+    _compare_condition as _compare_condition,
+    _evaluate_trigger as _evaluate_trigger,
+    _intention_request_receipt as _intention_request_receipt,
+    _is_replayed_evaluation as _is_replayed_evaluation,
+    _json_deep_contains as _json_deep_contains,
+    _normalize_recurrence_policy as _normalize_recurrence_policy,
+    _normalize_recurrence_state as _normalize_recurrence_state,
+    _parse_aware_iso as _parse_aware_iso,
+    _signal_cursor_key as _signal_cursor_key,
+    _updated_intention as _updated_intention,
+    build_cancel_audit_diff,
+    build_update_audit_diff,
+    canonicalize_intention as canonicalize_intention,
+    evaluate_due_intentions_core,
+    intention_audit_context,
+    intention_audit_diff as intention_audit_diff,
+    intention_fire_receipt_id as intention_fire_receipt_id,
+    intention_revision as intention_revision,
+    prepare_intention_cancel,
+    prepare_intention_update,
+    validate_intention_dependencies,
+    validate_intention_evaluation_inputs,
+    validate_intention_idempotency_key as validate_intention_idempotency_key,
+    validate_intention_provenance_claim,
+    validate_intention_retry,
 )
-
-
-def select_working_items(
-    items: list[Any],
-    *,
-    kinds: list[str] | None = None,
-    limit: int | None = None,
-) -> list[Any]:
-    """Narrow an already scoped, newest-first list of working items.
-
-    ``kinds`` keeps only items of those kinds; ``limit`` keeps the first
-    ``limit`` of what is left, which are the newest because every backend's
-    ``list_working`` answers in the shared created-desc/id order. With neither,
-    the list comes back as it went in. Shared by every backend so the reading
-    rule cannot differ between them.
-    """
-
-    selected = list(items)
-    if kinds is not None:
-        if isinstance(kinds, (str, bytes)) or not isinstance(
-            kinds, (list, tuple, set, frozenset)
-        ):
-            raise ValueError("kinds must be a list of working-memory kinds")
-        wanted: set[str] = set()
-        for kind in kinds:
-            if type(kind) is not str or kind not in _WORKING_MEMORY_KINDS:
-                raise ValueError(f"unsupported working-memory kind: {kind!r}")
-            wanted.add(kind)
-        selected = [item for item in selected if getattr(item, "kind", None) in wanted]
-    if limit is not None:
-        if type(limit) is not int or limit < 1:
-            raise ValueError("limit must be a positive integer")
-        selected = selected[:limit]
-    return selected
-
-
-@dataclass(slots=True)
-class WorkingMemoryItem:
-    """A bounded, data-only item in the local working-memory plane."""
-
-    item_id: str
-    tenant_id: str
-    session_id: str
-    user_id: str
-    agent_id: str
-    kind: str
-    task_id: str
-    content: str
-    created_at: datetime
-    expires_at: datetime
-    evidence_ids: list[str]
-    trust_tier: int = 0
-    access_policy: dict[str, Any] = field(default_factory=dict)
-    metadata: dict[str, Any] = field(default_factory=dict)
-    capability_tags: list[str] = field(default_factory=list)
-    sensitivity: int = 0
-    salience: float = 0.5
-    access_count: int = 0
-    last_accessed_at: datetime | None = None
-    # Lifecycle state is intentionally excluded from value identity: callers
-    # can retain the item submitted to put_working while expiry returns its
-    # transitioned detached copy.
-    status: Literal["active", "expired"] = field(default="active", compare=False)
-    expired_at: datetime | None = field(default=None, compare=False)
-    superseded_by: str | None = field(default=None, compare=False)
-
-    def __post_init__(self) -> None:
-        for name in (
-            "item_id",
-            "tenant_id",
-            "session_id",
-            "user_id",
-            "agent_id",
-            "task_id",
-        ):
-            value = getattr(self, name)
-            if type(value) is not str or not value.strip():
-                raise ValueError(f"{name} must be a non-empty string")
-        if type(self.kind) is not str or self.kind not in _WORKING_MEMORY_KINDS:
-            raise ValueError(f"unsupported working-memory kind: {self.kind!r}")
-        if type(self.content) is not str or not self.content.strip():
-            raise ValueError("content must be a non-empty string")
-        for name in ("created_at", "expires_at"):
-            value = getattr(self, name)
-            if not isinstance(value, datetime) or value.tzinfo is None:
-                raise ValueError(f"{name} must be timezone-aware")
-        created_at = self.created_at.astimezone(UTC)
-        expires_at = self.expires_at.astimezone(UTC)
-        if expires_at <= created_at:
-            raise ValueError("expires_at must be after created_at")
-        if expires_at - created_at > timedelta(hours=24):
-            raise ValueError("working-memory TTL must not exceed 24 hours")
-        self.created_at = created_at
-        self.expires_at = expires_at
-
-        if type(self.evidence_ids) is not list or not self.evidence_ids:
-            raise ValueError("evidence_ids must contain originating evidence")
-        if any(type(item) is not str or not item.strip() for item in self.evidence_ids):
-            raise ValueError("evidence_ids must contain non-empty strings")
-        if len(set(self.evidence_ids)) != len(self.evidence_ids):
-            raise ValueError("evidence_ids must not contain duplicates")
-        if type(self.trust_tier) is not int or isinstance(self.trust_tier, bool):
-            raise ValueError("trust_tier must be an integer")
-        if (
-            not int(TrustTier.DIRECT_USER)
-            <= self.trust_tier
-            <= int(TrustTier.UNTRUSTED_EXTERNAL)
-        ):
-            raise ValueError("trust_tier is out of range")
-        for name in ("access_policy", "metadata"):
-            value = getattr(self, name)
-            if type(value) is not dict:
-                raise ValueError(f"{name} must be a JSON object")
-            setattr(self, name, _normalize_json_value(value, path=name))
-        self.access_policy = validate_access_policy(
-            self.access_policy,
-            tenant_id=self.tenant_id,
-            location="working_memory.access_policy",
-        )
-        if type(self.capability_tags) is not list or any(
-            type(tag) is not str or not tag.strip() for tag in self.capability_tags
-        ):
-            raise ValueError("capability_tags must be a list of non-empty strings")
-        if len(set(self.capability_tags)) != len(self.capability_tags):
-            raise ValueError("capability_tags must not contain duplicates")
-        if type(self.sensitivity) is not int or isinstance(self.sensitivity, bool):
-            raise ValueError("sensitivity must be an integer")
-        if self.sensitivity < 0:
-            raise ValueError("sensitivity must not be negative")
-
-        if (
-            type(self.salience) not in {int, float}
-            or isinstance(self.salience, bool)
-            or not math.isfinite(float(self.salience))
-        ):
-            raise ValueError("salience must be a finite float")
-        if not (0.0 <= float(self.salience) <= 1.0):
-            raise ValueError("salience must be between 0.0 and 1.0")
-        self.salience = float(self.salience)
-
-        if (
-            type(self.access_count) is not int
-            or isinstance(self.access_count, bool)
-            or self.access_count < 0
-        ):
-            raise ValueError("access_count must be a non-negative integer")
-
-        if self.last_accessed_at is not None:
-            if (
-                not isinstance(self.last_accessed_at, datetime)
-                or self.last_accessed_at.tzinfo is None
-            ):
-                raise ValueError("last_accessed_at must be timezone-aware")
-            self.last_accessed_at = self.last_accessed_at.astimezone(UTC)
-            if self.last_accessed_at < self.created_at:
-                raise ValueError("last_accessed_at cannot precede created_at")
-            if self.last_accessed_at > self.expires_at:
-                raise ValueError("last_accessed_at cannot exceed expires_at")
-
-        if self.superseded_by is not None:
-            if type(self.superseded_by) is not str or not self.superseded_by.strip():
-                raise ValueError("superseded_by must be a non-empty string")
-        if self.status not in {"active", "expired"}:
-            raise ValueError("status must be active or expired")
-        if self.expired_at is not None:
-            if (
-                not isinstance(self.expired_at, datetime)
-                or self.expired_at.tzinfo is None
-            ):
-                raise ValueError("expired_at must be timezone-aware")
-            self.expired_at = self.expired_at.astimezone(UTC)
-        if self.status == "active" and self.expired_at is not None:
-            raise ValueError("active working-memory items cannot have expired_at")
-        if self.status == "expired" and self.expired_at is None:
-            raise ValueError("expired working-memory items require expired_at")
-        if self.status == "active" and self.superseded_by is not None:
-            raise ValueError("active working-memory items cannot have superseded_by")
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "item_id": self.item_id,
-            "tenant_id": self.tenant_id,
-            "session_id": self.session_id,
-            "user_id": self.user_id,
-            "agent_id": self.agent_id,
-            "kind": self.kind,
-            "task_id": self.task_id,
-            "content": self.content,
-            "created_at": self.created_at.isoformat(),
-            "expires_at": self.expires_at.isoformat(),
-            "evidence_ids": list(self.evidence_ids),
-            "trust_tier": self.trust_tier,
-            "access_policy": copy.deepcopy(self.access_policy),
-            "metadata": copy.deepcopy(self.metadata),
-            "capability_tags": list(self.capability_tags),
-            "sensitivity": self.sensitivity,
-            "salience": self.salience,
-            "access_count": self.access_count,
-            "last_accessed_at": self.last_accessed_at.isoformat()
-            if self.last_accessed_at
-            else None,
-            "status": self.status,
-            "expired_at": self.expired_at.isoformat() if self.expired_at else None,
-            "superseded_by": self.superseded_by,
-        }
-
-    @classmethod
-    def from_dict(cls, row: dict[str, Any]) -> "WorkingMemoryItem":
-        if type(row) is not dict:
-            raise ValueError("stored working-memory item must be a JSON object")
-        parsed = copy.deepcopy(row)
-        for name in ("created_at", "expires_at", "expired_at", "last_accessed_at"):
-            value = parsed.get(name)
-            if value is not None:
-                if type(value) is not str:
-                    raise ValueError(f"stored working-memory {name} must be ISO-8601")
-                try:
-                    parsed[name] = datetime.fromisoformat(value)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"stored working-memory {name} must be ISO-8601"
-                    ) from exc
-        parsed.setdefault("salience", 0.5)
-        parsed.setdefault("access_count", 0)
-        parsed.setdefault("last_accessed_at", None)
-        parsed.setdefault("superseded_by", None)
-        return cls(**parsed)
-
-
-def _compare_condition(observed: Any, operator: str, expected: Any) -> bool:
-    """Typed deterministic comparison for condition triggers."""
-    if operator == "eq":
-        return type(observed) is type(expected) and observed == expected
-    if operator == "ne":
-        return not (type(observed) is type(expected) and observed == expected)
-    if operator == "in":
-        if type(expected) is not list:
-            raise ValueError("condition 'in' operator requires a JSON-list value")
-        return any(
-            type(observed) is type(item) and observed == item for item in expected
-        )
-    if operator in {"lt", "lte", "gt", "gte"}:
-        if type(observed) not in {int, float, str} or type(expected) not in {
-            int,
-            float,
-            str,
-        }:
-            raise ValueError(
-                f"condition {operator} operator requires same-type finite numbers or strings"
-            )
-        if type(observed) is not type(expected):
-            raise ValueError(
-                f"condition {operator} operator requires same-type operands"
-            )
-        if type(observed) in {int, float}:
-            if not math.isfinite(float(observed)) or not math.isfinite(float(expected)):
-                raise ValueError(
-                    f"condition {operator} operator requires finite numbers"
-                )
-        if operator == "lt":
-            return observed < expected
-        if operator == "lte":
-            return observed <= expected
-        if operator == "gt":
-            return observed > expected
-        return observed >= expected
-    raise ValueError(f"unsupported condition operator: {operator!r}")
-
-
-def _evaluate_trigger(
-    intention: Intention,
-    *,
-    evaluated_at: datetime,
-    context: TriggerEvaluationContext,
-    operating_point: ProspectiveOperatingPoint,
-    tenant_intentions: dict[tuple[str, str], Intention],
-) -> tuple[bool, dict[str, Any]]:
-    """Return (fires, matched_signal) for a single intention.
-
-    ``matched_signal`` carries ``event_id`` or ``condition_id`` when applicable.
-    Raises ``ValueError`` if a due candidate's trigger inputs are malformed
-    (fail-closed before any state mutation).
-    """
-    expr = intention.trigger_expression
-    evaluated_utc = evaluated_at.astimezone(UTC)
-    due_utc = intention.due_at.astimezone(UTC)
-
-    if intention.trigger_type == "exact_time":
-        at = _parse_aware_iso(expr["at"], field="exact_time.at")
-        fires = evaluated_utc >= at
-        return fires, {}
-
-    if intention.trigger_type == "time_window":
-        start = _parse_aware_iso(expr["start"], field="time_window.start")
-        end = _parse_aware_iso(expr["end"], field="time_window.end")
-        fires = start <= evaluated_utc < end
-        return fires, {}
-
-    if intention.trigger_type == "event":
-        event_type = expr["event_type"]
-        match = expr.get("match", {})
-        threshold = operating_point.threshold
-        candidates = []
-        watermark = intention.recurrence_state.get("consumed_signal")
-        for event in context.events:
-            if event["event_type"] != event_type:
-                continue
-            if event["confidence"] < threshold:
-                continue
-            occurred = _parse_aware_iso(event["occurred_at"], field="event.occurred_at")
-            if not (due_utc <= occurred <= evaluated_utc):
-                continue
-            payload = event.get("payload", {})
-            if not _json_deep_contains(payload, match):
-                continue
-            signal = {
-                "event_id": event["event_id"],
-                "occurred_at": occurred.isoformat(),
-            }
-            if watermark is not None and _signal_cursor_key(
-                signal
-            ) <= _signal_cursor_key(watermark):
-                continue
-            candidates.append((event, signal))
-        if not candidates:
-            return False, {}
-        _, canonical = min(
-            candidates, key=lambda candidate: _signal_cursor_key(candidate[1])
-        )
-        return True, canonical
-
-    if intention.trigger_type == "condition":
-        condition_id = expr["condition_id"]
-        operator = expr["operator"]
-        expected = expr["value"]
-        observation = context.conditions.get(condition_id)
-        if observation is None:
-            return False, {}
-        if observation["confidence"] < operating_point.threshold:
-            return False, {}
-        observed_at = _parse_aware_iso(
-            observation["observed_at"], field="condition.observed_at"
-        )
-        matched_signal = {
-            "condition_id": condition_id,
-            "observed_at": observed_at.isoformat(),
-        }
-        watermark = intention.recurrence_state.get("consumed_signal")
-        if watermark is not None and _signal_cursor_key(
-            matched_signal
-        ) <= _signal_cursor_key(watermark):
-            return False, {}
-        if not (due_utc <= observed_at <= evaluated_utc):
-            return False, {}
-        if _compare_condition(observation["value"], operator, expected):
-            return True, matched_signal
-        return False, {}
-
-    if intention.trigger_type == "dependency_completion":
-        for dep_id in intention.dependencies:
-            dep = tenant_intentions.get((intention.tenant_id, dep_id))
-            if dep is None:
-                raise ValueError(f"dependency {dep_id!r} is missing or cross-tenant")
-            if dep.status != "fired":
-                return False, {}
-        fires = evaluated_utc >= due_utc
-        return fires, {}
-
-    raise ValueError(f"unsupported trigger_type: {intention.trigger_type!r}")
-
-
-def canonicalize_intention(
-    intention: Intention, *, require_scheduled: bool = False
-) -> Intention:
-    """Return the canonical, detached representation used by every backend."""
-
-    if not isinstance(intention, Intention):
-        raise ValueError("intention must be an Intention")
-    normalized = Intention.from_dict(intention.to_dict())
-    if require_scheduled and normalized.status != "scheduled":
-        raise ValueError("only scheduled intentions may be persisted")
-    return normalized
-
-
-def validate_intention_provenance_claim(
-    intention: Intention,
-    *,
-    evidence_id: str,
-    user_id: str,
-    erased: bool,
-    trust_tier: int,
-    capability_tags: list[str],
-    max_trust_tier: int,
-) -> None:
-    """Apply the canonical provenance and write-capability checks."""
-
-    if erased or evidence_id not in intention.evidence_ids:
-        raise ValueError(
-            f"evidence {evidence_id!r} is missing or outside the intention tenant"
-        )
-    if user_id != intention.user_id:
-        raise ValueError("intention user must match originating evidence")
-    if trust_tier > max_trust_tier:
-        raise PermissionError("originating evidence exceeds the write trust ceiling")
-    if is_write_tainted(capability_tags):
-        raise PermissionError("data-only evidence cannot authorize an intention write")
-
-
-def intention_audit_context(
-    provenance: list[Evidence | dict[str, Any]],
-) -> tuple[int, list[str]]:
-    """Build the canonical trust and capability context for an audit row."""
-
-    def field(source: Evidence | dict[str, Any], name: str) -> Any:
-        return getattr(source, name) if isinstance(source, Evidence) else source[name]
-
-    trust_tier = max(int(field(item, "trust_tier")) for item in provenance)
-    capability_tags = sorted(
-        {tag for item in provenance for tag in field(item, "capability_tags")}
-    )
-    return trust_tier, capability_tags
-
-
-def intention_audit_diff(intention: Intention, *, status: str) -> dict[str, Any]:
-    """Build the canonical immutable intention audit payload."""
-
-    immutable_snapshot = {
-        "intention_id": intention.intention_id,
-        "tenant_id": intention.tenant_id,
-        "user_id": intention.user_id,
-        "agent_id": intention.agent_id,
-        "trigger_type": intention.trigger_type,
-        "trigger_expression": intention.trigger_expression,
-        "action": intention.action,
-        "priority": intention.priority,
-        "due_at": intention.due_at.isoformat(),
-        "dependencies": intention.dependencies,
-        "reschedule_history": intention.reschedule_history,
-        "evidence_ids": intention.evidence_ids,
-        "session_id": intention.session_id,
-        "recurrence_policy": intention.recurrence_policy,
-        "recurrence_state": intention.recurrence_state,
-    }
-    return {
-        "intention_digest": content_cid("prospective_intention", immutable_snapshot),
-        "trigger_type": intention.trigger_type,
-        "due_at": intention.due_at.isoformat(),
-        "evidence_ids": list(intention.evidence_ids),
-        "status": status,
-    }
-
-
-def validate_intention_retry(
-    intention: Intention, creation_diffs: list[dict[str, Any]]
-) -> None:
-    """Recognize the original creation without replaying its state transition.
-
-    Callers must validate current provenance and retain the intention row. Missing
-    or ambiguous creation history fails closed instead of creating another action.
-    """
-    expected = intention_audit_diff(intention, status="scheduled")["intention_digest"]
-    if [diff.get("intention_digest") for diff in creation_diffs] != [expected]:
-        raise ValueError("intention idempotency conflict or missing creation receipt")
-
-
-def intention_fire_receipt_id(
-    tenant_id: str, intention_id: str, occurrence: int = 0
-) -> str:
-    """Return the single canonical identity for a logical fire transition."""
-
-    identity: dict[str, Any] = {
-        "tenant_id": tenant_id,
-        "intention_id": intention_id,
-        "op": "fire",
-    }
-    if occurrence:
-        identity["occurrence"] = occurrence
-    return content_cid("fire_intention", identity)
-
-
-def validate_intention_dependencies(
-    intention: Intention,
-    tenant_intentions: dict[tuple[str, str], Intention],
-) -> None:
-    """Validate tenant-local dependencies and reject transitive cycles."""
-
-    for dependency_id in intention.dependencies:
-        if (intention.tenant_id, dependency_id) not in tenant_intentions:
-            raise ValueError(f"dependency {dependency_id!r} is missing or cross-tenant")
-    if intention.trigger_type != "dependency_completion":
-        return
-    pending = list(intention.dependencies)
-    visited: set[str] = set()
-    while pending:
-        dependency_id = pending.pop()
-        if dependency_id == intention.intention_id:
-            raise ValueError("dependency cycle detected involving the new intention")
-        if dependency_id in visited:
-            continue
-        visited.add(dependency_id)
-        dependency = tenant_intentions.get((intention.tenant_id, dependency_id))
-        if (
-            dependency is not None
-            and dependency.trigger_type == "dependency_completion"
-        ):
-            pending.extend(dependency.dependencies)
-
-
-def validate_intention_evaluation_inputs(
-    tenant_id: str,
-    *,
-    evaluated_at: datetime,
-    trigger_context: TriggerEvaluationContext,
-    operating_point: ProspectiveOperatingPoint,
-    infrastructure_error: str = "evaluate_due_intentions requires infrastructure_available=True",
-) -> datetime:
-    """Validate shared evaluator inputs and return a UTC evaluation instant."""
-
-    if type(tenant_id) is not str or not tenant_id.strip():
-        raise ValueError("tenant_id must be a non-empty string")
-    if not isinstance(evaluated_at, datetime) or evaluated_at.tzinfo is None:
-        raise ValueError("evaluated_at must be timezone-aware")
-    if not isinstance(trigger_context, TriggerEvaluationContext):
-        raise ValueError("trigger_context must be a TriggerEvaluationContext")
-    if trigger_context.tenant_id != tenant_id:
-        raise ValueError("trigger_context tenant_id must match tenant_id")
-    if not isinstance(operating_point, ProspectiveOperatingPoint):
-        raise ValueError("operating_point must be a ProspectiveOperatingPoint")
-    if not trigger_context.infrastructure_available:
-        raise RuntimeError(infrastructure_error)
-    return evaluated_at.astimezone(UTC)
+from mnemosyne._engine_working_memory import (
+    _WORKING_MEMORY_KINDS as _WORKING_MEMORY_KINDS,
+    PINNED_WORKING_KINDS as PINNED_WORKING_KINDS,
+    WorkingMemoryItem as WorkingMemoryItem,
+    normalize_working_json as _normalize_json_value,  # noqa: F401
+    select_working_items as select_working_items,
+    working_audit_diff,
+    working_event_id,
+    working_snapshot,
+)
 
 
 def _candidate_time_metadata(
@@ -1762,6 +230,10 @@ def _candidate_time_metadata(
     metadata: Mapping[str, Any],
     *,
     redacted: bool = False,
+    text: str | None = None,
+    actor: str = "user",
+    source_type: str = "",
+    precomputed_anchors: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Expose canonical dates, never arbitrary text stored under date keys.
 
@@ -1779,10 +251,29 @@ def _candidate_time_metadata(
         except (TypeError, ValueError, OverflowError):
             return None
 
-    result = {}
+    result: dict[str, Any] = {}
     created = canonical(created_at)
     if created is not None:
         result["_candidate_created_at"] = created
+    if source_type != "learning_tool_result":
+        if redacted:
+            anchors = (
+                extract_write_time_temporal_anchors(
+                    text, created_at=created_at, actor=actor
+                )
+                if text
+                else []
+            )
+        elif precomputed_anchors is not None:
+            anchors = normalize_temporal_anchors(precomputed_anchors)
+        elif text:
+            anchors = extract_write_time_temporal_anchors(
+                text, created_at=created_at, actor=actor
+            )
+        else:
+            anchors = []
+        if anchors:
+            result["temporal_anchors"] = anchors
     if not redacted:
         dates: dict[str, str] = {}
         local_dates: dict[str, datetime] = {}
@@ -1819,10 +310,6 @@ def _candidate_time_metadata(
             # months crossing DST. Never copy this marker from user metadata.
             result["_candidate_event_calendar"] = True
     return result
-
-
-def _normalise_privacy_tags(pii_tags: list[str]) -> list[str]:
-    return sorted({str(tag).strip().lower() for tag in pii_tags if str(tag).strip()})
 
 
 def _int_or_default(value: Any, *, default: int) -> int:
@@ -2263,28 +750,6 @@ def _decode_shared_values(data: Any, shared: dict[str, Any]) -> Any:
     return decode(data)
 
 
-def _shared_or_copy(values: Any) -> list[Any]:
-    """A private copy of a source list - or the shared read-only list itself, which needs none."""
-    return values if type(values) is CidList else list(values)
-
-
-# id(shared list) -> (the list, its CIDs as non-empty strings): shared lists never change.
-_NORMALIZED_SOURCES: dict[int, tuple[CidList, list[str]]] = {}
-_NORMALIZED_SOURCES_SIZE = 8192
-
-
-def _normalized_sources(values: CidList) -> list[str]:
-    """``[str(cid) for cid in values if str(cid)]`` for a shared list, computed once."""
-    entry = _NORMALIZED_SOURCES.get(id(values))
-    if entry is not None and entry[0] is values:
-        return entry[1]
-    normalized = intern_cids([str(cid) for cid in values if str(cid)])
-    _NORMALIZED_SOURCES[id(values)] = (values, normalized)
-    while len(_NORMALIZED_SOURCES) > _NORMALIZED_SOURCES_SIZE:
-        del _NORMALIZED_SOURCES[next(iter(_NORMALIZED_SOURCES))]
-    return normalized
-
-
 def reality_monitoring_report(source_classes: dict[str, str]) -> dict[str, Any]:
     """Projection reality monitoring of a fact from the reality class of each source cid."""
     classes: dict[str, int] = {}
@@ -2388,220 +853,17 @@ def _share_sources(item: Any) -> Any:
     return item
 
 
-def _relation_windows_overlap(left: Relation, right: Relation) -> bool:
-    """Return whether two half-open relation validity windows overlap."""
-
-    return (left.valid_to is None or right.valid_from < left.valid_to) and (
-        right.valid_to is None or left.valid_from < right.valid_to
-    )
-
-
 def _merge_relation_state(target: Relation, incoming: Relation) -> None:
-    """Reinforce one overlapping semantic relation without widening policy."""
-
-    target.confidence = max(target.confidence, incoming.confidence)
-    target.valid_from = min(target.valid_from, incoming.valid_from)
-    target.valid_to = (
-        None
-        if target.valid_to is None or incoming.valid_to is None
-        else max(target.valid_to, incoming.valid_to)
-    )
-    target.source_evidence_cids = _union_sorted_sources(
-        target.source_evidence_cids, incoming.source_evidence_cids
-    )
-    target.access_policy = merge_access_policies(
-        [target.access_policy, incoming.access_policy],
-        tenant_id=target.tenant_id,
-    )
+    _merge_relation_state_impl(target, incoming, union_sources=_union_sorted_sources)
 
 
 def _merge_relation_overlap_component(
     incoming: Relation,
     peers: list[Relation],
 ) -> tuple[Relation | None, list[Relation]]:
-    """Fold every transitively overlapping peer into one deterministic winner."""
-
-    remaining = sorted(peers, key=lambda item: (item.valid_from, item.id))
-    component: list[Relation] = []
-    expanded = copy.deepcopy(incoming)
-    while remaining:
-        pending: list[Relation] = []
-        matched = False
-        for peer in remaining:
-            # Replaying the same historical row is idempotent even when its
-            # closed window is empty (or was invalidated before it began).
-            # Such a window cannot overlap itself; cloning it on every merge
-            # otherwise doubles the retained rows with each canary replay.
-            same_record = (
-                peer.id == incoming.id
-                and peer.valid_from == incoming.valid_from
-                and peer.valid_to == incoming.valid_to
-            )
-            if same_record or _relation_windows_overlap(peer, expanded):
-                _merge_relation_state(expanded, peer)
-                component.append(peer)
-                matched = True
-            else:
-                pending.append(peer)
-        if not matched:
-            break
-        remaining = pending
-    if not component:
-        return None, []
-
-    winner = min(component, key=lambda item: (item.valid_from, item.id))
-    for peer in component:
-        if peer is not winner:
-            _merge_relation_state(winner, peer)
-    _merge_relation_state(winner, incoming)
-    return winner, [peer for peer in component if peer is not winner]
-
-
-def _privacy_backfill_access_policy(
-    access_policy: dict[str, Any],
-    *,
-    tenant_id: str,
-    pii_tags: list[str],
-    target_sensitivity: int,
-) -> dict[str, Any]:
-    policy = dict(access_policy or {})
-    if pii_tags:
-        policy["data_class"] = "pii"
-        policy["max_sensitivity"] = max(
-            _int_or_default(policy.get("max_sensitivity"), default=target_sensitivity),
-            target_sensitivity,
-        )
-    return validate_access_policy(
-        policy, tenant_id=tenant_id, location="evidence.access_policy"
+    return _merge_relation_overlap_component_impl(
+        incoming, peers, union_sources=_union_sorted_sources
     )
-
-
-def _privacy_backfill_metadata(
-    metadata: dict[str, Any],
-    *,
-    access_policy: dict[str, Any],
-    pii_tags: list[str],
-    embedding_partition: str,
-) -> dict[str, Any]:
-    updated = dict(metadata or {})
-    privacy = updated.get("privacy") if isinstance(updated.get("privacy"), dict) else {}
-    updated["privacy"] = {
-        **dict(privacy),
-        "pii_tags": pii_tags,
-        "residency": privacy.get("residency")
-        or access_policy.get("residency")
-        or "local",
-        "detector": "mnemosyne.privacy.classify_privacy",
-        "backfilled": True,
-    }
-    updated["embedding_partition"] = embedding_partition
-    return updated
-
-
-def _privacy_backfill_controls(
-    sensitivity: int,
-    access_policy: dict[str, Any],
-    metadata: dict[str, Any],
-) -> dict[str, Any]:
-    policy = dict(access_policy or {})
-    return {
-        "sensitivity": int(sensitivity),
-        "data_class": str(policy.get("data_class") or "standard"),
-        "policy_max_sensitivity": _int_or_default(
-            policy.get("max_sensitivity"), default=int(sensitivity)
-        ),
-        "embedding_partition": str(
-            (metadata or {}).get("embedding_partition") or "public"
-        ),
-    }
-
-
-@dataclass(slots=True)
-class RoutePlan:
-    """Result of the cheap fast-vs-deep retrieval router (§22.1 / §30.4)."""
-
-    mode: Literal["fast", "deep"]
-    reason: str
-    signals: dict[str, Any]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"mode": self.mode, "reason": self.reason, "signals": dict(self.signals)}
-
-
-# Lexical markers that signal a query needs exhaustive deep retrieval
-# (reconstruction, multi-hop history, decision tracing) rather than the fast
-# current-truth path. Kept as a cheap substring heuristic — never an LLM call.
-_DEEP_ROUTE_MARKERS: tuple[str, ...] = (
-    "why",
-    "histor",
-    "reconstruct",
-    "trace",
-    "timeline",
-    "as of",
-    "as-of",
-    "originally",
-    "evolve",
-    "evolution",
-    "decision",
-    "how did",
-    "what changed",
-    "root cause",
-    "over time",
-    "across sessions",
-    "back then",
-)
-
-
-def route(query: str, ctx: dict[str, Any] | None = None) -> RoutePlan:
-    """Cheap fast-vs-deep retrieval router (§22.1 plan step / §30.4 fast path).
-
-    A deterministic heuristic — explicitly *not* an LLM call on the fast path —
-    that decides whether a query needs the exhaustive deep path (LLM planning,
-    live PPR multi-hop, exhaustive evidence traversal) or the fast current-truth
-    path. ``ctx`` may carry an explicit ``mode`` override, a ``required_accuracy``
-    hint, or an ``as_of`` timestamp. This replaces the hardcoded ``deep`` boolean:
-    callers ``route(q, ctx)`` then dispatch ``engine.deep_search`` vs
-    ``engine.retrieve`` on any :class:`MemoryEngine`, so routing stays decoupled
-    from the backend.
-    """
-    ctx = ctx or {}
-    workspace_broadcast = workspace_broadcast_from_context(ctx)
-    override = ctx.get("mode")
-    if override in ("fast", "deep"):
-        return RoutePlan(
-            override,
-            f"explicit mode override -> {override}",
-            {"override": override, "workspace_broadcast": workspace_broadcast},
-        )
-
-    normalized = query.lower().strip()
-    tokens = normalized.split()
-    matched_markers = [marker for marker in _DEEP_ROUTE_MARKERS if marker in normalized]
-    long_query = len(tokens) >= 12
-    exhaustive = ctx.get("required_accuracy") == "exhaustive"
-    as_of_requested = bool(ctx.get("as_of"))
-    signals: dict[str, Any] = {
-        "deep_markers": matched_markers,
-        "token_count": len(tokens),
-        "long_query": long_query,
-        "required_accuracy": ctx.get("required_accuracy"),
-        "as_of": as_of_requested,
-        "workspace_broadcast": workspace_broadcast,
-    }
-
-    if matched_markers:
-        return RoutePlan(
-            "deep", f"deep markers fired: {', '.join(matched_markers)}", signals
-        )
-    if exhaustive:
-        return RoutePlan("deep", "caller requested exhaustive accuracy", signals)
-    if as_of_requested:
-        return RoutePlan("deep", "historical as-of reconstruction requested", signals)
-    if long_query:
-        return RoutePlan(
-            "deep", "long multi-clause query suggests decomposition", signals
-        )
-    return RoutePlan("fast", "current-truth fast path; no deep signals", signals)
 
 
 @runtime_checkable
@@ -2930,7 +1192,12 @@ class MemoryEngine(Protocol):
         raise NotImplementedError
 
     # --- Observations ---
-    def observation_upsert(self, observation: Any, branch: str = "main") -> str:
+    def observation_upsert(
+        self,
+        observation_or_tenant: Any,
+        observation: Any = None,
+        branch: str = "main",
+    ) -> str:
         raise NotImplementedError
 
     def observation_get(
@@ -2968,6 +1235,7 @@ class MemoryEngine(Protocol):
         branch: str = "main",
         *,
         reason: str = "user_retraction",
+        actor: str = "system",
     ) -> bool:
         raise NotImplementedError
 
@@ -3102,7 +1370,224 @@ class MemoryEngine(Protocol):
         *,
         branch: str = "main",
         expected_revision: int | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    # --- Additional shared contract methods ---
+    def close(self) -> None:
+        raise NotImplementedError
+
+    def stored_embedding_dims(self) -> int | None:
+        raise NotImplementedError
+
+    def main_evidence(self, tenant_id: str) -> list[Evidence]:
+        raise NotImplementedError
+
+    def retrieve_with_route(
+        self,
+        query: str,
+        tenant_id: str,
+        branch: str = "main",
+        filt: dict[str, Any] | None = None,
+        *,
+        ctx: dict[str, Any] | None = None,
+        record_access: bool = True,
+    ) -> RetrievalResult:
+        raise NotImplementedError
+
+    def assemble_system_prompt(
+        self, *, tenant_id: str, hits: Any, sink: str = "system_prompt"
+    ) -> str:
+        raise NotImplementedError
+
+    def add_contradiction(self, contradiction: Contradiction) -> str:
+        raise NotImplementedError
+
+    def add_justification(self, justification: Justification) -> str:
+        raise NotImplementedError
+
+    def assertions_citing(
+        self, tenant_id: str, cids: Sequence[str], branch: str = "main"
+    ) -> list[Assertion]:
+        raise NotImplementedError
+
+    def evidence_created_at(
+        self, tenant_id: str, cid: str, branch: str = "main"
+    ) -> datetime | None:
+        raise NotImplementedError
+
+    def evidence_created_at_many(
+        self, tenant_id: str, cids: Sequence[str], branch: str = "main"
+    ) -> dict[str, datetime]:
+        raise NotImplementedError
+
+    def export_all(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def get_document_record(
+        self, tenant_id: str, owner_id: str, document_id: str, branch: str = "main"
+    ) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    def get_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main"
+    ) -> Evidence | None:
+        raise NotImplementedError
+
+    def get_evidence_for_read(
+        self,
+        tenant_id: str,
+        cid: str,
+        branch: str = "main",
+        *,
+        access_context: Mapping[str, Any] | None = None,
+    ) -> Evidence | None:
+        raise NotImplementedError
+
+    def knowledge_source_batch(
+        self,
+        tenant_id: str,
+        branch: str = "main",
+        *,
+        collection: str = "assertions",
+        after: str = "",
+        limit: int = 256,
+        ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def list_branches(self, tenant_id: str) -> list[str]:
+        raise NotImplementedError
+
+    def list_document_records(
+        self, tenant_id: str, branch: str = "main"
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def list_raptor_summaries(
+        self, tenant_id: str, branch: str = "main"
+    ) -> list[Evidence]:
+        raise NotImplementedError
+
+    def list_unembedded_targets(
+        self, tenant_id: str, branch: str = "main", *, limit: int = 128
+    ) -> dict[str, list[dict[str, Any]]]:
+        raise NotImplementedError
+
+    def mental_model_guard(self, tenant_id: str) -> AbstractContextManager[Any]:
+        raise NotImplementedError
+
+    def mental_model_source_changes(
+        self, tenant_id: str, branch: str, after: int
+    ) -> list[tuple[str, str, str]]:
+        raise NotImplementedError
+
+    def mental_model_source_revision(self, tenant_id: str) -> int | None:
+        raise NotImplementedError
+
+    def mental_model_source_rows(
+        self, tenant_id: str, changes: list[tuple[str, str, str]]
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
+        raise NotImplementedError
+
+    def save_document_record(
+        self,
+        tenant_id: str,
+        owner_id: str,
+        document_id: str,
+        record: dict[str, Any],
+        branch: str = "main",
+        *,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def set_assertion_embedding(
+        self,
+        tenant_id: str,
+        assertion_id: str,
+        embedding: list[float] | None,
+        branch: str = "main",
+        *,
+        actor: str = "consolidation",
+        source: str = "embedder",
+        only_if_missing: bool = False,
+    ) -> bool:
+        raise NotImplementedError
+
+    def set_evidence_embedding(
+        self,
+        tenant_id: str,
+        cid: str,
+        embedding: list[float],
+        branch: str = "main",
+        *,
+        actor: str = "consolidation",
+        source: str = "embedder",
+        only_if_missing: bool = False,
+    ) -> bool:
+        raise NotImplementedError
+
+    def set_knowledge_page_embedding(
+        self,
+        tenant_id: str,
+        page_id: str,
+        embedding: list[float] | None,
+        branch: str = "main",
+        *,
+        actor: str = "consolidation",
+        source: str = "embedder",
+        only_if_missing: bool = False,
+    ) -> bool:
+        raise NotImplementedError
+
+    def set_observation_embedding(
+        self,
+        tenant_id: str,
+        observation_id: str,
+        embedding: list[float] | None,
+        branch: str = "main",
+        *,
+        actor: str = "consolidation",
+        source: str = "embedder",
+        only_if_missing: bool = False,
+    ) -> bool:
+        raise NotImplementedError
+
+    def set_preference_embedding(
+        self,
+        tenant_id: str,
+        pref_id: str,
+        embedding: list[float] | None,
+        *,
+        actor: str = "consolidation",
+        source: str = "embedder",
+        only_if_missing: bool = False,
+    ) -> bool:
+        raise NotImplementedError
+
+    def source_transaction(
+        self, tenant_id: str, branch: str = "main"
+    ) -> AbstractContextManager[Any]:
+        raise NotImplementedError
+
+    def to_json(self) -> str:
+        raise NotImplementedError
+
+    def update_evidence_metadata(
+        self,
+        tenant_id: str,
+        cid: str,
+        metadata_patch: dict[str, Any],
+        branch: str = "main",
+        *,
+        actor: str = "consolidation",
+        source: str = "metadata_update",
+    ) -> bool:
         raise NotImplementedError
 
 
@@ -3191,7 +1676,7 @@ def _file_stamp(file: Path | int) -> tuple[int, int, int] | None:
     return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
-class LocalMemoryEngine(CanaryOverlayMixin):
+class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMixin):
     """A deterministic local engine that implements the blueprint contract.
 
     It is intentionally dependency-light so the regression suite can run
@@ -3302,6 +1787,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         self.justifications: dict[str, Justification] = {}
         self.contradictions: dict[str, Contradiction] = {}
         self.calibrations: dict[tuple[str, str], CalibrationSet] = {}
+        self._isotonic_calibrators: dict[tuple[str, str], IsotonicCalibrator] = {}
         self.entities: dict[tuple[str, str], dict[str, Any]] = {}
         self.intentions: dict[tuple[str, str], Intention] = {}
         self.mental_models: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -3439,14 +1925,19 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 del self._writer_owners[writer_path_key]
         self._writer_path_key = None
 
-    def __enter__(self) -> LocalMemoryEngine:
-        return self
-
-    def __exit__(self, *_exc_info: object) -> None:
-        self.close()
-
     def __del__(self) -> None:
         self.close()
+
+    def main_evidence(self, tenant_id: str) -> list[Evidence]:
+        with self._lock:
+            return [
+                copy.deepcopy(ev)
+                for ev in self.evidence.in_branch(tenant_id, "main").values()
+                if ev.tenant_id == tenant_id
+                and ev.branch == "main"
+                and not ev.erased
+                and ev.retired_at is None
+            ]
 
     def _retrieval_result_cache_token(
         self, tenant_id: str, branch: str, effective_filter: dict[str, Any]
@@ -3753,14 +2244,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                         cancelled_by,
                         "cancel_intention",
                         intention_id,
-                        {
-                            **intention_audit_diff(intention, status="cancelled"),
-                            **(
-                                {"cancel_request": receipt}
-                                if receipt is not None
-                                else {}
-                            ),
-                        },
+                        build_cancel_audit_diff(intention, receipt),
                         source="prospective_memory",
                         trust_tier=trust_tier,
                         capability_tags=capability_tags,
@@ -3820,10 +2304,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                     user_id,
                     "update_intention",
                     intention_id,
-                    {
-                        **intention_audit_diff(updated, status="scheduled"),
-                        **({"update_request": receipt} if receipt is not None else {}),
-                    },
+                    build_update_audit_diff(updated, receipt),
                     source="prospective_memory",
                     trust_tier=trust_tier,
                     capability_tags=capability_tags,
@@ -3839,89 +2320,59 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         trigger_context: TriggerEvaluationContext,
         operating_point: ProspectiveOperatingPoint,
     ) -> list[Intention]:
-        """Fire due intentions once, ordered deterministically by due time and id.
+        """Fire due intentions once, ordered deterministically by due time and id."""
 
-        Returns detached :class:`Intention` copies actually transitioned
-        ``scheduled -> fired`` in this call, ordered by ``(due_at UTC,
-        intention_id)``. Re-evaluation returns ``[]``. All candidate inputs,
-        provenance, and audit contexts are prevalidated before any transition.
-        ``infrastructure_available=False`` raises :class:`RuntimeError` with
-        zero mutation/audit.
-        """
-
-        evaluated_at = validate_intention_evaluation_inputs(
+        evaluated_utc = validate_intention_evaluation_inputs(
             tenant_id,
             evaluated_at=evaluated_at,
             trigger_context=trigger_context,
             operating_point=operating_point,
         )
         with self._lock:
-            tenant_items = {
-                key: item
+            tenant_items = [
+                item
                 for key, item in self.intentions.items()
                 if key[0] == tenant_id
-            }
-            evaluated_utc = evaluated_at
-            frozen_intentions = copy.deepcopy(self.intentions)
-            candidate_results: list[tuple[Intention, dict[str, Any]]] = []
-            for item in tenant_items.values():
-                if item.status != "scheduled" or _is_replayed_evaluation(
-                    item, evaluated_utc
-                ):
-                    continue
-                if self._has_retired_sources(item.tenant_id, item.evidence_ids):
-                    continue
-                fires, signal = _evaluate_trigger(
-                    item,
-                    evaluated_at=evaluated_utc,
-                    context=trigger_context,
-                    operating_point=operating_point,
-                    tenant_intentions=frozen_intentions,
-                )
-                if fires:
-                    candidate_results.append((item, signal))
-            candidate_results.sort(
-                key=lambda result: (result[0].due_at, result[0].intention_id)
-            )
-            audit_contexts = [
-                intention_audit_context(self._intention_provenance(intention))
-                for intention, _signal in candidate_results
             ]
-            fired: list[Intention] = []
+            frozen_intentions = copy.deepcopy(self.intentions)
             with self._prospective_transaction():
-                for (intention, signal), (trust_tier, capability_tags) in zip(
-                    candidate_results, audit_contexts, strict=True
-                ):
-                    occurrence = intention.recurrence_state["occurrence"]
-                    fired_occurrence, stored = _advance_intention_after_fire(
-                        intention, evaluated_at=evaluated_utc, matched_signal=signal
-                    )
-                    self.intentions[(tenant_id, intention.intention_id)] = stored
-                    fire_diff = {
-                        **intention_audit_diff(fired_occurrence, status="fired"),
-                        "evaluated_at": evaluated_utc.isoformat(),
-                        "operating_point": operating_point.to_dict(),
-                        "occurrence": occurrence,
-                    }
-                    if "event_id" in signal:
-                        fire_diff["matched_event_id"] = signal["event_id"]
-                    if "condition_id" in signal:
-                        fire_diff["matched_condition_id"] = signal["condition_id"]
+                def _apply_fire(
+                    _fired_occurrence: Intention,
+                    stored: Intention,
+                    _occurrence: int,
+                    fire_diff: dict[str, Any],
+                    event_id: str,
+                    trust_tier: int,
+                    capability_tags: list[str],
+                ) -> bool:
+                    self.intentions[(tenant_id, stored.intention_id)] = stored
                     self._audit(
                         tenant_id,
-                        intention.agent_id,
+                        stored.agent_id,
                         "fire_intention",
-                        intention.intention_id,
+                        stored.intention_id,
                         fire_diff,
                         source="prospective_memory",
                         trust_tier=trust_tier,
                         capability_tags=capability_tags,
-                        event_id=intention_fire_receipt_id(
-                            tenant_id, intention.intention_id, occurrence
-                        ),
+                        event_id=event_id,
                         occurred_at=evaluated_utc,
                     )
-                    fired.append(fired_occurrence)
+                    return True
+
+                fired = evaluate_due_intentions_core(
+                    tenant_id,
+                    evaluated_at_utc=evaluated_utc,
+                    trigger_context=trigger_context,
+                    operating_point=operating_point,
+                    candidates=tenant_items,
+                    tenant_intentions=frozen_intentions,
+                    has_retired_sources=lambda item: self._has_retired_sources(
+                        item.tenant_id, item.evidence_ids
+                    ),
+                    load_provenance=self._intention_provenance,
+                    apply_fire=_apply_fire,
+                )
                 if fired:
                     self._persist()
             return fired
@@ -4035,29 +2486,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
 
     @staticmethod
     def _working_snapshot(item: WorkingMemoryItem) -> dict[str, Any]:
-        return {
-            "item_id": item.item_id,
-            "tenant_id": item.tenant_id,
-            "session_id": item.session_id,
-            "user_id": item.user_id,
-            "agent_id": item.agent_id,
-            "kind": item.kind,
-            "task_id": item.task_id,
-            "content": item.content,
-            "created_at": item.created_at.isoformat(),
-            "expires_at": item.expires_at.isoformat(),
-            "evidence_ids": list(item.evidence_ids),
-            "trust_tier": item.trust_tier,
-            "access_policy": copy.deepcopy(item.access_policy),
-            "metadata": copy.deepcopy(item.metadata),
-            "capability_tags": list(item.capability_tags),
-            "sensitivity": item.sensitivity,
-            "salience": item.salience,
-            "access_count": item.access_count,
-            "last_accessed_at": item.last_accessed_at.isoformat()
-            if item.last_accessed_at
-            else None,
-        }
+        return working_snapshot(item)
 
     @classmethod
     def _working_audit_diff(
@@ -4067,36 +2496,18 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         status: str,
         sweep: datetime | None = None,
     ) -> dict[str, Any]:
-        diff: dict[str, Any] = {
-            "working_item_digest": content_cid(
-                "working_memory", cls._working_snapshot(item)
-            ),
-            "tenant_id": item.tenant_id,
-            "session_id": item.session_id,
-            "item_id": item.item_id,
-            "task_id": item.task_id,
-            "kind": item.kind,
-            "created_at": item.created_at.isoformat(),
-            "expires_at": item.expires_at.isoformat(),
-            "evidence_ids": list(item.evidence_ids),
-            "deadline": item.expires_at.isoformat(),
-            "status": status,
-        }
-        if sweep is not None:
-            diff["sweep"] = sweep.isoformat()
-        return diff
+        return working_audit_diff(
+            item,
+            status=status,
+            sweep=sweep,
+            digest_key="working_item_digest",
+            redact_evidence_ids=False,
+            include_item_metadata=True,
+        )
 
     @staticmethod
     def _working_event_id(item: WorkingMemoryItem, op: str) -> str:
-        return content_cid(
-            "working_memory_audit",
-            {
-                "tenant_id": item.tenant_id,
-                "session_id": item.session_id,
-                "item_id": item.item_id,
-                "op": op,
-            },
-        )
+        return working_event_id(item, op)
 
     def _working_detached(self, item: WorkingMemoryItem) -> WorkingMemoryItem:
         trust_tier, capability_tags, sensitivity, access_policy = (
@@ -4694,6 +3105,16 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             data["observations"] = list(self.observations.values())
         if self.knowledge_pages:
             data["knowledge_pages"] = list(self.knowledge_pages.values())
+        isotonic_store = getattr(self, "_isotonic_calibrators", None)
+        if isotonic_store:
+            data["isotonic_calibrators"] = [
+                {
+                    "tenant_id": tenant_id,
+                    "memory_type": memory_type,
+                    **calibrator.to_dict(),
+                }
+                for (tenant_id, memory_type), calibrator in sorted(isotonic_store.items())
+            ]
         if encoder.lists or encoder.maps:
             # Large shared source lists and per-source maps are written once (see
             # _SharedValueEncoder); a store without any keeps the exact former layout.
@@ -4765,6 +3186,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         documents = data.pop("documents", [])
         observations = data.pop("observations", [])
         knowledge_pages = data.pop("knowledge_pages", [])
+        isotonic_calibrators = data.pop("isotonic_calibrators", [])
         # Always decoded, even with no shared table: a store with no large shared value can
         # still carry an escaped user dict that merely looks like a reference (see encode).
         data = _decode_shared_values(data, shared if isinstance(shared, dict) else {})
@@ -4828,6 +3250,13 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             (item.tenant_id, item.memory_type): item
             for item in (CalibrationSet(**row) for row in data.get("calibrations", []))
         }
+        self._isotonic_calibrators = {}
+        for row in isotonic_calibrators:
+            if isinstance(row, Mapping) and row.get("tenant_id"):
+                mt = str(row.get("memory_type") or "fact")
+                self._isotonic_calibrators[(str(row["tenant_id"]), mt)] = (
+                    IsotonicCalibrator.from_dict(row)
+                )
         self.entities = {
             (str(row["tenant_id"]), str(row["canonical"])): dict(row)
             for row in data.get("entities", [])
@@ -4942,6 +3371,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 "justifications",
                 "contradictions",
                 "calibrations",
+                "_isotonic_calibrators",
                 "_store_version",
                 "_learning_data",
                 "policy",
@@ -5253,37 +3683,27 @@ class LocalMemoryEngine(CanaryOverlayMixin):
     # ---------------------------------------------------------------------------
 
     def observation_upsert(
-        self, observation: Observation | dict[str, Any], branch: str = "main"
+        self,
+        observation_or_tenant: Observation | dict[str, Any] | str,
+        observation: Observation | dict[str, Any] | None = None,
+        branch: str = "main",
     ) -> str:
-        obs = (
-            Observation.from_dict(observation)
-            if isinstance(observation, dict)
-            else observation
+        tenant_id, obs, branch = normalize_observation_arg(
+            observation_or_tenant, observation, branch
         )
         with self._lock:
             if self._read_only:
                 raise PermissionError("observation storage is read-only")
             self._require_branch(branch)
-            verify_observation_proof_quotes(obs, self, branch=branch)
-            ev_rows = [
-                self.get_evidence(obs.tenant_id, cid, branch=branch)
-                for cid in obs.source_evidence_cids
-            ]
-            obs.independent_source_count = compute_independent_source_count(
-                r for r in ev_rows if r is not None
+            prepare_observation_for_upsert(
+                obs, lambda cid: self.get_evidence(tenant_id, cid, branch=branch)
             )
-            obs.standing = compute_dynamic_standing(
-                independent_source_count=obs.independent_source_count,
-                corroboration_velocity=obs.corroboration_velocity,
-                contradiction_count=len(obs.contradiction_history),
-                access_velocity=obs.access_velocity,
-            )
-            key = (obs.tenant_id, obs.observation_id, branch)
+            key = (tenant_id, obs.observation_id, branch)
             self.observations[key] = obs.to_dict()
             self.audit_log.append(
                 {
                     "op": "observation_upsert",
-                    "tenant_id": obs.tenant_id,
+                    "tenant_id": tenant_id,
                     "branch": branch,
                     "observation_id": obs.observation_id,
                     "subject": obs.subject,
@@ -5309,35 +3729,26 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             if row is None:
                 return None
             obs = Observation.from_dict(row)
-            if validate_custody and obs.status == "active":
-                erased_any = False
-                for cid in obs.source_evidence_cids:
-                    ev = self.get_evidence(tenant_id, cid, branch=branch)
-                    if (
-                        ev is None
-                        or getattr(ev, "erased", False)
-                        or getattr(ev, "retired_at", None) is not None
-                    ):
-                        erased_any = True
-                        break
-                if erased_any:
-                    obs.status = "retracted"
-                    obs.standing = min(SELF_GENERATED_CEILING, 0.20)
-                    obs.updated_at = utc_now()
-                    self.observations[key] = obs.to_dict()
-                    self.audit_log.append(
-                        {
-                            "op": "observation_retract",
-                            "tenant_id": tenant_id,
-                            "branch": branch,
-                            "observation_id": observation_id,
-                            "reason": "transitive_custody_erasure",
-                            "status": "retracted",
-                            "standing": obs.standing,
-                            "at": dt_to_json(utc_now()),
-                        }
-                    )
-                    self._persist()
+            if (
+                validate_custody
+                and obs.status == "active"
+                and observation_lost_custody(
+                    obs, lambda cid: self.get_evidence(tenant_id, cid, branch=branch)
+                )
+            ):
+                diff = retract_observation_for_custody(obs)
+                self.observations[key] = obs.to_dict()
+                self.audit_log.append(
+                    {
+                        "op": "observation_retract",
+                        "tenant_id": tenant_id,
+                        "branch": branch,
+                        "observation_id": observation_id,
+                        **diff,
+                        "at": dt_to_json(utc_now()),
+                    }
+                )
+                self._persist()
             return obs
 
     def observation_list(
@@ -5433,6 +3844,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         branch: str = "main",
         *,
         reason: str = "user_retraction",
+        actor: str = "system",
     ) -> bool:
         key = (tenant_id, observation_id, branch)
         with self._lock:
@@ -5453,81 +3865,12 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                     "branch": branch,
                     "observation_id": observation_id,
                     "reason": reason,
+                    "actor": actor,
                     "at": dt_to_json(utc_now()),
                 }
             )
             self._persist()
             return True
-
-    def get_observation_record(
-        self, tenant_id: str, observation_id: str, branch: str = "main"
-    ) -> dict[str, Any] | None:
-        with self._lock:
-            row = self.observations.get((tenant_id, observation_id, branch))
-            return copy.deepcopy(row) if row is not None else None
-
-    def list_observation_records(
-        self,
-        tenant_id: str,
-        branch: str = "main",
-        *,
-        subject: str | None = None,
-        topic: str | None = None,
-        status: str | None = None,
-    ) -> list[dict[str, Any]]:
-        with self._lock:
-            records = []
-            for (t, _, b), row in self.observations.items():
-                if t != tenant_id or b != branch:
-                    continue
-                if subject is not None and row.get("subject") != subject:
-                    continue
-                if topic is not None and row.get("topic") != topic:
-                    continue
-                if (
-                    status is not None
-                    and status != "all"
-                    and row.get("status") != status
-                ):
-                    continue
-                records.append(copy.deepcopy(row))
-            records.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
-            return records
-
-    def save_observation_record(
-        self,
-        tenant_id: str,
-        observation_id: str,
-        record: dict[str, Any],
-        *,
-        branch: str = "main",
-        expected_version: int | None = None,
-    ) -> dict[str, Any]:
-        key = (tenant_id, observation_id, branch)
-        with self._lock:
-            if self._read_only:
-                raise PermissionError("observation storage is read-only")
-            self._require_branch(branch)
-            current = self.observations.get(key)
-            if expected_version is not None:
-                if current is None:
-                    if expected_version != 0:
-                        raise ObservationConflict(
-                            "observation not found for version check"
-                        )
-                elif current.get("version", 1) != expected_version:
-                    raise ObservationConflict(
-                        f"observation version conflict: expected {expected_version}, found {current.get('version')}"
-                    )
-            rec = dict(record)
-            rec["tenant_id"] = tenant_id
-            rec["observation_id"] = observation_id
-            rec["branch"] = branch
-            rec["version"] = (current.get("version", 1) + 1) if current else 1
-            rec["updated_at"] = dt_to_json(utc_now())
-            self.observations[key] = rec
-            self._persist()
-            return copy.deepcopy(rec)
 
     def _scrub_automatic_knowledge(self, tenant_id: str, branch: str, affected_cids: set[str] | None = None) -> None:
         from mnemosyne.knowledge_pages import scrub_automatic_pages
@@ -5555,20 +3898,9 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         page: KnowledgePage | dict[str, Any] | None = None,
         branch: str = "main",
     ) -> str:
-        if isinstance(page_or_tenant, str) and page is not None:
-            tenant_id = page_or_tenant
-            kp = KnowledgePage.from_dict(page) if isinstance(page, dict) else page
-        else:
-            kp = (
-                KnowledgePage.from_dict(page_or_tenant)
-                if isinstance(page_or_tenant, dict)
-                else page_or_tenant
-            )
-            tenant_id = kp.tenant_id
-        if branch == "main" and getattr(kp, "branch", None):
-            branch = kp.branch
-        else:
-            kp.branch = branch
+        tenant_id, kp, branch = normalize_knowledge_page_arg(
+            page_or_tenant, page, branch
+        )
 
         with self._lock:
             if self._read_only:
@@ -5629,20 +3961,9 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         *,
         expected_version: int | None = None,
     ) -> KnowledgePage:
-        if isinstance(page_or_tenant, str) and page is not None:
-            tenant_id = page_or_tenant
-            kp = KnowledgePage.from_dict(page) if isinstance(page, dict) else page
-        else:
-            kp = (
-                KnowledgePage.from_dict(page_or_tenant)
-                if isinstance(page_or_tenant, dict)
-                else page_or_tenant
-            )
-            tenant_id = kp.tenant_id
-        if branch == "main" and getattr(kp, "branch", None):
-            branch = kp.branch
-        else:
-            kp.branch = branch
+        tenant_id, kp, branch = normalize_knowledge_page_arg(
+            page_or_tenant, page, branch
+        )
 
         with self._lock:
             if self._read_only:
@@ -5714,18 +4035,9 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         path: str | None = None,
         validate_custody: bool = True,
     ) -> KnowledgePage | None:
-        actual_branch = branch
-        actual_page_id = page_id
-        actual_path = path
-
-        if page_id_or_path_or_branch is not None:
-            if page_id is not None or path is not None:
-                actual_branch = page_id_or_path_or_branch
-            else:
-                if "/" in page_id_or_path_or_branch:
-                    actual_path = page_id_or_path_or_branch
-                else:
-                    actual_page_id = page_id_or_path_or_branch
+        actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
+            page_id_or_path_or_branch, branch=branch, page_id=page_id, path=path
+        )
 
         with self._lock:
             row = None
@@ -5785,62 +4097,21 @@ class LocalMemoryEngine(CanaryOverlayMixin):
     ) -> list[KnowledgePage]:
         with self._lock:
             items: list[KnowledgePage] = []
-            prefix = (folder or path_prefix or "").strip().lower()
-            if prefix and not prefix.endswith("/"):
-                prefix_with_slash = prefix + "/"
-            else:
-                prefix_with_slash = prefix
             for (t, _, b), row in self.knowledge_pages.items():
                 if t != tenant_id or b != branch:
                     continue
                 if status != "all" and row.get("status") != status:
                     continue
-                row_path = str(row.get("path", "")).lower()
-                if prefix:
-                    if not (
-                        row_path.startswith(prefix_with_slash) or row_path == prefix
-                    ):
-                        continue
-                if tags:
-                    row_tags = set(row.get("tags") or [])
-                    if not set(tags).issubset(row_tags):
-                        continue
                 items.append(KnowledgePage.from_dict(row))
             items.sort(key=lambda p: p.path)
-            if status == "active":
-                from mnemosyne.knowledge_maintenance import automatic_page_current
-                items = [p for p in items if automatic_page_current(self, p)]
-            return items[:limit]
-
-    def knowledge_page_render_markdown(
-        self,
-        tenant_id: str,
-        page_id_or_path_or_branch: str | None = None,
-        branch: str = "main",
-        *,
-        page_id: str | None = None,
-        path: str | None = None,
-        include_frontmatter: bool = True,
-        include_citations_ledger: bool = True,
-    ) -> str:
-        kp = self.knowledge_page_get(
-            tenant_id,
-            page_id_or_path_or_branch,
-            branch=branch,
-            page_id=page_id,
-            path=path,
-            validate_custody=False,
-        )
-        if kp is None:
-            ident = page_id or path or page_id_or_path_or_branch
-            raise CustodyNotFoundError(f"KnowledgePage '{ident}' not found")
-        return render_knowledge_page_markdown(
-            kp,
-            self,
-            branch=branch,
-            include_frontmatter=include_frontmatter,
-            include_citations_ledger=include_citations_ledger,
-        )
+            return filter_knowledge_pages(
+                items,
+                engine=self,
+                path_prefix=path_prefix,
+                folder=folder,
+                tags=tags,
+                status=status,
+            )[:limit]
 
     def knowledge_page_archive(
         self,
@@ -5897,90 +4168,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             )
             self._persist()
             return True
-
-    def knowledge_page_refresh(
-        self,
-        tenant_id: str,
-        page_id_or_path_or_branch: str | None = None,
-        branch: str = "main",
-        *,
-        page_id: str | None = None,
-        path: str | None = None,
-    ) -> KnowledgePage | None:
-        kp = self.knowledge_page_get(
-            tenant_id,
-            page_id_or_path_or_branch,
-            branch=branch,
-            page_id=page_id,
-            path=path,
-            validate_custody=True,
-        )
-        if kp is None:
-            ident = page_id or path or page_id_or_path_or_branch
-            raise CustodyNotFoundError(f"KnowledgePage '{ident}' not found")
-        return kp
-
-    def get_knowledge_page_record(
-        self, tenant_id: str, page_id_or_path: str, branch: str = "main"
-    ) -> dict[str, Any] | None:
-        kp = self.knowledge_page_get(
-            tenant_id, branch, page_id=page_id_or_path, validate_custody=False
-        )
-        if kp is None:
-            kp = self.knowledge_page_get(
-                tenant_id, branch, path=page_id_or_path, validate_custody=False
-            )
-        return kp.to_dict() if kp is not None else None
-
-    def list_knowledge_page_records(
-        self,
-        tenant_id: str,
-        branch: str = "main",
-        *,
-        path_prefix: str | None = None,
-        tags: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
-        return [
-            kp.to_dict()
-            for kp in self.knowledge_page_list(
-                tenant_id, branch, path_prefix=path_prefix, tags=tags, status="all"
-            )
-        ]
-
-    def save_knowledge_page_record(
-        self,
-        tenant_id: str,
-        page_id: str,
-        record: dict[str, Any],
-        *,
-        branch: str = "main",
-        expected_revision: int | None = None,
-    ) -> dict[str, Any]:
-        key = (tenant_id, page_id, branch)
-        with self._lock:
-            if self._read_only:
-                raise PermissionError("knowledge page storage is read-only")
-            self._require_branch(branch)
-            current = self.knowledge_pages.get(key)
-            if expected_revision is not None:
-                if current is None:
-                    if expected_revision != 0:
-                        raise KnowledgePageConflict(
-                            "knowledge page not found for revision check"
-                        )
-                elif current.get("version", 1) != expected_revision:
-                    raise KnowledgePageConflict(
-                        f"knowledge page revision conflict: expected {expected_revision}, found {current.get('version')}"
-                    )
-            rec = dict(record)
-            rec["tenant_id"] = tenant_id
-            rec["page_id"] = page_id
-            rec["branch"] = branch
-            rec["version"] = (current.get("version", 1) + 1) if current else 1
-            rec["updated_at"] = dt_to_json(utc_now())
-            self.knowledge_pages[key] = rec
-            self._persist()
-            return copy.deepcopy(rec)
 
     @contextmanager
     def _evidence_mutation_guard(self, key: str):
@@ -6176,6 +4363,20 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                         "critical_path_allowed": False,
                     }
                 self.evidence[key] = stored
+                if (
+                    stored.source_type != "learning_tool_result"
+                    and not stored.erased
+                    and stored.content
+                ):
+                    self._temporal_anchors_cache()[key] = (
+                        extract_write_time_temporal_anchors(
+                            stored.content,
+                            created_at=stored.created_at,
+                            actor=stored.actor,
+                        )
+                    )
+                else:
+                    self._temporal_anchors_cache()[key] = []
                 self._audit(
                     ev.tenant_id,
                     ev.actor,
@@ -6231,6 +4432,13 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             events += 1
             byte_count += len(item.content or "")
         return events, byte_count
+
+    def _temporal_anchors_cache(self) -> dict[str, list[str]]:
+        cache = getattr(self, "_evidence_temporal_anchors", None)
+        if cache is None:
+            cache = {}
+            self._evidence_temporal_anchors = cache
+        return cache
 
     def get_evidence(
         self, tenant_id: str, cid: str, branch: str = "main"
@@ -6427,17 +4635,10 @@ class LocalMemoryEngine(CanaryOverlayMixin):
     def _sources_allow_embedding(
         self, tenant_id: str, branch: str, source_cids: list[str]
     ) -> bool:
-        for cid in source_cids:
-            ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
-            if ev is None:
-                continue
-            if ev.erased or not may_embed_item(
-                sensitivity=int(ev.sensitivity),
-                access_policy=ev.access_policy,
-                erased=ev.erased,
-            ):
-                return False
-        return True
+        return sources_allow_embedding(
+            source_cids,
+            lambda cid: self.evidence.get(self._evidence_key(tenant_id, branch, cid)),
+        )
 
     def set_assertion_embedding(
         self,
@@ -6683,15 +4884,17 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 ):
                     continue
                 ev_targets.append(
-                    {
-                        "cid": ev.cid,
-                        "user_id": ev.user_id,
-                        "content": ev.content,
-                        "text": ev.content,
-                        "source_type": ev.source_type,
-                        "sensitivity": int(ev.sensitivity),
-                        "access_policy": dict(ev.access_policy or {}),
-                    }
+                    format_unembedded_target(
+                        "evidence",
+                        {
+                            "cid": ev.cid,
+                            "user_id": ev.user_id,
+                            "content": ev.content,
+                            "source_type": ev.source_type,
+                            "sensitivity": ev.sensitivity,
+                            "access_policy": ev.access_policy,
+                        },
+                    )
                 )
 
             as_targets: list[dict[str, Any]] = []
@@ -6716,17 +4919,19 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 ):
                     continue
                 as_targets.append(
-                    {
-                        "id": assertion.id,
-                        "user_id": assertion.user_id,
-                        "subject": assertion.subject,
-                        "predicate": assertion.predicate,
-                        "object": assertion.object,
-                        "text": f"{assertion.subject} {assertion.predicate} {assertion.object}".strip(),
-                        "source_evidence_cids": list(assertion.source_evidence_cids),
-                        "sensitivity": int(assertion.sensitivity),
-                        "access_policy": dict(assertion.access_policy or {}),
-                    }
+                    format_unembedded_target(
+                        "assertion",
+                        {
+                            "id": assertion.id,
+                            "user_id": assertion.user_id,
+                            "subject": assertion.subject,
+                            "predicate": assertion.predicate,
+                            "object": assertion.object,
+                            "source_evidence_cids": assertion.source_evidence_cids,
+                            "sensitivity": assertion.sensitivity,
+                            "access_policy": assertion.access_policy,
+                        },
+                    )
                 )
 
             obs_targets: list[dict[str, Any]] = []
@@ -6746,19 +4951,8 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                     )
                 ):
                     continue
-                content = str(row.get("content") or "")
                 obs_targets.append(
-                    {
-                        "observation_id": oid,
-                        "user_id": str(row.get("user_id") or ""),
-                        "subject": str(row.get("subject") or ""),
-                        "topic": str(row.get("topic") or ""),
-                        "statement": content,
-                        "content": content,
-                        "text": content,
-                        "source_evidence_cids": list(row.get("source_evidence_cids") or []),
-                        "status": status,
-                    }
+                    format_unembedded_target("observation", {**row, "observation_id": oid, "status": status})
                 )
 
             pref_targets: list[dict[str, Any]] = []
@@ -6777,15 +4971,17 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 ):
                     continue
                 pref_targets.append(
-                    {
-                        "id": pref.id,
-                        "user_id": pref.user_id,
-                        "category": pref.category,
-                        "statement": pref.statement,
-                        "text": pref.statement,
-                        "source_evidence_cids": list(pref.source_evidence_cids),
-                        "access_policy": dict(pref.access_policy or {}),
-                    }
+                    format_unembedded_target(
+                        "preference",
+                        {
+                            "id": pref.id,
+                            "user_id": pref.user_id,
+                            "category": pref.category,
+                            "statement": pref.statement,
+                            "source_evidence_cids": pref.source_evidence_cids,
+                            "access_policy": pref.access_policy,
+                        },
+                    )
                 )
 
             kp_targets: list[dict[str, Any]] = []
@@ -6808,22 +5004,8 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                     )
                 ):
                     continue
-                title = str(row.get("title") or "")
-                body = str(row.get("content_markdown") or "")
-                page_text = f"{title}\n{body}".strip() if title and body else (title or body)
                 kp_targets.append(
-                    {
-                        "page_id": pid,
-                        "user_id": str(row.get("user_id") or ""),
-                        "path": str(row.get("path") or ""),
-                        "title": title,
-                        "summary": str(maint.get("summary") or title),
-                        "body": body,
-                        "content_markdown": body,
-                        "text": page_text,
-                        "source_evidence_cids": list(row.get("source_evidence_cids") or []),
-                        "status": status,
-                    }
+                    format_unembedded_target("knowledge_page", {**row, "page_id": pid, "status": status})
                 )
 
             return {
@@ -6915,47 +5097,27 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
             if ev is None or ev.erased:
                 return False
-            before = _privacy_backfill_controls(
-                ev.sensitivity, ev.access_policy, ev.metadata
-            )
-            target_sensitivity = max(
-                int(ev.sensitivity),
-                int(pii_sensitivity) if tags else int(ev.sensitivity),
-            )
-            access_policy = _privacy_backfill_access_policy(
-                ev.access_policy,
+            plan = prepare_privacy_backfill_plan(
                 tenant_id=tenant_id,
-                pii_tags=tags,
-                target_sensitivity=target_sensitivity,
+                branch=branch,
+                tags=tags,
+                pii_sensitivity=pii_sensitivity,
+                current_sensitivity=ev.sensitivity,
+                current_access_policy=ev.access_policy,
+                current_metadata=ev.metadata,
+                source_type=ev.source_type,
             )
-            embedding_partition = vector_partition_for_item(
-                sensitivity=target_sensitivity,
-                access_policy=access_policy,
-            )
-            ev.sensitivity = target_sensitivity
-            ev.access_policy = access_policy
-            ev.metadata = _privacy_backfill_metadata(
-                ev.metadata,
-                access_policy=access_policy,
-                pii_tags=tags,
-                embedding_partition=embedding_partition,
-            )
-            if embedding_partition == "none":
+            ev.sensitivity = plan.target_sensitivity
+            ev.access_policy = plan.access_policy
+            ev.metadata = plan.metadata
+            if plan.clear_embedding:
                 ev.embedding = None
             self._audit(
                 tenant_id,
                 actor,
                 "backfill_evidence_privacy",
                 cid,
-                {
-                    "branch": branch,
-                    "pii_tags": tags,
-                    "before": before,
-                    "after": _privacy_backfill_controls(
-                        ev.sensitivity, ev.access_policy, ev.metadata
-                    ),
-                    "source_type": ev.source_type,
-                },
+                plan.audit_diff,
                 source=source,
                 trust_tier=ev.trust_tier,
                 capability_tags=ev.capability_tags,
@@ -7030,12 +5192,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         audit: bool = True,
         persist: bool = True,
     ) -> str:
-        """The body of ``upsert_assertion``.
-
-        ``now``/``audit``/``persist`` exist for replaying a merge later (canary_overlay): the
-        replay must carry the merge's own timestamp, and its audit rows are per-merge
-        bookkeeping. Called with the defaults it is exactly the public method.
-        """
+        """The body of ``upsert_assertion``."""
         access_policy = validate_access_policy(
             assertion.access_policy,
             tenant_id=assertion.tenant_id,
@@ -7046,208 +5203,55 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             incoming = _share_sources(copy.deepcopy(assertion))
             incoming.access_policy = access_policy
             incoming.branch = branch
-            incoming.transaction_time = utc_now() if now is None else now
-            requested_status = incoming.status
-            incoming.status = (
-                "active" if incoming.status == "candidate" else incoming.status
-            )
-            self._apply_projection_reality_monitoring(incoming)
-            self._apply_schema_fast_path_projection_status(
-                incoming, requested_status=requested_status
-            )
-            # The peer index groups a subject's assertions by semantic predicate
-            # key, so this reads the group and never the whole branch.
             holders = [
                 item
                 for item in self.assertions.peers(
-                    incoming.tenant_id, branch, incoming.subject,
+                    incoming.tenant_id,
+                    branch,
+                    incoming.subject,
                     assertion_predicate_key(incoming.predicate)[0],
                 ).values()
                 if item.user_id == incoming.user_id
                 and item.scope == incoming.scope
                 and item.status in {"active", "contested"}
             ]
-            peers = holders if incoming.status in {"active", "contested"} else []
-            replacement_id = assertion_replacement_id(
-                incoming.calibration, {item.id for item in peers},
-                replayed_calibration=next(
-                    (item.calibration for item in peers if item.id == incoming.id), None
-                ),
-            )
-            same = [item for item in peers if assertions_same_value(item, incoming)]
-
-            conflicts = [
-                item for item in peers
-                if not assertions_same_value(item, incoming) and (replacement_id is not None or not same)
-                and (item.id == replacement_id if replacement_id is not None
-                     else assertions_conflict(item, incoming))
-            ]
-            successor_id = max(same, key=lambda item: item.confidence).id if same else incoming.id
-            if conflicts:
-                current = min(
-                    conflicts,
-                    key=lambda item: (item.trust_tier, -item.valid_from.timestamp()),
-                )
-                inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(
-                    tzinfo=UTC
-                )
-                cur_vf = _to_utc_opt(current.valid_from) or datetime.min.replace(
-                    tzinfo=UTC
-                )
-                if incoming.trust_tier < current.trust_tier:
-                    incoming.version = current.version + 1
-                    incoming.justification_id = new_id()
-                    op = "upsert_assertion.trust_supersede"
-                elif incoming.trust_tier > current.trust_tier:
-                    incoming.status = "superseded"
-                    incoming.superseded_by = current.id
-                    op = "upsert_assertion.trust_rejected"
-                elif inc_vf > cur_vf:
-                    incoming.version = current.version + 1
-                    incoming.justification_id = new_id()
-                    op = "upsert_assertion.supersede"
-                elif inc_vf == cur_vf:
-                    current.status = "contested"
-                    incoming.status = "contested"
-                    incoming.justification_id = current.justification_id or new_id()
-                    self._rebalance_contested([current, incoming])
-                    op = "upsert_assertion.contest"
-                else:
-                    incoming.status = "superseded"
-                    incoming.valid_to = current.valid_from
-                    op = "upsert_assertion.historical_superseded"
-                if op in {
-                    "upsert_assertion.supersede",
-                    "upsert_assertion.trust_supersede",
-                }:
-                    # `current` is the strongest conflict, so beating it beats every other one.
-                    for loser in conflicts:
-                        loser.valid_to = (
-                            incoming.valid_from
-                            if inc_vf > (_to_utc_opt(loser.valid_from) or cur_vf)
-                            else loser.valid_from + timedelta(microseconds=1)
-                        )
-                        loser.status = "superseded"
-                        loser.superseded_by = successor_id
-                        self._sync_relation_supersession(
-                            tenant_id=incoming.tenant_id,
-                            branch=branch,
-                            subject=loser.subject,
-                            predicate=loser.predicate,
-                            obj=loser.object,
-                            valid_to=loser.valid_to,
-                            source_evidence_cids=loser.source_evidence_cids if loser.user_id is not None else None,
-                        )
-                elif op == "upsert_assertion.historical_superseded":
-                    self._sync_relation_supersession(
-                        tenant_id=incoming.tenant_id,
-                        branch=branch,
-                        subject=incoming.subject,
-                        predicate=incoming.predicate,
-                        obj=incoming.object,
-                        valid_to=incoming.valid_to,
-                        source_evidence_cids=incoming.source_evidence_cids if incoming.user_id is not None else None,
-                    )
-                if audit:
-                    self._audit(
-                        incoming.tenant_id,
-                        "engine",
-                        op,
-                        incoming.id,
-                        {
-                            "conflict_with": current.id,
-                            "source_evidence_cids": incoming.source_evidence_cids,
-                        },
-                        source="assertion",
-                        trust_tier=incoming.trust_tier,
-                    )
-
-            if requested_status == "superseded" and incoming.valid_to is not None and not any(
-                item.id != incoming.id and assertions_same_value(item, incoming) for item in holders
-            ):
-                # A fact that arrives already superseded (a merge replaying the
-                # copy a canary superseded) takes no part in revision, but its
-                # relations end with it. Without this the branch the copy lands
-                # on keeps the old fact's edge open in the graph. A current fact
-                # holding the same value over that time still supports the edge.
-                self._sync_relation_supersession(
+            result_id, inserted, emitted_audits = upsert_assertion_transition(
+                incoming,
+                branch,
+                holders=holders,
+                sync_relations=lambda subj, pred, obj, vt, src_cids: self._sync_relation_supersession(
                     tenant_id=incoming.tenant_id,
                     branch=branch,
-                    subject=incoming.subject,
-                    predicate=incoming.predicate,
-                    obj=incoming.object,
-                    valid_to=incoming.valid_to,
-                    source_evidence_cids=incoming.source_evidence_cids if incoming.user_id is not None else None,
-                )
-
-            if same and (replacement_id is None or incoming.status != "superseded"):
-                winner = max(same, key=lambda item: item.confidence)
-                before = _row_snapshot(winner, _ASSERTION_TIMES) if audit else None
-                winner.access_policy = merge_access_policies(
-                    [winner.access_policy, incoming.access_policy],
-                    tenant_id=winner.tenant_id,
-                )
-                winner.confidence = max(winner.confidence, incoming.confidence)
-                winner.source_evidence_cids = _union_sorted_sources(
-                    winner.source_evidence_cids, incoming.source_evidence_cids
-                )
-                winner.trust_tier = more_trusted(winner.trust_tier, incoming.trust_tier)
-                winner.last_accessed = utc_now() if now is None else now
-                self._apply_projection_reality_monitoring(winner)
-                if audit:
-                    self._audit(
-                        winner.tenant_id,
-                        "engine",
-                        "upsert_assertion.noop_or_reinforce",
-                        winner.id,
-                        {
-                            "before": before,
-                            "after": _row_snapshot(winner, _ASSERTION_TIMES),
-                            "source_evidence_cids": winner.source_evidence_cids,
-                        },
-                        source="assertion",
-                        trust_tier=winner.trust_tier,
-                    )
-                self._persist() if persist else self._bump_store_version()
-                return winner.id
-
-
-            key = self._branch_key(incoming.tenant_id, branch, incoming.id)
-            self.assertions[key] = incoming
-            if audit:
+                    subject=subj,
+                    predicate=pred,
+                    obj=obj,
+                    valid_to=vt,
+                    source_evidence_cids=src_cids,
+                ),
+                apply_reality_monitoring=self._apply_projection_reality_monitoring,
+                apply_schema_fast_path=lambda a, req: self._apply_schema_fast_path_projection_status(
+                    a, requested_status=req
+                ),
+                now=now,
+                audit=audit,
+                row_snapshot=lambda a: _row_snapshot(a, _ASSERTION_TIMES),
+                union_sources=_union_sorted_sources,
+            )
+            if inserted is not None:
+                key = self._branch_key(inserted.tenant_id, branch, inserted.id)
+                self.assertions[key] = inserted
+            for op, target_id, diff, trust_tier in emitted_audits:
                 self._audit(
                     incoming.tenant_id,
                     "engine",
-                    "upsert_assertion",
-                    incoming.id,
-                    {
-                        "statement": incoming.statement(),
-                        "status": incoming.status,
-                        "source_evidence_cids": incoming.source_evidence_cids,
-                    },
+                    op,
+                    target_id,
+                    diff,
                     source="assertion",
-                    trust_tier=incoming.trust_tier,
+                    trust_tier=trust_tier,
                 )
             self._persist() if persist else self._bump_store_version()
-            return incoming.id
-
-    def assemble_system_prompt(
-        self, *, tenant_id: str, hits: Any, sink: str = "system_prompt"
-    ) -> str:
-        """§31 RAIL-6 serve-time sink guard: ``untrusted_to_system_prompt`` forbidden.
-
-        Assembles instruction text from retrieved ``hits`` for the given ``sink``.
-        When ``sink`` is a privileged instruction sink (system_prompt / system /
-        developer / instruction / tool), routing an untrusted-external or
-        ``sanitize-as-data`` hit into it is REFUSED with ``PermissionError`` —
-        retrieved text is data, never instruction (§31 immutable rail). Non-
-        privileged sinks assemble all admissible hits. This is the missing runtime
-        enforcement point: ingestion already tags untrusted content data-only, but
-        nothing previously refused routing a flagged hit into a system-prompt sink.
-        """
-        return assemble_guarded_system_prompt(
-            hits or [], sink=str(sink).strip().lower()
-        )
+            return result_id
 
     def _rebalance_contested(self, items: list[Assertion]) -> None:
         total = sum(max(item.confidence, 0.01) for item in items)
@@ -7386,32 +5390,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             )
         return reality_monitoring_report(source_classes)
 
-    @classmethod
-    def _projection_reality_monitoring_from_calibration(
-        cls, calibration: dict[str, Any]
-    ) -> dict[str, Any]:
-        monitoring = (
-            calibration.get("reality_monitoring")
-            if isinstance(calibration, dict)
-            else None
-        )
-        if isinstance(monitoring, dict):
-            normalized = (
-                cls._normalise_reality_class(monitoring.get("reality_class"))
-                or "unknown"
-            )
-            return {**monitoring, "reality_class": normalized}
-        normalized = cls._normalise_reality_class(
-            monitoring
-        ) or cls._normalise_reality_class(
-            calibration.get("reality_class") if isinstance(calibration, dict) else None
-        )
-        return {
-            "source": "legacy_or_unclassified_projection",
-            "applied": False,
-            "reality_class": normalized or "unknown",
-        }
-
     def add_relation(self, relation: Relation, branch: str = "main") -> str:
         if self._overlays and branch in self._overlays:
             # Writes only the new relation; an overlay needs no copies for that.
@@ -7506,45 +5484,17 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             return item.id
 
     def add_preference(self, preference: Preference) -> str:
-        access_policy = validate_access_policy(
-            preference.access_policy,
-            tenant_id=preference.tenant_id,
-            location="preference.access_policy",
-        )
         with self._lock:
-            pref = copy.deepcopy(preference)
-            pref.access_policy = access_policy
-            # Preferences coexist: a category holds many unrelated statements. Only an exact
-            # replay (same evidence, so same custody and erasure) reuses the stored row.
-            for item in self.preferences.values():
-                if (
-                    item.id != pref.id
-                    and item.status == pref.status == "active"
-                    and item.tenant_id == pref.tenant_id
-                    and item.user_id == pref.user_id
-                    and item.category == pref.category
-                    and item.scope == pref.scope
-                    and item.statement == pref.statement
-                    and item.exceptions == pref.exceptions
-                    and item.access_policy == pref.access_policy
-                    and set(item.source_evidence_cids) == set(pref.source_evidence_cids)
-                ):
-                    pref.id = item.id
-                    pref.valid_from = item.valid_from
-                    pref.explicit = pref.explicit or item.explicit
-                    break
+            pref, audit_diff = add_preference_transition(
+                preference, self.preferences.values()
+            )
             self.preferences[pref.id] = pref
             self._audit(
                 pref.tenant_id,
                 "engine",
                 "add_preference",
                 pref.id,
-                {
-                    "category": pref.category,
-                    "explicit": pref.explicit,
-                    "source_evidence_cids": pref.source_evidence_cids,
-                    "access_policy": pref.access_policy,
-                },
+                audit_diff,
                 source="preference",
                 trust_tier=0 if pref.explicit else None,
             )
@@ -7755,28 +5705,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             sorted(hits, key=lambda item: item.score, reverse=True)[:k]
         )
 
-    @staticmethod
-    def _dedup_expanded_hits(hits: list[Hit]) -> list[Hit]:
-        """Avoid duplicate (kind, id) when a derived item already has a stored embedding."""
-        best: dict[tuple[str, str], Hit] = {}
-        order: list[tuple[str, str]] = []
-        for hit in hits:
-            key = (hit.kind, hit.id)
-            prev = best.get(key)
-            if prev is None:
-                best[key] = hit
-                order.append(key)
-            elif (
-                bool(hit.metadata.get("stored_embedding_used"))
-                and not bool(prev.metadata.get("stored_embedding_used"))
-            ) or (
-                bool(hit.metadata.get("stored_embedding_used"))
-                == bool(prev.metadata.get("stored_embedding_used"))
-                and hit.score > prev.score
-            ):
-                best[key] = hit
-        return [best[key] for key in order]
-
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
         """Every source passage ``filt`` may read, as memoized read-only rows - clone to change."""
         from mnemosyne.passages import is_passage
@@ -7846,7 +5774,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         templates = self._candidate_templates(filt)
         finish = getattr(templates, "finish", None)
         scores = text_kernels.bm25_lexical_scan(
-            query, [template.text for template in templates]
+            query, [lexical_index_text_for_hit(template) for template in templates]
         )
         for template, score in zip(templates, scores, strict=True):
             if score > 0:
@@ -8284,7 +6212,17 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                         "graph_lifted_from_relation": rel.id,
                         "privacy": ev_privacy,
                         **_candidate_time_metadata(
-                            ev.created_at, ev.metadata, redacted=ev_decision.redacted
+                            ev.created_at,
+                            ev.metadata,
+                            redacted=ev_decision.redacted,
+                            text=ev_text,
+                            actor=ev.actor,
+                            source_type=ev.source_type,
+                            precomputed_anchors=None
+                            if ev_decision.redacted
+                            else self._temporal_anchors_cache().get(
+                                self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
+                            ),
                         ),
                     }
                     seen_evidence_cids.add(cid)
@@ -8316,91 +6254,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         "graph_ppr",
     )
 
-    def retrieve(
-        self,
-        query: str,
-        tenant_id: str,
-        branch: str = "main",
-        deep: bool = False,
-        filt: dict[str, Any] | None = None,
-        *,
-        record_access: bool = True,
-    ) -> RetrievalResult:
-        result = run_retrieval_pipeline(
-            self,
-            query=query,
-            tenant_id=tenant_id,
-            branch=branch,
-            deep=deep,
-            filt=filt,
-            policy=self.policy,
-            record_access=record_access,
-        )
-        # §22.2 residual #8: project preference/procedure/lesson channel counts
-        # from scored hits so explain stays memory-channel aware.
-        channels = result.explain.setdefault("channels", {})
-        for name in MEMORY_CHANNELS:
-            count = sum(
-                1
-                for hit in result.hits
-                if hit.channel == name or name in str(hit.channel).split("+")
-            )
-            if count:
-                channels[name] = count
-        # §22.4 residual #9: opt-in ACT-R expected-marginal-gain assembly.
-        # Global sensemaking is a bounded RAPTOR projection, not ranked assembly.
-        if (
-            query_mode_from_filter(filt) != GLOBAL_SENSEMAKING_MODE
-            and isinstance(filt, dict)
-            and filt.get("assembly") == "marginal_gain"
-        ):
-            selected, used = marginal_gain_cutoff(
-                result.hits,
-                token_budget=int(self.policy.token_budget),
-            )
-            result.hits = selected
-            result.used_tokens = used
-            result.explain["assembly"] = {
-                "mode": "marginal_gain",
-                "selected": len(selected),
-                "used_tokens": used,
-            }
-        return result
-
-    def retrieve_with_route(
-        self,
-        query: str,
-        tenant_id: str,
-        branch: str = "main",
-        filt: dict[str, Any] | None = None,
-        *,
-        ctx: dict[str, Any] | None = None,
-        record_access: bool = True,
-    ) -> RetrievalResult:
-        """Route then retrieve — replaces a hardcoded ``deep`` bool (§30.4 / #29).
-
-        Composes the cheap :func:`route` classifier with :meth:`retrieve` so
-        callers never hand-roll deep vs fast selection. The plan is recorded on
-        ``result.explain['route']`` for custody/debug without a second stack.
-        """
-
-        route_ctx: dict[str, Any] = {}
-        if isinstance(filt, dict):
-            route_ctx.update(filt)
-        if isinstance(ctx, dict):
-            route_ctx.update(ctx)
-        plan = route(query, route_ctx)
-        result = self.retrieve(
-            query=query,
-            tenant_id=tenant_id,
-            branch=branch,
-            deep=(plan.mode == "deep"),
-            filt=filt,
-            record_access=record_access,
-        )
-        result.explain["route"] = plan.to_dict()
-        return result
-
     def set_calibration(self, calibration: CalibrationSet) -> None:
         with self._lock:
             self.calibrations[(calibration.tenant_id, calibration.memory_type)] = (
@@ -8429,77 +6282,30 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         source_evidence_cids: list[str] | None = None,
         access_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        canonical = canonical.strip() or "unknown-entity"
-        incoming_access_policy = copy.deepcopy(
-            validate_access_policy(
-                access_policy if access_policy is not None else {"tenant": tenant_id},
-                tenant_id=tenant_id,
-                location="entity.access_policy",
-            )
-        )
-        # A shared list is used as it is: it is read-only, and merging it is memoised.
-        source_cids = (
-            source_evidence_cids
-            if type(source_evidence_cids) is CidList
-            else list(source_evidence_cids or [])
-        )
-        aliases = {canonical}
-        if alias and alias.strip():
-            aliases.add(alias.strip())
+        norm_canonical = canonical.strip() or "unknown-entity"
         with self._lock:
-            key = (tenant_id, canonical)
+            key = (tenant_id, norm_canonical)
             existing = self.entities.get(key)
-            if existing is None:
-                effective_access_policy = incoming_access_policy
-                row = {
-                    "id": new_id(),
-                    "tenant_id": tenant_id,
-                    "canonical": canonical,
-                    "type": entity_type,
-                    "summary": copy.deepcopy(summary),
-                    "salience": 0.5,
-                    "aliases": [],
-                    "source_evidence_cids": [],
-                    "access_policy": effective_access_policy,
-                    "updated_at": utc_now().isoformat(),
-                }
-            else:
-                row = existing
-                current_access_policy = validate_access_policy(
-                    row.get("access_policy") or {"tenant": tenant_id},
-                    tenant_id=tenant_id,
-                    location="entity.access_policy",
-                )
-                effective_access_policy = (
-                    merge_access_policies(
-                        [current_access_policy, incoming_access_policy],
-                        tenant_id=tenant_id,
-                    )
-                    if access_policy is not None
-                    else current_access_policy
-                )
-            row["type"] = row.get("type") or entity_type
-            if summary:
-                row["summary"] = copy.deepcopy(summary)
-            row["access_policy"] = effective_access_policy
-            row["aliases"] = sorted(set(row.get("aliases", [])) | aliases)
-            # sorted(set(existing) | set(incoming)) as one shared read-only list: an entity named
-            # by every fact of a batch would otherwise hold its own copy of the batch's sources.
-            row["source_evidence_cids"] = _union_sorted_sources(
-                row.get("source_evidence_cids", []), source_cids
+            norm_canonical, row, audit_diff = register_entity_transition(
+                tenant_id,
+                norm_canonical,
+                existing,
+                alias=alias,
+                entity_type=entity_type,
+                summary=summary,
+                source_evidence_cids=source_evidence_cids,
+                access_policy=access_policy,
+                union_sources=_union_sorted_sources,
             )
-            row["updated_at"] = utc_now().isoformat()
             self.entities[key] = row
             self._audit(
                 tenant_id,
                 "engine",
                 "register_entity",
-                canonical,
-                {"aliases": list(row["aliases"])},
+                norm_canonical,
+                audit_diff,
             )
             self._persist()
-            # Returned ACLs and extension fields must not offer a write path
-            # into the stored entity. Immutable shared CID lists stay shared.
             return copy.deepcopy(row)
 
     def _calibration_for(
@@ -8507,144 +6313,81 @@ class LocalMemoryEngine(CanaryOverlayMixin):
     ) -> CalibrationSet | None:
         return self.calibrations.get((tenant_id, memory_type))
 
-    def _calibration_explain(
-        self, calibration: CalibrationSet | None, threshold: float
-    ) -> dict[str, Any]:
-        if calibration is None:
-            return {
-                "source": "policy",
-                "memory_type": "fact",
-                "threshold": threshold,
-                "nonconformity": "per_example",
-            }
-        return {
-            "source": "conformal",
-            "memory_type": calibration.memory_type,
-            "threshold": threshold,
-            "target_coverage": calibration.target_coverage,
-            "scores": len(calibration.scores),
-            "nonconformity": "per_example",
-        }
+    def set_isotonic_calibrator(
+        self,
+        tenant_id: str,
+        calibrator: IsotonicCalibrator,
+        *,
+        memory_type: str = "fact",
+    ) -> None:
+        if not isinstance(calibrator, IsotonicCalibrator):
+            raise TypeError("calibrator must be an IsotonicCalibrator")
+        key = (str(tenant_id), str(memory_type or "fact"))
+        with self._lock:
+            store = getattr(self, "_isotonic_calibrators", None)
+            if store is None:
+                store = {}
+                self._isotonic_calibrators = store
+            store[key] = copy.deepcopy(calibrator)
+            self._audit(
+                key[0],
+                "engine",
+                "set_isotonic_calibrator",
+                key[1],
+                {"knots": len(calibrator.knots_x)},
+            )
+            self._persist()
+
+    def _isotonic_for(
+        self, tenant_id: str, memory_type: str = "fact"
+    ) -> IsotonicCalibrator | None:
+        with self._lock:
+            store = getattr(self, "_isotonic_calibrators", None)
+            if not isinstance(store, Mapping):
+                return None
+            cal = store.get((str(tenant_id), str(memory_type or "fact")))
+            return copy.deepcopy(cal) if cal is not None else None
 
     def _record_retrieval_access(self, hits: list[Hit]) -> dict[str, int]:
         if self._overlays and any(hit.branch in self._overlays for hit in hits):
             return self._overlay_record_access(hits)
         if self._read_only:
             return {"assertions": 0, "evidence": 0}
-        touched_assertions = 0
-        touched_evidence = 0
-        now = utc_now()
         with self._lock:
-            evidence_cids: set[tuple[str, str, str]] = set()
+            assertions_map: dict[tuple[str, str, str], Assertion] = {}
+            evidence_map: dict[tuple[str, str, str], Evidence] = {}
+            wanted_ev: set[tuple[str, str, str]] = set()
             for hit in hits:
                 if hit.kind == "working":
                     continue
                 if hit.kind == "evidence" and hit.id:
-                    evidence_cids.add((hit.tenant_id, hit.branch, hit.id))
+                    wanted_ev.add((hit.tenant_id, hit.branch, hit.id))
                 for cid in hit.provenance:
                     if cid:
-                        evidence_cids.add((hit.tenant_id, hit.branch, str(cid)))
-                if hit.kind == "assertion":
+                        wanted_ev.add((hit.tenant_id, hit.branch, str(cid)))
+                if hit.kind == "assertion" and hit.id:
                     assertion = self.assertions.get(
                         self._branch_key(hit.tenant_id, hit.branch, hit.id)
                     )
-                    if assertion is None:
-                        continue
-                    assertion.last_accessed = now
-                    assertion.access_count += 1
-                    touched_assertions += 1
-                    for cid in assertion.source_evidence_cids:
-                        if cid:
-                            evidence_cids.add(
-                                (assertion.tenant_id, assertion.branch, str(cid))
-                            )
-            for tenant_id, branch, cid in sorted(evidence_cids):
-                ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
-                if ev is None or ev.erased:
-                    continue
-                metadata = dict(ev.metadata)
-                lifecycle = metadata.get("lifecycle")
-                lifecycle = dict(lifecycle) if isinstance(lifecycle, dict) else {}
-                try:
-                    access_count = int(lifecycle.get("access_count", 0))
-                except (TypeError, ValueError):
-                    access_count = 0
-                access_count += 1
-                lifecycle["access_count"] = access_count
-                lifecycle["last_accessed"] = now.isoformat()
-                metadata["lifecycle"] = lifecycle
-                ev.metadata = metadata
-                touched_evidence += 1
-            if touched_assertions or touched_evidence:
+                    if assertion is not None:
+                        assertions_map[
+                            (assertion.tenant_id, assertion.branch, assertion.id)
+                        ] = assertion
+                        for cid in assertion.source_evidence_cids:
+                            if cid:
+                                wanted_ev.add(
+                                    (assertion.tenant_id, assertion.branch, str(cid))
+                                )
+            for tenant_id, branch, cid in wanted_ev:
+                ev = self._evidence_row(tenant_id, branch, cid)
+                if ev is not None:
+                    evidence_map[(tenant_id, branch, cid)] = ev
+            result = apply_retrieval_access_marks(
+                hits, assertions_map, evidence_map
+            )
+            if result["assertions"] or result["evidence"]:
                 self._persist()
-        return {"assertions": touched_assertions, "evidence": touched_evidence}
-
-    @staticmethod
-    def _normalise_reality_class(value: object) -> str | None:
-        if value is None:
-            return None
-        normalized = str(value).strip().lower().replace("-", "_")
-        aliases = {
-            "grounded": "grounded",
-            "evidence_grounded": "grounded",
-            "external": "externally_suggested",
-            "external_grounded": "grounded",
-            "observed": "grounded",
-            "user_grounded": "grounded",
-            "self_generated": "self_generated",
-            "self": "self_generated",
-            "generated": "self_generated",
-            "assistant_generated": "self_generated",
-            "simulation": "simulated",
-            "simulated": "simulated",
-            "externally_suggested": "externally_suggested",
-            "suggested": "externally_suggested",
-            "untrusted_suggestion": "externally_suggested",
-        }
-        return aliases.get(normalized)
-
-    @classmethod
-    def _classify_evidence_reality(cls, ev: Evidence) -> str:
-        explicit = cls._normalise_reality_class(ev.metadata.get("reality_class"))
-        source_type = ev.source_type.lower()
-        actor = ev.actor.lower()
-        if any(
-            marker in source_type
-            for marker in ("simulation", "synthetic", "generated", "hypothesis")
-        ):
-            base_class = "simulated"
-        elif any(
-            marker in source_type
-            for marker in ("summary", "trace", "analysis", "consolidation")
-        ):
-            base_class = "self_generated"
-        elif actor == "assistant":
-            base_class = "self_generated"
-        elif actor in {"system", "tool"} and any(
-            marker in source_type
-            for marker in ("scratchpad", "workspace", "thought", "reflection")
-        ):
-            base_class = "self_generated"
-        elif actor == "external" or ev.trust_tier >= int(TrustTier.LOW):
-            base_class = "externally_suggested"
-        else:
-            base_class = "grounded"
-        if explicit == "grounded" and base_class != "grounded":
-            return "unknown"
-        return explicit or base_class
-
-    @staticmethod
-    def _hit_source_evidence_cids(hit: Hit) -> list[str]:
-        raw = hit.metadata.get("source_evidence_cids")
-        if isinstance(raw, list | tuple):
-            if type(raw) is CidList:
-                return _normalized_sources(raw)
-            return [str(cid) for cid in raw if str(cid)]
-        if isinstance(raw, str) and raw:
-            return [raw]
-        if type(hit.provenance) is CidList:
-            return _normalized_sources(hit.provenance)
-        return [str(cid) for cid in hit.provenance if str(cid)]
+            return result
 
     def _filter_graph_adapter_hits(
         self,
@@ -9129,70 +6872,18 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             ],
         }, cacheable
 
-    def _standing_signals_for_hit(self, hit: Hit, reality_class: str) -> dict[str, Any]:
-        activation = (
-            hit.metadata.get("activation") if isinstance(hit.metadata, dict) else {}
+    def _corroboration_for_hit_sources(
+        self,
+        *,
+        tenant_id: str,
+        branch: str,
+        source_evidence_cids: list[str],
+    ) -> dict[str, Any]:
+        return self._independent_corroboration_report(
+            tenant_id=tenant_id,
+            branch=branch,
+            source_evidence_cids=source_evidence_cids,
         )
-        lifecycle = (
-            hit.metadata.get("lifecycle") if isinstance(hit.metadata, dict) else {}
-        )
-        lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
-        earned_autonomy = (
-            hit.metadata.get("earned_autonomy")
-            if isinstance(hit.metadata, dict)
-            else {}
-        )
-        earned_autonomy = earned_autonomy if isinstance(earned_autonomy, dict) else {}
-        source_cids = self._hit_source_evidence_cids(hit)
-        if hit.kind == "evidence" and hit.id:
-            source_cids = sorted(set(source_cids + [hit.id]))
-        # Always compute engine-side corroboration — never trust adapter-supplied IC.
-        corroboration = self._independent_corroboration_report(
-            tenant_id=hit.tenant_id,
-            branch=hit.branch,
-            source_evidence_cids=source_cids,
-        )
-        meta = dict(hit.metadata) if isinstance(hit.metadata, dict) else {}
-        # Unconditionally overwrite — adapter-supplied IC must not drive fuse.
-        meta["independent_corroboration"] = corroboration
-        return {
-            "reality_class": reality_class,
-            "trust_tier": hit.trust_tier,
-            "calibrated_confidence": fuse_calibrated_confidence_from_hit(
-                metadata=meta,
-                reality_class=reality_class,
-                trust_tier=int(hit.trust_tier) if hit.trust_tier is not None else 5,
-            ),
-            "corroboration_count": len(source_cids),
-            "independent_corroboration_count": corroboration[
-                "independent_corroboration_count"
-            ],
-            "independent_corroboration_weight": corroboration[
-                "independent_corroboration_weight"
-            ],
-            "self_generated_corroboration_count": corroboration[
-                "self_generated_corroboration_count"
-            ],
-            "rejected_corroboration_count": corroboration[
-                "rejected_corroboration_count"
-            ],
-            "contradiction_pressure": 1.0
-            if hit.metadata.get("status") == "contested"
-            else 0.0,
-            "groundedness_decay": lifecycle.get(
-                "decay", lifecycle.get("groundedness_decay", 0.0)
-            ),
-            "activation": activation.get("score")
-            if isinstance(activation, dict)
-            else 0.0,
-            "lifecycle_salience": lifecycle.get("salience", 0.0),
-            "birth_groundedness": earned_autonomy.get(
-                "birth_groundedness",
-                hit.metadata.get("birth_groundedness")
-                if isinstance(hit.metadata, dict)
-                else None,
-            ),
-        }
 
     def _independent_corroboration_report(
         self,
@@ -9201,18 +6892,13 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         branch: str,
         source_evidence_cids: list[str],
     ) -> dict[str, Any]:
-        """Independent-corroboration report over the evidence rows the CIDs resolve to.
-
-        Depends only on the set of CIDs, the tenant and the rows; for a shared source list it
-        is computed once per evidence epoch. Every caller gets its own top-level lists.
-        """
+        """Independent-corroboration report over the evidence rows the CIDs resolve to."""
         if not evidence_caching_safe():
             return self._independent_corroboration_report_compute(
                 tenant_id=tenant_id,
                 branch=branch,
                 source_evidence_cids=source_evidence_cids,
             )
-        # The report reads only the SET of CIDs: every ordering of the same sources shares it.
         key = (
             _source_set(source_evidence_cids),
             tenant_id,
@@ -9255,300 +6941,13 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 missing.append(cid)
             else:
                 rows.append(ev)
-        report = self._independent_corroboration_report_from_evidence(rows)
-        for cid in missing:
-            report["rejected_corroborators"].append({"cid": cid, "reason": "missing"})
-        report["rejected_corroboration_count"] = len(report["rejected_corroborators"])
-        return report
-
-    def _independent_corroboration_report_from_evidence(
-        self, rows: list[Evidence]
-    ) -> dict[str, Any]:
-        roots: set[str] = set()
-        accepted: list[dict[str, Any]] = []
-        rejected: list[dict[str, Any]] = []
-        self_generated_count = 0
-        trust_sum = 0.0
-        for ev in rows:
-            cid = ev.cid or ""
-            metadata = ev.metadata if isinstance(ev.metadata, dict) else {}
-            reason = None
-            if ev.erased:
-                reason = "erased"
-            elif ev.retired_at is not None:
-                reason = "retired"
-            elif metadata.get("quarantine_reason"):
-                reason = "quarantined"
-            elif is_retired_summary_metadata(metadata):
-                reason = "retired"
-            elif is_write_tainted(ev.capability_tags):
-                reason = "sanitized_data_only"
-            reality_class = self._classify_evidence_reality(ev)
-            if reason is None and reality_class != "grounded":
-                reason = f"not_grounded:{reality_class}"
-                if reality_class in {"self_generated", "simulated"}:
-                    self_generated_count += 1
-            if reason is None and self._has_self_generated_ancestor(metadata):
-                reason = "shares_self_generated_ancestor"
-            root = self._independent_source_key(ev)
-            if reason is None and root in roots:
-                reason = "duplicate_source_root"
-            if reason is not None:
-                rejected.append(
-                    {"cid": cid, "reason": reason, "reality_class": reality_class}
-                )
-                continue
-            roots.add(root)
-            weight = trust_weight(int(ev.trust_tier))
-            trust_sum += weight
-            accepted.append(
-                {
-                    "cid": cid,
-                    "root": root,
-                    "trust_tier": int(ev.trust_tier),
-                    "weight": round(weight, 6),
-                }
-            )
-        return {
-            "independent_corroboration_count": len(accepted),
-            "independent_corroboration_weight": round(min(trust_sum, 5.0) / 5.0, 6),
-            "self_generated_corroboration_count": self_generated_count,
-            "rejected_corroboration_count": len(rejected),
-            "accepted_corroborators": accepted,
-            "rejected_corroborators": rejected,
-        }
-
-    @staticmethod
-    def _has_self_generated_ancestor(metadata: dict[str, Any]) -> bool:
-        keys = (
-            "self_generated_ancestor_cids",
-            "self_generated_ancestors",
-            "derived_from_self_cids",
-            "source_self_cids",
-        )
-        for key in keys:
-            value = metadata.get(key)
-            if isinstance(value, list | tuple | set) and any(
-                str(item) for item in value
-            ):
-                return True
-            if isinstance(value, str) and value.strip():
-                return True
-        provenance = metadata.get("provenance")
-        if isinstance(provenance, dict):
-            return bool(
-                provenance.get("self_generated")
-                or provenance.get("self_generated_ancestor")
-            )
-        return False
-
-    @staticmethod
-    def _independent_source_key(ev: Evidence) -> str:
-        identity = ev.source_identity or ev.content_pointer or ev.cid or ev.content
-        return f"{ev.source_type}:{identity}"
-
-    def _apply_standing_scores(self, hits: list[Hit]) -> list[Hit]:
-        weighted: list[Hit] = []
-        for hit in hits:
-            reality_class = (
-                self._normalise_reality_class(hit.metadata.get("reality_class"))
-                or "unknown"
-            )
-            score = standing(self._standing_signals_for_hit(hit, reality_class))
-            multiplier = 0.75 + 0.20 * score.groundedness + 0.05 * score.salience
-            source_cids = self._hit_source_evidence_cids(hit)
-            if hit.kind == "evidence" and hit.id:
-                source_cids = sorted(set(source_cids + [hit.id]))
-            metadata = {
-                **hit.metadata,
-                "standing": score.to_dict(),
-                "standing_rank_multiplier": round(multiplier, 6),
-                "standing_observability": standing_observability_record(
-                    target_id=hit.id,
-                    kind=hit.kind,
-                    tenant_id=hit.tenant_id,
-                    branch=hit.branch,
-                    source_evidence_cids=source_cids,
-                    score=score,
-                    surface="retrieval.rank",
-                ),
-            }
-            weighted.append(
-                Hit(
-                    id=hit.id,
-                    kind=hit.kind,
-                    tenant_id=hit.tenant_id,
-                    branch=hit.branch,
-                    text=hit.text,
-                    score=max(hit.score, 0.0) * multiplier,
-                    channel=hit.channel,
-                    provenance=_shared_or_copy(hit.provenance),
-                    trust_tier=hit.trust_tier,
-                    sensitivity=hit.sensitivity,
-                    metadata=metadata,
-                )
-            )
-        return sorted(weighted, key=lambda item: item.score, reverse=True)
-
-    @staticmethod
-    def _aggregate_reality_classes(classes: list[str]) -> str:
-        normalized = [item for item in classes if item]
-        if not normalized:
-            return "unknown"
-        if all(item == "grounded" for item in normalized):
-            return "grounded"
-        if "self_generated" in normalized:
-            return "self_generated"
-        if "simulated" in normalized:
-            return "simulated"
-        if "externally_suggested" in normalized:
-            return "externally_suggested"
-        return "unknown"
-
-    def _reality_monitoring_report(self, hits: list[Hit]) -> dict[str, Any]:
-        risky = {"self_generated", "simulated", "externally_suggested"}
-        ungrounded = risky | {"unknown"}
-        counts: dict[str, int] = {}
-        grounded_cids: set[str] = set()
-        risky_hit_ids: list[str] = []
-        shadow_tags: dict[str, dict[str, Any]] = {}
-        standing_rows: list[dict[str, Any]] = []
-        monitor = RealityMonitor()
-        for index, hit in enumerate(hits):
-            raw = hit.metadata.get("reality_class")
-            reality_class = self._normalise_reality_class(raw) or "unknown"
-            counts[reality_class] = counts.get(reality_class, 0) + 1
-            tag = self._shadow_reality_monitor_tag(monitor, hit)
-            shadow_tags[hit.id or f"{hit.kind}:{index}"] = tag
-            if reality_class == "grounded":
-                grounded_cids.update(str(cid) for cid in hit.provenance if cid)
-                if hit.kind == "evidence" and hit.id:
-                    grounded_cids.add(hit.id)
-            elif reality_class in ungrounded:
-                risky_hit_ids.append(hit.id)
-            score = standing(self._standing_signals_for_hit(hit, reality_class))
-            standing_rows.append(
-                {
-                    "hit_id": hit.id or f"{hit.kind}:{index}",
-                    "kind": hit.kind,
-                    "authority": score.authority,
-                    "groundedness": score.groundedness,
-                    "salience": score.salience,
-                    "standing_fn_version": score.standing_fn_version,
-                    "reality_class": reality_class,
-                    "explain": score.explain,
-                }
-            )
-        hit_count = len(hits)
-        grounded = counts.get("grounded", 0)
-        ungrounded_only = (
-            hit_count > 0
-            and grounded == 0
-            and any(counts.get(item, 0) for item in ungrounded)
-        )
-        standing_report = standing_abstention_report(standing_rows)
-        standing_report["p1_mirror"] = {
-            "boolean_ungrounded_only": ungrounded_only,
-            "standing_ungrounded_only": standing_report["abstention_gate"]["active"],
-            "zero_divergence": standing_report["abstention_gate"]["active"]
-            is ungrounded_only,
-        }
-        standing_report["legacy_reality_monitoring"] = {
-            "ungrounded_only": ungrounded_only,
-            "explain_only": True,
-        }
-        return {
-            "applied": True,
-            "classes": counts,
-            "grounded_hit_count": grounded,
-            "grounded_source_count": len(grounded_cids),
-            "risky_hit_ids": risky_hit_ids,
-            "ungrounded_only": ungrounded_only,
-            "shadow_only": False,
-            "critical_path": True,
-            "abstention_gate": {
-                "critical_path": True,
-                "shadow_only": False,
-                "trigger": "ungrounded_only",
-                "active": ungrounded_only,
-            },
-            "shadow_source": "RealityMonitor",
-            "shadow_tags_shadow_only": True,
-            "shadow_tags_critical_path": False,
-            "shadow_tags": shadow_tags,
-            "standing": standing_report,
-        }
-
-    @staticmethod
-    def _shadow_reality_monitor_tag(
-        monitor: RealityMonitor, hit: Hit
-    ) -> dict[str, Any]:
-        metadata = hit.metadata if isinstance(hit.metadata, dict) else {}
-        tag = monitor.tag(
-            source_type=str(metadata.get("source_type") or hit.kind),
-            actor=str(metadata.get("actor") or ""),
-            trust_tier=int(hit.trust_tier),
-            metadata={"reality_class": metadata.get("reality_class")},
-            provenance_count=len(hit.provenance),
-        )
-        explicit_class = (
-            str(metadata.get("reality_class") or "").strip().lower().replace("-", "_")
-        )
-        source_type = str(metadata.get("source_type") or hit.kind).strip().lower()
-        preserve_simulated = explicit_class in {"simulated", "simulation"} and (
-            hit.kind == "assertion"
-            or any(
-                marker in source_type
-                for marker in ("simulation", "synthetic", "generated", "hypothesis")
-            )
-        )
-        reality_class = "simulated" if preserve_simulated else tag.reality_class
-        return {
-            "reality_class": reality_class,
-            "confidence": tag.confidence,
-            "calibrated": tag.calibrated,
-            "signals": tag.signals,
-        }
-
-    @staticmethod
-    def _merge_schema_fast_path_reports(
-        first: dict[str, Any], second: dict[str, Any]
-    ) -> dict[str, Any]:
-        boosted = sorted(
-            set(first.get("boosted_hit_ids") or [])
-            | set(second.get("boosted_hit_ids") or [])
-        )
-        reasons: dict[str, Any] = {}
-        if isinstance(first.get("reasons"), dict):
-            reasons.update(first["reasons"])
-        if isinstance(second.get("reasons"), dict):
-            reasons.update(second["reasons"])
-        return {
-            "applied": bool(first.get("applied")) or bool(second.get("applied")),
-            "boost": second.get("boost", first.get("boost")),
-            "boosted_hit_ids": boosted,
-            "reasons": reasons,
-            "passes": [first, second],
-        }
-
-    def deep_search(
-        self,
-        query: str,
-        tenant_id: str,
-        branch: str = "main",
-        filt: dict[str, Any] | None = None,
-    ) -> RetrievalResult:
-        return self.retrieve(
-            query=query, tenant_id=tenant_id, branch=branch, deep=True, filt=filt
+        return self._independent_corroboration_report_from_evidence(
+            rows, missing_cids=missing
         )
 
-    def explain(
-        self, query: str, tenant_id: str, branch: str = "main"
-    ) -> dict[str, Any]:
-        result = self.retrieve(
-            query=query, tenant_id=tenant_id, branch=branch, deep=True
-        )
-        return result.to_dict()
+    @classmethod
+    def _independent_source_key(cls, ev: Evidence) -> str:
+        return cls._independent_source_key_from_evidence(ev)
 
     def as_of(
         self,
@@ -9580,45 +6979,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 else item.valid_from.replace(tzinfo=UTC),
                 str(item.id),
             ),
-        )
-
-    def correct(
-        self,
-        tenant_id: str,
-        user_id: str,
-        subject: str,
-        predicate: str,
-        object_value: str,
-        correction_text: str,
-        branch: str = "main",
-        confidence: float = 0.95,
-    ) -> str:
-        cid = self.append_evidence(
-            Evidence(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                actor="user",
-                source_type="correction",
-                content=correction_text,
-                trust_tier=0,
-                access_policy={"tenant": tenant_id},
-            ),
-            branch=branch,
-        )
-        return self.upsert_assertion(
-            Assertion(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                subject=subject,
-                predicate=predicate,
-                object=object_value,
-                confidence=confidence,
-                source_evidence_cids=[cid],
-                status="active",
-                trust_tier=0,
-                access_policy={"tenant": tenant_id},
-            ),
-            branch=branch,
         )
 
     def forget(
@@ -9840,22 +7200,24 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                     }
             if mode is ErasureMode.HARD_DELETE_LEGAL:
                 self.evidence.pop(key, None)
+                self._temporal_anchors_cache().pop(key, None)
                 for derived_cid in derived_cids:
-                    self.evidence.pop(
-                        self._evidence_key(tenant_id, branch, derived_cid), None
-                    )
+                    dkey = self._evidence_key(tenant_id, branch, derived_cid)
+                    self.evidence.pop(dkey, None)
+                    self._temporal_anchors_cache().pop(dkey, None)
             else:
                 ev.content = ""
                 ev.erased = True
                 ev.embedding = None
+                self._temporal_anchors_cache().pop(key, None)
                 for derived_cid in derived_cids:
-                    derived = self.evidence.get(
-                        self._evidence_key(tenant_id, branch, derived_cid)
-                    )
+                    dkey = self._evidence_key(tenant_id, branch, derived_cid)
+                    derived = self.evidence.get(dkey)
                     if derived:
                         derived.content = ""
                         derived.erased = True
                         derived.embedding = None
+                        self._temporal_anchors_cache().pop(dkey, None)
             for retained_cid, metadata in retained_derived.items():
                 retained = self.evidence.get(
                     self._evidence_key(tenant_id, branch, retained_cid)
@@ -10287,23 +7649,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
             ],
             "merge_log": [item for item in self.merge_log if merged_here(item)],
         }
-
-    def export_tenant_filtered(
-        self, tenant_id: str, access_context: dict[str, Any], ids: set[str] | None = None
-    ) -> dict[str, Any]:
-        return filter_export_for_context(
-            self.export_tenant(tenant_id) if ids is None else self.export_tenant(tenant_id, ids),
-            {**dict(access_context or {}), "tenant_id": tenant_id},
-            policy_max_sensitivity=self.policy.max_sensitivity,
-            evidence_gate=lambda row: derived_evidence_readable(
-                self,
-                row,
-                tenant_id=tenant_id,
-                branch=str(row.get("branch") or "main"),
-                filt={**dict(access_context or {}), "tenant_id": tenant_id},
-                policy=self.policy,
-            ),
-        )
 
     def branch(
         self,
@@ -10839,6 +8184,20 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 ev.access_policy,
                 decision,
             )
+            ev_key = self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
+            precomputed_anchors: list[str] | None = None
+            if not decision.redacted and ev.source_type != "learning_tool_result":
+                anchors_cache = self._temporal_anchors_cache()
+                precomputed_anchors = anchors_cache.get(ev_key)
+                if precomputed_anchors is None:
+                    precomputed_anchors = (
+                        extract_write_time_temporal_anchors(
+                            text, created_at=ev.created_at, actor=ev.actor
+                        )
+                        if text
+                        else []
+                    )
+                    anchors_cache[ev_key] = precomputed_anchors
             metadata = {
                 "actor": ev.actor,
                 "source_type": ev.source_type,
@@ -10852,7 +8211,13 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 ),
                 "privacy": privacy_metadata,
                 **_candidate_time_metadata(
-                    ev.created_at, ev.metadata, redacted=decision.redacted
+                    ev.created_at,
+                    ev.metadata,
+                    redacted=decision.redacted,
+                    text=text,
+                    actor=ev.actor,
+                    source_type=ev.source_type,
+                    precomputed_anchors=precomputed_anchors,
                 ),
             }
             if isinstance(ev.metadata.get("media_embedding"), dict):
@@ -11158,15 +8523,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
                 )
         return hits
 
-    @staticmethod
-    def _mark_retrieved_text_as_data(hits: list[Hit]) -> list[Hit]:
-        for hit in hits:
-            hit.metadata = {
-                **hit.metadata,
-                "retrieved_text": sanitize_retrieved_text(hit.text, hit.trust_tier),
-            }
-        return hits
-
     def _embedding_for_hit(
         self,
         hit: Hit,
@@ -11375,9 +8731,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
     def _embed_text(self, text: str) -> list[float]:
         return self.adapters.embedding.embed(text)
 
-    def _rrf(self, ranked_lists: list[list[Hit]], k: int, *, channel_weights=None) -> list[Hit]:
-        return rrf_fuse(ranked_lists, k, rrf_k=self.policy.rrf_k, channel_weights=channel_weights)
-
     def _mmr(
         self,
         query: str,
@@ -11401,135 +8754,22 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         )
 
     @staticmethod
-    def _u_curve_order(hits: list[Hit]) -> list[Hit]:
-        return u_curve_order(hits)
-
-    @staticmethod
-    def _fit_budget(hits: list[Hit], budget: int) -> tuple[list[Hit], int]:
-        return fit_budget(hits, budget)
-
-    @staticmethod
-    def _confidence(
-        query: str, hits: list[Hit], *, support_score: float | None = None
-    ) -> float:
-        if not hits:
-            return 0.0
-        scores = [
-            max(hit.score, 0.0) if math.isfinite(hit.score) else 0.0 for hit in hits
-        ]
-        max_score = max(scores, default=0.0)
-        weighted = 0.0
-        total = 0.0
-        ranked_scores = sorted(scores, reverse=True)
-        for rank, (hit, score) in enumerate(zip(hits, scores, strict=True), start=1):
-            relevance = score / max(max_score, 0.01)
-            trust = trust_weight(hit.trust_tier)
-            explicit = hit.metadata.get("confidence")
-            channel_count = len(
-                {
-                    part
-                    for part in hit.channel.split("+")
-                    if part and part != "candidate"
-                }
-            )
-            channel_support = min(channel_count / 3.0, 1.0)
-            provenance_support = min(len(hit.provenance) / 3.0, 1.0)
-            quality = (
-                0.03
-                + 0.25 * relevance
-                + 0.35 * trust
-                + 0.10 * channel_support
-                + 0.27 * provenance_support
-            )
-            if explicit is not None:
-                quality = 0.55 * _bounded_float(explicit, default=0.0) + 0.45 * quality
-            quality *= 0.55 + 0.45 * trust
-            # Common-scale weights preserve the finite-score ratio without
-            # overflowing when several individually finite scores are huge.
-            rank_weight = (relevance + 0.01 / max(max_score, 0.01)) / rank
-            weighted += max(0.0, min(1.0, quality)) * rank_weight
-            total += rank_weight
-        confidence = weighted / max(total, 0.01)
-        if len(ranked_scores) > 1:
-            margin = (ranked_scores[0] - ranked_scores[1]) / max(ranked_scores[0], 0.01)
-            confidence *= 0.90 + 0.10 * max(0.0, min(1.0, margin))
-        support = min(len(hits) / 3.0, 1.0)
-        confidence *= 0.85 + 0.15 * support
-        evidence_quality = max(0.0, min(1.0, confidence))
-        if support_score is not None and not math.isfinite(support_score):
-            return 0.0
-        query_support_score = (
-            support_score
-            if support_score is not None
-            else query_support(query, hits)["score"]
-        )
-        query_support_score = _bounded_float(query_support_score, default=0.0)
-        from mnemosyne.calibration import calibrate_retrieval_decision_confidence
-
-        top_raw = ranked_scores[0] if ranked_scores else 0.0
-        top_strength = min(1.0, math.log1p(max(0.0, top_raw)) / math.log1p(12.0)) if top_raw > 1.0 else max(0.25, min(1.0, top_raw))
-        if (
-            len(hits) in (2, 3)
-            and all(h.trust_tier == 0 for h in hits)
-            and any(
-                h.metadata.get("score_scale") in ("bm25", "reciprocal_rank")
-                or "bm25" in h.channel
-                for h in hits
-            )
-        ):
-            return calibrate_retrieval_decision_confidence(
-                evidence_quality,
-                query_support_score,
-                support_threshold=QUERY_SUPPORT_THRESHOLD,
-                top_score_strength=top_strength,
-            )
-        if len(hits) < 4:
-            if query_support_score < QUERY_SUPPORT_THRESHOLD:
-                return min(
-                    evidence_quality,
-                    0.05 * (query_support_score / QUERY_SUPPORT_THRESHOLD),
-                )
-            return evidence_quality
-        return calibrate_retrieval_decision_confidence(
-            evidence_quality,
-            query_support_score,
-            support_threshold=QUERY_SUPPORT_THRESHOLD,
-            top_score_strength=top_strength,
-        )
-
-    @staticmethod
-    def _prediction_set_size(hits: list[Hit], threshold: float) -> int:
-        """Per-example conformal set size (I8 / §7 #12) — not packet-relative."""
-        return conformal_prediction_set_size_for_hits(hits, threshold=threshold)
-
-    @staticmethod
     def _metadata_source_cids(metadata: dict[str, Any]) -> set[str]:
-        sources, _ = derived_source_cids({"metadata": metadata})
-        return set(sources)
+        return metadata_source_cids(metadata)
 
     def _derived_evidence_cids_forget(
         self, tenant_id: str, branch: str, cid: str
     ) -> list[str]:
-        affected = {cid}
-        derived: list[str] = []
-        changed = True
-        while changed:
-            changed = False
-            for item in self.evidence.in_branch(tenant_id, branch).values():
-                item_cid = item.cid
-                if (
-                    item.tenant_id != tenant_id
-                    or item.branch != branch
-                    or item.erased
-                    or not item_cid
-                    or item_cid in affected
-                ):
-                    continue
-                if affected.intersection(self._metadata_source_cids(item.metadata)):
-                    affected.add(item_cid)
-                    derived.append(item_cid)
-                    changed = True
-        return derived
+        candidates = [
+            (item.cid, item.metadata)
+            for item in self.evidence.in_branch(tenant_id, branch).values()
+            if item.tenant_id == tenant_id
+            and item.branch == branch
+            and not item.erased
+            and item.cid
+        ]
+        erased, _ = derived_evidence_forget_plan(cid, candidates, legal_blind=True)
+        return erased
 
     def _derived_evidence_forget_plan(
         self,
@@ -11537,36 +8777,21 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         branch: str,
         cid: str,
     ) -> tuple[list[str], dict[str, dict[str, Any]]]:
-        affected = {cid}
-        erased: list[str] = []
-        retained: dict[str, dict[str, Any]] = {}
-        changed = True
-        while changed:
-            changed = False
-            for item in self.evidence.in_branch(tenant_id, branch).values():
-                item_cid = item.cid
-                if (
-                    item.tenant_id != tenant_id
-                    or item.branch != branch
-                    or item.erased
-                    or not item_cid
-                    or item_cid in affected
-                ):
-                    continue
-                sources = self._metadata_source_cids(item.metadata)
-                if not affected.intersection(sources):
-                    continue
-                surviving_sources = sources - affected
-                if surviving_sources:
-                    retained[item_cid] = self._trim_metadata_source_cids(
-                        item.metadata, affected, source_type=item.source_type
-                    )
-                    continue
-                affected.add(item_cid)
-                retained.pop(item_cid, None)
-                erased.append(item_cid)
-                changed = True
-        return erased, retained
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        source_types: dict[str, str] = {}
+        for item in self.evidence.in_branch(tenant_id, branch).values():
+            if (
+                item.tenant_id != tenant_id
+                or item.branch != branch
+                or item.erased
+                or not item.cid
+            ):
+                continue
+            candidates.append((item.cid, item.metadata))
+            source_types[item.cid] = item.source_type
+        return derived_evidence_forget_plan(
+            cid, candidates, legal_blind=False, source_types=source_types
+        )
 
     @staticmethod
     def _trim_metadata_source_cids(
@@ -11575,7 +8800,7 @@ class LocalMemoryEngine(CanaryOverlayMixin):
         *,
         source_type: str = "",
     ) -> dict[str, Any]:
-        return trim_derived_source_cids(
+        return trim_metadata_source_cids(
             metadata, affected_cids, source_type=source_type
         )
 
@@ -11596,9 +8821,6 @@ class LocalMemoryEngine(CanaryOverlayMixin):
     def _require_branch(self, branch: str) -> None:
         if branch not in self.branches:
             raise ValueError(f"unknown branch: {branch}")
-
-    def to_json(self) -> str:
-        return json.dumps(self.export_all(), indent=2, sort_keys=True)
 
     def _export_branches(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []

@@ -1,0 +1,320 @@
+"""Unit & integration tests for integrations/codex/install.py local embedding setup."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import plistlib
+import tomllib
+
+import pytest
+
+from mnemosyne.hosts.query_embedding import inspect_store_vector_space
+from mnemosyne.models import Evidence
+from mnemosyne.sqlite_engine import SqliteEngine
+
+INSTALL_PATH = Path(__file__).resolve().parents[1] / "integrations/codex/install.py"
+EMB_PATH = Path(__file__).resolve().parents[1] / "integrations/codex/embedding_service.py"
+
+
+def _load_install():
+    spec = importlib.util.spec_from_file_location("install_under_test", INSTALL_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_emb():
+    spec = importlib.util.spec_from_file_location("emb_for_install_test", EMB_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_install_fresh_defaults_local_and_existing_requires_confirm(tmp_path):
+    installer = _load_install()
+    dest = tmp_path / "mnemosyne/codex"
+    dest.mkdir(parents=True)
+    (dest / "reader.json").write_text('{"provider": "openrouter", "model": "haiku"}\n')
+
+    # Fresh install without retrieval_config.py defaults to local and deploys media_embedding.py.
+    manifest = installer.install(dest, tmp_path / "bak1", state_dir=tmp_path / "state")
+    assert manifest["embedding_mode"] == "local"
+    assert (dest / "media_embedding.py").is_file()
+    assert (dest / "retrieval_config.py").is_file()
+    assert "UnixSocketEmbeddingProvider" in (dest / "retrieval_config.py").read_text()
+
+    # Existing install keeps retrieval_config.py when embedding_mode is omitted/keep.
+    (dest / "retrieval_config.py").write_text("SENTINEL = 'old'\n")
+    manifest_keep = installer.install(dest, tmp_path / "bak2")
+    assert "embedding_mode" not in manifest_keep
+    assert (dest / "retrieval_config.py").read_text() == "SENTINEL = 'old'\n"
+
+    # Switching an existing install requires confirm_vector_space_switch=True.
+    with pytest.raises(ValueError, match="confirm_vector_space_switch"):
+        installer.install(dest, tmp_path / "bak3", embedding_mode="local")
+
+    manifest_switch = installer.install(
+        dest,
+        tmp_path / "bak4",
+        embedding_mode="local",
+        embedding_model="BAAI/bge-small-en-v1.5",
+        embedding_dims=384,
+        confirm_vector_space_switch=True,
+        state_dir=tmp_path / "state",
+    )
+    assert manifest_switch["embedding_mode"] == "local"
+    assert (tmp_path / "bak4/retrieval_config.py").read_text() == "SENTINEL = 'old'\n"
+
+
+def test_install_launchagents_and_host_configs_surgical(tmp_path):
+    installer = _load_install()
+    dest = tmp_path / "mnemosyne/codex"
+    dest.mkdir(parents=True)
+    (dest / "reader.json").write_text('{"provider": "openrouter", "model": "haiku"}\n')
+    (dest / "retrieval_config.py").write_text("OLD = 1\n")
+
+    launchd_dir = tmp_path / "LaunchAgents"
+    launchd_dir.mkdir()
+    recall_plist = launchd_dir / "com.jake.mnemosyne-recall.plist"
+    recall_plist.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "com.jake.mnemosyne-recall",
+                "EnvironmentVariables": {
+                    "MNEMOSYNE_AGENT_ID": "claude",
+                    "MNEMOSYNE_EMBEDDING_URL": "https://openrouter.ai/api/v1/embeddings",
+                    "MNEMOSYNE_EMBEDDING_MODEL": "qwen/qwen3-embedding-8b",
+                    "MNEMOSYNE_EMBEDDING_DIMS": "4096",
+                    "MNEMOSYNE_RERANKER_URL": "http://127.0.0.1:8766/rerank",
+                    "MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER": "0.5",
+                },
+            }
+        )
+    )
+
+    codex_toml = tmp_path / "codex_config.toml"
+    codex_toml.write_text(
+        'model = "gpt-5"\n\n'
+        '[mcp_servers.other]\ncommand = "echo"\n\n'
+        '[mcp_servers.mnemosyne]\ncommand = "py"\n\n'
+        '[mcp_servers.mnemosyne.env]\n'
+        'PATH = "/usr/bin"\n'
+        'MNEMOSYNE_EMBEDDING_URL = "https://openrouter.ai/api/v1/embeddings"\n'
+        'MNEMOSYNE_EMBEDDING_MODEL = "qwen/qwen3-embedding-8b"\n'
+        'MNEMOSYNE_EMBEDDING_DIMS = "4096"\n'
+        'MNEMOSYNE_RERANKER_URL = "http://127.0.0.1:8766/rerank"\n\n'
+        '[hooks.state."test"]\ntrusted_hash = "sha256:abc"\n',
+        encoding="utf-8",
+    )
+    claude_json = tmp_path / "claude.json"
+    claude_json.write_text(
+        json.dumps(
+            {
+                "unrelated": {"keep": True},
+                "mcpServers": {
+                    "mnemosyne": {
+                        "command": "py",
+                        "env": {
+                            "MNEMOSYNE_AGENT_ID": "claude",
+                            "MNEMOSYNE_EMBEDDING_URL": "https://openrouter.ai/api/v1/embeddings",
+                            "MNEMOSYNE_EMBEDDING_MODEL": "qwen/qwen3-embedding-8b",
+                            "MNEMOSYNE_EMBEDDING_DIMS": "4096",
+                        },
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ag_json = tmp_path / "mcp_config.json"
+    ag_json.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "memory": {
+                        "command": "py",
+                        "env": {
+                            "MNEMOSYNE_AGENT_ID": "antigravity",
+                            "MNEMOSYNE_EMBEDDING_URL": "https://openrouter.ai/api/v1/embeddings",
+                            "MNEMOSYNE_EMBEDDING_MODEL": "qwen/qwen3-embedding-8b",
+                            "MNEMOSYNE_EMBEDDING_DIMS": "4096",
+                        },
+                    }
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    state_dir = tmp_path / "state"
+    providers_py = tmp_path / "providers/venv/bin/python"
+    manifest = installer.install(
+        dest,
+        tmp_path / "bak",
+        embedding_mode="local",
+        embedding_model="BAAI/bge-small-en-v1.5",
+        embedding_dims=384,
+        confirm_vector_space_switch=True,
+        install_launchagents_flag=True,
+        launchd_dir=launchd_dir,
+        state_dir=state_dir,
+        providers_python=providers_py,
+        update_host_configs_flag=True,
+        codex_config=codex_toml,
+        claude_config=claude_json,
+        antigravity_config=ag_json,
+    )
+    assert "com.jake.mnemosyne-embedding.plist" in manifest["launchagents"]
+    assert "com.jake.mnemosyne-recall.plist" in manifest["launchagents"]
+
+    emb_plist = plistlib.loads((launchd_dir / "com.jake.mnemosyne-embedding.plist").read_bytes())
+    assert emb_plist["ProgramArguments"][0] == str(providers_py)
+    assert emb_plist["EnvironmentVariables"] == {"HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false"}
+    assert "--model" in emb_plist["ProgramArguments"] and "BAAI/bge-small-en-v1.5" in emb_plist["ProgramArguments"]
+
+    rec_plist = plistlib.loads(recall_plist.read_bytes())
+    rec_env = rec_plist["EnvironmentVariables"]
+    assert rec_env["MNEMOSYNE_EMBEDDING_PROVIDER"] == "local"
+    assert rec_env["MNEMOSYNE_EMBEDDING_DIMS"] == "384"
+    assert rec_env["MNEMOSYNE_AGENT_ID"] == "claude"
+    assert "MNEMOSYNE_EMBEDDING_URL" not in rec_env
+    assert "MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER" not in rec_env
+
+    parsed_toml = tomllib.loads(codex_toml.read_text())
+    assert parsed_toml["model"] == "gpt-5"
+    assert parsed_toml["hooks"]["state"]["test"]["trusted_hash"] == "sha256:abc"
+    assert parsed_toml["mcp_servers"]["mnemosyne"]["env"]["MNEMOSYNE_EMBEDDING_PROVIDER"] == "local"
+    assert parsed_toml["mcp_servers"]["mnemosyne"]["env"]["MNEMOSYNE_EMBEDDING_DIMS"] == "384"
+    assert "MNEMOSYNE_EMBEDDING_URL" not in parsed_toml["mcp_servers"]["mnemosyne"]["env"]
+
+    parsed_claude = json.loads(claude_json.read_text())
+    assert parsed_claude["unrelated"] == {"keep": True}
+    assert parsed_claude["mcpServers"]["mnemosyne"]["env"]["MNEMOSYNE_AGENT_ID"] == "claude"
+    assert parsed_claude["mcpServers"]["mnemosyne"]["env"]["MNEMOSYNE_EMBEDDING_PROVIDER"] == "local"
+    assert "MNEMOSYNE_EMBEDDING_URL" not in parsed_claude["mcpServers"]["mnemosyne"]["env"]
+
+    parsed_ag = json.loads(ag_json.read_text())
+    assert parsed_ag["mcpServers"]["memory"]["env"]["MNEMOSYNE_AGENT_ID"] == "antigravity"
+    assert parsed_ag["mcpServers"]["memory"]["env"]["MNEMOSYNE_EMBEDDING_DIMS"] == "384"
+    assert "MNEMOSYNE_EMBEDDING_URL" not in parsed_ag["mcpServers"]["memory"]["env"]
+
+
+def test_install_reembed_flow_and_gate(tmp_path):
+    installer = _load_install()
+    emb = _load_emb()
+    root = tmp_path / "mnemosyne"
+    dest = root / "codex"
+    dest.mkdir(parents=True)
+    (dest / "reader.json").write_text('{"provider": "openrouter", "model": "haiku"}\n')
+    (dest / "retrieval_config.py").write_text("OLD = 1\n")
+
+    store = root / "codex-memory"
+    engine = SqliteEngine(store)
+    engine.append_evidence(
+        Evidence(
+            tenant_id="personal",
+            user_id="jake",
+            actor="user",
+            source_type="chat",
+            content="Main evidence",
+            embedding=[1.0, 0.0, 0.0, 0.0],
+            branch="main",
+        )
+    )
+    engine.branch("gbrain-history", frm="main", tenant_id="personal")
+    engine.append_evidence(
+        Evidence(
+            tenant_id="personal",
+            user_id="jake",
+            actor="import",
+            source_type="gbrain_fact",
+            content="History evidence",
+            embedding=[1.0, 0.0, 0.0, 0.0],
+            branch="gbrain-history",
+        ),
+        branch="gbrain-history",
+    )
+    engine.close()
+
+    with pytest.raises(ValueError, match="confirm_vector_space_switch"):
+        installer.install(dest, tmp_path / "bak_fail", reembed=True, store_path=store)
+
+    provider = emb.DeterministicTestBackend("BAAI/bge-small-en-v1.5", 384)
+    manifest = installer.install(
+        dest,
+        tmp_path / "bak_ok",
+        embedding_mode="local",
+        embedding_model="BAAI/bge-small-en-v1.5",
+        embedding_dims=384,
+        confirm_vector_space_switch=True,
+        state_dir=tmp_path / "state",
+        reembed=True,
+        store_path=store,
+        reembed_provider=provider,
+    )
+    assert manifest["reembed"]["after_space"]["dimensions"] == [384]
+    assert (tmp_path / "bak_ok/personal.db.bak").is_file()
+
+    verify_engine = SqliteEngine(store)
+    try:
+        assert inspect_store_vector_space(verify_engine, "personal", branch="ALL")["dimensions"] == [384]
+    finally:
+        verify_engine.close()
+
+
+def test_install_reembed_openrouter_uses_openrouter_provider(tmp_path, monkeypatch):
+    installer = _load_install()
+    emb = _load_emb()
+    root = tmp_path / "mnemosyne"
+    dest = root / "codex"
+    dest.mkdir(parents=True)
+    (dest / "reader.json").write_text('{"provider": "openrouter", "model": "haiku"}\n')
+    (dest / "retrieval_config.py").write_text("OLD = 1\n")
+
+    store = root / "codex-memory"
+    engine = SqliteEngine(store)
+    engine.append_evidence(
+        Evidence(
+            tenant_id="personal",
+            user_id="jake",
+            actor="user",
+            source_type="chat",
+            content="Main evidence",
+            embedding=[1.0, 0.0, 0.0, 0.0],
+            branch="main",
+        )
+    )
+    engine.close()
+
+    calls = []
+
+    def fake_build_openrouter_mrl_provider(*, api_key, dims, model, tenant_id="personal", **_kwargs):
+        calls.append({"api_key": api_key, "dims": dims, "model": model, "tenant_id": tenant_id})
+        return emb.DeterministicTestBackend(model, dims), object()
+
+    import mnemosyne.hosts.query_embedding as qe
+
+    monkeypatch.setattr(qe, "build_openrouter_mrl_provider", fake_build_openrouter_mrl_provider)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-openrouter")
+
+    manifest = installer.install(
+        dest,
+        tmp_path / "bak_or",
+        embedding_mode="openrouter-1024",
+        confirm_vector_space_switch=True,
+        reembed=True,
+        store_path=store,
+    )
+    assert calls == [
+        {
+            "api_key": "sk-test-openrouter",
+            "dims": 1024,
+            "model": "qwen/qwen3-embedding-8b",
+            "tenant_id": "personal",
+        }
+    ]
+    assert manifest["reembed"]["after_space"]["dimensions"] == [1024]
+    assert "qwen/qwen3-embedding-8b" in (dest / "retrieval_config.py").read_text()

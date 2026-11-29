@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 import math
 import os
+from pathlib import Path
 import re
 import socket
 import threading
@@ -46,9 +47,9 @@ class VectorSpaceIdentity:
 
 
 def _normalize_l2(values: Sequence[float], dims: int) -> list[float]:
-    if len(values) < dims:
+    if len(values) != dims:
         raise VectorSpaceMismatchError(
-            f"embedding vector has {len(values)} dimensions, expected at least {dims}"
+            f"embedding vector has {len(values)} dimensions, expected {dims}"
         )
     clipped = [float(values[i]) for i in range(dims)]
     if any(not math.isfinite(v) for v in clipped):
@@ -89,49 +90,85 @@ def assert_vector_space_compatible(
 def inspect_store_vector_space(
     engine: Any,
     tenant_id: str,
-    branch: str = "main",
+    branch: str | None = "main",
 ) -> dict[str, Any]:
     """Inspect active embedding dimensions per table without reading or returning private text."""
     from mnemosyne.sqlite_schema import unpack_embedding
 
     counts_by_dim: dict[int, int] = {}
     tables_report: dict[str, dict[str, Any]] = {}
+    all_branches = branch is None or branch == "ALL"
 
     if hasattr(engine, "_connect"):
         conn = engine._connect(tenant_id)
-        queries = (
-            (
-                "evidence",
-                "SELECT embedding FROM evidence WHERE tenant_id = ? AND branch = ? "
-                "AND erased = 0 AND retired_at IS NULL AND modality = 'text' "
-                "AND source_type != 'learning_tool_result'",
-                (tenant_id, branch),
-            ),
-            (
-                "assertions",
-                "SELECT embedding FROM assertions WHERE tenant_id = ? AND branch = ? "
-                "AND status IN ('active', 'contested')",
-                (tenant_id, branch),
-            ),
-            (
-                "observations",
-                "SELECT embedding FROM observations WHERE tenant_id = ? AND branch = ? "
-                "AND status = 'active'",
-                (tenant_id, branch),
-            ),
-            (
-                "preferences",
-                "SELECT embedding FROM preferences WHERE tenant_id = ? "
-                "AND COALESCE(json_extract(record, '$.status'), 'active') = 'active'",
-                (tenant_id,),
-            ),
-            (
-                "knowledge_pages",
-                "SELECT embedding FROM knowledge_pages WHERE tenant_id = ? AND branch = ? "
-                "AND status = 'active'",
-                (tenant_id, branch),
-            ),
-        )
+        if all_branches:
+            queries = (
+                (
+                    "evidence",
+                    "SELECT embedding FROM evidence WHERE tenant_id = ? "
+                    "AND erased = 0 AND retired_at IS NULL AND modality = 'text' "
+                    "AND source_type != 'learning_tool_result'",
+                    (tenant_id,),
+                ),
+                (
+                    "assertions",
+                    "SELECT embedding FROM assertions WHERE tenant_id = ? "
+                    "AND status IN ('active', 'contested')",
+                    (tenant_id,),
+                ),
+                (
+                    "observations",
+                    "SELECT embedding FROM observations WHERE tenant_id = ? "
+                    "AND status = 'active'",
+                    (tenant_id,),
+                ),
+                (
+                    "preferences",
+                    "SELECT embedding FROM preferences WHERE tenant_id = ? "
+                    "AND COALESCE(json_extract(record, '$.status'), 'active') = 'active'",
+                    (tenant_id,),
+                ),
+                (
+                    "knowledge_pages",
+                    "SELECT embedding FROM knowledge_pages WHERE tenant_id = ? "
+                    "AND status = 'active'",
+                    (tenant_id,),
+                ),
+            )
+        else:
+            queries = (
+                (
+                    "evidence",
+                    "SELECT embedding FROM evidence WHERE tenant_id = ? AND branch = ? "
+                    "AND erased = 0 AND retired_at IS NULL AND modality = 'text' "
+                    "AND source_type != 'learning_tool_result'",
+                    (tenant_id, branch),
+                ),
+                (
+                    "assertions",
+                    "SELECT embedding FROM assertions WHERE tenant_id = ? AND branch = ? "
+                    "AND status IN ('active', 'contested')",
+                    (tenant_id, branch),
+                ),
+                (
+                    "observations",
+                    "SELECT embedding FROM observations WHERE tenant_id = ? AND branch = ? "
+                    "AND status = 'active'",
+                    (tenant_id, branch),
+                ),
+                (
+                    "preferences",
+                    "SELECT embedding FROM preferences WHERE tenant_id = ? "
+                    "AND COALESCE(json_extract(record, '$.status'), 'active') = 'active'",
+                    (tenant_id,),
+                ),
+                (
+                    "knowledge_pages",
+                    "SELECT embedding FROM knowledge_pages WHERE tenant_id = ? AND branch = ? "
+                    "AND status = 'active'",
+                    (tenant_id, branch),
+                ),
+            )
         lock = getattr(engine, "_lock", None)
         for table, sql, params in queries:
             try:
@@ -170,7 +207,7 @@ def inspect_store_vector_space(
         ev_unembedded = 0
         ev_dims: set[int] = set()
         for row in exported.get("evidence", []):
-            if row.get("branch", "main") != branch or row.get("erased") or row.get("retired_at"):
+            if (not all_branches and row.get("branch", "main") != branch) or row.get("erased") or row.get("retired_at"):
                 continue
             if row.get("source_type") == "learning_tool_result":
                 continue
@@ -191,12 +228,48 @@ def inspect_store_vector_space(
     dims_sorted = sorted(counts_by_dim)
     return {
         "tenant_id": tenant_id,
-        "branch": branch,
+        "branch": "ALL" if all_branches else branch,
         "dimensions": dims_sorted,
         "counts_by_dim": counts_by_dim,
         "tables": tables_report,
         "mixed": len(dims_sorted) > 1,
     }
+
+
+_DEFAULT_LOCAL_MODEL = "BAAI/bge-small-en-v1.5"
+_DEFAULT_LOCAL_DIMS = 384
+_DEFAULT_LOCAL_DIMS_BY_MODEL: dict[str, int] = {
+    "Qwen/Qwen3-Embedding-0.6B": 1024,
+    "google/embeddinggemma-300m": 768,
+    "BAAI/bge-small-en-v1.5": 384,
+}
+_DEFAULT_LOCAL_QUERY_PREFIXES: dict[str, str] = {
+    "BAAI/bge-small-en-v1.5": "Represent this sentence for searching relevant passages: ",
+    "Qwen/Qwen3-Embedding-0.6B": (
+        "Instruct: Given a query, retrieve relevant passages that answer the query\nQuery: "
+    ),
+    "google/embeddinggemma-300m": "task: search result | query: ",
+}
+
+
+def _parse_positive_int(raw: str, name: str) -> int:
+    stripped = raw.strip()
+    if not stripped or not stripped.isdigit():
+        raise ValueError(f"{name} must be a positive integer")
+    value = int(stripped)
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _parse_positive_float(raw: str, name: str) -> float:
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(f"{name} must be a positive finite float")
+    value = float(stripped)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be a positive finite float")
+    return value
 
 
 @dataclass(frozen=True)
@@ -208,13 +281,80 @@ class UnixSocketEmbeddingProvider:
     """
 
     socket_path: str
-    model: str = "BAAI/bge-small-en-v1.5"
-    dims: int = 384
-    query_prefix: str = "Represent this sentence for searching relevant passages: "
+    model: str = _DEFAULT_LOCAL_MODEL
+    dims: int = _DEFAULT_LOCAL_DIMS
+    query_prefix: str = _DEFAULT_LOCAL_QUERY_PREFIXES[_DEFAULT_LOCAL_MODEL]
     timeout_seconds: float = 5.0
     name: str = "unix-local-embedding"
     max_batch: int = 64
     verify_space: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.socket_path, str) or not self.socket_path.strip():
+            raise ValueError("socket_path must be a non-empty string")
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise ValueError("model must be a non-empty string")
+        if type(self.dims) is not int or self.dims <= 0:
+            raise ValueError("dims must be a positive integer")
+        if (
+            not isinstance(self.timeout_seconds, (int, float))
+            or isinstance(self.timeout_seconds, bool)
+            or not math.isfinite(float(self.timeout_seconds))
+            or float(self.timeout_seconds) <= 0.0
+        ):
+            raise ValueError("timeout_seconds must be a positive finite number")
+        if type(self.max_batch) is not int or self.max_batch <= 0:
+            raise ValueError("max_batch must be a positive integer")
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        prefix: str = "MNEMOSYNE",
+        state_dir: str | Path | None = None,
+    ) -> UnixSocketEmbeddingProvider:
+        """Build a zero-egress UnixSocketEmbeddingProvider strictly from local env settings."""
+        if state_dir is not None:
+            default_state = Path(state_dir).expanduser()
+        else:
+            default_state = Path(
+                os.environ.get(f"{prefix}_HOST_STATE", Path.home() / ".local/state/mnemosyne")
+            ).expanduser()
+        raw_socket = os.environ.get(f"{prefix}_EMBEDDING_SOCKET")
+        if raw_socket is None:
+            socket_path = str(default_state / "embedding.sock")
+        else:
+            socket_path = os.path.expanduser(raw_socket.strip())
+            if not socket_path:
+                raise ValueError(f"{prefix}_EMBEDDING_SOCKET must not be empty when set")
+        raw_model = os.environ.get(f"{prefix}_EMBEDDING_MODEL")
+        model = _DEFAULT_LOCAL_MODEL if raw_model is None else raw_model.strip()
+        if not model:
+            raise ValueError(f"{prefix}_EMBEDDING_MODEL must not be empty when set")
+        raw_dims = os.environ.get(f"{prefix}_EMBEDDING_DIMS")
+        dims = (
+            _DEFAULT_LOCAL_DIMS_BY_MODEL.get(model, _DEFAULT_LOCAL_DIMS)
+            if raw_dims is None
+            else _parse_positive_int(raw_dims, f"{prefix}_EMBEDDING_DIMS")
+        )
+        raw_prefix = os.environ.get(f"{prefix}_EMBEDDING_QUERY_PREFIX")
+        if raw_prefix is not None:
+            query_prefix = raw_prefix
+        else:
+            query_prefix = _DEFAULT_LOCAL_QUERY_PREFIXES.get(model, "")
+        raw_timeout = os.environ.get(f"{prefix}_LOCAL_EMBEDDING_TIMEOUT")
+        timeout_seconds = (
+            5.0
+            if raw_timeout is None
+            else _parse_positive_float(raw_timeout, f"{prefix}_LOCAL_EMBEDDING_TIMEOUT")
+        )
+        return cls(
+            socket_path=socket_path,
+            model=model,
+            dims=dims,
+            query_prefix=query_prefix,
+            timeout_seconds=timeout_seconds,
+        )
 
     @property
     def vector_space(self) -> VectorSpaceIdentity:
@@ -241,6 +381,8 @@ class UnixSocketEmbeddingProvider:
         if not isinstance(reply, dict):
             raise ValueError("local embedding daemon reply must be a JSON object")
         if "error" in reply:
+            if reply["error"] == "vector_space_mismatch":
+                raise VectorSpaceMismatchError(f"local embedding daemon error: {reply['error']}")
             raise RuntimeError(f"local embedding daemon error: {reply['error']}")
         return reply
 
@@ -260,17 +402,7 @@ class UnixSocketEmbeddingProvider:
 
     def health(self) -> dict[str, Any]:
         reply = self._rpc({"op": "health"})
-        if self.verify_space:
-            reply_model = reply.get("model")
-            reply_dims = reply.get("dimensions")
-            if isinstance(reply_model, str) and reply_model and reply_model != self.model:
-                raise VectorSpaceMismatchError(
-                    f"Local embedding daemon serves {reply_model!r}, expected {self.model!r}."
-                )
-            if type(reply_dims) is int and reply_dims < self.dims:
-                raise VectorSpaceMismatchError(
-                    f"Local embedding daemon max dims={reply_dims} < required {self.dims}."
-                )
+        self._check_reply_space(reply)
         return reply
 
     def _embed_one(self, text: str, *, sensitive: bool) -> list[float]:
@@ -328,14 +460,27 @@ class UnixSocketEmbeddingProvider:
         return out
 
     def embed_query(self, query: str) -> list[float]:
+        if not isinstance(query, str) or not query:
+            raise ValueError("query must be a non-empty string")
         prefix = self.query_prefix
         text = query if (not prefix or query.startswith(prefix)) else prefix + query
         return self.embed(text)
 
     def embed_query_sensitive(self, query: str) -> list[float]:
+        if not isinstance(query, str) or not query:
+            raise ValueError("query must be a non-empty string")
         prefix = self.query_prefix
         text = query if (not prefix or query.startswith(prefix)) else prefix + query
         return self.embed_sensitive(text)
+
+
+def local_embedding_provider_from_env(
+    prefix: str = "MNEMOSYNE",
+    *,
+    state_dir: str | Path | None = None,
+) -> UnixSocketEmbeddingProvider:
+    """Convenience factory returning a zero-egress :class:`UnixSocketEmbeddingProvider` from env."""
+    return UnixSocketEmbeddingProvider.from_env(prefix=prefix, state_dir=state_dir)
 
 
 OPENROUTER_QWEN3_8B_MODEL = "qwen/qwen3-embedding-8b"

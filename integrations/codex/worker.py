@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 
 from runtime import ROOT, STATE, TENANT, USER, open_facade
@@ -44,6 +45,19 @@ def main():
             if hasattr(facade.engine, "expire_working"):
                 expired = facade.engine.expire_working(TENANT, expired_at=datetime.now(timezone.utc))
                 report["working_memory_expired"] = len(expired)
+            if getattr(facade, "queue", None) is not None:
+                report["stage"] = "consolidation_enqueue"
+                from mnemosyne.consolidation import enqueue_host_consolidation
+
+                runtime = facade.tools._learning_runtime() if hasattr(facade, "tools") else None
+                report["consolidation_enqueue"] = enqueue_host_consolidation(
+                    facade.engine,
+                    facade.queue,
+                    tenant_id=TENANT,
+                    user_id=USER,
+                    checkpoint_path=STATE / "consolidation-watermark.json",
+                    runtime=runtime,
+                )
             report["stage"] = "queued_work"
             handlers = RuntimeJobHandlers(
                 facade.engine, facade.queue, metrics=facade.tools.metrics,
@@ -62,6 +76,10 @@ def main():
                 report["processed"].append({"id": job.id, "kind": job.kind, "status": job.status})
                 if job.kind in {"consolidate_evidence", "consolidate_sleep"}:
                     break
+            from mnemosyne.queue import InProcessQueue
+
+            if getattr(facade, "runtime_state", None) is not None and isinstance(facade.queue, InProcessQueue):
+                facade.runtime_state.save_queue(facade.queue)
             report["queue"] = facade.queue.snapshot()
             report["stage"] = "project_memory"
             from mnemosyne.hosts.project_memory import advance_project_memory
@@ -96,13 +114,29 @@ def main():
     finally:
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination = STATE / "worker-status.json"
-        temporary = destination.with_suffix(".tmp")
-        with temporary.open("w") as stream:
-            temporary.chmod(0o600)
-            json.dump(report, stream, default=str)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(destination)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=destination.parent,
+                prefix=f".{destination.stem}.{os.getpid()}.",
+                suffix=".tmp",
+                delete=False,
+            ) as stream:
+                tmp_path = stream.name
+                os.chmod(tmp_path, 0o600)
+                json.dump(report, stream, default=str)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, destination)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

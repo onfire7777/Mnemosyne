@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import numpy as np
+import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
@@ -135,6 +136,8 @@ def test_loopback_cross_encoder_discovery_and_logit_sigmoid(monkeypatch):
         assert 0.95 < ranked[0].score < 1.0
         assert 0.0 < ranked[1].score < 0.05
         assert ranked[0].metadata["rerank_raw_score"] == 4.0
+        assert ranked[0].metadata["rerank_is_neural"] is True
+        assert ranked[1].metadata["rerank_is_neural"] is True
     finally:
         server.shutdown()
         server.server_close()
@@ -144,6 +147,46 @@ def test_loopback_cross_encoder_discovery_and_logit_sigmoid(monkeypatch):
     assert isinstance(adapters.embedding, HashingEmbeddingProvider)
     assert isinstance(adapters.reranker, LocalSimilarityReranker)
     assert isinstance(discover_local_embedding_provider(allow_loopback_http=False, allow_inprocess_onnx=False), HashingEmbeddingProvider)
+
+
+def test_local_similarity_reranker_provenance_and_hashing_wrapper_detection():
+    from mnemosyne.hosts.query_embedding import ScopedQueryEmbeddingProvider
+    from mnemosyne.models import Hit
+    from mnemosyne.retrieval import is_hashing_embedding_provider, is_neural_rerank_metadata
+
+    hashing = HashingEmbeddingProvider(dims=32)
+    scoped_hashing = ScopedQueryEmbeddingProvider(hashing)
+    assert is_hashing_embedding_provider(hashing) is True
+    assert is_hashing_embedding_provider(scoped_hashing) is True
+    assert is_hashing_embedding_provider(None) is True
+
+    class SemanticStub:
+        name = "semantic-stub"
+        dims = 4
+
+        def embed(self, text: str) -> list[float]:
+            return [1.0, 0.0, 0.0, 0.0] if "alpha" in text else [0.0, 1.0, 0.0, 0.0]
+
+    semantic = SemanticStub()
+    assert is_hashing_embedding_provider(semantic) is False
+    assert is_hashing_embedding_provider(ScopedQueryEmbeddingProvider(semantic)) is False
+
+    hit = Hit(id="h1", kind="evidence", tenant_id="t", branch="main", text="alpha note", score=0.4, channel="dense")
+    hash_ranked = LocalSimilarityReranker(embedding_provider=hashing).rerank("alpha", [hit], 1)
+    assert hash_ranked[0].metadata["rerank_is_neural"] is False
+    assert "dense_score" not in hash_ranked[0].metadata
+    assert is_neural_rerank_metadata(hash_ranked[0].metadata) is False
+
+    sem_ranked = LocalSimilarityReranker(embedding_provider=semantic).rerank("alpha", [hit], 1)
+    assert sem_ranked[0].metadata["rerank_is_neural"] is False
+    assert sem_ranked[0].metadata["dense_score"] == pytest.approx(1.0)
+    assert is_neural_rerank_metadata(sem_ranked[0].metadata) is False
+
+    # Legacy http-reranker remains neural unless rerank_is_neural=False is explicit
+    assert is_neural_rerank_metadata({"reranker": "http-reranker"}) is True
+    assert is_neural_rerank_metadata({"reranker": "http-reranker", "rerank_is_neural": False}) is False
+    assert is_neural_rerank_metadata({"reranker": "onnx-reranker", "rerank_is_neural": True}) is True
+    assert is_neural_rerank_metadata({"reranker": "onnx-reranker", "rerank_is_neural": 1}) is False
 
 
 def test_engine_quantized_prefilter_custody_parity():

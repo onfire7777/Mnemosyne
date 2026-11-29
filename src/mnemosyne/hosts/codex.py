@@ -7,8 +7,10 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from mnemosyne.experience.integration import _after_outcomes, build_learning_runtime
@@ -889,11 +891,68 @@ class CodexAdapter:
                 receipt = runtime.writer.read(self.tenant_id)["receipts"].get(receipt_id, {})
                 lesson_ids = {item["item_id"] for item in receipt.get("items", [])
                               if item.get("kind") == "lesson"}
+                served_ids = {item["item_id"] for item in receipt.get("items", [])}
                 usage = state.get("completed_memory_uses", {}).get(turn_id, {})
-                reports = usage.get("verification_reports", []) if usage.get("receipt_id") == receipt_id else []
-                events = _bound_verifications(row["tool_events"], reports, receipt_id,
-                    episode.get("used_lessons", []), lesson_ids,
-                    {item["item_id"] for item in receipt.get("items", [])})
+                matched_usage = usage if receipt_id and usage.get("receipt_id") == receipt_id else {}
+                reports = matched_usage.get("verification_reports", [])
+                used_items = list(dict.fromkeys([
+                    *matched_usage.get("used_items", []),
+                    *episode.get("cited_cids", []),
+                ]))
+                events = _bound_verifications(
+                    row["tool_events"],
+                    reports,
+                    receipt_id,
+                    episode.get("used_lessons", []),
+                    lesson_ids,
+                    served_ids,
+                )
+                if receipt_id and used_items:
+                    from mnemosyne.hosts.memory_checks import contracts_current, observed_memory_checks
+
+                    late_call_ids = {
+                        ev.get("call_id")
+                        for ev in row["tool_events"]
+                        if isinstance(ev, dict) and ev.get("call_id")
+                    }
+                    existing_call_ids = {
+                        ev.get("call_id")
+                        for ev in [*episode.get("tool_events", []), *events]
+                        if isinstance(ev, dict) and ev.get("call_id")
+                    }
+                    all_events = [*episode.get("tool_events", []), *events]
+                    checks = observed_memory_checks(
+                        receipt,
+                        used_items,
+                        all_events,
+                        lambda cids: runtime._sources_live(self.tenant_id, cids, self.user_id),
+                        target_is_current=lambda key, contracts: contracts_current(
+                            facade.engine, self.tenant_id, self.user_id, key, contracts
+                        ),
+                    )
+                    for check in checks:
+                        checked_ids = set(check.get("checked_call_ids") or ())
+                        if late_call_ids and not (checked_ids & late_call_ids):
+                            continue
+                        target_id = (check.get("target_ids") or [None])[0]
+                        references = [
+                            report
+                            for report in reports
+                            if report.get("item_id", report.get("skill_id")) == target_id
+                        ]
+                        if references and not any(
+                            report.get("call_id") == check.get("call_id")
+                            and report.get("check_id") == check.get("check_id")
+                            for report in references
+                        ):
+                            continue
+                        call_id = check.get("call_id")
+                        if call_id in existing_call_ids:
+                            call_id = f"{call_id}:memory_check:{target_id}"
+                        if call_id in existing_call_ids:
+                            continue
+                        existing_call_ids.add(call_id)
+                        events.append({**check, "call_id": call_id})
                 runtime.reconcile_host_tool_events(self.tenant_id, self.user_id, session,
                                                   row["episode_id"], events)
             except (KeyError, ValueError, PermissionError) as error:
@@ -989,6 +1048,39 @@ class CodexAdapter:
             raise ValueError("memory reporting receipt scope does not match the current turn")
         return receipt
 
+    @staticmethod
+    def _context_text(context: Mapping[str, Any]) -> str:
+        """Prefer compact compiled_context text for host injection, falling back to _context_text."""
+        compiled = context.get("compiled_context")
+        if isinstance(compiled, Mapping):
+            text = compiled.get("text")
+            if isinstance(text, str) and text.strip():
+                delivery = context.get("context_delivery")
+                budget = (
+                    delivery.get("delivery_byte_budget")
+                    if isinstance(delivery, Mapping)
+                    else None
+                )
+                if isinstance(budget, int) and not isinstance(budget, bool) and budget >= 0:
+                    if budget == 0:
+                        return ""
+                    if len(text.encode("utf-8")) > budget:
+                        kept: list[str] = []
+                        for line in text.splitlines():
+                            candidate = "\n".join([*kept, line]) if kept else line
+                            if len(candidate.encode("utf-8")) <= budget:
+                                kept.append(line)
+                            else:
+                                break
+                        if len(kept) >= 2 or (len(kept) == 1 and not kept[0].startswith("### ")):
+                            return "\n".join(kept)
+                        return ""
+                return text
+        fallback = context.get("_context_text")
+        if isinstance(fallback, str):
+            return fallback
+        return json.dumps(context, ensure_ascii=False, default=str)
+
     def _report_capabilities(self, facade, state, path, session, payload):
         """Refresh unconsumed context from a current, explicitly supplied manifest."""
         manifest = _tool_manifest(payload)
@@ -1017,7 +1109,7 @@ class CodexAdapter:
         context = self._prepare(facade, state, path, session)
         return {"receipt_id": context["receipt_id"], "available_tools": manifest,
                 "capabilities_status": "current_client_manifest", "refreshed": True,
-                "context": context.get("_context_text", json.dumps(context, ensure_ascii=False, default=str)),
+                "context": self._context_text(context),
                 "_mnemosyne_delivery": {"correlation_id": state["correlation_id"],
                     "session_id": session, "turn_id": state["turn_id"], "receipt_id": context["receipt_id"],
                     "status": "prepared", "degraded": os.environ.get("MNEMOSYNE_LOCAL_RECALL") == "1"}}
@@ -1533,9 +1625,7 @@ class CodexAdapter:
                 },
                 "hookSpecificOutput": {
                     "hookEventName": event,
-                    "additionalContext": context.get(
-                        "_context_text", json.dumps(context, ensure_ascii=False, default=str)
-                    ),
+                    "additionalContext": self._context_text(context),
                 },
             }
 

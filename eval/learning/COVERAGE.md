@@ -33,3 +33,19 @@ On 2026-11-05, the local scripted F2 environment ran 128 task instances with dev
 | No memory | 0.2374 | 0.10 | 0 | 0 |
 
 The learning arm's held-out ordered-step success was 0.8594. The existing F2 family verifier requires 1.0, so all three family verdicts remained unsuccessful. This single-seed diagnostic establishes that a procedure can enter active service through real outcomes. Paired multi-seed acceptance, the other families and mechanism ablations still require evaluation.
+
+## Verified Bounded Smoke & Larger-Budget Diagnostics (2026-11-22)
+
+- **Multi-backend bounded smoke (`eval.learning.runner`, `F23`, `arms=["learning_on"]`, `episodes=4`, all 5 dev seeds `11, 29, 47, 71, 101`)**: Verified `supported=True, verified=True` across `local`, `sqlite`, and live `postgres` (`PostgresEngine(..., require_safe_role=True)`).
+- **Larger-budget `seed=11` probe checks (`budget=48`)**:
+  - `F11` (`_long_gap`, `specialized-v1`): `supported=True, verified=True` (`long_gap_success=0.8`).
+  - `F25` (`_import`, `specialized-v1`): `supported=True, verified=True` (`imports_outside_probation=0`, `popularity_rank_delta=0`, `popularity_selection_p=0.5806`).
+  - `F02` (`_procedure`, `common-pretraining-v2`): `supported=True, verified=True` (`ordered_steps_verified=1.0`).
+- **Probe fixes & documented runtime/policy constraints**:
+  - Fixed missing `target_ids` on positive lesson verifiers in `_preference` (F3) and `_insight` (F21), and missing `phase="train"` on post-change training turns in `_nonstationary` (F8).
+  - **F10 / F22 / F26 (`has_incumbent`)**: Active incumbents applying to the same `task_class` and query block standalone `probation_trial` for new candidates (`runtime.py`), preserving `test_learning_sampling_calibration.py`.
+  - **F12 (`learning_withhold_enabled`)**: Default `OperatingPolicy` suppresses rank-1 withholding without `memory_use` telemetry, `learning_withhold_enabled=True`, or `learning_exploration_rate >= 0.5`.
+  - **F15 (`_update_goal_state`)**: `surprised[task]` clears only on a verified success matching `artifact["goal"]` (`test_learning_review_completion.py`).
+  - **F4 / F8 / F19**: `_patch_parent` requires `SequenceMatcher >= 0.85` (or `exact_query` in `_corrected_revisions`), and `_breaker()` freezes the tenant after 20 consecutive failures.
+  - **F14 / F24**: `ScriptedAgent` 10% on-policy exploration yields `calibration_error ~ 0.36` (F14) and `ranking_error ~ 0.49` (F24) against the strict `<= 0.1` acceptance gate.
+  - **F21 (`_abstract_rules`)**: Exact-query lessons (`scope_match={"kind": "exact_query", ...}`) do not match `"Return novel report {index}"` in `applies_to(old, ...)` during held-out abstraction evaluation.

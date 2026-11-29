@@ -41,14 +41,23 @@ import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
+from mnemosyne._temporal_anchors import normalize_temporal_anchors
 from mnemosyne.algorithms import normalized_mmr_context
-from mnemosyne.calibration import CalibrationSet, conformal_threshold, should_abstain
+from mnemosyne.calibration import (
+    CalibrationSet,
+    calibrate_neural_margin_confidence,
+    conformal_threshold,
+    neural_rerank_margin_signal,
+    resolve_neural_rerank_logit,
+    should_abstain,
+)
 from mnemosyne.cid_lists import shared_or_copy
 from mnemosyne.models import Hit, RetrievalResult, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy
+from mnemosyne.premise_verifier import PremiseConsistencyVerifier
 from mnemosyne.retrieval import (
     GLOBAL_SENSEMAKING_CHANNEL,
     GLOBAL_SENSEMAKING_MODE,
@@ -66,6 +75,8 @@ from mnemosyne.retrieval import (
     filter_derived_adapter_hits,
     gist_support_report,
     global_sensemaking_projection,
+    is_hashing_embedding_provider,
+    is_neural_rerank_metadata,
     normalise_query_term,
     TimeWindow,
     query_mode_from_filter,
@@ -303,7 +314,7 @@ def _adapter_cache_key(ops: RetrievalPipelineOps) -> tuple[Any, ...]:
     return (
         ops.adapters.embedding.name,
         ops.adapters.embedding.dims,
-        ops.adapters.reranker.name,
+        ops.adapters.reranker.name if ops.adapters.reranker is not None else None,
         ops.adapters.lexical_backend,
         ops.adapters.graph_backend,
     )
@@ -1015,6 +1026,31 @@ def _resolve_candidate_times(
     return times
 
 
+def _hit_temporal_anchor_dates(hit: Hit) -> list[date]:
+    anchors = normalize_temporal_anchors(hit.metadata.get("temporal_anchors"))
+    out: list[date] = []
+    for iso in anchors:
+        try:
+            out.append(date.fromisoformat(iso))
+        except ValueError:
+            continue
+    return out
+
+
+def _anchor_date_utc_interval(
+    anchor_date: date, window_tz: tzinfo | None, *, use_local_tz: bool = False
+) -> tuple[datetime, datetime]:
+    next_day = anchor_date + timedelta(days=1)
+    if use_local_tz:
+        day_start = datetime(anchor_date.year, anchor_date.month, anchor_date.day, 0, 0).astimezone()
+        day_end = datetime(next_day.year, next_day.month, next_day.day, 0, 0).astimezone()
+    else:
+        tz = window_tz or timezone.utc
+        day_start = datetime(anchor_date.year, anchor_date.month, anchor_date.day, 0, 0, tzinfo=tz)
+        day_end = datetime(next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=tz)
+    return day_start.astimezone(timezone.utc), day_end.astimezone(timezone.utc)
+
+
 def _hit_window_bounds(
     hit: Hit,
     window: TimeWindow,
@@ -1024,6 +1060,29 @@ def _hit_window_bounds(
 ) -> tuple[datetime, datetime] | None:
     if window.axis == "event":
         interval = _event_time_interval(hit)
+        if interval is None:
+            anchor_dates = _hit_temporal_anchor_dates(hit)
+            if anchor_dates:
+                w_start = window.start.astimezone(timezone.utc)
+                w_end = window.end.astimezone(timezone.utc)
+                tz = window.start.tzinfo or timezone.utc
+                use_local_tz = (
+                    type(tz) is timezone
+                    and (
+                        tz is not timezone.utc
+                        or window.start.utcoffset() != window.end.utcoffset()
+                    )
+                )
+                first_interval: tuple[datetime, datetime] | None = None
+                for d in anchor_dates:
+                    cand = _anchor_date_utc_interval(d, tz, use_local_tz=use_local_tz)
+                    if first_interval is None:
+                        first_interval = cand
+                    if cand[0] < w_end and cand[1] > w_start:
+                        interval = cand
+                        break
+                if interval is None:
+                    interval = first_interval
         if interval is None:
             source_created = times.get(hit.id) if not bare_happen else None
             if source_created is not None:
@@ -1249,11 +1308,8 @@ def _time_window_route(
         fallback_scored: list[tuple[float, Hit]] = []
         for hit in ranked:
             if window.axis == "event":
-                interval = _event_time_interval(hit)
-                if interval is not None:
-                    cand_time = interval[0]
-                else:
-                    cand_time = times.get(hit.id) if not bare_happen else None
+                bounds = _hit_window_bounds(hit, window, times, bare_happen=bare_happen)
+                cand_time = bounds[0] if bounds is not None else None
             else:
                 cand_time = times.get(hit.id)
             if cand_time is None and (window.axis != "event" or not bare_happen):
@@ -2038,7 +2094,7 @@ def _run_global_sensemaking(
         "adapters": {
             "embedding": ops.adapters.embedding.name,
             "embedding_dims": ops.adapters.embedding.dims,
-            "reranker": ops.adapters.reranker.name,
+            "reranker": ops.adapters.reranker.name if ops.adapters.reranker is not None else None,
             "lexical_backend": ops.adapters.lexical_backend,
             "graph_backend": ops.adapters.graph_backend,
         },
@@ -2506,7 +2562,7 @@ def run_retrieval_pipeline(
                 if include_operational
                 else {**effective_filter, "_exclude_operational_evidence": True}
             )
-            use_dense_win = ops.adapters.embedding.name != "local-hashing"
+            use_dense_win = not is_hashing_embedding_provider(ops.adapters.embedding)
 
             def _win_vector() -> list[Hit]:
                 if not use_dense_win:
@@ -2663,7 +2719,7 @@ def run_retrieval_pipeline(
             lexical = ops.lexical_search(query, width, effective_filter)
             dense = (
                 ops.vector_search(query, width, effective_filter)
-                if ops.adapters.embedding.name != "local-hashing" else []
+                if not is_hashing_embedding_provider(ops.adapters.embedding) else []
             )
             lexical = [hit for hit in lexical if is_passage(hit)]
             dense = [hit for hit in dense if is_passage(hit)]
@@ -2753,11 +2809,50 @@ def run_retrieval_pipeline(
         {
             (hit.kind, hit.id): float(hit.score)
             for hit in (window_dense_aux if window is not None else dense)
-            if hit.metadata.get("stored_embedding_used") and math.isfinite(float(hit.score))
+            if (
+                (
+                    "stored_embedding_used" in hit.metadata
+                    or "stored_embedding" in hit.metadata
+                    or str(hit.channel).startswith("dense")
+                )
+                and not hit.metadata.get("dense_source_cids")
+                and math.isfinite(float(hit.score))
+            )
         }
-        if ops.adapters.embedding.name != "local-hashing"
+        if not is_hashing_embedding_provider(ops.adapters.embedding)
+        and (passage_graph is None or window is not None)
         else {}
     )
+
+    def _stamp_dense_scores(hits_seq: list[Hit]) -> list[Hit]:
+        if not dense_cosines or not hits_seq:
+            return hits_seq
+        out: list[Hit] = []
+        changed = False
+        for hit in hits_seq:
+            cos_val = dense_cosines.get((hit.kind, hit.id))
+            if cos_val is not None:
+                existing = hit.metadata.get("dense_score")
+                if (
+                    isinstance(existing, (int, float))
+                    and not isinstance(existing, bool)
+                    and math.isfinite(float(existing))
+                ):
+                    target = max(cos_val, float(existing))
+                else:
+                    target = cos_val
+                if isinstance(existing, bool) or existing != target:
+                    out.append(replace(hit, metadata={**hit.metadata, "dense_score": target}))
+                    changed = True
+                    continue
+            out.append(hit)
+        return out if changed else hits_seq
+
+    if dense_cosines:
+        if window is None:
+            dense = _stamp_dense_scores(dense)
+        else:
+            window_dense_aux = _stamp_dense_scores(window_dense_aux)
     ranked_routes = [dense, lexical, graph, prospective, working]
     source_ranked: list[Hit] | None = None
     bridge_report: dict[str, Any] | None = None
@@ -2950,6 +3045,8 @@ def run_retrieval_pipeline(
             fuse(ranked_routes, k=max(k * 2, policy.rerank_width, 100 if passage_mode else 0))
             if not passage_mode or dense else lexical
         )
+    if dense_cosines:
+        fused = _stamp_dense_scores(fused)
     collapsed_turns = 0
     if diversify_learning:
         fused = _distinct_learning_turns(
@@ -3003,7 +3100,7 @@ def run_retrieval_pipeline(
             )
             existing_bridge_ids = {(h.kind, h.id) for h in fused}
             bridge_added: list[Hit] = []
-            use_dense_bridge = ops.adapters.embedding.name != "local-hashing"
+            use_dense_bridge = not is_hashing_embedding_provider(ops.adapters.embedding)
             for entity, seed in bridges_p.values():
                 terms = set(tokenize(entity))
                 uncovered_for_seed = salient_p - set(tokenize(seed.text))
@@ -3064,9 +3161,13 @@ def run_retrieval_pipeline(
         else fused
     )
     reranked = (
-        fused if chronological_window or (relevance_order and ops.adapters.reranker.name == "local-similarity")
+        fused
+        if chronological_window
+        or ops.adapters.reranker is None
+        or (relevance_order and ops.adapters.reranker.name == "local-similarity")
         else ops.adapters.reranker.rerank(rerank_query, rerank_input, k=max(k * 2, k))
     )
+    reranked_neural_signal = neural_rerank_margin_signal(reranked)
     # Bounded iterative facet & residual coverage expansion when multi-facet / aggregation queries
     # miss an explicit facet or distinct session in the initial single-shot ranking.
     query_facets = _extract_query_facets(query)
@@ -3079,7 +3180,7 @@ def run_retrieval_pipeline(
             else {**effective_filter, "_exclude_operational_evidence": True}
         )
         use_dense_facet = (
-            ops.adapters.embedding.name != "local-hashing"
+            not is_hashing_embedding_provider(ops.adapters.embedding)
             and not passage_mode
             and window is None
         )
@@ -3263,8 +3364,11 @@ def run_retrieval_pipeline(
         diversified = reranked[:k]
     else:
         is_provider_backed = (
-            ops.adapters.embedding.name != "local-hashing"
-            or ops.adapters.reranker.name != "local-similarity"
+            not is_hashing_embedding_provider(ops.adapters.embedding)
+            or (
+                ops.adapters.reranker is not None
+                and ops.adapters.reranker.name != "local-similarity"
+            )
         )
         with normalized_mmr_context(is_provider_backed):
             if _accepts_kwarg(ops._mmr, "filt"):
@@ -3278,6 +3382,7 @@ def run_retrieval_pipeline(
                 diversified + [h for h in reranked if (h.kind, h.id) not in div_ids],
                 k=max(k, 1),
             )[:k]
+    pre_activation_neural_signal = neural_rerank_margin_signal(diversified)
     activated = (
         diversified if relevance_order else ops._apply_standing_scores(
             apply_activation_scores(diversified, policy, now=retrieval_instant)
@@ -3429,24 +3534,39 @@ def run_retrieval_pipeline(
         window_support_query(window) if use_stripped_window_query else query, budgeted, linked_facts
     )
     if (window_explain or {}).get("span_unanswered"):
-        # Said on another day: returned, but asserted only when no in-window hit survived
-        # AND the fallback memory itself names the span.
+        # Said on another day: returned, but asserted only when no in-window hit
+        # actually answers the query AND the fallback memory itself names the span.
         fallback_only_hits = [hit for hit in budgeted if hit.metadata.get("temporal_fallback")]
-        has_in_window_hit = any(not hit.metadata.get("temporal_fallback") for hit in budgeted)
-        if not has_in_window_hit:
-            support_report = min(
-                support_report,
-                query_support(window.label, fallback_only_hits),
-                key=lambda report: report["score"],
-            )
+        in_window_hits = [hit for hit in budgeted if not hit.metadata.get("temporal_fallback")]
+        in_window_answered = bool(in_window_hits) and (
+            query_support(window_support_query(window), in_window_hits, linked_facts)["score"]
+            >= QUERY_SUPPORT_THRESHOLD
+        )
+        if not in_window_answered:
+            if fallback_only_hits or support_report["score"] >= QUERY_SUPPORT_THRESHOLD:
+                support_report = min(
+                    support_report,
+                    query_support(window.label, fallback_only_hits),
+                    key=lambda report: report["score"],
+                )
     support_score = support_report["score"]
+    neural_signal = neural_rerank_margin_signal(budgeted)
+    nonfinite_rerank = bool(
+        neural_signal["has_nonfinite"]
+        or reranked_neural_signal["has_nonfinite"]
+        or pre_activation_neural_signal["has_nonfinite"]
+    )
+    span_unanswered = bool((window_explain or {}).get("span_unanswered"))
+    has_temporal_fallback_hits = any(
+        hit.metadata.get("temporal_fallback") for hit in budgeted
+    )
     if cosine_ranked:
         # Found by meaning: a best cosine at or above the index's floor supports the answer
         # whenever no explicit proper-noun, number, compound-noun, or focal anchor is missing.
         top_score = float(graph_explain.get("top_score") or 0.0)
         floor = float(getattr(passage_graph, "support_floor", 1.0))
         anchor_ok = bool(support_report.get("anchor_grounding", {}).get("satisfied", True))
-        semantic_supported = (top_score >= floor) and anchor_ok
+        semantic_supported = (top_score >= floor) and anchor_ok and not nonfinite_rerank
         support_report["semantic"] = {
             "top_score": top_score,
             "floor": floor,
@@ -3455,69 +3575,133 @@ def run_retrieval_pipeline(
         }
         if semantic_supported:
             support_score = max(support_score, min(1.0, max(top_score, QUERY_SUPPORT_THRESHOLD)))
-    elif budgeted and not (window_explain or {}).get("span_unanswered"):
+    elif budgeted and (not span_unanswered or not has_temporal_fallback_hits) and not nonfinite_rerank:
         # Live dense / cross-encoder semantic support rescue for paraphrase queries when
-        # no passage_graph cosine index is configured and anchor grounding holds.
-        anchor_ok = bool(support_report.get("anchor_grounding", {}).get("satisfied", True))
-        if anchor_ok and support_score < QUERY_SUPPORT_THRESHOLD:
+        # no passage_graph cosine index is configured and anchor grounding holds (or only
+        # syntactic date_entity_co_support NLI ambiguity occurred with strong logit >= 3.0).
+        anchor_grounding = support_report.get("anchor_grounding") or {}
+        anchor_ok = bool(anchor_grounding.get("satisfied", True)) and not span_unanswered
+        syntactic_nli_only = (
+            not anchor_grounding.get("satisfied", True)
+            and not (span_unanswered and has_temporal_fallback_hits)
+            and not anchor_grounding.get("missing_proper")
+            and not anchor_grounding.get("missing_compounds")
+            and (
+                not anchor_grounding.get("missing_focal")
+                or bool(support_report.get("syntactic_nli_focal_isomorphic", False))
+            )
+            and not anchor_grounding.get("missing_locatives")
+            and not anchor_grounding.get("missing_conjunctions")
+            and (
+                anchor_grounding.get("missing_arguments") == ["date_entity_co_support"]
+                or (
+                    not anchor_grounding.get("missing_arguments")
+                    and bool(support_report.get("syntactic_nli_focal_isomorphic", False))
+                )
+            )
+            and bool(support_report.get("date_specs_matched", True))
+            and bool(support_report.get("syntactic_nli_eligible", False))
+        )
+        if (anchor_ok or syntactic_nli_only) and support_score < QUERY_SUPPORT_THRESHOLD:
             sem_source: str | None = None
             sem_top = 0.0
             sem_floor = 0.0
             # 1. Cross-encoder logit / probability rescue (calibrated margin)
-            ce_logits = [
-                float(h.metadata["rerank_raw_score"])
-                for h in budgeted
-                if h.metadata.get("reranker") == "http-reranker"
-                and h.metadata.get("rerank_score_kind") == "logit"
-                and isinstance(h.metadata.get("rerank_raw_score"), (int, float))
-                and math.isfinite(float(h.metadata["rerank_raw_score"]))
-            ]
+            ce_logits: list[float] = []
+            ce_sims: list[float] = []
+            for h in budgeted:
+                val_ce = resolve_neural_rerank_logit(h.metadata, hit_score=h.score)
+                if val_ce is not None:
+                    ce_logits.append(val_ce)
             if ce_logits:
                 top_logit = max(ce_logits[:3])
                 tail_logit = ce_logits[4] if len(ce_logits) >= 5 else (min(ce_logits) if len(ce_logits) >= 2 else 0.0)
-                if top_logit >= 3.0 or (top_logit >= 2.0 and (len(ce_logits) < 5 or top_logit - tail_logit >= 1.5)):
+                if anchor_ok and (
+                    top_logit >= 3.0 or (top_logit >= 2.0 and (len(ce_logits) < 5 or top_logit - tail_logit >= 1.5))
+                ):
                     sem_source = "cross_encoder_logit"
                     sem_top = top_logit
                     sem_floor = 2.0
-            else:
-                ce_sims = [
-                    float(h.metadata["rerank_score"])
-                    for h in budgeted[:3]
-                    if h.metadata.get("reranker") == "http-reranker"
-                    and h.metadata.get("rerank_score_kind", "similarity") != "logit"
-                    and isinstance(h.metadata.get("rerank_score"), (int, float))
-                    and math.isfinite(float(h.metadata["rerank_score"]))
-                ]
+                elif syntactic_nli_only and top_logit >= 3.0:
+                    pv_rows = [
+                        {
+                            "cid": h.id,
+                            "actor": (h.metadata or {}).get("actor") or "user",
+                            "content": h.text,
+                            "created_at": (h.metadata or {}).get("created_at"),
+                        }
+                        for h in budgeted[:5]
+                    ]
+                    if PremiseConsistencyVerifier().verify(query, evidence_rows=pv_rows).is_consistent:
+                        sem_source = "cross_encoder_logit"
+                        sem_top = top_logit
+                        sem_floor = 3.0
+            elif anchor_ok:
+                for h in budgeted[:3]:
+                    if not is_neural_rerank_metadata(h.metadata):
+                        continue
+                    if str((h.metadata or {}).get("rerank_score_kind") or "similarity").strip().lower() == "logit":
+                        continue
+                    sim_ce = h.metadata.get("rerank_score")
+                    if isinstance(sim_ce, (int, float)) and not isinstance(sim_ce, bool):
+                        val_sim = float(sim_ce)
+                        if math.isfinite(val_sim):
+                            ce_sims.append(val_sim)
                 if ce_sims and max(ce_sims) >= 0.85:
                     sem_source = "cross_encoder_similarity"
                     sem_top = max(ce_sims)
                     sem_floor = 0.85
             # 2. Non-hashing dense cosine rescue (with background margin when >= 3 hits)
-            if sem_source is None and dense_cosines:
-                top_dense_scores = [
-                    dense_cosines[(h.kind, h.id)]
-                    for h in budgeted[:3]
-                    if (h.kind, h.id) in dense_cosines
-                ]
-                if top_dense_scores:
-                    best_cos = max(top_dense_scores)
-                    all_cos = sorted(dense_cosines.values())
-                    med_cos = all_cos[len(all_cos) // 2]
-                    if best_cos >= 0.65 and (len(all_cos) < 3 or best_cos - med_cos >= 0.10):
-                        sem_source = "dense_cosine"
-                        sem_top = best_cos
-                        sem_floor = 0.65
+            if (
+                anchor_ok
+                and sem_source is None
+                and not ce_logits
+                and not ce_sims
+                and not any(is_neural_rerank_metadata(h.metadata) for h in budgeted)
+            ):
+                merged_cosines: dict[tuple[str, str], float] = dict(dense_cosines)
+                for h in budgeted:
+                    key_h = (h.kind, h.id)
+                    if key_h in merged_cosines:
+                        continue
+                    ds = (h.metadata or {}).get("dense_score")
+                    if isinstance(ds, (int, float)) and not isinstance(ds, bool):
+                        ds_val = float(ds)
+                        if math.isfinite(ds_val):
+                            merged_cosines[key_h] = ds_val
+                if merged_cosines:
+                    top_dense_scores = [
+                        merged_cosines[(h.kind, h.id)]
+                        for h in budgeted[:3]
+                        if (h.kind, h.id) in merged_cosines
+                    ]
+                    if top_dense_scores:
+                        best_cos = max(top_dense_scores)
+                        all_cos = sorted(merged_cosines.values())
+                        med_cos = all_cos[len(all_cos) // 2]
+                        if best_cos >= 0.65 and (len(all_cos) < 3 or best_cos - med_cos >= 0.10):
+                            sem_source = "dense_cosine"
+                            sem_top = best_cos
+                            sem_floor = 0.65
             if sem_source is not None:
                 support_report["semantic"] = {
                     "source": sem_source,
                     "top_score": sem_top,
                     "floor": sem_floor,
                     "supported": True,
-                    "anchor_ok": True,
+                    "anchor_ok": anchor_ok,
                 }
                 support_score = max(support_score, QUERY_SUPPORT_THRESHOLD)
     insufficient_support = support_score < QUERY_SUPPORT_THRESHOLD
     confidence = ops._confidence(query, budgeted, support_score=support_score)
+    isotonic_cal = ops._isotonic_for(tenant_id, "fact") if hasattr(ops, "_isotonic_for") else None
+    confidence, neural_cal_info = calibrate_neural_margin_confidence(
+        budgeted,
+        base_confidence=confidence,
+        isotonic_calibrator=isotonic_cal,
+    )
+    if nonfinite_rerank:
+        confidence = 0.0
     prediction_set_size = ops._prediction_set_size(budgeted, threshold)
     entropy = semantic_entropy([hit.text for hit in budgeted])
     gist_support = gist_support_report(budgeted)
@@ -3542,6 +3726,7 @@ def run_retrieval_pipeline(
             or gist_only
             or ungrounded_reality_only
             or answer_grounding_floor_active
+            or nonfinite_rerank
         )
     else:
         abstained = (
@@ -3551,9 +3736,12 @@ def run_retrieval_pipeline(
             or gist_only
             or ungrounded_reality_only
             or answer_grounding_floor_active
+            or nonfinite_rerank
         )
     note = None
-    if gist_only:
+    if nonfinite_rerank:
+        note = "Reranker returned a non-finite score; abstaining fail-closed."
+    elif gist_only:
         note = "Only gist-tier memory support was retrieved; inspect source evidence before answering."
     elif ungrounded_reality_only:
         note = (
@@ -3579,20 +3767,23 @@ def run_retrieval_pipeline(
         channels[PROSPECTIVE_MEMORY_CHANNEL] = len(prospective)
     if working_requested:
         channels[WORKING_MEMORY_CHANNEL] = len(working)
+    confidence_explain = {
+        "score": confidence,
+        "answer_score": confidence,
+        "prediction_set_size": prediction_set_size,
+        "threshold": threshold,
+        "source": "conformal" if calibration else "evidence_quality",
+        "query_support": support_report,
+    }
+    if neural_signal["has_neural"]:
+        confidence_explain["neural_margin"] = neural_cal_info
     explain = {
         "channels": channels,
         "rrf_k": policy.rrf_k,
         "mmr_lambda": policy.mmr_lambda,
         "activation": activation_explain(budgeted, policy),
         "calibration": ops._calibration_explain(calibration, threshold),
-        "confidence": {
-            "score": confidence,
-            "answer_score": confidence,
-            "prediction_set_size": prediction_set_size,
-            "threshold": threshold,
-            "source": "conformal" if calibration else "evidence_quality",
-            "query_support": support_report,
-        },
+        "confidence": confidence_explain,
         "semantic_entropy": entropy,
         "gist_support": gist_support,
         "reality_monitoring": reality_monitoring,
@@ -3605,7 +3796,7 @@ def run_retrieval_pipeline(
         "adapters": {
             "embedding": ops.adapters.embedding.name,
             "embedding_dims": ops.adapters.embedding.dims,
-            "reranker": ops.adapters.reranker.name,
+            "reranker": ops.adapters.reranker.name if ops.adapters.reranker is not None else None,
             "lexical_backend": ops.adapters.lexical_backend,
             "graph_backend": ops.adapters.graph_backend,
         },

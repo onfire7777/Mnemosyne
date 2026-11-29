@@ -158,3 +158,76 @@ def test_completed_authenticated_turn_feeds_working_memory_once():
     assert rows[0].content == args['user_text']
     engine.forget('t', rows[0].evidence_ids[0])
     assert tools.observe_turn(**args)['working_item_ids'] == []
+
+
+def test_codex_adapter_prefers_compiled_context_with_budget_and_fallback(tmp_path):
+    responses = iter(
+        [
+            {
+                "receipt_id": "r-compiled",
+                "compiled_context": {
+                    "text": "### Compiled Memory Context (Reference Date: 2026-05-10 (Sun))\n- [USER] Line one (sources: [S1])\n- [USER] Line two " + ("x" * 200) + " (sources: [S2])",
+                },
+                "context_delivery": {"delivery_byte_budget": 120},
+                "_context_text": "fallback raw json",
+            },
+            {
+                "receipt_id": "r-cap",
+                "compiled_context": {"text": "### Compiled Memory Context\n- [USER] Refreshed compact [S1]"},
+                "_context_text": "fallback cap json",
+            },
+        ]
+    )
+
+    def invoke(facade, name, arguments, session_id):
+        return next(responses)
+
+    adapter = CodexAdapter(
+        state_dir=tmp_path / "state",
+        tenant_id="t",
+        user_id="u",
+        open_facade=lambda: nullcontext(SimpleNamespace()),
+        locked=nullcontext,
+        invoke=invoke,
+        transcript_root=tmp_path / "transcripts",
+        report_command=["python", "report.py"],
+    )
+    first = adapter.handle(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "prompt": "Check Atlas",
+            "available_tools": ["read"],
+        }
+    )
+    additional = first["hookSpecificOutput"]["additionalContext"]
+    assert "Line one (sources: [S1])" in additional
+    assert "Line two" not in additional
+    assert token_bound(additional) <= 120
+    assert additional.count("[") == additional.count("]")
+
+    caps_context = next(responses)
+    assert (
+        CodexAdapter._context_text(caps_context)
+        == "### Compiled Memory Context\n- [USER] Refreshed compact [S1]"
+    )
+    assert (
+        CodexAdapter._context_text(
+            {
+                "compiled_context": {"text": "### Compiled Memory Context\n- [USER] Entry [S1]"},
+                "context_delivery": {"delivery_byte_budget": 0},
+                "_context_text": "fallback",
+            }
+        )
+        == ""
+    )
+    assert (
+        CodexAdapter._context_text(
+            {
+                "compiled_context": {"text": "### Compiled Memory Context\n- [USER] Entry [S1]"},
+                "context_delivery": {"delivery_byte_budget": False},
+            }
+        )
+        == "### Compiled Memory Context\n- [USER] Entry [S1]"
+    )

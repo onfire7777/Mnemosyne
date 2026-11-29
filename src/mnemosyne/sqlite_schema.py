@@ -104,6 +104,7 @@ ENSURE_STATEMENTS: list[str] = [
         created_at TEXT NOT NULL,
         erased INTEGER NOT NULL DEFAULT 0,
         retired_at TEXT,
+        temporal_anchors TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (tenant_id, branch, cid),
         FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
     )
@@ -218,6 +219,16 @@ ENSURE_STATEMENTS: list[str] = [
     # CalibrationSet(**json.loads(record)).
     """
     CREATE TABLE IF NOT EXISTS calibrations (
+        tenant_id TEXT NOT NULL,
+        memory_type TEXT NOT NULL,
+        record TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, memory_type)
+    )
+    """,
+    # isotonic_calibrators — PK(tenant_id, memory_type); record rehydrates via
+    # IsotonicCalibrator.from_dict(json.loads(record)).
+    """
+    CREATE TABLE IF NOT EXISTS isotonic_calibrators (
         tenant_id TEXT NOT NULL,
         memory_type TEXT NOT NULL,
         record TEXT NOT NULL,
@@ -533,10 +544,20 @@ ENSURE_STATEMENTS: list[str] = [
     # scan evidence directly.
     """
     CREATE TRIGGER IF NOT EXISTS evidence_fts_ai AFTER INSERT ON evidence
-    WHEN new.source_type != 'learning_tool_result'
+    WHEN new.source_type != 'learning_tool_result' AND new.erased = 0
     BEGIN
         INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-        VALUES (new.rowid, new.cid, new.tenant_id, new.branch, new.content);
+        VALUES (
+            new.rowid,
+            new.cid,
+            new.tenant_id,
+            new.branch,
+            CASE
+                WHEN new.content != '' AND new.temporal_anchors != ''
+                    THEN new.content || char(10) || new.temporal_anchors
+                ELSE new.content
+            END
+        );
     END
     """,
     """
@@ -548,12 +569,21 @@ ENSURE_STATEMENTS: list[str] = [
     """,
     """
     CREATE TRIGGER IF NOT EXISTS evidence_fts_au
-    AFTER UPDATE OF cid, tenant_id, branch, content, source_type ON evidence
+    AFTER UPDATE OF cid, tenant_id, branch, content, source_type, erased, temporal_anchors ON evidence
     BEGIN
         DELETE FROM evidence_fts WHERE rowid = old.rowid;
         INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-        SELECT new.rowid, new.cid, new.tenant_id, new.branch, new.content
-        WHERE new.source_type != 'learning_tool_result';
+        SELECT
+            new.rowid,
+            new.cid,
+            new.tenant_id,
+            new.branch,
+            CASE
+                WHEN new.content != '' AND new.temporal_anchors != ''
+                    THEN new.content || char(10) || new.temporal_anchors
+                ELSE new.content
+            END
+        WHERE new.source_type != 'learning_tool_result' AND new.erased = 0;
     END
     """,
 ]

@@ -557,7 +557,13 @@ class HaikuGroundedProvider:
                                     'model_weights_accessible': False}}
 
 
+def _normalize_embedding_env():
+    if os.environ.get('MNEMOSYNE_EMBEDDING_PROVIDER', '').strip().lower() == 'local_unix':
+        os.environ['MNEMOSYNE_EMBEDDING_PROVIDER'] = 'local'
+
+
 def open_facade():
+    _normalize_embedding_env()
     configure_reader_environment()
     facade = MnemosyneMcpServer(**CONFIG, session_secret=secret(), require_session=True)
     facade.tools._grounded_provider_factory = HaikuGroundedProvider
@@ -628,9 +634,13 @@ def configure_retrieval(facade):
         # Preserve lexical, graph, working and prospective source checks. Do not
         # substitute embeddings from another model into the persistent index.
         from mnemosyne.retrieval import HashingEmbeddingProvider
+        try:
+            from retrieval_config import DIMENSIONS as local_dims
+        except Exception:
+            local_dims = int(os.environ.get('MNEMOSYNE_EMBEDDING_DIMS', '384') or '384')
         facade.engine.vector_search = lambda query, k, filt: []
         facade.engine.adapters = replace(facade.engine.adapters,
-            embedding=HashingEmbeddingProvider(dims=4096),
+            embedding=HashingEmbeddingProvider(dims=int(local_dims)),
             reranker=LocalRecallReranker(), passage_graph=None)
         return
     from mnemosyne.retrieval import HttpReranker
@@ -638,7 +648,10 @@ def configure_retrieval(facade):
     configure_environment()
     embedding = embedding_provider()
     if os.environ.get('MNEMOSYNE_INTERACTIVE_READ') == '1':
-        embedding = replace(embedding, timeout_seconds=6.0)
+        if getattr(embedding, 'name', '') == 'unix-local-embedding' or hasattr(embedding, 'socket_path'):
+            embedding = replace(embedding, timeout_seconds=min(float(embedding.timeout_seconds), 1.5))
+        else:
+            embedding = replace(embedding, timeout_seconds=6.0)
     from mnemosyne.hosts.query_embedding import ScopedQueryEmbeddingProvider
     # This adapter binds every request to TENANT/USER and the configured cache
     # already belongs to that local owner. Private source/page vectors bypass it.
@@ -680,18 +693,31 @@ BOUNDED_READS = {'prepare_context', 'search', 'deep_search'}
 WARM_SOCKET = STATE / 'recall.sock'
 
 
-def _warm_socket_read(name, clean, session_id=None, *, timeout=6.5, embed_deadline=4.0):
+def _allowed_host_agents():
+    extra = {
+        item.strip()
+        for item in os.environ.get('MNEMOSYNE_HOST_AGENTS', '').split(',')
+        if item.strip()
+    }
+    return {'claude', 'codex', 'antigravity'} | extra
+
+
+def _warm_socket_read(name, clean, session_id=None, *, timeout=6.5, embed_deadline=None):
     """Try the warm recall server first; return None when unavailable so cold fallback runs."""
     if os.environ.get('MNEMOSYNE_LOCAL_RECALL') == '1' or not WARM_SOCKET.exists():
         return None
     import socket
+    allowed_agents = _allowed_host_agents()
     request = {
         'tool': name,
         'arguments': clean,
         'session_id': session_id or clean.get('session_id'),
-        'agent_id': AGENT if AGENT in {'claude', 'codex'} else 'codex',
-        'embed_deadline': embed_deadline,
+        'agent_id': AGENT if AGENT in allowed_agents else 'codex',
     }
+    if embed_deadline is not None:
+        request['embed_deadline'] = embed_deadline
+    elif os.environ.get('MNEMOSYNE_RECALL_EMBED_TIMEOUT'):
+        request['embed_deadline'] = float(os.environ['MNEMOSYNE_RECALL_EMBED_TIMEOUT'])
     start = time.monotonic()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout)
@@ -773,6 +799,7 @@ def fresh_call(name, arguments):
 
 
 def serve():
+    _normalize_embedding_env()
     server = build_sdk_server(**CONFIG, session_secret=secret(), require_session=True)
     facade = server.mnemosyne_mcp_facade
     configure_retrieval(facade)

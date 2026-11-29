@@ -1,6 +1,6 @@
 """Cited wiki claims must survive composition and actual-use attribution."""
 
-import json
+import re
 
 from mnemosyne.answering import AnswerReadContext
 from mnemosyne.context_composer import compose_context, token_bound
@@ -50,13 +50,20 @@ def _host(tmp_path):
     host.engine.policy.learning_modes["exploration"] = "off"
     tools = MemoryTools(host.engine)
     invoke = host.adapter.invoke
+    prepared = []
     def dispatch(facade, name, arguments, session_id):
         if name == "prepare_context":
-            return tools.prepare_context("t", "u", **arguments)
+            result = tools.prepare_context("t", "u", **arguments)
+            prepared.append(result)
+            return result
         return invoke(facade, name, arguments, session_id)
     host.adapter.invoke = dispatch
     output = host.event("UserPromptSubmit", turn_id="turn", prompt="What storage does Atlas use?")
-    packet = json.loads(output["hookSpecificOutput"]["additionalContext"].split("\n", 1)[1])
+    additional = output["hookSpecificOutput"]["additionalContext"]
+    assert not re.search(r"\b[0-9a-f]{64}\b", additional, re.I)
+    assert "[S1]" in additional or "[ref:" in additional
+    packet = prepared[-1]
+    assert output["_mnemosyne_delivery"]["receipt_id"] == packet["receipt_id"]
     return host, packet
 
 

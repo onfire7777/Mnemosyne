@@ -6,16 +6,24 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 from collections import OrderedDict, defaultdict
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from graphlib import TopologicalSorter
 from hashlib import sha256
-from typing import Any, Callable, Mapping, Protocol, Sequence
-from uuid import NAMESPACE_URL, uuid5
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from weakref import WeakKeyDictionary
 
 from mnemosyne.access_policy import expiry_deadline, may_read_item, merge_access_policies, validate_access_policy
 from mnemosyne.cid_lists import CidList, evidence_caching_safe, evidence_epoch, intern_cids
@@ -246,6 +254,189 @@ def _policy_max_sensitivity(policy: Any) -> int:
     if raw is None:
         return 3
     return int(raw)
+
+
+def _pg_stable_uuid(kind: str, value: str) -> str:
+    try:
+        return str(UUID(value))
+    except (TypeError, ValueError, AttributeError):
+        return str(uuid5(NAMESPACE_URL, f"mnemosyne:{kind}:{value}"))
+
+
+def _allowed_owner_ids(owner_id: str) -> set[str]:
+    clean = str(owner_id or "").strip()
+    if not clean:
+        return set()
+    return {clean, _pg_stable_uuid("user", clean)}
+
+
+def _policy_principals(policy: Mapping[str, Any] | None) -> set[str]:
+    if not isinstance(policy, Mapping):
+        return set()
+    raw = policy.get("allow_principals")
+    if isinstance(raw, str):
+        clean = raw.strip()
+        return {clean} if clean else set()
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return {str(item).strip() for item in raw if item is not None and str(item).strip()}
+    return set()
+
+
+def _policy_has_restriction(policy: Mapping[str, Any] | None) -> bool:
+    if not isinstance(policy, Mapping):
+        return False
+    return bool(policy.get("restricted")) or bool(policy.get("hold")) or any(
+        str(key).startswith("hold:") and bool(val) for key, val in policy.items()
+    )
+
+
+def _safe_merge_observation_policies(
+    policy_inputs: Sequence[Mapping[str, Any] | None],
+    *,
+    tenant_id: str,
+    allowed_owner_ids: set[str],
+) -> dict[str, Any] | None:
+    had_principals = False
+    for item in policy_inputs:
+        if not item:
+            continue
+        if not isinstance(item, Mapping):
+            return None
+        if _policy_has_restriction(item):
+            return None
+        principals = _policy_principals(item)
+        if principals:
+            had_principals = True
+            if allowed_owner_ids and principals.isdisjoint(allowed_owner_ids):
+                return None
+    try:
+        merged = merge_access_policies(policy_inputs, tenant_id=tenant_id)
+    except Exception:
+        return None
+    if _policy_has_restriction(merged):
+        return None
+    merged_principals = _policy_principals(merged)
+    if had_principals and not merged_principals:
+        return None
+    if merged_principals and allowed_owner_ids and merged_principals.isdisjoint(allowed_owner_ids):
+        return None
+    return merged
+
+
+def _evidence_custody_allowed(
+    ev: Evidence,
+    *,
+    tenant_id: str,
+    policy_max_sensitivity: int,
+    owner_id: str | None = None,
+    allowed_owner_ids: set[str] | None = None,
+) -> bool:
+    ev_tenant = str(getattr(ev, "tenant_id", "") or "").strip()
+    if ev_tenant != tenant_id:
+        return False
+    ev_user = str(getattr(ev, "user_id", "") or "").strip()
+    if allowed_owner_ids:
+        if not ev_user or ev_user not in allowed_owner_ids:
+            return False
+    ev_policy = getattr(ev, "access_policy", None)
+    if ev_policy is not None and not isinstance(ev_policy, Mapping):
+        return False
+    if _policy_has_restriction(ev_policy):
+        return False
+    try:
+        sensitivity = int(getattr(ev, "sensitivity", 0))
+    except (TypeError, ValueError):
+        return False
+    if sensitivity >= 4 or sensitivity > policy_max_sensitivity:
+        return False
+    principals = _policy_principals(ev_policy)
+    if principals and allowed_owner_ids and principals.isdisjoint(allowed_owner_ids):
+        return False
+    ctx: dict[str, Any] = {"tenant_id": tenant_id, "role": "reader"}
+    principal = str(owner_id or ev_user or "").strip()
+    if principal:
+        ctx["user_id"] = principal
+        ctx["principal"] = principal
+        if allowed_owner_ids:
+            alt = next((item for item in allowed_owner_ids if item != principal), None)
+            if alt:
+                ctx["subject"] = alt
+    decision = may_read_item(
+        item_tenant_id=tenant_id,
+        sensitivity=sensitivity,
+        access_policy=ev_policy,
+        context=ctx,
+        policy_max_sensitivity=policy_max_sensitivity,
+        erased=bool(getattr(ev, "erased", False)),
+    )
+    return bool(decision.allowed and not decision.redacted)
+
+
+def _as_utc_dt(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC)
+    try:
+        parsed = parse_dt(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _observation_custody_allowed(
+    obs: Any,
+    *,
+    tenant_id: str,
+    policy_max_sensitivity: int,
+    owner_id: str,
+    allowed_owner_ids: set[str],
+) -> bool:
+    if obs is None:
+        return False
+    allowed_tenants = {tenant_id, _pg_stable_uuid("tenant", tenant_id)}
+    obs_tenant = str(getattr(obs, "tenant_id", "") or "").strip()
+    if not obs_tenant or obs_tenant not in allowed_tenants:
+        return False
+    obs_user = str(getattr(obs, "user_id", "") or "").strip()
+    if not obs_user or (allowed_owner_ids and obs_user not in allowed_owner_ids):
+        return False
+    obs_policy = getattr(obs, "access_policy", None)
+    if obs_policy is not None and not isinstance(obs_policy, Mapping):
+        return False
+    if _policy_has_restriction(obs_policy):
+        return False
+    obs_principals = _policy_principals(obs_policy)
+    if obs_principals and allowed_owner_ids and obs_principals.isdisjoint(allowed_owner_ids):
+        return False
+    try:
+        obs_sens = int(getattr(obs, "sensitivity", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if obs_sens >= 4 or obs_sens > policy_max_sensitivity:
+        return False
+    ctx: dict[str, Any] = {
+        "tenant_id": tenant_id,
+        "user_id": owner_id,
+        "principal": owner_id,
+        "role": "reader",
+    }
+    if allowed_owner_ids:
+        alt = next((item for item in allowed_owner_ids if item != owner_id), None)
+        if alt:
+            ctx["subject"] = alt
+    decision = may_read_item(
+        item_tenant_id=tenant_id,
+        sensitivity=obs_sens,
+        access_policy=obs_policy,
+        context=ctx,
+        policy_max_sensitivity=policy_max_sensitivity,
+        status="active",
+        erased=False,
+    )
+    return bool(decision.allowed and not decision.redacted)
 
 
 def _access_policy_expired_at(access_policy: Mapping[str, Any] | None, now: datetime) -> bool:
@@ -676,6 +867,7 @@ class ConsolidationWorker:
         max_supersession_rate: float | None = None,
         max_prune_fraction_per_pass: float = 0.02,
         clock: "Callable[[], datetime] | None" = None,
+        grounded_provider_factory: "Callable[[], Any] | None" = None,
     ):
         self.engine = engine
         self.security = security or SecurityPolicy()
@@ -700,6 +892,7 @@ class ConsolidationWorker:
         # for deterministic testing.
         self.consolidation_min_interval_seconds = max(0.0, float(consolidation_min_interval_seconds))
         self._clock: "Callable[[], datetime]" = clock or utc_now
+        self.grounded_provider_factory = grounded_provider_factory
         self._last_consolidation_at: dict[tuple[str, str], datetime] = {}
         # §31 RAIL-7: consolidation cadence is bounded to [5 steps, 24h]. The
         # lower bound refuses runaway back-to-back self-editing. The upper bound
@@ -711,7 +904,7 @@ class ConsolidationWorker:
         self._tenant_last_pass_call: dict[str, int] = {}
         self._tenant_last_pass_at: dict[str, datetime] = {}
         self._tier_cid_last: dict[tuple[str, str, str, str], tuple[int, datetime]] = {}
-        self._sleep_memo: dict[str, ConsolidationRunResult] = {}
+        self._sleep_memo: dict[tuple[str, str], ConsolidationRunResult] = {}
         self._sleep_last_now: dict[str, datetime] = {}
         # Per-evidence-epoch corroboration lookups (_local_corroboration_index).
         self._corroboration_index: dict[str, Any] | None = None
@@ -1173,16 +1366,19 @@ class ConsolidationWorker:
 
         started = self._clock()
         policy = self.policy if isinstance(self.policy, OperatingPolicy) else OperatingPolicy()
+        user_id = str(payload["user_id"]) if payload.get("user_id") else None
         selected, exclusions, fail_closed = self._select_sleep_cids(
             tenant_id,
             branch,
             source_evidence_cids,
             now=now,
+            user_id=user_id,
         )
         if fail_closed is not None:
             raise RuntimeError(fail_closed)
 
-        memo = self._sleep_memo.get(fingerprint)
+        memo_key = (fingerprint, user_id or "")
+        memo = self._sleep_memo.get(memo_key)
         if memo is not None:
             receipt = dict(memo.sleep_receipt or {})
             receipt["memo_hit"] = True
@@ -1239,17 +1435,18 @@ class ConsolidationWorker:
                 ),
             )
 
-        result = self.run_queue_payload(
-            {
-                "tenant_id": tenant_id,
-                "branch": branch,
-                "source_evidence_cids": selected,
-                "passes": bounded_passes,
-                "now": _sleep_dt_json(now),
-                "sleep_bound_passes": True,
-                "sleep_deadline": _sleep_dt_json(started + timedelta(seconds=runtime_limit_seconds)),
-            }
-        )
+        queue_payload: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "branch": branch,
+            "source_evidence_cids": selected,
+            "passes": bounded_passes,
+            "now": _sleep_dt_json(now),
+            "sleep_bound_passes": True,
+            "sleep_deadline": _sleep_dt_json(started + timedelta(seconds=runtime_limit_seconds)),
+        }
+        if user_id:
+            queue_payload["user_id"] = user_id
+        result = self.run_queue_payload(queue_payload)
         if "runtime_limit" in result.skipped and "runtime_limit" not in skipped_reasons:
             skipped_reasons.append("runtime_limit")
         result.sleep_receipt = self._sleep_receipt(
@@ -1266,10 +1463,26 @@ class ConsolidationWorker:
             skipped_reasons=skipped_reasons,
             policy=policy,
         )
-        self._sleep_memo[fingerprint] = result
+        self._sleep_memo[memo_key] = result
         return result
 
     def _audit_sleep(self, tenant_id: str, fingerprint: str, diff: dict[str, Any]) -> None:
+        record_audit = getattr(self.engine, "record_audit_event", None)
+        if callable(record_audit):
+            try:
+                record_audit(
+                    tenant_id,
+                    "consolidator",
+                    "sleep_consolidation",
+                    fingerprint,
+                    diff,
+                    source="consolidation",
+                )
+                return
+            except NotImplementedError:
+                pass
+            except Exception as exc:
+                raise RuntimeError("sleep consolidation audit failed") from exc
         audit = getattr(self.engine, "_audit", None)
         if not callable(audit):
             raise RuntimeError("sleep consolidation audit unavailable")
@@ -1292,6 +1505,7 @@ class ConsolidationWorker:
         source_evidence_cids: list[str],
         *,
         now: datetime,
+        user_id: str | None = None,
     ) -> tuple[list[str], dict[str, str], str | None]:
         snapshot = self._export_snapshot(tenant_id)
         assertions = [
@@ -1309,6 +1523,7 @@ class ConsolidationWorker:
                 cid,
                 assertions=assertions,
                 now=now,
+                user_id=user_id,
             )
             if reason is None:
                 selected.append(cid)
@@ -1334,6 +1549,7 @@ class ConsolidationWorker:
         *,
         assertions: list[dict[str, Any]],
         now: datetime,
+        user_id: str | None = None,
     ) -> str | None:
         erased_probe = getattr(self.engine, "evidence_is_erased", None)
         if callable(erased_probe) and erased_probe(tenant_id, cid, branch):
@@ -1347,11 +1563,18 @@ class ConsolidationWorker:
             return "access_policy_expired"
         read_policy = dict(policy)
         read_policy.pop("expires_at", None)
+        if user_id and item.user_id and str(item.user_id) != user_id:
+            return "unauthorized"
+        read_context: dict[str, Any] = {"tenant_id": tenant_id, "role": "consolidator"}
+        principal = user_id or (str(item.user_id) if item.user_id else None)
+        if principal:
+            read_context["user_id"] = principal
+            read_context["principal"] = principal
         decision = may_read_item(
             item_tenant_id=item.tenant_id,
             sensitivity=int(item.sensitivity),
             access_policy=read_policy,
-            context={"tenant_id": tenant_id, "role": "consolidator"},
+            context=read_context,
             policy_max_sensitivity=_policy_max_sensitivity(self.policy),
             erased=bool(item.erased),
         )
@@ -2248,6 +2471,7 @@ class ConsolidationWorker:
         existing_obs: Any,
         incoming_obs: Any,
         supporting_evs: Sequence[Evidence],
+        prior_created_at: Any = None,
     ) -> str:
         existing_norm = " ".join(str(existing_obs.content).split()).casefold()
         incoming_norm = " ".join(str(incoming_obs.content).split()).casefold()
@@ -2256,6 +2480,30 @@ class ConsolidationWorker:
         neg_re = re.compile(r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b", re.I)
         neg_existing = bool(neg_re.search(str(existing_obs.content)))
         neg_incoming = bool(neg_re.search(str(incoming_obs.content)))
+        topic_phrase = str(getattr(existing_obs, "topic", "") or "").replace("_", " ").strip().casefold()
+        if (
+            topic_phrase
+            and getattr(existing_obs, "subject", None) == getattr(incoming_obs, "subject", None)
+            and getattr(existing_obs, "topic", None) == getattr(incoming_obs, "topic", None)
+            and neg_existing == neg_incoming
+        ):
+            _, sep_e, tail_e = existing_norm.partition(f" {topic_phrase} ")
+            _, sep_i, tail_i = incoming_norm.partition(f" {topic_phrase} ")
+            if sep_e and sep_i:
+                if tail_e.rstrip(".,!?;:") == tail_i.rstrip(".,!?;:"):
+                    return "corroborate"
+                tok_tail_e = {
+                    t.rstrip(".,!?;:")
+                    for t in cls._obs_content_tokens(tail_e)
+                    if t.rstrip(".,!?;:")
+                }
+                tok_tail_i = {
+                    t.rstrip(".,!?;:")
+                    for t in cls._obs_content_tokens(tail_i)
+                    if t.rstrip(".,!?;:")
+                }
+                if tok_tail_e and tok_tail_e < tok_tail_i:
+                    return "refine"
         tok_existing = cls._obs_content_tokens(str(existing_obs.content))
         tok_incoming = cls._obs_content_tokens(str(incoming_obs.content))
         if neg_existing == neg_incoming and tok_existing and tok_existing < tok_incoming:
@@ -2263,16 +2511,43 @@ class ConsolidationWorker:
         evolve_re = re.compile(
             r"\b(?:switched|migrated|moved|updated|upgraded|changed|replaced|transitioned|now)\b", re.I
         )
-        newest_created = max((ev.created_at for ev in supporting_evs if getattr(ev, "created_at", None)), default=None)
-        existing_updated = getattr(existing_obs, "updated_at", None)
+        created_dts = [
+            dt
+            for dt in (_as_utc_dt(getattr(ev, "created_at", None)) for ev in supporting_evs)
+            if dt is not None
+        ]
+        newest_created = max(created_dts, default=None)
+        prior_dt = _as_utc_dt(prior_created_at)
+        existing_ref = (
+            prior_dt
+            if prior_dt is not None
+            else _as_utc_dt(getattr(existing_obs, "updated_at", None))
+        )
         if (
             newest_created is not None
-            and existing_updated is not None
-            and newest_created > existing_updated
+            and existing_ref is not None
+            and newest_created > existing_ref
             and any(evolve_re.search(ev.content or "") for ev in supporting_evs)
         ):
             return "supersede_evolved"
         return "auto"
+
+    @contextmanager
+    def _pg_consolidation_advisory_lock(self, tenant_id: str, branch: str):
+        if hasattr(self.engine, "connect") and hasattr(self.engine, "_set_tenant"):
+            lock_key = json.dumps(
+                ["mnemosyne_consolidation", str(tenant_id), str(branch)],
+                separators=(",", ":"),
+            )
+            with self.engine.connect() as lock_conn:
+                with lock_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (lock_key,),
+                    )
+                yield
+            return
+        yield
 
     def _run_observation_synthesizer(
         self,
@@ -2302,6 +2577,8 @@ class ConsolidationWorker:
             reconcile_observation,
         )
 
+        policy_max_sens = _policy_max_sensitivity(self.policy)
+
         def _is_eligible_obs_evidence(ev: Evidence | None) -> bool:
             if ev is None or not ev.cid or ev.erased or ev.retired_at is not None:
                 return False
@@ -2311,21 +2588,32 @@ class ConsolidationWorker:
                 return False
             if ev.metadata.get("quarantine_reason"):
                 return False
+            if ev.metadata.get("memory_role") in {"operational", "conversational_request"}:
+                return False
             if ev.metadata.get("reality_class") in {"self_generated", "simulated"}:
                 return False
             if self._contains_no_write_data([ev], {}):
                 return False
-            return bool((ev.content or "").strip())
+            if not (ev.content or "").strip():
+                return False
+            return _evidence_custody_allowed(
+                ev,
+                tenant_id=tenant_id,
+                policy_max_sensitivity=policy_max_sens,
+            )
 
+        evidence_by_cid: dict[str, Evidence] = {
+            ev.cid: ev for ev in evidence if ev is not None and ev.cid
+        }
         eligible_by_cid: dict[str, Evidence] = {
             ev.cid: ev for ev in evidence if _is_eligible_obs_evidence(ev) and ev.cid
         }
+        resolver = self._entity_resolver_for_tenant(tenant_id)
         working_candidates = list(candidates)
         if not working_candidates and eligible_by_cid:
             extracted = self.candidate_extractor.extract(tenant_id, payload, list(eligible_by_cid.values()))
             raw_cands = list(extracted.get("candidates") or [])
             if raw_cands:
-                resolver = self._entity_resolver_for_tenant(tenant_id)
                 working_candidates = list(resolver.resolve(tenant_id, raw_cands).get("candidates") or [])
 
         if not working_candidates:
@@ -2339,22 +2627,79 @@ class ConsolidationWorker:
                 "backend_supported": True,
             }
 
+        def _get_evidence_compat(cid_val: str) -> Evidence | None:
+            cached = eligible_by_cid.get(cid_val) or evidence_by_cid.get(cid_val)
+            if cached is not None:
+                return cached
+            get_ev = getattr(self.engine, "get_evidence", None)
+            if not callable(get_ev):
+                return None
+            try:
+                return get_ev(tenant_id, cid_val, branch=branch)
+            except TypeError:
+                try:
+                    return get_ev(tenant_id, cid_val)
+                except Exception:
+                    return None
+            except Exception:
+                return None
+
+        unmerged_pairs: set[tuple[str, str]] = set(getattr(resolver, "_unmerged_pairs", set()) or ())
+        custom_aliases: dict[str, str] = dict(getattr(resolver, "custom_aliases", {}) or {})
+
+        def _alias_subject_candidates(subj: str) -> list[str]:
+            if not subj or ":" in subj:
+                return []
+            candidates_out: list[str] = []
+            parts = subj.split("-")
+            if parts and parts[0] in _NICKNAME_GROUPS:
+                canonical_first = _NICKNAME_GROUPS[parts[0]]
+                canonical_full = "-".join([canonical_first, *parts[1:]])
+                if canonical_full != subj:
+                    candidates_out.append(canonical_full)
+                for nick, canon in _NICKNAME_GROUPS.items():
+                    if canon == canonical_first:
+                        alt = "-".join([nick, *parts[1:]])
+                        if alt != subj and alt not in candidates_out:
+                            candidates_out.append(alt)
+            if subj in custom_aliases:
+                target = custom_aliases[subj]
+                if target and target != subj and target not in candidates_out:
+                    candidates_out.append(target)
+            for alias_k, alias_v in custom_aliases.items():
+                if alias_v == subj and alias_k and alias_k != subj and alias_k not in candidates_out:
+                    candidates_out.append(alias_k)
+            return [
+                cand_k
+                for cand_k in candidates_out
+                if ":" not in cand_k
+                and (subj, cand_k) not in unmerged_pairs
+                and (cand_k, subj) not in unmerged_pairs
+            ]
+
         list_obs = getattr(self.engine, "list_observation_records", None)
         upsert_obs = getattr(self.engine, "observation_upsert", None)
         add_contra = getattr(self.engine, "add_contradiction", None)
-        policy_max_sens = _policy_max_sensitivity(self.policy)
         synthesized = 0
         corroborated = 0
         refined = 0
         evolved = 0
         contradictions = 0
         neighbors_used = 0
-        seen_pairs: set[tuple[str, str, str]] = set()
         max_observations = 16
 
-        for cand in working_candidates:
-            if synthesized + corroborated + refined + evolved + contradictions >= max_observations:
-                break
+        payload_cid_order = {
+            str(cid): idx
+            for idx, cid in enumerate(payload.get("source_evidence_cids") or [])
+            if cid
+        }
+        neg_re = re.compile(
+            r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b",
+            re.I,
+        )
+        grouped_items: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+
+        for cand_idx, cand in enumerate(working_candidates):
             subj_label = str(cand.get("candidate_subject") or "").strip()
             pred_label = str(cand.get("candidate_predicate") or "").strip()
             obj_label = str(cand.get("candidate_object") or "").strip()
@@ -2365,7 +2710,7 @@ class ConsolidationWorker:
             if not subject_key or not topic_key:
                 continue
 
-            supporting_by_cid: dict[str, Evidence] = {}
+            sources: dict[str, tuple[Evidence, str, str]] = {}
             for raw_cid in cand.get("source_evidence_cids") or []:
                 cid_str = str(raw_cid or "").strip()
                 if not cid_str:
@@ -2374,161 +2719,532 @@ class ConsolidationWorker:
                 if ev is None:
                     ev = self.engine.get_evidence(tenant_id, cid_str, branch=branch)
                 if _is_eligible_obs_evidence(ev):
-                    supporting_by_cid[cid_str] = ev  # type: ignore[assignment]
-            if not supporting_by_cid:
+                    sources[cid_str] = (ev, subj_label, obj_label)  # type: ignore[assignment]
+            if not sources:
                 continue
 
-            owners = {ev.user_id for ev in supporting_by_cid.values() if ev.user_id}
+            owners = {str(pair[0].user_id).strip() for pair in sources.values() if pair[0].user_id and str(pair[0].user_id).strip()}
             if len(owners) != 1:
                 continue
             owner_id = next(iter(owners))
-            pair_dedup = (owner_id, subject_key, topic_key)
-            if pair_dedup in seen_pairs:
-                continue
-            seen_pairs.add(pair_dedup)
-
-            statement = f"{subj_label} {pred_label.replace('_', ' ')} {obj_label}".strip()
-            read_filt = {"tenant_id": tenant_id, "user_id": owner_id, "principal": owner_id, "role": "reader"}
-            needle = self._obs_content_tokens(f"{subj_label} {obj_label}")
-            if len(needle) >= 2:
-                try:
-                    neighbor_hits = self.find_consolidation_neighbors(
-                        tenant_id, f"{subj_label} {pred_label} {obj_label}", branch=branch, k=8, filt=read_filt
-                    )
-                except Exception:
-                    neighbor_hits = []
-                for hit in neighbor_hits:
-                    if hit.kind != "evidence" or not hit.id or hit.id in supporting_by_cid:
-                        continue
-                    nb = self.engine.get_evidence(tenant_id, hit.id, branch=branch)
-                    if not _is_eligible_obs_evidence(nb) or nb.user_id != owner_id:  # type: ignore[union-attr]
-                        continue
-                    decision = may_read_item(
-                        item_tenant_id=tenant_id,
-                        sensitivity=int(nb.sensitivity),  # type: ignore[union-attr]
-                        access_policy=nb.access_policy,  # type: ignore[union-attr]
-                        context=read_filt,
-                        policy_max_sensitivity=policy_max_sens,
-                        erased=nb.erased,  # type: ignore[union-attr]
-                    )
-                    if not decision.allowed or decision.redacted:
-                        continue
-                    if needle <= self._obs_content_tokens(nb.content or ""):  # type: ignore[union-attr]
-                        supporting_by_cid[nb.cid] = nb  # type: ignore[union-attr,index]
-                        neighbors_used += 1
-
-            supporting_evs = list(supporting_by_cid.values())
-            proof_quotes = []
-            valid_cids: list[str] = []
-            for ev in supporting_evs:
-                pq = self._verbatim_proof_quote(ev, subj_label, obj_label)
-                if pq is not None and ev.cid:
-                    proof_quotes.append(pq)
-                    valid_cids.append(ev.cid)
-            if not proof_quotes:
+            allowed_owners = _allowed_owner_ids(owner_id)
+            sources = {
+                cid_str: (ev, s_lbl, o_lbl)
+                for cid_str, (ev, s_lbl, o_lbl) in sources.items()
+                if _evidence_custody_allowed(
+                    ev,
+                    tenant_id=tenant_id,
+                    policy_max_sensitivity=policy_max_sens,
+                    owner_id=owner_id,
+                    allowed_owner_ids=allowed_owners,
+                )
+            }
+            if not sources:
                 continue
 
-            valid_evs = [supporting_by_cid[c] for c in valid_cids]
-            indep_count = compute_independent_source_count(valid_evs)
-            standing = compute_dynamic_standing(independent_source_count=indep_count)
-            merged_policy = merge_access_policies(
-                [ev.access_policy for ev in valid_evs] + [{"tenant": tenant_id, "allow_principals": [owner_id]}],
-                tenant_id=tenant_id,
-            )
-            incoming = Observation(
-                tenant_id=tenant_id,
-                user_id=owner_id,
-                subject=subject_key,
-                topic=topic_key,
-                content=statement,
-                branch=branch,
-                proof_quotes=proof_quotes,
-                source_evidence_cids=valid_cids,
-                independent_source_count=indep_count,
-                standing=standing,
-                trust_tier=max(int(ev.trust_tier) for ev in valid_evs),
-                sensitivity=max(int(ev.sensitivity) for ev in valid_evs),
-                access_policy=merged_policy,
+            created_times = [
+                dt
+                for dt in (_as_utc_dt(getattr(ev, "created_at", None)) for ev, _, _ in sources.values())
+                if dt is not None
+            ]
+            min_dt = min(created_times) if created_times else None
+            max_dt = max(created_times) if created_times else None
+            sort_min_dt = min_dt or datetime.max.replace(tzinfo=UTC)
+            sort_max_dt = max_dt or sort_min_dt
+            cid_pos = min((payload_cid_order.get(cid, 10**9) for cid in sources), default=10**9)
+            obj_norm = " ".join(obj_label.split()).casefold()
+            neg_flag = bool(neg_re.search(f"{pred_label} {obj_label}"))
+
+            grouped_items[(owner_id, subject_key, topic_key)].append(
+                {
+                    "owner_id": owner_id,
+                    "subject_key": subject_key,
+                    "topic_key": topic_key,
+                    "subj_label": subj_label,
+                    "pred_label": pred_label,
+                    "obj_label": obj_label,
+                    "obj_norm": obj_norm,
+                    "neg_flag": neg_flag,
+                    "sources": sources,
+                    "search_pairs": [(subj_label, obj_label)],
+                    "min_dt": min_dt,
+                    "max_dt": max_dt,
+                    "sort_key": (sort_min_dt, sort_max_dt, cid_pos, cand_idx),
+                }
             )
 
-            existing_obs: Observation | None = None
-            other_owner_active = False
-            if callable(list_obs):
+        ordered_steps: list[dict[str, Any]] = []
+        for _, items in sorted(
+            grouped_items.items(),
+            key=lambda kv: min(item["sort_key"] for item in kv[1]),
+        ):
+            items.sort(key=lambda item: item["sort_key"])
+            merged_group: list[dict[str, Any]] = []
+            for item in items:
+                if (
+                    merged_group
+                    and merged_group[-1]["obj_norm"] == item["obj_norm"]
+                    and merged_group[-1]["neg_flag"] == item["neg_flag"]
+                ):
+                    prev = merged_group[-1]
+                    for cid_str, entry in item["sources"].items():
+                        prev["sources"].setdefault(cid_str, entry)
+                    for pair in item["search_pairs"]:
+                        if pair not in prev["search_pairs"]:
+                            prev["search_pairs"].append(pair)
+                    if item["min_dt"] is not None:
+                        prev["min_dt"] = item["min_dt"] if prev["min_dt"] is None else min(prev["min_dt"], item["min_dt"])
+                    if item["max_dt"] is not None:
+                        prev["max_dt"] = item["max_dt"] if prev["max_dt"] is None else max(prev["max_dt"], item["max_dt"])
+                    if _entity_key(prev["subj_label"]) != prev["subject_key"] and (
+                        _entity_key(item["subj_label"]) == item["subject_key"]
+                    ):
+                        prev["subj_label"] = item["subj_label"]
+                    continue
+                merged_group.append(item)
+            for idx, step_item in enumerate(merged_group):
+                step_item["other_step_cids"] = {
+                    cid
+                    for j, other in enumerate(merged_group)
+                    if j != idx
+                    for cid in other["sources"]
+                }
+                prev_dts = [
+                    other["max_dt"]
+                    for other in merged_group[:idx]
+                    if other["max_dt"] is not None
+                ]
+                next_dts = [
+                    other["min_dt"]
+                    for other in merged_group[idx + 1 :]
+                    if other["min_dt"] is not None
+                ]
+                step_item["prev_conflict_max_dt"] = max(prev_dts) if prev_dts else None
+                step_item["next_conflict_min_dt"] = min(next_dts) if next_dts else None
+            ordered_steps.extend(merged_group)
+
+        with self._pg_consolidation_advisory_lock(tenant_id, branch):
+            for step in ordered_steps:
+                if synthesized + corroborated + refined + evolved + contradictions >= max_observations:
+                    break
+                owner_id = step["owner_id"]
+                allowed_owners = _allowed_owner_ids(owner_id)
+                subject_key = step["subject_key"]
+                topic_key = step["topic_key"]
+                subj_label = step["subj_label"]
+                pred_label = step["pred_label"]
+                obj_label = step["obj_label"]
+                sources = step["sources"]
+                step_max_dt: datetime | None = step.get("max_dt")
+                other_step_cids: set[str] = set(step.get("other_step_cids") or ())
+                prev_conflict_max_dt: datetime | None = step.get("prev_conflict_max_dt")
+                next_conflict_min_dt: datetime | None = step.get("next_conflict_min_dt")
+
+                statement = f"{subj_label} {pred_label.replace('_', ' ')} {obj_label}".strip()
+                step_norm = " ".join(statement.split()).casefold()
+                topic_phrase = topic_key.replace("_", " ").strip().casefold()
+                step_tokens = self._obs_content_tokens(statement)
+                step_neg = bool(step.get("neg_flag"))
+
+                def _inspect_obs_rows(
+                    subj_to_check: str, base_prev_conflict_dt: datetime | None
+                ) -> tuple[bool, Observation | None, bool, bool, set[str], datetime | None]:
+                    rows_found = False
+                    obs_match: Observation | None = None
+                    other_owner = False
+                    restricted = False
+                    blocked: set[str] = set()
+                    conflict_dt = base_prev_conflict_dt
+                    if not callable(list_obs):
+                        return rows_found, obs_match, other_owner, restricted, blocked, conflict_dt
+                    try:
+                        try:
+                            rows = list_obs(
+                                tenant_id, branch=branch, subject=subj_to_check, topic=topic_key, status="all"
+                            )
+                        except TypeError:
+                            rows = list_obs(
+                                tenant_id, branch=branch, subject=subj_to_check, topic=topic_key, status="active"
+                            )
+                        rows_found = bool(rows)
+                        for row in rows or []:
+                            row_status = str(row.get("status") or "active").strip().lower()
+                            row_user = str(row.get("user_id") or "").strip()
+                            if row_user not in allowed_owners:
+                                if row_status == "active":
+                                    other_owner = True
+                                continue
+                            row_cids = [str(c) for c in (row.get("source_evidence_cids") or []) if c]
+                            is_conflicting_row = row_status != "active"
+                            if row_status == "active":
+                                cand_existing = Observation.from_dict(row)
+                                if not _observation_custody_allowed(
+                                    cand_existing,
+                                    tenant_id=tenant_id,
+                                    policy_max_sensitivity=policy_max_sens,
+                                    owner_id=owner_id,
+                                    allowed_owner_ids=allowed_owners,
+                                ):
+                                    restricted = True
+                                    break
+                                if obs_match is None:
+                                    obs_match = cand_existing
+                                cand_norm = " ".join(str(cand_existing.content).split()).casefold()
+                                cand_neg = bool(neg_re.search(str(cand_existing.content)))
+                                cand_tokens = self._obs_content_tokens(str(cand_existing.content))
+                                same_tail = False
+                                refine_tail = False
+                                if topic_phrase and cand_neg == step_neg:
+                                    _, sep_e, tail_e = cand_norm.partition(f" {topic_phrase} ")
+                                    _, sep_i, tail_i = step_norm.partition(f" {topic_phrase} ")
+                                    if sep_e and sep_i:
+                                        same_tail = tail_e.rstrip(".,!?;:") == tail_i.rstrip(".,!?;:")
+                                        tok_tail_e = {
+                                            t.rstrip(".,!?;:")
+                                            for t in self._obs_content_tokens(tail_e)
+                                            if t.rstrip(".,!?;:")
+                                        }
+                                        tok_tail_i = {
+                                            t.rstrip(".,!?;:")
+                                            for t in self._obs_content_tokens(tail_i)
+                                            if t.rstrip(".,!?;:")
+                                        }
+                                        refine_tail = bool(tok_tail_e) and tok_tail_e < tok_tail_i
+                                is_reinforcement = (
+                                    cand_norm == step_norm
+                                    or same_tail
+                                    or refine_tail
+                                    or (cand_neg == step_neg and bool(cand_tokens) and cand_tokens < step_tokens)
+                                )
+                                is_conflicting_row = not is_reinforcement
+                            if is_conflicting_row and row_cids:
+                                blocked.update(row_cids)
+                                for rc_cid in row_cids:
+                                    rc_ev = _get_evidence_compat(rc_cid)
+                                    rc_dt = _as_utc_dt(getattr(rc_ev, "created_at", None)) if rc_ev is not None else None
+                                    if rc_dt is not None and (conflict_dt is None or rc_dt > conflict_dt):
+                                        conflict_dt = rc_dt
+                    except Exception:
+                        obs_match = None
+                    return rows_found, obs_match, other_owner, restricted, blocked, conflict_dt
+
+                (
+                    _exact_rows_seen,
+                    existing_obs,
+                    other_owner_active,
+                    restricted_existing,
+                    blocked_prior_cids,
+                    prev_conflict_max_dt,
+                ) = _inspect_obs_rows(subject_key, prev_conflict_max_dt)
+
+                if existing_obs is None and not other_owner_active and not restricted_existing:
+                    for alias_subj in _alias_subject_candidates(subject_key):
+                        (
+                            _a_rows,
+                            a_obs,
+                            a_other_owner,
+                            a_restricted,
+                            a_blocked,
+                            a_conflict_dt,
+                        ) = _inspect_obs_rows(alias_subj, prev_conflict_max_dt)
+                        if a_restricted or a_other_owner or a_obs is None:
+                            continue
+                        existing_obs = a_obs
+                        subject_key = str(a_obs.subject or alias_subj).strip() or alias_subj
+                        blocked_prior_cids = blocked_prior_cids | a_blocked
+                        prev_conflict_max_dt = a_conflict_dt
+                        break
+
+                if restricted_existing or (existing_obs is None and other_owner_active):
+                    continue
+
+                read_filt = {"tenant_id": tenant_id, "user_id": owner_id, "principal": owner_id, "role": "reader"}
+                for s_lbl, o_lbl in step["search_pairs"]:
+                    needle = self._obs_content_tokens(f"{s_lbl} {o_lbl}")
+                    if len(needle) < 2:
+                        continue
+                    try:
+                        neighbor_hits = self.find_consolidation_neighbors(
+                            tenant_id, f"{s_lbl} {pred_label} {o_lbl}", branch=branch, k=8, filt=read_filt
+                        )
+                    except Exception:
+                        neighbor_hits = []
+                    for hit in neighbor_hits:
+                        if hit.kind != "evidence" or not hit.id or hit.id in sources:
+                            continue
+                        if hit.id in other_step_cids or hit.id in blocked_prior_cids:
+                            continue
+                        nb = self.engine.get_evidence(tenant_id, hit.id, branch=branch)
+                        if not _is_eligible_obs_evidence(nb):
+                            continue
+                        if not _evidence_custody_allowed(
+                            nb,  # type: ignore[arg-type]
+                            tenant_id=tenant_id,
+                            policy_max_sensitivity=policy_max_sens,
+                            owner_id=owner_id,
+                            allowed_owner_ids=allowed_owners,
+                        ):
+                            continue
+                        nb_dt = _as_utc_dt(getattr(nb, "created_at", None))
+                        if nb_dt is not None:
+                            if step_max_dt is not None and nb_dt > step_max_dt:
+                                continue
+                            if next_conflict_min_dt is not None and nb_dt >= next_conflict_min_dt:
+                                continue
+                            if prev_conflict_max_dt is not None and nb_dt <= prev_conflict_max_dt:
+                                continue
+                        if needle <= self._obs_content_tokens(nb.content or ""):  # type: ignore[union-attr]
+                            sources[nb.cid] = (nb, s_lbl, o_lbl)  # type: ignore[union-attr,index]
+                            neighbors_used += 1
+
+                proof_quotes = []
+                valid_cids: list[str] = []
+                valid_evs: list[Evidence] = []
+                for cid_str, (ev, s_lbl, o_lbl) in sources.items():
+                    pq = self._verbatim_proof_quote(ev, s_lbl, o_lbl)
+                    if pq is not None and ev.cid:
+                        proof_quotes.append(pq)
+                        valid_cids.append(ev.cid)
+                        valid_evs.append(ev)
+                if not proof_quotes:
+                    continue
+
+                indep_count = compute_independent_source_count(valid_evs)
+                standing = compute_dynamic_standing(independent_source_count=indep_count)
+                merged_policy = _safe_merge_observation_policies(
+                    [ev.access_policy for ev in valid_evs] + [{"tenant": tenant_id, "allow_principals": [owner_id]}],
+                    tenant_id=tenant_id,
+                    allowed_owner_ids=allowed_owners,
+                )
+                if merged_policy is None:
+                    continue
+                incoming = Observation(
+                    tenant_id=tenant_id,
+                    user_id=owner_id,
+                    subject=subject_key,
+                    topic=topic_key,
+                    content=statement,
+                    branch=branch,
+                    proof_quotes=proof_quotes,
+                    source_evidence_cids=valid_cids,
+                    independent_source_count=indep_count,
+                    standing=standing,
+                    trust_tier=max(int(ev.trust_tier) for ev in valid_evs),
+                    sensitivity=max(int(ev.sensitivity) for ev in valid_evs),
+                    access_policy=merged_policy,
+                )
+
                 try:
-                    existing_rows = list_obs(
-                        tenant_id, branch=branch, subject=subject_key, topic=topic_key, status="active"
-                    )
-                    for row in existing_rows or []:
-                        if row.get("user_id") == owner_id:
-                            existing_obs = Observation.from_dict(row)
-                            break
-                        other_owner_active = True
-                except Exception:
-                    existing_obs = None
-
-            if existing_obs is None and other_owner_active:
-                continue
-
-            try:
-                if existing_obs is None:
-                    _, is_contra = reconcile_fn(tenant_id, branch, observation=incoming)
-                    if is_contra:
-                        contradictions += 1
-                    else:
-                        synthesized += 1
-                else:
-                    mode = self._classify_observation_reconciliation_mode(existing_obs, incoming, valid_evs)
-                    if mode == "auto" or not callable(upsert_obs):
-                        reconciled, is_contra = reconcile_fn(tenant_id, branch, observation=incoming)
+                    if existing_obs is None:
+                        _, is_contra = reconcile_fn(tenant_id, branch, observation=incoming)
                         if is_contra:
                             contradictions += 1
-                            if callable(add_contra):
-                                try:
-                                    add_contra(
-                                        Contradiction(
-                                            tenant_id=tenant_id,
-                                            a=existing_obs.observation_id,
-                                            b=reconciled.observation_id,
-                                            status="open",
-                                        )
-                                    )
-                                except Exception:
-                                    pass
                         else:
-                            corroborated += 1
+                            synthesized += 1
                     else:
-                        reconciled, is_contra = reconcile_observation(
+                        prior_created_dts: list[datetime] = []
+                        for prior_cid in (getattr(existing_obs, "source_evidence_cids", None) or []):
+                            if not prior_cid:
+                                continue
+                            prior_ev = _get_evidence_compat(str(prior_cid))
+                            if prior_ev is None:
+                                continue
+                            prior_dt = _as_utc_dt(getattr(prior_ev, "created_at", None))
+                            if prior_dt is not None:
+                                prior_created_dts.append(prior_dt)
+                        prior_created_at = max(prior_created_dts, default=None)
+                        newest_created = max(
+                            (
+                                dt
+                                for dt in (_as_utc_dt(getattr(ev, "created_at", None)) for ev in valid_evs)
+                                if dt is not None
+                            ),
+                            default=None,
+                        )
+                        mode = self._classify_observation_reconciliation_mode(
                             existing_obs,
                             incoming,
-                            evidence_getter=lambda cid: self.engine.get_evidence(tenant_id, cid, branch=branch),
-                            reconciliation_mode=mode,  # type: ignore[arg-type]
+                            valid_evs,
+                            prior_created_at=prior_created_at,
                         )
-                        if is_contra:
-                            evolved_standing = float(reconciled.standing)
-                            existing_obs.status = "superseded"
-                            existing_obs.superseded_by = reconciled.observation_id
-                            existing_obs.updated_at = utc_now()
-                            upsert_obs(existing_obs, branch=branch)
-                            upsert_obs(reconciled, branch=branch)
-                            if mode == "supersede_evolved":
-                                # Preserve non-penalized evolved standing computed by
-                                # reconcile_observation(..., reconciliation_mode="supersede_evolved")
-                                # after observation_upsert verifies proof quotes and persists.
-                                reconciled.standing = evolved_standing
-                                self._preserve_evolved_observation_standing(
-                                    tenant_id, branch, reconciled
-                                )
-                                evolved += 1
-                            else:
+                        if (
+                            mode in {"auto", "supersede_evolved"}
+                            and prior_created_at is not None
+                            and newest_created is not None
+                            and newest_created < prior_created_at
+                        ):
+                            if callable(upsert_obs) and not (set(valid_cids) <= blocked_prior_cids):
+                                incoming.status = "superseded"
+                                incoming.superseded_by = existing_obs.observation_id
+                                incoming.updated_at = utc_now()
+                                upsert_obs(incoming, branch=branch)
+                            continue
+                        if mode == "auto" or not callable(upsert_obs):
+                            reconciled, is_contra = reconcile_fn(tenant_id, branch, observation=incoming)
+                            if is_contra:
+                                if (
+                                    reconciled is not existing_obs
+                                    and getattr(reconciled, "status", "active") == "active"
+                                ):
+                                    history = list(
+                                        getattr(reconciled, "contradiction_history", None)
+                                        or getattr(existing_obs, "contradiction_history", None)
+                                        or ()
+                                    )
+                                    last_evolved_idx = -1
+                                    for h_idx, snap in enumerate(history):
+                                        rationale = str(
+                                            snap.get("rationale", "")
+                                            if isinstance(snap, dict)
+                                            else getattr(snap, "rationale", "") or ""
+                                        )
+                                        if rationale.startswith("Belief evolved from "):
+                                            last_evolved_idx = h_idx
+                                    if last_evolved_idx >= 0:
+                                        post_evolution_contradictions = sum(
+                                            1
+                                            for snap in history[last_evolved_idx + 1 :]
+                                            if not str(
+                                                snap.get("rationale", "")
+                                                if isinstance(snap, dict)
+                                                else getattr(snap, "rationale", "") or ""
+                                            ).startswith("Belief evolved from ")
+                                        )
+                                        expected_standing = compute_dynamic_standing(
+                                            independent_source_count=reconciled.independent_source_count,
+                                            corroboration_velocity=reconciled.corroboration_velocity,
+                                            contradiction_count=post_evolution_contradictions,
+                                            access_velocity=reconciled.access_velocity,
+                                        )
+                                        reconciled.standing = float(expected_standing)
+                                        self._preserve_evolved_observation_standing(
+                                            tenant_id, branch, reconciled
+                                        )
                                 contradictions += 1
-                        else:
-                            upsert_obs(reconciled, branch=branch)
-                            if mode == "refine":
-                                refined += 1
+                                if callable(add_contra):
+                                    try:
+                                        add_contra(
+                                            Contradiction(
+                                                tenant_id=tenant_id,
+                                                a=existing_obs.observation_id,
+                                                b=reconciled.observation_id,
+                                                status="open",
+                                            )
+                                        )
+                                    except Exception:
+                                        self._record_observation_assertion_contradiction(
+                                            add_contra=add_contra,
+                                            tenant_id=tenant_id,
+                                            branch=branch,
+                                            owner_id=owner_id,
+                                            subject_key=subject_key,
+                                            topic_key=topic_key,
+                                            existing_obs=existing_obs,
+                                            reconciled=reconciled,
+                                        )
                             else:
                                 corroborated += 1
-            except Exception:
-                continue
+                        else:
+                            reconciled, is_contra = reconcile_observation(
+                                existing_obs,
+                                incoming,
+                                evidence_getter=lambda cid: self.engine.get_evidence(tenant_id, cid, branch=branch),
+                                reconciliation_mode=mode,  # type: ignore[arg-type]
+                            )
+                            if is_contra:
+                                evolved_standing = float(reconciled.standing)
+                                existing_obs.status = "superseded"
+                                existing_obs.superseded_by = reconciled.observation_id
+                                existing_obs.updated_at = utc_now()
+                                upsert_obs(existing_obs, branch=branch)
+                                upsert_obs(reconciled, branch=branch)
+                                if mode == "supersede_evolved":
+                                    # Preserve non-penalized evolved standing computed by
+                                    # reconcile_observation(..., reconciliation_mode="supersede_evolved")
+                                    # after observation_upsert verifies proof quotes and persists.
+                                    reconciled.standing = evolved_standing
+                                    self._preserve_evolved_observation_standing(
+                                        tenant_id, branch, reconciled
+                                    )
+                                    self._reconcile_observation_atms_assertions(
+                                        add_contra=None,
+                                        tenant_id=tenant_id,
+                                        branch=branch,
+                                        owner_id=owner_id,
+                                        subject_key=subject_key,
+                                        topic_key=topic_key,
+                                        existing_obs=existing_obs,
+                                        reconciled=reconciled,
+                                        evolved_only=True,
+                                    )
+                                    evolved += 1
+                                else:
+                                    contradictions += 1
+                            else:
+                                if reconciled is existing_obs:
+                                    # Duplicate CID replay / no-op corroboration: keep
+                                    # existing standing, authority, and version untouched.
+                                    continue
+                                no_new_source_refine = (
+                                    mode == "refine"
+                                    and int(reconciled.independent_source_count)
+                                    == int(existing_obs.independent_source_count)
+                                    and float(reconciled.corroboration_velocity)
+                                    == float(existing_obs.corroboration_velocity)
+                                )
+                                upsert_obs(reconciled, branch=branch)
+                                history = list(
+                                    getattr(reconciled, "contradiction_history", None)
+                                    or getattr(existing_obs, "contradiction_history", None)
+                                    or ()
+                                )
+                                last_evolved_idx = -1
+                                for h_idx, snap in enumerate(history):
+                                    rationale = str(
+                                        snap.get("rationale", "")
+                                        if isinstance(snap, dict)
+                                        else getattr(snap, "rationale", "") or ""
+                                    )
+                                    if rationale.startswith("Belief evolved from "):
+                                        last_evolved_idx = h_idx
+                                if last_evolved_idx >= 0:
+                                    post_evolution_contradictions = sum(
+                                        1
+                                        for snap in history[last_evolved_idx + 1 :]
+                                        if not str(
+                                            snap.get("rationale", "")
+                                            if isinstance(snap, dict)
+                                            else getattr(snap, "rationale", "") or ""
+                                        ).startswith("Belief evolved from ")
+                                    )
+                                    expected_standing = compute_dynamic_standing(
+                                        independent_source_count=reconciled.independent_source_count,
+                                        corroboration_velocity=reconciled.corroboration_velocity,
+                                        contradiction_count=post_evolution_contradictions,
+                                        access_velocity=reconciled.access_velocity,
+                                    )
+                                    target_standing = (
+                                        max(float(existing_obs.standing), float(expected_standing))
+                                        if no_new_source_refine
+                                        else float(expected_standing)
+                                    )
+                                    reconciled.standing = float(target_standing)
+                                    self._preserve_evolved_observation_standing(
+                                        tenant_id, branch, reconciled
+                                    )
+                                elif no_new_source_refine and float(existing_obs.standing) != float(
+                                    reconciled.standing
+                                ):
+                                    reconciled.standing = float(existing_obs.standing)
+                                    self._preserve_evolved_observation_standing(
+                                        tenant_id, branch, reconciled
+                                    )
+                                if mode == "refine":
+                                    refined += 1
+                                else:
+                                    corroborated += 1
+                except Exception:
+                    continue
 
         return {
             "synthesized": synthesized,
@@ -2539,6 +3255,716 @@ class ConsolidationWorker:
             "neighbors_used": neighbors_used,
             "backend_supported": True,
         }
+
+    def _record_observation_assertion_contradiction(
+        self,
+        *,
+        add_contra: Callable[[Contradiction], Any],
+        tenant_id: str,
+        branch: str,
+        owner_id: str,
+        subject_key: str,
+        topic_key: str,
+        existing_obs: Any,
+        reconciled: Any,
+    ) -> None:
+        """Fallback for engines (e.g. PostgreSQL) whose contradictions FK references assertions(id)."""
+        self._reconcile_observation_atms_assertions(
+            add_contra=add_contra,
+            tenant_id=tenant_id,
+            branch=branch,
+            owner_id=owner_id,
+            subject_key=subject_key,
+            topic_key=topic_key,
+            existing_obs=existing_obs,
+            reconciled=reconciled,
+            evolved_only=False,
+        )
+
+    def _reconcile_observation_atms_assertions(
+        self,
+        *,
+        add_contra: Callable[[Contradiction], Any] | None,
+        tenant_id: str,
+        branch: str,
+        owner_id: str,
+        subject_key: str,
+        topic_key: str,
+        existing_obs: Any,
+        reconciled: Any,
+        evolved_only: bool = False,
+    ) -> None:
+        """Maintain ATMS backing assertions across contradictions and supersede_evolved transitions."""
+        clean_owner = str(owner_id or "").strip()
+        if not clean_owner:
+            return
+        allowed_owner_ids = _allowed_owner_ids(clean_owner)
+        allowed_tenant_ids = {tenant_id, _pg_stable_uuid("tenant", tenant_id)}
+        policy_max_sens = _policy_max_sensitivity(self.policy)
+        if not _observation_custody_allowed(
+            existing_obs,
+            tenant_id=tenant_id,
+            policy_max_sensitivity=policy_max_sens,
+            owner_id=clean_owner,
+            allowed_owner_ids=allowed_owner_ids,
+        ) or not _observation_custody_allowed(
+            reconciled,
+            tenant_id=tenant_id,
+            policy_max_sensitivity=policy_max_sens,
+            owner_id=clean_owner,
+            allowed_owner_ids=allowed_owner_ids,
+        ):
+            return
+
+        existing_obs_id = str(getattr(existing_obs, "observation_id", "") or "").strip()
+        reconciled_obs_id = str(getattr(reconciled, "observation_id", "") or "").strip()
+        existing_cids = {str(c) for c in (getattr(existing_obs, "source_evidence_cids", None) or []) if c}
+        reconciled_cids = {str(c) for c in (getattr(reconciled, "source_evidence_cids", None) or []) if c}
+        existing_subj = str(getattr(existing_obs, "subject", "") or "").lower()
+        existing_content_low = str(getattr(existing_obs, "content", "") or "").lower()
+        reconciled_content_low = str(getattr(reconciled, "content", "") or "").lower()
+
+        read_ctx: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "user_id": clean_owner,
+            "principal": clean_owner,
+            "role": "reader",
+        }
+        alt_owner = next((item for item in allowed_owner_ids if item != clean_owner), None)
+        if alt_owner:
+            read_ctx["subject"] = alt_owner
+
+        def _find_existing_pair(
+            candidate_rows: Sequence[Mapping[str, Any]],
+        ) -> tuple[
+            tuple[str, str] | None,
+            list[tuple[tuple[int, int, int, int, str, str], str]],
+            list[tuple[tuple[int, int, int, int, str, str], str]],
+            dict[str, Mapping[str, Any]],
+        ]:
+            scoped_rows: list[dict[str, Any]] = []
+            rows_by_id: dict[str, Mapping[str, Any]] = {}
+            for row in candidate_rows:
+                aid = str(row.get("id") or "").strip()
+                if not aid or str(row.get("branch") or "main") != branch:
+                    continue
+                row_tenant = str(row.get("tenant_id") or "").strip()
+                if row_tenant and row_tenant not in allowed_tenant_ids:
+                    continue
+                row_user = str(row.get("user_id") or "").strip()
+                if not row_user or row_user not in allowed_owner_ids:
+                    continue
+                row_status = str(row.get("status") or "active").strip().lower()
+                if row_status not in {"active", "contested", "superseded"}:
+                    continue
+                row_policy = row.get("access_policy")
+                if row_policy is not None and not isinstance(row_policy, Mapping):
+                    continue
+                if _policy_has_restriction(row_policy):
+                    continue
+                try:
+                    row_sensitivity = int(row.get("sensitivity") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if row_sensitivity >= 4 or row_sensitivity > policy_max_sens:
+                    continue
+                row_principals = _policy_principals(row_policy)
+                if row_principals and row_principals.isdisjoint(allowed_owner_ids):
+                    continue
+                decision = may_read_item(
+                    item_tenant_id=tenant_id,
+                    sensitivity=row_sensitivity,
+                    access_policy=row_policy,
+                    context=read_ctx,
+                    policy_max_sensitivity=policy_max_sens,
+                    status="active",
+                    erased=False,
+                )
+                if not decision.allowed or decision.redacted:
+                    continue
+                row_cids = {str(c) for c in (row.get("source_evidence_cids") or []) if c}
+                row_subj = str(row.get("subject") or "").strip()
+                row_pred = re.sub(r"\s+", "_", str(row.get("predicate") or "").strip().lower()).strip("_")
+                row_obj = str(row.get("object") or "").strip()
+                subj_match = _entity_key(row_subj) == subject_key or (existing_subj and row_subj.lower() == existing_subj)
+                topic_match = row_pred == topic_key
+                row_cal = row.get("calibration")
+                is_atms = isinstance(row_cal, Mapping) and row_cal.get("atms_observation_contradiction") is True
+                row_scope = dict(row["scope"]) if isinstance(row.get("scope"), Mapping) else None
+                rows_by_id[aid] = row
+                scoped_rows.append(
+                    {
+                        "id": aid,
+                        "status": row_status,
+                        "is_atms": is_atms,
+                        "scope": row_scope,
+                        "cids": row_cids,
+                        "subj_match": bool(subj_match),
+                        "topic_match": bool(topic_match),
+                        "obj_low": row_obj.lower(),
+                        "created_at": str(row.get("created_at") or ""),
+                    }
+                )
+
+            def _item_allowed_for_obs(
+                item: Mapping[str, Any], *, obs_id: str, allow_superseded: bool
+            ) -> bool:
+                if not allow_superseded and item["status"] not in {"active", "contested"}:
+                    return False
+                if item["is_atms"] and obs_id and item["scope"] != {"observation_id": obs_id}:
+                    return False
+                return True
+
+            def _cid_candidates(
+                obs_cids: set[str],
+                other_cids: set[str],
+                *,
+                obs_id: str,
+                allow_superseded: bool,
+            ) -> list[tuple[tuple[int, int, int, int, str, str], str]]:
+                cands: list[tuple[tuple[int, int, int, int, str, str], str]] = []
+                if not obs_cids:
+                    return cands
+                for item in scoped_rows:
+                    if not _item_allowed_for_obs(item, obs_id=obs_id, allow_superseded=allow_superseded):
+                        continue
+                    overlap = len(item["cids"] & obs_cids)
+                    if overlap <= 0:
+                        continue
+                    score = (
+                        overlap,
+                        1 if not (item["cids"] & other_cids) else 0,
+                        1 if item["subj_match"] else 0,
+                        1 if item["topic_match"] else 0,
+                        item["created_at"],
+                        item["id"],
+                    )
+                    cands.append((score, item["id"]))
+                cands.sort(key=lambda pair: pair[0], reverse=True)
+                return cands
+
+            a_cands = _cid_candidates(
+                existing_cids, reconciled_cids, obs_id=existing_obs_id, allow_superseded=True
+            )
+            b_cands = _cid_candidates(
+                reconciled_cids, existing_cids, obs_id=reconciled_obs_id, allow_superseded=False
+            )
+            best_pair: tuple[str, str] | None = None
+            best_pair_score: tuple[int, int, int, int] | None = None
+            for sa, aid in a_cands:
+                for sb, bid in b_cands:
+                    if aid == bid:
+                        continue
+                    pair_score = (sa[0] + sb[0], sa[1] + sb[1], sa[2] + sb[2], sa[3] + sb[3])
+                    if best_pair_score is None or pair_score > best_pair_score:
+                        best_pair_score = pair_score
+                        best_pair = (aid, bid)
+
+            if best_pair is None:
+                topic_rows = [item for item in scoped_rows if item["subj_match"] and item["topic_match"]]
+                if len(topic_rows) >= 2:
+                    a_topic = [
+                        item
+                        for item in topic_rows
+                        if _item_allowed_for_obs(item, obs_id=existing_obs_id, allow_superseded=True)
+                        and item["obj_low"]
+                        and item["obj_low"] in existing_content_low
+                        and not (item["cids"] and existing_cids and item["cids"].isdisjoint(existing_cids))
+                    ]
+                    b_topic = [
+                        item
+                        for item in topic_rows
+                        if _item_allowed_for_obs(item, obs_id=reconciled_obs_id, allow_superseded=False)
+                        and item["obj_low"]
+                        and item["obj_low"] in reconciled_content_low
+                        and not (item["cids"] and reconciled_cids and item["cids"].isdisjoint(reconciled_cids))
+                    ]
+                    for a_item in a_topic:
+                        for b_item in b_topic:
+                            if a_item["id"] != b_item["id"]:
+                                best_pair = (a_item["id"], b_item["id"])
+                                break
+                        if best_pair is not None:
+                            break
+            return best_pair, a_cands, b_cands, rows_by_id
+
+        rows: list[dict[str, Any]] = []
+        seen_row_ids: set[str] = set()
+        all_cids = sorted(existing_cids | reconciled_cids)
+        citing_fn = getattr(self.engine, "assertions_citing", None)
+        citing_succeeded = False
+        if callable(citing_fn) and all_cids:
+            try:
+                cited_items = citing_fn(tenant_id, all_cids, branch=branch) or []
+                citing_succeeded = True
+            except TypeError:
+                try:
+                    cited_items = citing_fn(tenant_id, all_cids) or []
+                    citing_succeeded = True
+                except Exception:
+                    cited_items = []
+            except Exception:
+                cited_items = []
+            for item in cited_items:
+                row_dict = (
+                    item.to_dict()
+                    if hasattr(item, "to_dict")
+                    else (dict(item) if isinstance(item, Mapping) else None)
+                )
+                if isinstance(row_dict, dict):
+                    aid = str(row_dict.get("id") or "").strip()
+                    if aid and aid not in seen_row_ids:
+                        seen_row_ids.add(aid)
+                        rows.append(row_dict)
+
+        best_pair, a_cands, b_cands, rows_by_id = _find_existing_pair(rows)
+
+        def _find_contested_atms_a_id() -> str | None:
+            if not existing_obs_id:
+                return None
+            for _, aid in a_cands:
+                row = rows_by_id.get(aid)
+                if row is None:
+                    continue
+                if str(row.get("status") or "").strip().lower() != "contested":
+                    continue
+                row_cal = row.get("calibration")
+                if not (
+                    isinstance(row_cal, Mapping)
+                    and row_cal.get("atms_observation_contradiction") is True
+                ):
+                    continue
+                row_scope = row.get("scope")
+                if isinstance(row_scope, Mapping) and dict(row_scope) == {
+                    "observation_id": existing_obs_id
+                }:
+                    return aid
+            return None
+
+        needs_fallback = (
+            _find_contested_atms_a_id() is None if evolved_only else best_pair is None
+        )
+        if needs_fallback and not citing_succeeded:
+            batch_fn = getattr(self.engine, "knowledge_source_batch", None)
+            if callable(batch_fn):
+                try:
+                    cursor = ""
+                    while True:
+                        page = batch_fn(
+                            tenant_id,
+                            branch,
+                            collection="assertions",
+                            after=cursor,
+                            limit=256,
+                        )
+                        if not page:
+                            break
+                        prev_cursor = cursor
+                        for row in page:
+                            if isinstance(row, Mapping):
+                                row_dict = dict(row)
+                                row_id = str(row_dict.get("id") or "").strip()
+                                if row_id and row_id not in seen_row_ids:
+                                    seen_row_ids.add(row_id)
+                                    rows.append(row_dict)
+                                if row_id > cursor:
+                                    cursor = row_id
+                        if len(page) < 256 or cursor == prev_cursor:
+                            break
+                except Exception:
+                    pass
+            elif not rows:
+                try:
+                    snapshot = self._export_snapshot(tenant_id)
+                    for row in snapshot.get("assertions", []):
+                        if isinstance(row, Mapping) and str(row.get("branch") or "main") == branch:
+                            row_dict = dict(row)
+                            row_id = str(row_dict.get("id") or "").strip()
+                            if row_id and row_id not in seen_row_ids:
+                                seen_row_ids.add(row_id)
+                                rows.append(row_dict)
+                except Exception:
+                    pass
+            best_pair, a_cands, b_cands, rows_by_id = _find_existing_pair(rows)
+
+        upsert_assertion = getattr(self.engine, "upsert_assertion", None)
+
+        def _supersede_atms_backing_assertion(a_id: str, b_id: str) -> bool:
+            if not a_id or not b_id or a_id == b_id:
+                return False
+            b_row = rows_by_id.get(b_id)
+            if b_row is not None:
+                b_status = str(b_row.get("status") or "").strip().lower()
+                b_sup_by = str(b_row.get("superseded_by") or "").strip()
+                if b_status == "superseded" or b_sup_by == a_id:
+                    return False
+            existing_a_row = rows_by_id.get(a_id)
+            if (
+                existing_a_row is None
+                or not existing_obs_id
+                or str(existing_a_row.get("status") or "") != "contested"
+                or not isinstance(existing_a_row.get("calibration"), Mapping)
+                or existing_a_row["calibration"].get("atms_observation_contradiction") is not True
+                or existing_a_row.get("scope") != {"observation_id": existing_obs_id}
+            ):
+                return True
+            if not callable(upsert_assertion):
+                return False
+            parsed_vf = parse_dt(existing_a_row.get("valid_from")) or utc_now()
+            sup_valid_to = max(utc_now(), parsed_vf + timedelta(microseconds=1))
+            row_policy = existing_a_row.get("access_policy")
+            safe_policy = _safe_merge_observation_policies(
+                [
+                    row_policy if isinstance(row_policy, Mapping) else None,
+                    {"tenant": tenant_id, "allow_principals": [clean_owner]},
+                ],
+                tenant_id=tenant_id,
+                allowed_owner_ids=allowed_owner_ids,
+            )
+            if safe_policy is None:
+                return False
+            updated_a = Assertion(
+                id=a_id,
+                tenant_id=tenant_id,
+                user_id=clean_owner,
+                branch=branch,
+                subject=str(existing_a_row.get("subject") or subject_key),
+                predicate=str(existing_a_row.get("predicate") or topic_key.replace("_", " ")),
+                object=str(existing_a_row.get("object") or ""),
+                scope=dict(existing_a_row["scope"]),
+                confidence=float(existing_a_row.get("confidence") or 0.51),
+                calibration=dict(existing_a_row["calibration"]),
+                valid_from=parsed_vf,
+                valid_to=sup_valid_to,
+                source_evidence_cids=[
+                    str(c) for c in (existing_a_row.get("source_evidence_cids") or []) if c
+                ],
+                status="superseded",
+                version=int(existing_a_row.get("version") or 1),
+                superseded_by=b_id,
+                trust_tier=int(existing_a_row.get("trust_tier") or 1),
+                sensitivity=int(existing_a_row.get("sensitivity") or 0),
+                access_policy=safe_policy,
+            )
+            upsert_assertion(updated_a, branch=branch)
+            if hasattr(self.engine, "connect") and hasattr(self.engine, "_set_tenant"):
+                db_tenant_id = _pg_stable_uuid("tenant", tenant_id)
+                with self.engine.connect() as conn:
+                    with conn.cursor() as cur:
+                        acquire_lock = getattr(self.engine, "_acquire_tenant_source_write_lock", None)
+                        if callable(acquire_lock):
+                            acquire_lock(cur, db_tenant_id)
+                        self.engine._set_tenant(cur, db_tenant_id)
+                        cur.execute(
+                            """
+                            UPDATE assertions
+                            SET valid_to = %s,
+                                superseded_by = %s
+                            WHERE tenant_id = %s
+                              AND branch = %s
+                              AND id = %s::uuid
+                              AND status = 'superseded'
+                            """,
+                            (sup_valid_to, b_id, db_tenant_id, branch, a_id),
+                        )
+            return True
+
+        def _materialize_and_build_helpers() -> (
+            tuple[
+                Callable[..., Any],
+                Callable[[Any, set[str]], list[Evidence]],
+                Callable[..., Assertion],
+            ]
+            | None
+        ):
+            get_ev = getattr(self.engine, "get_evidence", None)
+            if not callable(upsert_assertion) or not callable(get_ev):
+                return None
+            erased_probe = getattr(self.engine, "evidence_is_erased", None)
+
+            def _get_ev_compat(cid: str) -> Evidence | None:
+                try:
+                    return get_ev(tenant_id, cid, branch=branch)
+                except TypeError:
+                    try:
+                        return get_ev(tenant_id, cid)
+                    except Exception:
+                        return None
+                except Exception:
+                    return None
+
+            def _verified_obs_evidence(obs: Any, obs_cids: set[str]) -> list[Evidence]:
+                if not obs_cids:
+                    return []
+                obs_user = str(getattr(obs, "user_id", "") or "").strip()
+                if not obs_user or obs_user not in allowed_owner_ids:
+                    return []
+                obs_policy = getattr(obs, "access_policy", None)
+                if obs_policy is not None and not isinstance(obs_policy, Mapping):
+                    return []
+                if _policy_has_restriction(obs_policy):
+                    return []
+                obs_principals = _policy_principals(obs_policy)
+                if obs_principals and obs_principals.isdisjoint(allowed_owner_ids):
+                    return []
+                try:
+                    obs_sens = int(getattr(obs, "sensitivity", 0) or 0)
+                except (TypeError, ValueError):
+                    return []
+                if obs_sens >= 4 or obs_sens > policy_max_sens:
+                    return []
+                if obs_policy is not None:
+                    obs_dec = may_read_item(
+                        item_tenant_id=tenant_id,
+                        sensitivity=obs_sens,
+                        access_policy=obs_policy,
+                        context=read_ctx,
+                        policy_max_sensitivity=policy_max_sens,
+                        erased=False,
+                    )
+                    if not obs_dec.allowed or obs_dec.redacted:
+                        return []
+                verified: list[Evidence] = []
+                for cid in sorted(obs_cids):
+                    if callable(erased_probe):
+                        try:
+                            if erased_probe(tenant_id, cid, branch):
+                                continue
+                        except TypeError:
+                            try:
+                                if erased_probe(tenant_id, cid):
+                                    continue
+                            except Exception:
+                                continue
+                        except Exception:
+                            continue
+                    ev = _get_ev_compat(cid)
+                    if ev is None or str(getattr(ev, "cid", "") or "") != cid:
+                        continue
+                    if str(getattr(ev, "tenant_id", "") or "") != tenant_id:
+                        continue
+                    if str(getattr(ev, "branch", "main") or "main") != branch:
+                        continue
+                    if bool(getattr(ev, "erased", False)) or getattr(ev, "retired_at", None) is not None:
+                        continue
+                    if int(getattr(ev, "trust_tier", 0)) > 3 or str(getattr(ev, "actor", "") or "") == "assistant":
+                        continue
+                    if self._is_derived_evidence_record(ev) or getattr(ev, "source_type", "") == "learning_tool_result":
+                        continue
+                    ev_meta = ev.metadata if isinstance(getattr(ev, "metadata", None), Mapping) else {}
+                    if ev_meta.get("quarantine_reason"):
+                        continue
+                    if ev_meta.get("memory_role") in {"operational", "conversational_request"}:
+                        continue
+                    if ev_meta.get("reality_class") in {"self_generated", "simulated"}:
+                        continue
+                    if self._contains_no_write_data([ev], {}):
+                        continue
+                    if not (getattr(ev, "content", "") or "").strip():
+                        continue
+                    if not _evidence_custody_allowed(
+                        ev,
+                        tenant_id=tenant_id,
+                        policy_max_sensitivity=policy_max_sens,
+                        owner_id=clean_owner,
+                        allowed_owner_ids=allowed_owner_ids,
+                    ):
+                        continue
+                    verified.append(ev)
+                return verified
+
+            def _build_backing_assertion(
+                obs: Any,
+                verified_evs: list[Evidence],
+                *,
+                status: Literal["superseded", "contested"],
+                superseded_by: str | None = None,
+            ) -> Assertion:
+                obs_content = str(getattr(obs, "content", "") or "").strip()
+                raw_topic = str(getattr(obs, "topic", "") or topic_key or "").strip()
+                pred_phrase = re.sub(r"\s+", " ", raw_topic.replace("_", " ")).strip() or "states"
+                raw_subj = str(getattr(obs, "subject", "") or subject_key or "observation").strip()
+                match = (
+                    re.search(rf"\s+{re.escape(pred_phrase)}\s+", obs_content, flags=re.IGNORECASE)
+                    if obs_content and pred_phrase
+                    else None
+                )
+                if match:
+                    subj_text = obs_content[: match.start()].strip() or raw_subj
+                    pred_text = obs_content[match.start() : match.end()].strip() or pred_phrase
+                    obj_text = obs_content[match.end() :].strip() or obs_content
+                else:
+                    subj_text = raw_subj
+                    pred_text = pred_phrase
+                    obj_text = obs_content or raw_subj
+
+                effective_user = clean_owner
+                policy_inputs: list[Mapping[str, Any] | None] = [ev.access_policy for ev in verified_evs]
+                obs_policy = getattr(obs, "access_policy", None)
+                if isinstance(obs_policy, Mapping) and obs_policy:
+                    policy_inputs.append(obs_policy)
+                policy_inputs.append({"tenant": tenant_id, "allow_principals": [effective_user]})
+                merged_policy = _safe_merge_observation_policies(
+                    policy_inputs,
+                    tenant_id=tenant_id,
+                    allowed_owner_ids=allowed_owner_ids,
+                )
+                if merged_policy is None:
+                    raise ValueError("custody_policy_rejected")
+
+                parsed_obs_dt = parse_dt(getattr(obs, "created_at", None))
+                ev_dts = [
+                    dt
+                    for dt in (parse_dt(getattr(ev, "created_at", None)) for ev in verified_evs)
+                    if dt is not None
+                ]
+                valid_from = parsed_obs_dt or (min(ev_dts) if ev_dts else utc_now())
+                valid_to = (
+                    max(utc_now(), valid_from + timedelta(microseconds=1))
+                    if status == "superseded"
+                    else None
+                )
+                obs_id_str = str(getattr(obs, "observation_id", "") or "").strip()
+                assertion_id = str(uuid4())
+                calibration: dict[str, Any] = {
+                    "reality_class": "grounded",
+                    "atms_observation_contradiction": True,
+                }
+                if obs_id_str:
+                    calibration["observation_id"] = obs_id_str
+                confidence = min(1.0, max(0.0, float(getattr(obs, "standing", 0.51) or 0.51)))
+                return Assertion(
+                    id=assertion_id,
+                    tenant_id=tenant_id,
+                    user_id=effective_user,
+                    branch=branch,
+                    subject=subj_text,
+                    predicate=pred_text,
+                    object=obj_text,
+                    scope={"observation_id": obs_id_str or assertion_id},
+                    confidence=confidence,
+                    calibration=calibration,
+                    valid_from=valid_from,
+                    valid_to=valid_to,
+                    source_evidence_cids=[str(ev.cid) for ev in verified_evs if getattr(ev, "cid", None)],
+                    status=status,
+                    superseded_by=superseded_by,
+                    trust_tier=max(int(getattr(ev, "trust_tier", 0)) for ev in verified_evs),
+                    sensitivity=max(int(getattr(ev, "sensitivity", 0)) for ev in verified_evs),
+                    access_policy=merged_policy,
+                )
+
+            return _get_ev_compat, _verified_obs_evidence, _build_backing_assertion
+
+        if evolved_only:
+            contested_a_id = _find_contested_atms_a_id()
+            if contested_a_id is None:
+                return
+            helpers = _materialize_and_build_helpers()
+            if helpers is None:
+                return
+            _, _verified_obs_evidence, _build_backing_assertion = helpers
+            verified_a_evs = _verified_obs_evidence(existing_obs, existing_cids)
+            verified_b_evs = _verified_obs_evidence(reconciled, reconciled_cids)
+            if not verified_a_evs or not verified_b_evs:
+                return
+            existing_b_id = None
+            if reconciled_obs_id:
+                for _, bid in b_cands:
+                    if bid == contested_a_id:
+                        continue
+                    b_row = rows_by_id.get(bid)
+                    if b_row is None:
+                        continue
+                    b_cal = b_row.get("calibration")
+                    b_scope = b_row.get("scope")
+                    if (
+                        isinstance(b_cal, Mapping)
+                        and b_cal.get("atms_observation_contradiction") is True
+                        and isinstance(b_scope, Mapping)
+                        and dict(b_scope) == {"observation_id": reconciled_obs_id}
+                    ):
+                        existing_b_id = bid
+                        break
+            try:
+                assert callable(upsert_assertion)
+                b_id = existing_b_id or str(
+                    upsert_assertion(
+                        _build_backing_assertion(
+                            reconciled,
+                            verified_b_evs,
+                            status="contested",
+                            superseded_by=None,
+                        ),
+                        branch=branch,
+                    )
+                )
+                _supersede_atms_backing_assertion(contested_a_id, b_id)
+            except Exception:
+                return
+            return
+
+        if best_pair is None:
+            existing_a_id = next((aid for sa, aid in a_cands if sa[1] == 1), None)
+            existing_b_id = next((bid for sb, bid in b_cands if sb[1] == 1 and bid != existing_a_id), None)
+            if existing_a_id is None and a_cands:
+                existing_a_id = next((aid for _, aid in a_cands if aid != existing_b_id), None)
+            if existing_b_id is None and b_cands:
+                existing_b_id = next((bid for _, bid in b_cands if bid != existing_a_id), None)
+
+            if existing_a_id is None or existing_b_id is None:
+                helpers = _materialize_and_build_helpers()
+                if helpers is None:
+                    return
+                _, _verified_obs_evidence, _build_backing_assertion = helpers
+                verified_a_evs = _verified_obs_evidence(existing_obs, existing_cids)
+                verified_b_evs = _verified_obs_evidence(reconciled, reconciled_cids)
+                if not verified_a_evs or not verified_b_evs:
+                    return
+
+                try:
+                    assert callable(upsert_assertion)
+                    b_id = existing_b_id or str(
+                        upsert_assertion(
+                            _build_backing_assertion(
+                                reconciled,
+                                verified_b_evs,
+                                status="contested",
+                                superseded_by=None,
+                            ),
+                            branch=branch,
+                        )
+                    )
+                    a_id = existing_a_id or str(
+                        upsert_assertion(
+                            _build_backing_assertion(
+                                existing_obs,
+                                verified_a_evs,
+                                status="superseded",
+                                superseded_by=b_id,
+                            ),
+                            branch=branch,
+                        )
+                    )
+                    best_pair = (a_id, b_id)
+                except Exception:
+                    return
+
+        if best_pair is None or best_pair[0] == best_pair[1] or not callable(add_contra):
+            return
+        try:
+            if not _supersede_atms_backing_assertion(best_pair[0], best_pair[1]):
+                return
+            add_contra(
+                Contradiction(
+                    tenant_id=tenant_id,
+                    a=best_pair[0],
+                    b=best_pair[1],
+                    status="open",
+                )
+            )
+        except Exception:
+            pass
 
     def _preserve_evolved_observation_standing(
         self, tenant_id: str, branch: str, reconciled: Any
@@ -2553,6 +3979,51 @@ class ConsolidationWorker:
                             "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
                             (float(reconciled.standing), tenant_id, branch, reconciled.observation_id),
                         )
+                return
+            except Exception:
+                return
+        if hasattr(self.engine, "connect") and hasattr(self.engine, "_set_tenant"):
+            try:
+                try:
+                    db_tenant_id = str(UUID(str(tenant_id)))
+                except (ValueError, TypeError, AttributeError):
+                    db_tenant_id = str(uuid5(NAMESPACE_URL, f"mnemosyne:tenant:{tenant_id}"))
+                with self.engine.connect() as conn:
+                    with conn.cursor() as cur:
+                        self.engine._set_tenant(cur, db_tenant_id)
+                        acquire_lock = getattr(self.engine, "_acquire_tenant_source_write_lock", None)
+                        if callable(acquire_lock):
+                            acquire_lock(cur, db_tenant_id)
+                        cur.execute(
+                            "UPDATE observations SET standing = %s "
+                            "WHERE tenant_id = %s::uuid AND branch = %s AND observation_id = %s",
+                            (
+                                float(reconciled.standing),
+                                db_tenant_id,
+                                branch,
+                                str(reconciled.observation_id),
+                            ),
+                        )
+                    conn.commit()
+                return
+            except Exception:
+                return
+        obs_store = getattr(self.engine, "observations", None)
+        lock = getattr(self.engine, "_lock", None)
+        if isinstance(obs_store, dict) and lock is not None:
+            key = (tenant_id, reconciled.observation_id, branch)
+            try:
+                with lock:
+                    entry = obs_store.get(key)
+                    if isinstance(entry, dict):
+                        entry["standing"] = float(reconciled.standing)
+                    elif entry is not None and hasattr(entry, "standing"):
+                        entry.standing = float(reconciled.standing)
+                    else:
+                        return
+                    persist_fn = getattr(self.engine, "_persist", None)
+                    if callable(persist_fn):
+                        persist_fn()
                 return
             except Exception:
                 return
@@ -2582,9 +4053,16 @@ class ConsolidationWorker:
             return None
         try:
             from mnemosyne.mental_model_refresh import trigger_on_consolidation
+            from mnemosyne.mental_models import MentalModelService
 
+            service_or_engine: Any = self.engine
+            if self.grounded_provider_factory is not None:
+                service_or_engine = MentalModelService(
+                    self.engine,
+                    provider_factory=self.grounded_provider_factory,
+                )
             return trigger_on_consolidation(
-                self.engine,
+                service_or_engine,
                 new_evidence_cids=list(processed_cids),
                 tenant_id=tenant_id,
                 user_id=str(payload["user_id"]) if payload.get("user_id") else None,
@@ -3891,7 +5369,7 @@ def _extract_simple_fact(
     facts: set[tuple[str, str, str]] = set()
     for sentence in sentences:
         sentence = sentence.strip()
-        if not sentence:
+        if not sentence or sentence.endswith("?"):
             continue
         copular = re.match(
             r"^(?:the\s+)?(?P<subject>[A-Za-z][A-Za-z0-9 _'/-]{1,80})\s+"
@@ -6380,3 +7858,620 @@ def _command_argv(command: str | Sequence[str]) -> list[str]:
     if not argv:
         raise ValueError("entity resolver command cannot be empty")
     return argv
+
+
+_HOST_CONSOLIDATION_WATERMARK_VERSION = 1
+_MAX_WATERMARK_ENQUEUED_CIDS = 50_000
+_NO_WRITE_CAPABILITY_TAGS = frozenset(
+    {"data-only", "no-write-authority", "sanitize-as-data", "quarantined"}
+)
+_EPHEMERAL_REV_UNSET = object()
+_EPHEMERAL_ENGINE_SCAN_REVISIONS: WeakKeyDictionary[Any, dict[tuple[str, str, str | None], Any]] = WeakKeyDictionary()
+
+
+def _ev_field(ev: Any, key: str, default: Any = None) -> Any:
+    if isinstance(ev, Mapping):
+        return ev.get(key, default)
+    return getattr(ev, key, default)
+
+
+def _is_eligible_host_evidence(
+    ev: Any,
+    *,
+    tenant_id: str,
+    user_id: str,
+    branch: str,
+) -> bool:
+    if ev is None:
+        return False
+    cid = str(_ev_field(ev, "cid") or "").strip()
+    if not cid:
+        return False
+    row_tenant = _ev_field(ev, "tenant_id")
+    if row_tenant is not None and str(row_tenant) != tenant_id:
+        return False
+    row_branch = str(_ev_field(ev, "branch") or "main")
+    if row_branch != branch:
+        return False
+    if str(_ev_field(ev, "user_id") or "") != user_id:
+        return False
+    if bool(_ev_field(ev, "erased", False)):
+        return False
+    if _ev_field(ev, "retired_at", None) is not None:
+        return False
+    if str(_ev_field(ev, "actor") or "") != "user":
+        return False
+    if str(_ev_field(ev, "source_type") or "") != "learning_turn":
+        return False
+    try:
+        trust_tier = int(_ev_field(ev, "trust_tier", 99))
+    except (TypeError, ValueError):
+        return False
+    if trust_tier > 3:
+        return False
+    tags = _ev_field(ev, "capability_tags") or ()
+    if any(str(tag) in _NO_WRITE_CAPABILITY_TAGS for tag in tags):
+        return False
+    metadata = _ev_field(ev, "metadata")
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    if meta.get("memory_role") in {"operational", "conversational_request"}:
+        return False
+    if meta.get("reality_class") in {"self_generated", "simulated"}:
+        return False
+    if meta.get("quarantine_reason"):
+        return False
+    content = str(_ev_field(ev, "content") or "")
+    return bool(content.strip())
+
+
+def _settled_db_path(checkpoint_path: Path) -> Path:
+    return checkpoint_path.with_name(f"{checkpoint_path.name}.settled.db")
+
+
+def _load_settled_overflow_cids(checkpoint_path: Path | None, watermark_id: str) -> set[str]:
+    if checkpoint_path is None or not watermark_id:
+        return set()
+    db_path = _settled_db_path(checkpoint_path)
+    if not db_path.exists():
+        return set()
+    try:
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            rows = conn.execute(
+                "SELECT cid FROM settled_cids WHERE watermark_id = ?",
+                (watermark_id,),
+            ).fetchall()
+        return {str(row[0]) for row in rows if row and row[0]}
+    except sqlite3.Error:
+        return set()
+
+
+def _append_settled_overflow_cids(
+    checkpoint_path: Path | None, watermark_id: str, cids: Sequence[str]
+) -> None:
+    clean_cids = [str(c) for c in cids if c]
+    if checkpoint_path is None or not watermark_id or not clean_cids:
+        return
+    db_path = _settled_db_path(checkpoint_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS settled_cids ("
+            "watermark_id TEXT NOT NULL, "
+            "cid TEXT NOT NULL, "
+            "PRIMARY KEY (watermark_id, cid)"
+            ")"
+        )
+        conn.execute("DELETE FROM settled_cids WHERE watermark_id != ?", (watermark_id,))
+        conn.executemany(
+            "INSERT OR IGNORE INTO settled_cids (watermark_id, cid) VALUES (?, ?)",
+            [(watermark_id, cid) for cid in clean_cids],
+        )
+        conn.commit()
+    try:
+        os.chmod(db_path, 0o600)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _watermark_flock(checkpoint_path: Path | None):
+    if checkpoint_path is None or fcntl is None:
+        yield
+        return
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = checkpoint_path.with_name(f"{checkpoint_path.name}.lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _default_consolidation_watermark(scope: dict[str, str]) -> dict[str, Any]:
+    return {
+        "version": _HOST_CONSOLIDATION_WATERMARK_VERSION,
+        "watermark_id": uuid4().hex,
+        "scope": scope,
+        "last_revision": None,
+        "scan_revision": None,
+        "scanning": False,
+        "scan_cursor": "",
+        "pending_cids": [],
+        "enqueued_cids": [],
+        "has_settled_overflow": False,
+        "recent_user_cids": [],
+        "sleep": {
+            "last_enqueued_at": None,
+            "anchor_at": None,
+            "last_fingerprint": None,
+            "turns_since_sleep": 0,
+            "tier_index": 0,
+        },
+    }
+
+
+def _load_consolidation_watermark(
+    checkpoint_path: Path | None,
+    *,
+    scope: dict[str, str],
+    evicted_out: list[str] | None = None,
+) -> dict[str, Any]:
+    default_state = _default_consolidation_watermark(scope)
+    if checkpoint_path is None or not checkpoint_path.exists():
+        return default_state
+    try:
+        if checkpoint_path.stat().st_size > 20_000_000:
+            return default_state
+        raw = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return default_state
+        if raw.get("version") != _HOST_CONSOLIDATION_WATERMARK_VERSION:
+            return default_state
+        if raw.get("scope") != scope:
+            return default_state
+        state = _default_consolidation_watermark(scope)
+        raw_wm_id = raw.get("watermark_id")
+        if isinstance(raw_wm_id, str) and raw_wm_id.strip():
+            state["watermark_id"] = raw_wm_id.strip()
+        state["has_settled_overflow"] = bool(raw.get("has_settled_overflow", False))
+        last_rev = raw.get("last_revision")
+        state["last_revision"] = int(last_rev) if isinstance(last_rev, int) and not isinstance(last_rev, bool) else None
+        scan_rev = raw.get("scan_revision")
+        state["scan_revision"] = int(scan_rev) if isinstance(scan_rev, int) and not isinstance(scan_rev, bool) else None
+        state["scanning"] = bool(raw.get("scanning", False))
+        state["scan_cursor"] = str(raw.get("scan_cursor") or "")
+        pend = [str(c) for c in (raw.get("pending_cids") or []) if isinstance(c, str) and c]
+        state["pending_cids"] = list(dict.fromkeys(pend))[:_MAX_WATERMARK_ENQUEUED_CIDS]
+        enq = [str(c) for c in (raw.get("enqueued_cids") or []) if isinstance(c, str) and c]
+        unique_enq = list(dict.fromkeys(enq))
+        if len(unique_enq) > _MAX_WATERMARK_ENQUEUED_CIDS:
+            evicted = unique_enq[:-_MAX_WATERMARK_ENQUEUED_CIDS]
+            if evicted_out is not None:
+                evicted_out.extend(evicted)
+                state["has_settled_overflow"] = True
+            state["enqueued_cids"] = unique_enq[-_MAX_WATERMARK_ENQUEUED_CIDS:]
+        else:
+            state["enqueued_cids"] = unique_enq
+        recent = [str(c) for c in (raw.get("recent_user_cids") or []) if isinstance(c, str) and c]
+        state["recent_user_cids"] = list(dict.fromkeys(recent))[-128:]
+        raw_sleep = raw.get("sleep")
+        if isinstance(raw_sleep, dict):
+            state["sleep"] = {
+                "last_enqueued_at": (
+                    str(raw_sleep["last_enqueued_at"])
+                    if isinstance(raw_sleep.get("last_enqueued_at"), str) and raw_sleep.get("last_enqueued_at")
+                    else None
+                ),
+                "anchor_at": (
+                    str(raw_sleep["anchor_at"])
+                    if isinstance(raw_sleep.get("anchor_at"), str) and raw_sleep.get("anchor_at")
+                    else None
+                ),
+                "last_fingerprint": (
+                    str(raw_sleep["last_fingerprint"])
+                    if isinstance(raw_sleep.get("last_fingerprint"), str) and raw_sleep.get("last_fingerprint")
+                    else None
+                ),
+                "turns_since_sleep": _non_negative_int(raw_sleep.get("turns_since_sleep"), default=0),
+                "tier_index": _non_negative_int(raw_sleep.get("tier_index"), default=0),
+            }
+        return state
+    except (OSError, ValueError, TypeError):
+        return default_state
+
+
+def _save_consolidation_watermark(checkpoint_path: Path | None, state: dict[str, Any]) -> None:
+    if checkpoint_path is None:
+        return
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = checkpoint_path.with_suffix(checkpoint_path.suffix + f".{os.getpid()}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as stream:
+            os.chmod(temporary, 0o600)
+            json.dump(state, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, checkpoint_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def enqueue_host_consolidation(
+    engine: Any,
+    queue: Any,
+    *,
+    tenant_id: str,
+    user_id: str,
+    branch: str = "main",
+    checkpoint_path: Path | str | None = None,
+    runtime: Any | None = None,
+    max_batch_size: int = 16,
+    max_batches_per_tick: int = 4,
+    scan_limit: int = 1024,
+    sleep_interval_seconds: float = 3600.0,
+    sleep_turn_threshold: int = 8,
+    sleep_item_limit: int = 16,
+    sleep_pass_limit: int = 8,
+    sleep_runtime_limit_seconds: float = 15.0,
+    sleep_ttl_seconds: float = 21600.0,
+    sleep_tiers: tuple[str, ...] = ("medium", "slow"),
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Discover new eligible user learning_turn CIDs and batch-enqueue consolidation/sleep jobs."""
+    if queue is None:
+        return {"skipped": True, "reason": "queue_unavailable"}
+
+    clock_now = (
+        (now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC))
+        if now is not None
+        else utc_now()
+    )
+    resolved_path = Path(checkpoint_path) if checkpoint_path is not None else None
+    scope = {"tenant_id": str(tenant_id), "user_id": str(user_id), "branch": str(branch)}
+    with _watermark_flock(resolved_path):
+        evicted_on_load: list[str] = []
+        state = _load_consolidation_watermark(
+            resolved_path,
+            scope=scope,
+            evicted_out=evicted_on_load,
+        )
+        if evicted_on_load:
+            _append_settled_overflow_cids(resolved_path, state["watermark_id"], evicted_on_load)
+            state["has_settled_overflow"] = True
+        settled_overflow_cids = (
+            _load_settled_overflow_cids(resolved_path, state["watermark_id"])
+            if state.get("has_settled_overflow")
+            else set()
+        )
+
+        batch_size = max(1, int(max_batch_size))
+        batches_cap = max(1, int(max_batches_per_tick))
+        max_cids_per_tick = batch_size * batches_cap
+
+        # Inspect active queue jobs for deduplication.
+        active_evidence_cids: set[str] = set()
+        sleep_active = False
+        raw_jobs = getattr(queue, "jobs", None)
+        if isinstance(raw_jobs, Mapping):
+            jobs_iter = raw_jobs.values()
+        elif callable(getattr(queue, "list_jobs", None)):
+            jobs_iter = queue.list_jobs()
+        else:
+            jobs_iter = ()
+        for job in jobs_iter:
+            if getattr(job, "status", None) not in {"queued", "retry", "running"}:
+                continue
+            payload = getattr(job, "payload", None)
+            if not isinstance(payload, Mapping):
+                continue
+            if str(payload.get("tenant_id") or "") != tenant_id or str(payload.get("branch") or "main") != branch:
+                continue
+            kind = getattr(job, "kind", None)
+            if kind == CONSOLIDATE_EVIDENCE_JOB:
+                for raw_cid in payload.get("source_evidence_cids") or []:
+                    if raw_cid:
+                        active_evidence_cids.add(str(raw_cid))
+            elif kind == CONSOLIDATE_SLEEP_JOB:
+                payload_user = payload.get("user_id")
+                if not payload_user or str(payload_user) == user_id:
+                    sleep_active = True
+
+        enqueued_cids_list: list[str] = list(state["enqueued_cids"])
+        seen_cids: set[str] = set(enqueued_cids_list) | settled_overflow_cids | active_evidence_cids
+        pending_live: list[str] = []
+        newly_discovered_cids: list[str] = []
+        discovered_evs: dict[str, Any] = {}
+
+        def _get_evidence(cid: str) -> Any:
+            get_ev = getattr(engine, "get_evidence", None)
+            if not callable(get_ev):
+                return None
+            try:
+                return get_ev(tenant_id, cid, branch=branch)
+            except TypeError:
+                try:
+                    return get_ev(tenant_id, cid)
+                except Exception:
+                    return None
+            except Exception:
+                return None
+
+        has_get_evidence = callable(getattr(engine, "get_evidence", None))
+        for cid in state.get("pending_cids") or []:
+            if cid in seen_cids:
+                continue
+            if has_get_evidence:
+                ev = _get_evidence(cid)
+                if not _is_eligible_host_evidence(ev, tenant_id=tenant_id, user_id=user_id, branch=branch):
+                    continue
+                discovered_evs[cid] = ev
+            seen_cids.add(cid)
+            pending_live.append(cid)
+
+        # 1. Fast-path discovery via runtime.writer.read(tenant_id)["episodes"].
+        writer = getattr(runtime, "writer", None) if runtime is not None else None
+        if writer is not None and callable(getattr(writer, "read", None)):
+            try:
+                learning_state = writer.read(tenant_id)
+                episodes_raw = learning_state.get("episodes") if isinstance(learning_state, Mapping) else None
+                if isinstance(episodes_raw, Mapping):
+                    ep_rows = list(episodes_raw.values())
+                elif isinstance(episodes_raw, Sequence) and not isinstance(episodes_raw, (str, bytes)):
+                    ep_rows = list(episodes_raw)
+                else:
+                    ep_rows = []
+                eligible_eps = [
+                    ep
+                    for ep in ep_rows
+                    if isinstance(ep, Mapping)
+                    and str(ep.get("user_id") or "") == user_id
+                    and str(ep.get("status") or "") != "erased"
+                ]
+                eligible_eps.sort(key=lambda ep: (str(ep.get("created_at") or ""), str(ep.get("id") or "")))
+                for ep in eligible_eps:
+                    for raw_cid in ep.get("source_cids") or []:
+                        cid = str(raw_cid or "").strip()
+                        if not cid or cid in seen_cids:
+                            continue
+                        ev = _get_evidence(cid)
+                        if _is_eligible_host_evidence(ev, tenant_id=tenant_id, user_id=user_id, branch=branch):
+                            seen_cids.add(cid)
+                            newly_discovered_cids.append(cid)
+                            discovered_evs[cid] = ev
+            except Exception:
+                pass
+
+        # 2. Completeness fallback via mental_model_source_revision + bounded knowledge_source_batch.
+        rev_fn = getattr(engine, "mental_model_source_revision", None)
+        rev = rev_fn(tenant_id) if callable(rev_fn) else None
+        has_durable_sql_revision = callable(getattr(engine, "_connect", None)) or callable(
+            getattr(engine, "connect", None)
+        )
+        ephemeral_wm_id = str(state["watermark_id"]) if resolved_path is not None else None
+        ephemeral_key = (tenant_id, branch, ephemeral_wm_id)
+        if has_durable_sql_revision:
+            baseline_rev: Any = state.get("last_revision")
+        elif resolved_path is not None and state.get("last_revision") is None:
+            baseline_rev = _EPHEMERAL_REV_UNSET
+        else:
+            try:
+                ephemeral_map = _EPHEMERAL_ENGINE_SCAN_REVISIONS.get(engine)
+                baseline_rev = (
+                    ephemeral_map.get(ephemeral_key, _EPHEMERAL_REV_UNSET)
+                    if ephemeral_map is not None
+                    else _EPHEMERAL_REV_UNSET
+                )
+            except TypeError:
+                baseline_rev = _EPHEMERAL_REV_UNSET
+        need_scan = (
+            bool(state.get("scanning"))
+            or rev is None
+            or rev == 0
+            or rev != baseline_rev
+        )
+        scan_complete = False
+        ready_count = len(pending_live) + len(newly_discovered_cids)
+        if (
+            need_scan
+            and ready_count < max_cids_per_tick
+            and callable(getattr(engine, "knowledge_source_batch", None))
+        ):
+            if not state.get("scanning"):
+                state["scanning"] = True
+                state["scan_cursor"] = ""
+                state["scan_revision"] = rev
+            cursor = str(state.get("scan_cursor") or "")
+            budget = max(1, int(scan_limit))
+            scan_discovered: list[tuple[str, str, Mapping[str, Any]]] = []
+            while budget > 0:
+                page_limit = min(budget, 1024)
+                rows = engine.knowledge_source_batch(
+                    tenant_id,
+                    branch,
+                    collection="evidence",
+                    after=cursor,
+                    limit=page_limit,
+                )
+                if not rows:
+                    scan_complete = True
+                    break
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    cid = str(row.get("cid") or "")
+                    if cid > cursor:
+                        cursor = cid
+                    if not cid or cid in seen_cids:
+                        continue
+                    if _is_eligible_host_evidence(row, tenant_id=tenant_id, user_id=user_id, branch=branch):
+                        seen_cids.add(cid)
+                        scan_discovered.append((str(row.get("created_at") or ""), cid, row))
+                budget -= len(rows)
+                if len(rows) < page_limit:
+                    scan_complete = True
+                    break
+            if scan_discovered:
+                scan_discovered.sort(key=lambda item: (item[0], item[1]))
+                for _, cid, row in scan_discovered:
+                    newly_discovered_cids.append(cid)
+                    discovered_evs[cid] = row
+            if scan_complete:
+                state["scanning"] = False
+                state["scan_cursor"] = ""
+            else:
+                state["scanning"] = True
+                state["scan_cursor"] = cursor
+
+        # 3. Batch-enqueue CONSOLIDATE_EVIDENCE_JOB (bounded per tick).
+        candidates_to_enqueue = pending_live + newly_discovered_cids
+        to_enqueue = candidates_to_enqueue[:max_cids_per_tick]
+        remaining_pending = candidates_to_enqueue[max_cids_per_tick:]
+        unique_remaining = list(dict.fromkeys(remaining_pending))
+        pending_truncated = len(unique_remaining) > _MAX_WATERMARK_ENQUEUED_CIDS
+        state["pending_cids"] = unique_remaining[:_MAX_WATERMARK_ENQUEUED_CIDS]
+        if scan_complete and not state["pending_cids"] and not pending_truncated:
+            resolved_rev = state.get("scan_revision") if state.get("scan_revision") is not None else rev
+            state["last_revision"] = resolved_rev
+            if not has_durable_sql_revision:
+                try:
+                    ephemeral_map = _EPHEMERAL_ENGINE_SCAN_REVISIONS.setdefault(engine, {})
+                    for stale_key in [
+                        k
+                        for k in ephemeral_map
+                        if len(k) >= 2 and k[0] == tenant_id and k[1] == branch and k != ephemeral_key
+                    ]:
+                        ephemeral_map.pop(stale_key, None)
+                    ephemeral_map[ephemeral_key] = resolved_rev
+                except TypeError:
+                    pass
+
+        evidence_jobs_enqueued: list[str] = []
+        enqueued_this_tick: list[str] = []
+        for start in range(0, len(to_enqueue), batch_size):
+            batch_cids = to_enqueue[start : start + batch_size]
+            if not batch_cids:
+                continue
+            trust_tiers: list[int] = []
+            for cid in batch_cids:
+                ev = discovered_evs.get(cid)
+                if ev is not None:
+                    try:
+                        trust_tiers.append(int(_ev_field(ev, "trust_tier", 1)))
+                    except (TypeError, ValueError):
+                        pass
+            max_trust_tier = max(trust_tiers) if trust_tiers else 1
+            passes = [name for name in DEFAULT_CONSOLIDATION_PASSES if name != "summarizer"]
+            payload: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "branch": branch,
+                "source_evidence_cids": batch_cids,
+                "trigger": "capture_batch",
+                "passes": passes,
+                "trust_tier": max_trust_tier,
+                "write_priority": {"score": 0.75},
+            }
+            job = queue.enqueue(CONSOLIDATE_EVIDENCE_JOB, payload)
+            evidence_jobs_enqueued.append(str(getattr(job, "id", "")))
+            enqueued_this_tick.extend(batch_cids)
+
+        if enqueued_this_tick:
+            enqueued_cids_list.extend(enqueued_this_tick)
+            unique_enqueued = list(dict.fromkeys(enqueued_cids_list))
+            if len(unique_enqueued) > _MAX_WATERMARK_ENQUEUED_CIDS:
+                evicted_cids = unique_enqueued[:-_MAX_WATERMARK_ENQUEUED_CIDS]
+                _append_settled_overflow_cids(resolved_path, state["watermark_id"], evicted_cids)
+                state["has_settled_overflow"] = True
+                state["enqueued_cids"] = unique_enqueued[-_MAX_WATERMARK_ENQUEUED_CIDS:]
+            else:
+                state["enqueued_cids"] = unique_enqueued
+            recent_cap = max(64, int(sleep_item_limit) * 2)
+            recent = list(state["recent_user_cids"]) + enqueued_this_tick
+            state["recent_user_cids"] = list(dict.fromkeys(recent))[-recent_cap:]
+            state["sleep"]["turns_since_sleep"] = (
+                int(state["sleep"].get("turns_since_sleep", 0)) + len(enqueued_this_tick)
+            )
+            if state["sleep"].get("last_enqueued_at") is None and state["sleep"].get("anchor_at") is None:
+                state["sleep"]["anchor_at"] = clock_now.isoformat()
+
+        # 4. Periodic CONSOLIDATE_SLEEP_JOB.
+        sleep_job_id: str | None = None
+        sleep_state = state["sleep"]
+        turns_since_sleep = int(sleep_state.get("turns_since_sleep", 0))
+        ref_iso = sleep_state.get("last_enqueued_at") or sleep_state.get("anchor_at")
+        ref_dt = parse_dt(ref_iso) if isinstance(ref_iso, str) and ref_iso else None
+        elapsed_seconds = (
+            max(0.0, (clock_now - (ref_dt.astimezone(UTC) if ref_dt.tzinfo else ref_dt.replace(tzinfo=UTC))).total_seconds())
+            if ref_dt is not None
+            else 0.0
+        )
+        sleep_due = (
+            not sleep_active
+            and bool(state["recent_user_cids"])
+            and (
+                turns_since_sleep >= max(1, int(sleep_turn_threshold))
+                or (ref_dt is not None and elapsed_seconds >= float(sleep_interval_seconds))
+            )
+        )
+        if sleep_due:
+            erased_probe = getattr(engine, "evidence_is_erased", None)
+            live_sleep_cids: list[str] = []
+            for cid in reversed(state["recent_user_cids"]):
+                if callable(erased_probe) and erased_probe(tenant_id, cid, branch):
+                    continue
+                ev = _get_evidence(cid)
+                if _is_eligible_host_evidence(ev, tenant_id=tenant_id, user_id=user_id, branch=branch):
+                    live_sleep_cids.append(cid)
+                if len(live_sleep_cids) >= max(1, int(sleep_item_limit)):
+                    break
+            if live_sleep_cids:
+                tiers = tuple(sleep_tiers) if sleep_tiers else ("medium", "slow")
+                tier_index = int(sleep_state.get("tier_index", 0))
+                requested_tier = tiers[tier_index % len(tiers)]
+                ttl = max(60.0, float(sleep_ttl_seconds))
+                sleep_payload = build_sleep_payload(
+                    tenant_id=tenant_id,
+                    branch=branch,
+                    source_evidence_cids=live_sleep_cids,
+                    requested_tier=requested_tier,
+                    enqueued_at=clock_now,
+                    not_after=clock_now + timedelta(seconds=ttl),
+                    item_limit=max(1, int(sleep_item_limit)),
+                    pass_limit=max(1, int(sleep_pass_limit)),
+                    runtime_limit_seconds=max(1.0, float(sleep_runtime_limit_seconds)),
+                    now=None,
+                )
+                if user_id:
+                    sleep_payload["user_id"] = user_id
+                sleep_job = queue.enqueue(CONSOLIDATE_SLEEP_JOB, sleep_payload)
+                sleep_job_id = str(getattr(sleep_job, "id", ""))
+                sleep_state["last_enqueued_at"] = clock_now.isoformat()
+                sleep_state["anchor_at"] = clock_now.isoformat()
+                sleep_state["last_fingerprint"] = sleep_payload["idempotency_fingerprint"]
+                sleep_state["turns_since_sleep"] = 0
+                sleep_state["tier_index"] = tier_index + 1
+
+        _save_consolidation_watermark(resolved_path, state)
+        return {
+            "discovered": len(newly_discovered_cids),
+            "enqueued_cids": len(enqueued_this_tick),
+            "pending_cids": len(state["pending_cids"]),
+            "evidence_jobs": len(evidence_jobs_enqueued),
+            "evidence_job_ids": evidence_jobs_enqueued,
+            "sleep_enqueued": sleep_job_id is not None,
+            "sleep_job_id": sleep_job_id,
+            "scanning": bool(state.get("scanning")),
+            "last_revision": state.get("last_revision"),
+        }

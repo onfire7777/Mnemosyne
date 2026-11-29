@@ -353,8 +353,8 @@ def _bm25_stem(token: str) -> str:
         return t
     if len(t) >= 5 and t.endswith(("ies", "ied")):
         return t[:-3] + "y"
-    if len(t) >= 5 and t.endswith("es") and not t.endswith(("aes", "ees", "oes")):
-        if t.endswith(("ches", "shes", "sses", "xes", "zes")):
+    if len(t) >= 5 and t.endswith("es") and not t.endswith(("aes", "ees")):
+        if t.endswith(("ches", "shes", "sses", "xes", "zes", "oes")):
             t = t[:-2]
         else:
             t = t[:-1]
@@ -370,7 +370,9 @@ def _bm25_stem(token: str) -> str:
         if len(base) >= 3 and base[-1] == base[-2] and base[-1] not in "lsz":
             base = base[:-1]
         t = base
-    if len(t) >= 4 and t.endswith("e") and not t.endswith(("ee", "ie", "ye", "oe")):
+    elif len(t) == 4 and t.endswith("oed"):
+        t = t[:-1]
+    if len(t) >= 4 and t.endswith("e") and not t.endswith(("ee", "ie", "ye")):
         t = t[:-1]
     return t
 
