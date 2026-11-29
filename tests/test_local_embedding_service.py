@@ -361,6 +361,10 @@ def test_reembed_store_multibranch_wal_backup_and_phase1_rollback(tmp_path):
             branch="main",
         )
         engine.set_observation_embedding("t1", o_id, old_vec, "main", only_if_missing=False)
+        targets = emb._collect_reembed_targets(engine, "t1", "main")
+        observation = next(row for row in targets["observations"] if row["id"] == o_id)
+        assert observation["text"] == "Local socket daemon"
+
         p_id = engine.add_preference(
             Preference(
                 id="pref-1",
@@ -586,5 +590,20 @@ def test_offline_reembedding_rolls_back_all_branches_and_cache_on_readback_failu
         assert conn.execute("SELECT count(*) FROM embedding_cache").fetchone()[0] == 1
         result = emb.reembed_store(engine, "tenant", backend, model="new", dims=4, branch="ALL", confirm_reembed=True)
         assert result["after_space"]["dimensions"] == [4]
+    finally:
+        engine.close()
+
+def test_sqlite_branch_preserves_packed_assertion_vector(tmp_path):
+    engine = SqliteEngine(tmp_path / "store")
+    try:
+        aid = engine.upsert_assertion(Assertion(
+            tenant_id="t", user_id="u", subject="release", predicate="uses", object="local embedding"
+        ))
+        assert engine.set_assertion_embedding("t", aid, [0.0, 1.0], "main")
+        engine.branch("fork", tenant_id="t")
+        rows = dict(engine._connect("t").execute(
+            "SELECT branch, embedding FROM assertions WHERE tenant_id = ?", ("t",)
+        ))
+        assert rows["main"] and rows["fork"] == rows["main"]
     finally:
         engine.close()

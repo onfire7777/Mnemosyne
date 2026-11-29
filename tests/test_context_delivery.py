@@ -258,7 +258,11 @@ def test_compiled_host_context_preserves_admitted_profile_and_verification_at_bo
     assert "hidden" not in delivered
     context["compiled_context"]["text"] = digest + " detail" * 300
     context["context_delivery"]["delivery_byte_budget"] = token_bound(composed["text"])
-    assert CodexAdapter._context_text(context) == composed["text"]
+    fallback = CodexAdapter._context_text(context)
+    assert token_bound(fallback) <= token_bound(composed["text"])
+    assert first not in fallback and second not in fallback
+    assert all(s in fallback for s in ("[S1]", "[S2]", "Keep the café source.", "Verify the receipt.", "r1"))
+    assert context["verification_requests"][0]["source_cids"] == [first, second]
 
 
 @pytest.mark.parametrize(("kind", "query"), [

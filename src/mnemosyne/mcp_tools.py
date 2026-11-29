@@ -4267,7 +4267,7 @@ class MemoryTools:
             workspace=workspace, read_scope=read_scope, supplemental_context=supplemental,
             delivery_envelope=delivery_envelope)
         try:
-            from mnemosyne.compiler_context import compile_host_sections, compile_retrieved_context
+            from mnemosyne.compiler_context import compact_host_fallback, compile_host_sections, compile_retrieved_context
 
             delivery_budget = (prepared.get("context_delivery") or {}).get("delivery_byte_budget")
             prepared["compiled_context"] = compile_retrieved_context(
@@ -4285,6 +4285,9 @@ class MemoryTools:
             )
             compiled = prepared["compiled_context"]
             sections, citations = compile_host_sections(prepared, compiled["citation_map"])
+            fallback = compact_host_fallback(prepared, sections, citations)
+            if fallback is not None:
+                compiled["fallback_text"] = fallback
             compiled.update(host_sections=sections, citations=citations, citation_map=citations)
         except Exception:
             pass

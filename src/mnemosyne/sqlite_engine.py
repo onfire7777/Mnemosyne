@@ -7043,6 +7043,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     assertion.branch = name
                     assertion.id = new_id()
                     self._insert_assertion_row(conn, assertion)
+                    if row["embedding"] is not None:
+                        conn.execute(
+                            "UPDATE assertions SET embedding = ? WHERE tenant_id = ? AND branch = ? AND id = ?",
+                            (row["embedding"], tenant_id, name, assertion.id),
+                        )
                     conn.execute(_BRANCH_COPY_INSERT, (tenant_id, name, "assertion", assertion.id, row["id"]))
                 for row in conn.execute(
                     "SELECT * FROM relations WHERE tenant_id = ? AND branch = ? ORDER BY rowid",

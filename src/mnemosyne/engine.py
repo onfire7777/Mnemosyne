@@ -7981,6 +7981,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             return [finish(_clone_candidate_hit(hit), hit) for hit in templates]
         return [_clone_candidate_hit(hit) for hit in templates]
 
+    def retrieval_channels_fit_one_batch(self, width: int) -> bool:
+        """Local CPU channels need no worker handoff for a single candidate batch."""
+        return len(self._evidence_items) + len(self._assertion_items) + len(self._relation_items) <= width
+
     def _candidate_templates(self, filt: dict[str, Any]) -> list[Hit]:
         """``_candidate_hits`` without the per-hit clones - the memoized candidates themselves.
 

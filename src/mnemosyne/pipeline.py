@@ -247,6 +247,16 @@ def parallel_channels_enabled() -> bool:
     return _parallel_channels_default_enabled()
 
 
+def _parallel_for_retrieval(ops, width: int) -> bool:
+    if getattr(_IN_CHANNEL_EXECUTOR, "active", False):
+        return False
+    if os.environ.get(_PARALLEL_CHANNELS_ENV) is None and _is_default_local_adapters(ops.adapters):
+        fits_batch = getattr(ops, "retrieval_channels_fit_one_batch", None)
+        if fits_batch is not None and fits_batch(width):
+            return False
+    return parallel_channels_enabled()
+
+
 def retrieval_result_cache_size() -> int:
     raw = os.environ.get(_RESULT_CACHE_SIZE_ENV, "0").strip()
     try:
@@ -2744,7 +2754,7 @@ def run_retrieval_pipeline(
             lexical = [hit for hit in lexical if is_passage(hit)]
             dense = [hit for hit in dense if is_passage(hit)]
         graph, prospective, working, working_explain = [], [], [], {}
-    elif parallel_channels_enabled() and not getattr(_IN_CHANNEL_EXECUTOR, "active", False):
+    elif _parallel_for_retrieval(ops, policy.rerank_width):
         pool = _get_channel_executor()
         dense_future = _submit_in_channel_pool(
             pool, search_relevance, ops.vector_search, policy.rerank_width, effective_filter, hash_query

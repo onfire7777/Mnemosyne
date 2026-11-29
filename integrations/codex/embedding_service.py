@@ -555,6 +555,7 @@ def _collect_reembed_targets(
     """Collect all active, non-erased, embeddable rows across all 5 tables."""
     from mnemosyne.access_policy import may_embed_item
     from mnemosyne.knowledge_maintenance import SCHEMA as automatic_page_schema, automatic_page_embedding_text
+    from mnemosyne.retrieval_maintenance import _target_text
 
     all_branches = branch is None or branch == "ALL"
     targets: dict[str, list[dict[str, Any]]] = {
@@ -605,17 +606,18 @@ def _collect_reembed_targets(
                 targets["assertions"].append({"id": row[0], "branch": row[1], "text": text})
 
         obs_sql = (
-            "SELECT observation_id, branch, subject, topic, content, sensitivity, access_policy "
+            "SELECT observation_id, branch, content, sensitivity, access_policy "
             "FROM observations WHERE tenant_id = ? "
             + ("" if all_branches else "AND branch = ? ")
             + "AND status = 'active'"
         )
         obs_params = (tenant_id,) if all_branches else (tenant_id, branch)
         for row in _fetch(obs_sql, obs_params):
-            policy = json.loads(row[6]) if isinstance(row[6], str) and row[6] else {}
-            if not may_embed_item(sensitivity=int(row[5]), access_policy=policy, erased=False):
+            policy = json.loads(row[4]) if isinstance(row[4], str) and row[4] else {}
+            if not may_embed_item(sensitivity=int(row[3]), access_policy=policy, erased=False):
                 continue
-            text = f"{row[2]} ({row[3]}): {row[4]}".strip() if row[3] else f"{row[2]}: {row[4]}".strip()
+            # Live maintenance embeds the observation statement itself.
+            text = _target_text("observations", {"content": row[2]})
             if text:
                 targets["observations"].append({"id": row[0], "branch": row[1], "text": text})
 

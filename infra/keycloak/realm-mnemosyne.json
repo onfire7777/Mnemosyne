@@ -6,9 +6,6 @@
   "registrationAllowed": false,
   "loginWithEmailAllowed": true,
   "duplicateEmailsAllowed": false,
-  "attributes": {
-    "frontendUrl": "https://kc.mnemo.local"
-  },
   "components": {
     "org.keycloak.userprofile.UserProfileProvider": [
       {
@@ -81,6 +78,17 @@
           "consentRequired": false,
           "config": {
             "included.custom.audience": "mnemosyne-cli",
+            "id.token.claim": "true",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "mnemosyne-resource-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "mnemosyne",
             "id.token.claim": "true",
             "access.token.claim": "true"
           }
