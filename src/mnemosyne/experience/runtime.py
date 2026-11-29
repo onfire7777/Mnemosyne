@@ -1117,7 +1117,9 @@ class LearningRuntime:
             }
             receipt["source_cids"] = sorted(set((task_match or {}).get("source_cids", [])) |
                 {cid for item in chosen if item["id"] in delivered for cid in item["source_cids"]} |
-                {cid for cids in receipt["item_sources"].values() for cid in cids})
+                {cid for cids in receipt["item_sources"].values() for cid in cids} |
+                {cid for section in ("user_model", "verification_requests") for row in rendered.get(section, ())
+                 for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())})
             current["receipts"][receipt["id"]] = receipt
             result = {key: rendered.get(key, []) for key in
                       ("hits", "observations", "mental_models", "lessons", "procedures", "skills", "knowledge_pages", "verification_requests")}

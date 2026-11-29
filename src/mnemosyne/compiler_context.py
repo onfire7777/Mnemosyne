@@ -1356,6 +1356,48 @@ def format_compiled_hit_prefix(annotation: Mapping[str, Any]) -> str:
     return "[" + " | ".join(parts) + "]"
 
 
+def _register_citation(
+    c2h: dict[str, str], h2c: dict[str, str], cid_value: str
+) -> str:
+    norm = str(cid_value).strip()
+    existing = c2h.get(norm)
+    if existing is not None:
+        return existing
+    handle = f"[S{len(c2h) + 1}]"
+    c2h[norm] = handle
+    h2c[handle] = norm
+    return handle
+
+
+
+def compile_host_sections(context: Mapping[str, Any], citations: Mapping[str, str]):
+    """Retain admitted host-only rows and extend the digest's source handle map."""
+    handles = dict(citations)
+    by_source = {cid: handle for handle, cid in handles.items()}
+
+    def with_handles(row):
+        compact = dict(row)
+        for field in ("source_cids", "source_evidence_cids"):
+            if field in row:
+                compact[field] = [
+                    _register_citation(by_source, handles, cid) if isinstance(cid, str) and _HEX64_RE.fullmatch(cid) else cid
+                    for cid in row[field]
+                ]
+        return compact
+
+    sections = {}
+    profile = context.get("user_model")
+    if isinstance(profile, Mapping):
+        selected = {key: [with_handles(row) for row in rows] for key, rows in profile.items() if rows}
+        if selected:
+            sections["user_model"] = selected
+    requests = [with_handles(row) for row in (context.get("verification_requests") or ())
+                if isinstance(row, Mapping) and row.get("kind") != "policy_variant"]
+    if requests:
+        sections["verification_requests"] = requests
+    return sections, handles
+
+
 def compile_retrieved_context(
     query: str,
     *,
@@ -1420,17 +1462,6 @@ def compile_retrieved_context(
     cid_to_handle: dict[str, str] = {}
     handle_to_cid: dict[str, str] = {}
 
-    def _register_on(
-        c2h: dict[str, str], h2c: dict[str, str], cid_value: str
-    ) -> str:
-        norm = str(cid_value).strip()
-        existing = c2h.get(norm)
-        if existing is not None:
-            return existing
-        handle = f"[S{len(c2h) + 1}]"
-        c2h[norm] = handle
-        h2c[handle] = norm
-        return handle
 
     header = f"### Compiled Memory Context (Reference Date: {_format_date_with_wd(query_d)})"
     lines: list[str] = [header]
@@ -1444,7 +1475,7 @@ def compile_retrieved_context(
             cand_h2c = dict(handle_to_cid)
             handles = list(
                 dict.fromkeys(
-                    _register_on(cand_c2h, cand_h2c, cid)
+                    _register_citation(cand_c2h, cand_h2c, cid)
                     for cid in entry["source_cids"]
                     if cid
                 )
@@ -1454,12 +1485,12 @@ def compile_retrieved_context(
 
             def _replace_span_ref(match: re.Match[str]) -> str:
                 cid_hex, start, end = match.group(1), match.group(2), match.group(3)
-                _register_on(cand_c2h, cand_h2c, cid_hex)
+                _register_citation(cand_c2h, cand_h2c, cid_hex)
                 return f"[ref:{cid_hex[:8]}:{start}-{end}]"
 
             sanitized = _SOURCE_SPAN_REF_RE.sub(_replace_span_ref, raw_snippet)
             sanitized = _HEX64_RE.sub(
-                lambda m: _register_on(cand_c2h, cand_h2c, m.group(0)), sanitized
+                lambda m: _register_citation(cand_c2h, cand_h2c, m.group(0)), sanitized
             )
             snippet = _bracket_safe_truncate(sanitized, max_chars=480)
             cid_suffix = (

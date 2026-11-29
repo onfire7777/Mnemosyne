@@ -1123,6 +1123,8 @@ def test_tier4_scenario7_codex_learning_episode_lifecycle_applied_to_verified(
             )
         )
 
+        prepared_packets = {}
+
         def _invoke(facade: Any, name: str, arguments: dict[str, Any], session_id: str | None = None) -> Any:
             if name == "observe_turn":
                 return observe_completed_turn(runtime, e2e_tenant_id, "u1", **arguments)
@@ -1139,13 +1141,15 @@ def test_tier4_scenario7_codex_learning_episode_lifecycle_applied_to_verified(
                 )
                 args = dict(arguments)
                 args.pop("session_id", None)
-                return tools.prepare_context(
+                packet = tools.prepare_context(
                     e2e_tenant_id,
                     "u1",
                     session_id or "s7",
                     session_identity=identity,
                     **args,
                 )
+                prepared_packets[packet["receipt_id"]] = packet
+                return packet
             return getattr(runtime, name)(e2e_tenant_id, "u1", **arguments)
 
         adapter = CodexAdapter(
@@ -1221,7 +1225,14 @@ def test_tier4_scenario7_codex_learning_episode_lifecycle_applied_to_verified(
         receipt_id = served_receipt["id"]
         assert "release_schema.json" in additional
         assert "What schema do release summaries use?" not in additional
-        assert _HEX64_RE.search(additional) is None
+        # The host must report the exact contract hash when verifying a
+        # hypothesis. Source CIDs instead travel through compact handles.
+        packet = prepared_packets[receipt_id]
+        contract_hashes = {row["contract_hash"] for row in packet["verification_requests"]
+                           if row.get("kind") != "policy_variant" and row.get("contract_hash")}
+        rendered_hashes = set(_HEX64_RE.findall(additional))
+        assert rendered_hashes == contract_hashes
+        assert rendered_hashes.isdisjoint(served_receipt["source_cids"])
         assert _has_short_citation_handles(additional)
 
         receipt_item_ids = {

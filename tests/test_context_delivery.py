@@ -234,9 +234,12 @@ def test_codex_adapter_prefers_compiled_context_with_budget_and_fallback(tmp_pat
 
 
 def test_compiled_host_context_preserves_admitted_profile_and_verification_at_both_budgets():
-    profile = {"authoritative": [{"id": "u1", "kind": "hard_instruction", "statement": "Keep the café source."}],
+    from mnemosyne.compiler_context import compile_host_sections
+
+    first, second = "a" * 64, "b" * 64
+    profile = {"authoritative": [{"id": "u1", "source_evidence_cids": [first], "kind": "hard_instruction", "statement": "Keep the café source."}],
                "inferred": [], "support_strategies": []}
-    request = {"id": "v1", "kind": "goal_comparison", "content": "Verify the receipt.", "receipt_id": "r1"}
+    request = {"id": "v1", "kind": "goal_comparison", "content": "Verify the receipt.", "receipt_id": "r1", "source_cids": [first, second]}
     packet = {"user_model": profile, "verification_requests": [request], "receipt_id": "r1",
               "hits": [{"id": "h", "kind": "evidence", "text": "The café source lists beans.", "metadata": {}}]}
     composed = compose_context("café beans", packet, 2000)
@@ -245,7 +248,12 @@ def test_compiled_host_context_preserves_admitted_profile_and_verification_at_bo
     context = {**packet, "verification_requests": [request, {"kind": "policy_variant", "id": "hidden"}],
                "compiled_context": {"text": digest}, "_context_text": composed["text"],
                "context_delivery": {"delivery_byte_budget": 2000}}
+    sections, handles = compile_host_sections(context, {"[S1]": first})
+    assert handles == {"[S1]": first, "[S2]": second}
+    assert sections["verification_requests"][0]["source_cids"] == ["[S1]", "[S2]"]
     delivered = CodexAdapter._context_text(context)
+    assert first not in delivered and second not in delivered
+    assert context["verification_requests"][0]["source_cids"] == [first, second]
     assert all(s in delivered for s in (digest, "Keep the café source.", "Verify the receipt.", "r1"))
     assert "hidden" not in delivered
     context["compiled_context"]["text"] = digest + " detail" * 300

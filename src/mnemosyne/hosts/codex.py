@@ -1065,16 +1065,11 @@ class CodexAdapter:
                 # compiler. Preserve their full structured contracts, including
                 # provenance and verification handles. Diagnostic policy variants
                 # are available through the API and were never admitted for delivery.
-                retained = {}
-                profile = context.get("user_model")
-                if isinstance(profile, Mapping) and any(profile.values()):
-                    retained["user_model"] = profile
-                requests = [
-                    row for row in (context.get("verification_requests") or ())
-                    if isinstance(row, Mapping) and row.get("kind") != "policy_variant"
-                ]
-                if requests:
-                    retained["verification_requests"] = requests
+                retained = compiled.get("host_sections")
+                if retained is None:
+                    from mnemosyne.compiler_context import compile_host_sections
+
+                    retained, _ = compile_host_sections(context, compiled.get("citation_map", {}))
                 if retained:
                     from mnemosyne.context_composer import encode
 
