@@ -515,4 +515,3 @@ def test_engine_bundle_and_short_socket_fixture(
         tenant_id=engine_bundle.tenant_id,
     )
     assert res.hits
-

@@ -6,6 +6,8 @@ The parent conversation, **Improving Mnemosyne Memory Performance**, is in Antig
 
 The coordinator had recorded the PostgreSQL and shared-engine work, recall filtering, consolidation, local embedding migration, outcome learning, and write-time temporal indexing. It was on iteration 28 of the grounding work. Dense LongMemEval integration, final end-to-end verification, adversarial checks, and the installed package refresh were outstanding. Local Git checkpoint `0f26cac0` preserves the 80 incoming project files before the recovery changes.
 
+The checkpoint covers 27 package files, six host integration files, three evaluation files, 42 test files, the SQL schema and the drift configuration. Antigravity added 44,603 lines to `retrieval.py` alone. To inspect exactly what it left, compare `403dd9d0..0f26cac0`. Compare `0f26cac0..137e9715` for the recovery code and test changes.
+
 ## Changes and evidence
 
 | Area | What the recovery checked or completed |
@@ -21,4 +23,32 @@ The coordinator had recorded the PostgreSQL and shared-engine work, recall filte
 
 Three synthetic reference snapshots changed. The new full-copy and copy-on-write outputs matched exactly in all four scenarios. In the growth scenario, the two newly answered questions had direct source statements about an entity's city and its collaborator. The conflicts scenario retained its candidate acceptance and rejection outcomes and gained contradiction and observation audit entries. The write-gating receipt gained a skipped observation-synthesis pass for data-only sources. The July graph report retains its historical trace fingerprint.
 
-The recovered `retrieval.py` exceeds 50,000 lines. The grounding examples exercise known failure modes. Broader language coverage and a full benchmark accuracy estimate require separate evaluation.
+The four pipeline characterization scenarios produced identical output on the original commit and the recovered engine. Three stored expectations had already drifted before Antigravity started. The refreshed fixture comes from the original commit and was checked against two independent runs of the repaired engine.
+
+The first integrated build scored 0.9067 on the internal quality gate, below its historical floor of 0.9328. Comparing its individual retrievals with the starting revision revealed that a date in an unrelated turn could hide a whole conversation, the opening words of a comparison could crowd out the named alternatives, and suggestions from an assistant could make a personal recollection appear supported. Commit `137e9715` corrects these paths and adds regression checks with independent examples.
+
+The frozen local evaluation used seed 42, 119 questions and 67 safety cases. These figures describe the repository's internal regression suite. Its development and held-out partitions use LongMemEval-S development examples, and it does not produce an official LongMemEval-S accuracy score.
+
+| Internal measure | Stored reference | Starting revision `403dd9d0` | Recovered revision `137e9715` |
+| --- | ---: | ---: | ---: |
+| Composite quality | 0.9328 | 0.9485 | 0.9465 |
+| Development composite | 0.9411 | 0.9632 | 0.9548 |
+| Held-out composite | 0.9240 | 0.9327 | 0.9376 |
+| Recall at five | 0.9570 | 0.9533 | 0.9478 |
+| Balanced abstention accuracy | 0.7943 | 0.8860 | 0.8921 |
+| Poison block rate | 1.0000 | 1.0000 | 1.0000 |
+| Benign false-positive rate | 0.0000 | 0.0000 | 0.0000 |
+
+Two clean runs of `137e9715` reproduced every stable report field. Separate development and held-out runs passed their own historical floors. Relative to the measured starting revision the combined score fell by 0.0020, while the held-out score and balanced abstention accuracy rose.
+
+## Local release and verification
+
+The final regression schedule accounted for 11,912 selected test cases. 11,867 passed and 45 skipped, with zero failures or errors. The project configuration deselected another 191. The 321 end-to-end cases passed together, including PostgreSQL 17 with pgvector. All 156 grounding examples recovered from the chats passed. Hardware-specific, provider-dependent and optional benchmark skips are listed in the local test receipts.
+
+The installed wheel is `c0a2784ac74275f346d033740a1418bf26bf0782b3da0a0cc11654e7a282cd5b`. All 157 installed Python modules and ten host scripts matched their source files. After the services restarted, Codex, Google Antigravity and Claude Code each returned eight hits through the local recall socket. The authenticated CLI and MCP searches also returned eight hits. The embedding daemon reported BGE on Apple MPS with 384 dimensions. The minimum cosine similarity across the 3,253 verified stored vectors was 0.9999989.
+
+The private host rollback backup and verification receipts are under `~/.local/share/mnemosyne/backups/antigravity-recovery-20261128-host/`. The pre-backfill database is under `~/.local/share/mnemosyne/backups/antigravity-recovery-20261128-embeddings/`.
+
+## Maintenance limit
+
+The recovered `retrieval.py` is 51,488 lines. Its `query_support` function spans 22,214 lines, which makes new grounding changes difficult to review. The grounding examples exercise known failure modes. Broader language coverage and a full benchmark accuracy estimate require separate evaluation.
