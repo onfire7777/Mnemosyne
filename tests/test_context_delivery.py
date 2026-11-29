@@ -231,3 +231,23 @@ def test_codex_adapter_prefers_compiled_context_with_budget_and_fallback(tmp_pat
         )
         == "### Compiled Memory Context\n- [USER] Entry [S1]"
     )
+
+
+def test_compiled_host_context_preserves_admitted_profile_and_verification_at_both_budgets():
+    profile = {"authoritative": [{"id": "u1", "kind": "hard_instruction", "statement": "Keep the café source."}],
+               "inferred": [], "support_strategies": []}
+    request = {"id": "v1", "kind": "goal_comparison", "content": "Verify the receipt.", "receipt_id": "r1"}
+    packet = {"user_model": profile, "verification_requests": [request], "receipt_id": "r1",
+              "hits": [{"id": "h", "kind": "evidence", "text": "The café source lists beans.", "metadata": {}}]}
+    composed = compose_context("café beans", packet, 2000)
+    assert composed["packet"]["user_model"] and composed["packet"]["verification_requests"]
+    digest = "### Compiled Memory Context\n- [USER] The café source lists beans. [S1]"
+    context = {**packet, "verification_requests": [request, {"kind": "policy_variant", "id": "hidden"}],
+               "compiled_context": {"text": digest}, "_context_text": composed["text"],
+               "context_delivery": {"delivery_byte_budget": 2000}}
+    delivered = CodexAdapter._context_text(context)
+    assert all(s in delivered for s in (digest, "Keep the café source.", "Verify the receipt.", "r1"))
+    assert "hidden" not in delivered
+    context["compiled_context"]["text"] = digest + " detail" * 300
+    context["context_delivery"]["delivery_byte_budget"] = token_bound(composed["text"])
+    assert CodexAdapter._context_text(context) == composed["text"]
