@@ -1081,7 +1081,13 @@ class CodexAdapter:
                         return combined
                     # The composer has already fitted all admitted rows together.
                     # Prefer that complete representation to a partial instruction.
-                    fallback = context.get("_context_text")
+                    fallback = compiled.get("fallback_text")
+                    if fallback is None:
+                        from mnemosyne.compiler_context import compact_host_fallback
+
+                        fallback = compact_host_fallback(context, retained, dict(compiled.get("citation_map", {})))
+                    if fallback is None:
+                        fallback = context.get("_context_text")
                     if isinstance(fallback, str) and len(fallback.encode("utf-8")) <= budget:
                         return fallback
                     return controls if len(controls.encode("utf-8")) <= budget else ""

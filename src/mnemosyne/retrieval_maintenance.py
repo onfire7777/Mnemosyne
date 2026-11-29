@@ -50,7 +50,7 @@ def _record_evidence_retry(engine, tenant_id, source, clock, error) -> None:
                 "error": type(error).__name__,
             }
         },
-        actor="retrieval-maintenance",
+        branch=source.branch, actor="retrieval-maintenance",
         source="configured-embedding-provider",
     )
 
@@ -66,14 +66,14 @@ def _embed_text_for_partition(provider: Any, text: str, partition: str, *, force
     return list(embed_sensitive(text)) if callable(embed_sensitive) else None
 
 
-def _evidence_candidates(engine, tenant_id: str, user_id: str, targets: dict[str, list[dict[str, Any]]] | None) -> list[str]:
+def _evidence_candidates(engine, tenant_id: str, user_id: str, targets: dict[str, list[dict[str, Any]]] | None, branch: str) -> list[str]:
     if targets is not None:
         return [
             row["cid"]
             for row in targets.get("evidence", [])
             if row.get("cid")
             and ("user_id" not in row or row.get("user_id") == user_id)
-            and row.get("branch", "main") == "main"
+            and row.get("branch", branch) == branch
         ]
     evidence_map = getattr(engine, "evidence", None)
     if isinstance(evidence_map, dict):
@@ -82,13 +82,13 @@ def _evidence_candidates(engine, tenant_id: str, user_id: str, targets: dict[str
             for item in evidence_map.values()
             if getattr(item, "tenant_id", None) == tenant_id
             and getattr(item, "user_id", None) == user_id
-            and getattr(item, "branch", "main") == "main"
+            and getattr(item, "branch", "main") == branch
             and not getattr(item, "embedding", None)
         ]
     return [
         row["cid"]
         for row in engine.export_tenant(tenant_id).get("evidence", [])
-        if row.get("user_id") == user_id and row.get("branch", "main") == "main" and row.get("cid")
+        if row.get("user_id") == user_id and row.get("branch", "main") == branch and row.get("cid")
     ]
 
 
@@ -113,18 +113,19 @@ def _resolve_target_owner_and_sources(
     kind: str,
     item_id: str,
     row: dict[str, Any],
+    branch: str,
 ) -> tuple[str | None, list[str]]:
     owner = row.get("user_id") if "user_id" in row else None
     source_cids = row.get("source_evidence_cids") if "source_evidence_cids" in row else None
     if owner is not None and source_cids is not None:
         return owner, [cid for cid in (source_cids or []) if isinstance(cid, str) and cid]
     if kind == "assertions" and hasattr(engine, "assertions") and hasattr(engine, "_branch_key"):
-        obj = engine.assertions.get(engine._branch_key(tenant_id, "main", item_id))
+        obj = engine.assertions.get(engine._branch_key(tenant_id, branch, item_id))
         if obj is not None:
             owner = owner if owner is not None else getattr(obj, "user_id", None)
             source_cids = source_cids if source_cids is not None else getattr(obj, "source_evidence_cids", [])
     elif kind == "observations" and isinstance(getattr(engine, "observations", None), dict):
-        obj = engine.observations.get((tenant_id, item_id, "main"))
+        obj = engine.observations.get((tenant_id, item_id, branch))
         if isinstance(obj, dict):
             owner = owner if owner is not None else obj.get("user_id")
             source_cids = source_cids if source_cids is not None else obj.get("source_evidence_cids", [])
@@ -134,7 +135,7 @@ def _resolve_target_owner_and_sources(
             owner = owner if owner is not None else getattr(obj, "user_id", None)
             source_cids = source_cids if source_cids is not None else getattr(obj, "source_evidence_cids", [])
     elif kind == "knowledge_pages" and callable(getattr(engine, "knowledge_page_get", None)):
-        obj = engine.knowledge_page_get(tenant_id, item_id, "main", validate_custody=False)
+        obj = engine.knowledge_page_get(tenant_id, item_id, branch, validate_custody=False)
         if obj is not None:
             owner = owner if owner is not None else getattr(obj, "user_id", None)
             source_cids = source_cids if source_cids is not None else getattr(obj, "source_evidence_cids", [])
@@ -165,17 +166,18 @@ def _embed_structured_targets(
     if not callable(setter) or not rows:
         return False
 
+    branch = filt["branch"]
     eligible: list[tuple[str, str, list[str], str]] = []
     for row in rows:
         if len(eligible) >= limit:
             break
-        if pass_branch and row.get("branch", "main") != "main":
+        if pass_branch and row.get("branch", branch) != branch:
             continue
         item_id = row.get("id") or row.get("observation_id") or row.get("page_id")
         text = _target_text(kind, row)
         if not item_id or not text:
             continue
-        owner, source_cids = _resolve_target_owner_and_sources(engine, tenant_id, kind, item_id, row)
+        owner, source_cids = _resolve_target_owner_and_sources(engine, tenant_id, kind, item_id, row, branch)
         if owner != user_id:
             continue
         sensitivity = int(row.get("sensitivity", 0) or 0)
@@ -195,7 +197,7 @@ def _embed_structured_targets(
         if not decision.allowed or decision.redacted:
             continue
         if source_cids and not projection_sources_readable(
-            engine, source_cids, tenant_id=tenant_id, branch="main", filt=filt, policy=engine.policy,
+            engine, source_cids, tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
         ):
             continue
         partition = vector_partition_for_item(sensitivity=sensitivity, access_policy=access_policy)
@@ -210,13 +212,13 @@ def _embed_structured_targets(
 
     def persist_vector(item_id: str, source_cids: list[str], vector: list[float]) -> None:
         if source_cids and not projection_sources_readable(
-            engine, source_cids, tenant_id=tenant_id, branch="main", filt=filt, policy=engine.policy,
+            engine, source_cids, tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
         ):
             return
         wrote = (
-            setter(tenant_id, item_id, vector, branch="main")
+            setter(tenant_id, item_id, vector, branch=branch, only_if_missing=True)
             if pass_branch
-            else setter(tenant_id, item_id, vector)
+            else setter(tenant_id, item_id, vector, only_if_missing=True)
         )
         if wrote is not False:
             report[counter_key] += 1
@@ -321,7 +323,7 @@ def _deduplicate_active_assertions(
     return retired_count
 
 
-def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16):
+def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="main"):
     """Index a bounded batch with the configured model and fresh source custody.
 
     Existing vectors are never replaced or mixed with a fallback model. Private
@@ -329,7 +331,7 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16):
     """
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
-    filt = {"tenant_id": tenant_id, "user_id": user_id, "principal": user_id,
+    filt = {"tenant_id": tenant_id, "user_id": user_id, "principal": user_id, "branch": branch,
             "role": "reader", "max_trust_tier": engine.policy.max_trust_tier}
     report: dict[str, Any] = {
         "indexed": 0,
@@ -346,14 +348,14 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16):
 
     list_targets = getattr(engine, "list_unembedded_targets", None)
     targets = (
-        list_targets(tenant_id, branch="main", limit=max(limit * 4, 128))
+        list_targets(tenant_id, branch=branch, limit=max(limit * 4, 128))
         if callable(list_targets)
         else None
     )
 
     pending = []
-    for cid in _evidence_candidates(engine, tenant_id, user_id, targets):
-        source = engine.get_evidence(tenant_id, cid)
+    for cid in _evidence_candidates(engine, tenant_id, user_id, targets, branch):
+        source = engine.get_evidence(tenant_id, cid, branch)
         if source is None or source.user_id != user_id or source.embedding or source.modality != "text" or not source.content:
             continue
         if source.source_type == "learning_tool_result" or source.metadata.get("quarantine_reason"):
@@ -366,7 +368,7 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16):
             access_policy=source.access_policy, context=filt,
             policy_max_sensitivity=engine.policy.max_sensitivity, erased=source.erased)
         if not decision.allowed or decision.redacted or not projection_sources_readable(
-            engine, [source.cid], tenant_id=tenant_id, branch="main", filt=filt, policy=engine.policy,
+            engine, [source.cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
         ):
             continue
         report["pending"] += 1
@@ -384,13 +386,13 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16):
 
     def persist_evidence(source, vector: list[float]) -> None:
         # Recheck after provider I/O; erased/expired sources never reappear.
-        current = engine.get_evidence(tenant_id, source.cid)
+        current = engine.get_evidence(tenant_id, source.cid, branch)
         if current is None or current.embedding or not evidence_current_for_context(current, filt) or not projection_sources_readable(
-            engine, [source.cid], tenant_id=tenant_id, branch="main", filt=filt, policy=engine.policy,
+            engine, [source.cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
         ):
             return
         if engine.set_evidence_embedding(
-            tenant_id, source.cid, vector,
+            tenant_id, source.cid, vector, branch=branch,
             actor="retrieval-maintenance", source="configured-embedding-provider", only_if_missing=True,
         ):
             report["indexed"] += 1
@@ -451,7 +453,7 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16):
             if _embed_structured_targets(
                 engine, provider, tenant_id, user_id, filt,
                 kind=kind,
-                rows=targets.get(kind, []),
+                rows=targets.get(kind, []) if pass_branch or branch == "main" else [],
                 setter_name=setter_name,
                 pass_branch=pass_branch,
                 limit=limit,
@@ -460,7 +462,8 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16):
             ):
                 break
 
-    report["deduplicated_assertions"] = _deduplicate_active_assertions(
-        engine, tenant_id, user_id, branch="main", clock=clock,
-    )
+    if branch == "main":
+        report["deduplicated_assertions"] = _deduplicate_active_assertions(
+            engine, tenant_id, user_id, branch=branch, clock=clock,
+        )
     return report

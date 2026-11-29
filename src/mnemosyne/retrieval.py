@@ -1317,7 +1317,9 @@ def normalise_query_term(token: str) -> str:
         return "notify"
     if token == "co2":
         return "carbon"
-    if re.fullmatch(
+    if not token.endswith(("ing", "ed", "ly", "s")):
+        return token
+    if token.endswith("ed") and re.fullmatch(
         r".*embed|(?:dis|re|un)?imbed|(?:bob|auto)?sled|watershed|bloodshed", token
     ):
         return token
@@ -1438,6 +1440,8 @@ def _normalise_token_variants(token: str) -> tuple[str, ...]:
     low = token.lower()
     norm = normalise_query_term(low)
     ie_form = _token_ie_alt(low)
+    if ie_form is None and low != "found":
+        return (norm,)
     variants = [norm]
     if ie_form is not None and ie_form != norm:
         variants.append(ie_form)
@@ -24689,7 +24693,535 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
     return False
 
 
-def query_support(
+_ACHIEVEMENT_NOUNS = frozenset({"achievement", "breakthrough", "milestone", "accomplishment"})
+_FIRST_ACHIEVEMENT_RE = re.compile(
+    r"\bI\s+(?:(?:just|finally|recently|successfully)\s+)*"
+    r"(?:signed|won|earned|completed|finished|published|sold|secured|landed|opened|launched|built)"
+    r"\b[^.!?;\n]{0,65}\b(?:my|our|the)\s+first\s+[a-z]+", re.I
+)
+_NONFACTUAL_ACHIEVEMENT_RE = re.compile(
+    r"\b(?:if|unless|whether|wish|suppose|imagine|pretend|not|never|might|would)\b", re.I
+)
+
+
+def _personal_summary_support(query_terms, term_texts, missing_terms):
+    """Resolve descriptive query terms against a speaker's explicit examples."""
+    supported = set()
+    # A derivational adjective can describe an attested category. Require both
+    # the root and another substantive query term within the same user passage.
+    for term in missing_terms:
+        if len(term) < 6 or not term.endswith("ical"):
+            continue
+        root = term[:-2]
+        peers = set(query_terms) - {term} - QUERY_SUPPORT_STOPWORDS
+        for passage in term_texts:
+            for sentence in re.split(r"[.!?;\n]", passage):
+                tokens = {normalise_query_term(token) for token in tokenize(sentence)}
+                if root in tokens and peers.intersection(tokens):
+                    supported.add(term)
+                    break
+            if term in supported:
+                break
+
+    event_nouns = set(query_terms) & _ACHIEVEMENT_NOUNS
+    if event_nouns:
+        modifiers = {"significant", "important", "major", "notable", "big"}
+        topics = set(query_terms) - event_nouns - modifiers
+        for passage in term_texts:
+            for sentence in re.split(r"(?<=[.!?;])\s+|\n", passage):
+                if (sentence.endswith("?") or not _FIRST_ACHIEVEMENT_RE.search(sentence)
+                        or _NONFACTUAL_ACHIEVEMENT_RE.search(sentence)):
+                    continue
+                # Use the surrounding first-person account to disambiguate the
+                # domain, retaining the ordinary matcher for inflection and spelling.
+                words = {normalise_query_term(w) for w in tokenize(passage)}
+                if all(any(similar_query_terms(topic, word) for word in words) for topic in topics):
+                    supported.update(event_nouns | (modifiers & set(query_terms)))
+                    return supported
+    return supported
+
+
+# Fixed grammar vocabularies are shared by every grounding check.
+_NOUN_WOUND_PREVS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "my",
+        "our",
+        "your",
+        "his",
+        "her",
+        "their",
+        "this",
+        "that",
+        "any",
+        "deep",
+        "open",
+        "bad",
+        "small",
+        "fresh",
+        "old",
+        "new",
+        "minor",
+        "severe",
+        "gunshot",
+        "knife",
+        "stab",
+    }
+)
+_QA_NON_VERB = (
+    QUERY_SUPPORT_STOPWORDS
+    | _CONVERSATIONAL_FRAMING_TERMS
+    | _LOW_WEIGHT_PREDICATES
+    | _CLAUSE_AUXILIARIES
+    | _COPULAR_LINKING_VERBS
+    | _GENERIC_DESCRIPTORS
+    | _QUALIFIER_TERMS
+    | _COMMON_ADJECTIVES
+    | _PURE_NON_VERB_ADJECTIVES
+    | _FOCAL_OBJECT_TERMS
+    | _RELATIONAL_SUBJECT_TERMS
+    | _NON_ATTR_TEMPORAL_NOUNS
+    | _CLAUSE_PREPOSITIONS
+    | _NP_PP_PREPOSITIONS
+    | _CLAUSE_SUBORDINATORS
+    | _PURE_NP_DETS
+    | _PRONOMINAL_NP_DETS
+    | {"my", "our", "your", "his", "her", "their", "its", "and", "or", "but", "not", "no", "then", "than"}
+)
+_QA_SLOT_NON_VERB = _QA_NON_VERB - {"answer", "empty"}
+_QA_YESNO_NON_VERB = (_QA_SLOT_NON_VERB - _LOW_WEIGHT_PREDICATES - {"apply"}) | _CLAUSE_LIGHT_VERBS | {
+    "have", "has", "had", "do", "did", "done", "get", "got", "gotten",
+    "make", "made", "see", "saw", "seen", "go", "went", "gone", "come", "came",
+    "live", "lived", "name", "named", "current", "currently", "every", "left",
+    "initial", "initially", "previous", "previously", "frequently",
+    "approximate", "approximately", "related", "six", "five", "four", "three",
+    "event", "events", "activity", "activities", "money", "faster", "slower",
+    "longer", "shorter", "older", "younger", "newer", "compare", "compared",
+    "comparing", "difference", "earliest", "latest", "become", "became",
+}
+_QA_COORD_NON_VERB = _QA_YESNO_NON_VERB - {"take", "apply"}
+_QA_AUX_SET = frozenset(
+    {
+        "did", "didn't", "do", "don't", "does", "doesn't",
+        "will", "won't", "would", "wouldn't", "can", "can't", "cannot",
+        "could", "couldn't", "should", "shouldn't", "might", "mightn't", "may", "mayn't",
+        "must", "mustn't", "shall", "shan't",
+        "has", "hasn't", "have", "haven't", "had", "hadn't",
+    }
+)
+_QA_SUBJ_PRONS = frozenset(
+    {"i", "we", "they", "you", "he", "she", "it", "someone", "anyone", "everyone", "nobody", "somebody", "anybody", "everybody"}
+)
+_QA_DETS = _PURE_NP_DETS | _PRONOMINAL_NP_DETS | {"my", "our", "your", "his", "her", "their", "its"}
+_QA_OBJ_STOP_BASE = (
+    QUERY_SUPPORT_STOPWORDS
+    | _CLAUSE_AUXILIARIES
+    | _COPULAR_LINKING_VERBS
+    | _CLAUSE_PREPOSITIONS
+    | _NP_PP_PREPOSITIONS
+    | _CLAUSE_SUBORDINATORS
+    | _QA_DETS
+    | _NON_ATTR_TEMPORAL_NOUNS
+    | _CLAUSE_COMPARATIVE_FRAMING_TERMS
+    | _COMMON_ADJECTIVES
+    | _PURE_NON_VERB_ADJECTIVES
+    | _QUALIFIER_TERMS
+    | _GENERIC_DESCRIPTORS
+    | {"me", "you", "us", "him", "her", "them", "it", "and", "or", "but", "not", "no", "then", "than"}
+)
+_QA_ZCP_VERBS = _ZERO_CHANGE_PAST_VERBS | frozenset({"bet"})
+_QA_COMPLEMENT_VERBS = _CLAUSE_COMPLEMENT_TAKING_VERBS | frozenset(
+    {
+        "mention",
+        "mentioned",
+        "recall",
+        "recalled",
+        "remember",
+        "remembered",
+        "note",
+        "noted",
+        "explain",
+        "explained",
+        "confirm",
+        "confirmed",
+        "learn",
+        "learned",
+        "realize",
+        "realized",
+        "notice",
+        "noticed",
+        "discover",
+        "discovered",
+    }
+)
+_QA_MODAL_AUX_SET = frozenset(
+    {
+        "will", "won't", "would", "wouldn't", "can", "can't", "cannot",
+        "could", "couldn't", "should", "shouldn't", "might", "mightn't", "may", "mayn't",
+        "must", "mustn't", "shall", "shan't",
+    }
+)
+_QA_PERF_AUX_SET = frozenset({"has", "hasn't", "have", "haven't", "had", "hadn't"})
+_QA_NON_PROPER_SUBJ = (
+    QUERY_SUPPORT_STOPWORDS
+    | _CLAUSE_AUXILIARIES
+    | _COPULAR_LINKING_VERBS
+    | _CLAUSE_PREPOSITIONS
+    | _NP_PP_PREPOSITIONS
+    | _CLAUSE_SUBORDINATORS
+    | _QA_DETS
+    | frozenset(_MONTHS)
+    | frozenset(_WEEKDAYS)
+)
+_QA_CLAUSE_INTRO = (
+    _CLAUSE_SUBORDINATORS
+    | frozenset({"that", "who", "whom", "which", "what", "when", "where", "why", "how", "if", "whether"})
+)
+_QA_SUBJ_HEAD_EXCL = (
+    _QA_NON_PROPER_SUBJ
+    | _CLAUSE_AUXILIARIES
+    | _COPULAR_LINKING_VERBS
+    | _CLAUSE_PREPOSITIONS
+    | _NP_PP_PREPOSITIONS
+    | _CLAUSE_SUBORDINATORS
+    | _QA_DETS
+    | _NON_ATTR_TEMPORAL_NOUNS
+    | _COMMON_ADJECTIVES
+    | _PURE_NON_VERB_ADJECTIVES
+    | _QUALIFIER_TERMS
+    | _QA_COMPLEMENT_VERBS
+    | {"not", "no", "and", "or", "but", "then", "than", "else"}
+)
+_QA_TEMPORAL_HEAD_NORMS = (
+    _NON_ATTR_TEMPORAL_NOUNS
+    | frozenset({"day", "week", "month", "year", "time", "hour", "minute", "second", "decade", "century"})
+)
+_QA_MOD_EXCL = (
+    _CLAUSE_AUXILIARIES
+    | _COPULAR_LINKING_VERBS
+    | _CLAUSE_PREPOSITIONS
+    | _NP_PP_PREPOSITIONS
+    | _CLAUSE_SUBORDINATORS
+    | _QA_DETS
+    | _QA_SUBJ_PRONS
+    | _QA_COMPLEMENT_VERBS
+    | _QA_CLAUSE_INTRO
+    | frozenset(_MONTHS)
+    | frozenset(_WEEKDAYS)
+    | frozenset(
+        {
+            "today", "tonight", "yesterday", "tomorrow", "now",
+            "someone", "anyone", "everyone", "nobody",
+            "somebody", "anybody", "everybody",
+            "something", "anything", "everything", "nothing",
+            "me", "you", "us", "him", "her", "them", "it",
+            "say", "tell", "ask", "do", "does", "did",
+            "have", "has", "had", "make", "made", "let",
+            "and", "or", "but", "not", "no", "then", "than",
+        }
+    )
+)
+_QA_NON_PLURAL_S = frozenset(
+    {
+        "always", "sometimes", "perhaps", "nowadays", "besides",
+        "towards", "backwards", "forwards", "afterwards",
+        "ours", "yours", "theirs", "hers", "yes", "this", "thus",
+        "less", "plus", "news", "series", "species",
+    }
+)
+_COMMON_AL_NOUNS_5D = frozenset(
+    {
+        "hospital", "metal", "material", "signal", "animal", "canal", "journal",
+        "mineral", "trial", "medal", "pedal", "capital", "festival", "manual",
+        "cereal", "general", "crystal", "sandal", "portal", "coral", "mural",
+    }
+)
+_NON_ADJ_AR_ERN_NOUNS_5D = frozenset(
+    {
+        "cedar", "sugar", "guitar", "collar", "dollar", "pillar", "cellar",
+        "scholar", "beggar", "burglar", "grammar", "calendar", "nectar",
+        "cigar", "radar", "vinegar", "cougar", "jaguar", "altar", "mortar",
+        "hangar", "lantern", "cavern", "tavern", "pattern", "cistern",
+        "lectern", "bittern",
+    }
+)
+_SUBJ_MOD_NOUN_EXCL_5D = frozenset({
+    "baby", "lady", "puppy", "pony", "bunny", "boy", "guy", "daddy", "mommy",
+    "monkey", "donkey", "turkey", "family", "company", "army", "party",
+    "story", "city", "body", "study", "copy", "reply",
+    "lily", "ally", "bully", "belly", "jelly", "folly", "holly", "gully",
+    "rally", "tally", "trolley", "homily", "butterfly", "firefly", "dragonfly",
+    "bakery", "factory", "nursery", "granary", "library", "diary", "salary",
+    "category", "history", "memory", "territory", "victory", "directory",
+    "inventory", "dormitory", "laboratory", "canary", "aviary", "sanctuary",
+    "observatory", "cemetery", "boundary", "glory", "ivory", "theory",
+    "constable", "timetable", "vegetable", "syllable", "parable", "crucible", "mandible",
+    "clinic", "critic", "medic", "mimic", "picnic", "frolic", "tunic", "attic",
+})
+_BASE_V_OK_5D = frozenset(
+    {
+        "answer", "check", "compare", "count", "describe", "drink", "explain",
+        "find", "get", "give", "identify", "know", "list", "mention", "name",
+        "own", "produce", "recall", "remember", "remind", "say", "search",
+        "show", "tell", "travel", "use", "make", "hold",
+    }
+)
+_AV_SUBJ_PRONS_5D = frozenset(
+    {"i", "we", "you", "he", "she", "they", "someone", "anyone", "everyone", "nobody", "somebody", "anybody", "everybody"}
+)
+_ATTR_GROUND_SKIP = frozenset(
+    {
+        "kind", "type", "sort", "time", "date", "day", "month", "year",
+        "week", "way", "part", "thing", "things", "one", "ones", "much",
+        "many", "long", "often", "far", "old", "tall", "fast", "soon",
+        "high", "well", "good", "bad", "number", "amount", "role",
+        "title", "side", "half", "percent", "percentage", "city",
+        "town", "country", "state", "place", "book", "song", "movie",
+        "film", "game", "person", "animal", "item", "runner", "player",
+    }
+)
+_PRENOM_DETS = frozenset(
+    {
+        "a", "an", "the", "my", "your", "our", "his", "her", "their",
+        "this", "that", "these", "those", "some",
+    }
+)
+
+
+_TEMPORAL_INTERVENING_MODS = frozenset(
+    {
+        "other",
+        "single",
+        "alternate",
+        "alternating",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+        "seventh",
+        "eighth",
+        "ninth",
+        "tenth",
+        "last",
+        "next",
+        "past",
+        "previous",
+        "following",
+        "coming",
+        "early",
+        "mid",
+        "late",
+        "entire",
+        "whole",
+        "full",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+        "thirty",
+        "forty",
+        "fifty",
+        "hundred",
+        "few",
+        "several",
+        "couple",
+        "pair",
+        "many",
+        "multiple",
+        "half",
+    }
+)
+_WEEKDAY_NIGHT_TITLE_FOLLOWS = frozenset(
+    {
+        "lights",
+        "live",
+        "fever",
+        "football",
+        "special",
+        "show",
+        "movie",
+        "movies",
+        "game",
+        "games",
+        "club",
+        "series",
+        "edition",
+        "massacre",
+        "news",
+        "report",
+        "reports",
+        "broadcast",
+        "program",
+        "programme",
+        "hour",
+        "update",
+        "briefing",
+        "roundup",
+        "review",
+        "journal",
+        "magazine",
+        "digest",
+        "comedy",
+        "cinema",
+        "concert",
+        "opera",
+        "fights",
+        "boxing",
+        "hockey",
+        "baseball",
+        "basketball",
+        "soccer",
+        "countdown",
+        "sports",
+        "talk",
+        "replay",
+        "lineup",
+    }
+)
+_STRICT_IRREGULAR_PLURALS_5D = frozenset(
+    {
+        "men", "women", "children", "people", "mice", "geese",
+        "teeth", "feet", "oxen", "lice", "cattle", "dice",
+        "dormice", "fieldmice", "brethren",
+        "cacti", "fungi", "alumni", "nuclei", "radii", "stimuli",
+        "foci", "loci", "syllabi", "bacilli", "bronchi", "termini",
+        "larvae", "algae", "antennae", "vertebrae", "nebulae",
+        "formulae", "alumnae", "pupae", "hyphae", "amoebae",
+        "criteria", "phenomena", "bacteria", "strata", "curricula",
+        "memoranda", "addenda", "errata",
+    }
+)
+_SINGULAR_AS_NOUNS_5D = frozenset(
+    {
+        "bias", "alas", "xmas", "atlas", "canvas", "alias", "pancreas",
+        "christmas", "whereas", "madras", "sassafras", "caritas", "veritas", "ananas",
+    }
+)
+_SINGULAR_LATIN_MEN_5D = frozenset(
+    {
+        "abdomen", "acumen", "albumen", "agmen", "amen", "bitumen", "carmen",
+        "certamen", "cognomen", "cyclamen", "dolmen", "examen", "flamen",
+        "foramen", "gravamen", "hymen", "limen", "lumen", "nomen", "numen",
+        "omen", "praenomen", "putamen", "regimen", "rumen", "semen",
+        "specimen", "stamen", "tegmen", "velamen", "vimen",
+    }
+)
+_QA_RES_ADJ_MODS = frozenset(
+    {
+        "open", "shut", "loose", "free", "clean", "clear", "flat",
+        "still", "quiet", "wide", "tight", "dry", "wet", "cold",
+        "warm", "hot", "cool", "straight", "empty", "full",
+    }
+)
+_QA_CAUS_PERC_VERBS = frozenset(
+    {
+        "have", "had", "has", "make", "made", "makes", "let", "lets",
+        "help", "helps", "helped", "see", "sees", "saw", "watch", "watches", "watched",
+        "hear", "hears", "heard", "feel", "feels", "felt",
+    }
+)
+_NON_AGENT_ISTS_5D = frozenset(
+    {
+        "assists", "consists", "desists", "insists", "persists", "resists", "subsists",
+        "exists", "coexists", "preexists",
+        "twists", "entwists", "retwists", "untwists",
+        "lists", "enlists", "relists", "delists", "unlists", "sublists",
+        "checklists", "shortlists", "playlists", "blacklists", "whitelists",
+        "waitlists", "watchlists", "wishlists", "booklists", "tracklists",
+        "backlists", "wordlists",
+        "fists", "mists", "demists", "bemists", "wrists", "gists",
+        "hoists", "rehoists", "foists", "heists", "waists", "midsts",
+    }
+)
+
+
+# Remember only token positions for fully verified, small keyword lookups.
+# The keyed digest identifies exact inputs without retaining queries or source text.
+_KEYWORD_SUPPORT_KEY = os.urandom(32)
+_KEYWORD_SUPPORT: OrderedDict[bytes, tuple[int, ...]] = OrderedDict()
+_KEYWORD_SUPPORT_LOCK = RLock()
+
+
+def _full_keyword_support(terms: Sequence[str]) -> dict[str, Any]:
+    return {
+        "score": 1.0, "base_score": 1.0, "threshold": QUERY_SUPPORT_THRESHOLD,
+        "matched_terms": list(terms), "missing_terms": [], "query_terms": list(terms),
+        "date_specs_matched": True, "syntactic_nli_eligible": False,
+        "syntactic_nli_focal_isomorphic": False,
+        "anchor_grounding": {"satisfied": True, "missing_proper": [], "missing_compounds": [],
+                             "missing_focal": [], "missing_locatives": [], "missing_arguments": [],
+                             "missing_conjunctions": [], "capped": False},
+    }
+
+
+def query_support(query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()) -> dict[str, Any]:
+    """Evaluate the current evidence; reuse only identical, fully grounded keyword decisions."""
+    if (extra_texts or not 0 < len(hits) <= 8 or len(query) > 80
+            or not re.fullmatch(r"[a-z]+(?: [a-z]+){0,5}", query)
+            or re.search(r"\b(today|yesterday|tomorrow|last|next|ago|current|this|recent)\b", query)
+            or sum(len(hit.text) for hit in hits) > 8192):
+        return _compute_query_support(query, hits, extra_texts)
+    # The grounding algorithm consumes hit text, temporal metadata and neural
+    # verification. Ordinary score decay cannot change non-neural grounding.
+    inputs = []
+    for hit in hits:
+        metadata = {k: v for k, v in (hit.metadata or {}).items() if k not in {"last_accessed", "access_count"}}
+        lifecycle = metadata.get("lifecycle")
+        if isinstance(lifecycle, dict):
+            lifecycle = {k: v for k, v in lifecycle.items() if k not in {"last_accessed", "access_count"}}
+            if lifecycle:
+                metadata["lifecycle"] = lifecycle
+            else:
+                metadata.pop("lifecycle")
+        score_is_grounding_input = (is_neural_rerank_metadata(metadata)
+                                    or metadata.get("stored_embedding_used") is True
+                                    or metadata.get("stored_embedding") is True
+                                    or metadata.get("score_scale") == "cosine")
+        inputs.append((hit.tenant_id, hit.branch, hit.id, hit.kind, hit.text, metadata,
+                       hit.channel, hit.provenance, hit.trust_tier, hit.sensitivity,
+                       hit.score if score_is_grounding_input else None))
+    try:
+        encoded = json.dumps([query, inputs], separators=(",", ":"), allow_nan=False).encode()
+    except (ValueError, TypeError):
+        return _compute_query_support(query, hits, extra_texts)
+    key = hashlib.blake2b(encoded, key=_KEYWORD_SUPPORT_KEY, digest_size=24).digest()
+    terms = [normalise_query_term(t) for t in query.split()]
+    with _KEYWORD_SUPPORT_LOCK:
+        positions = _KEYWORD_SUPPORT.get(key)
+        if positions is not None:
+            _KEYWORD_SUPPORT.move_to_end(key)
+            return _full_keyword_support([terms[i] for i in positions])
+    report = _compute_query_support(query, hits, extra_texts)
+    selected = report["query_terms"]
+    if all(t in terms for t in selected) and report == _full_keyword_support(selected):
+        with _KEYWORD_SUPPORT_LOCK:
+            _KEYWORD_SUPPORT[key] = tuple(terms.index(t) for t in selected)
+            if len(_KEYWORD_SUPPORT) > 256:
+                _KEYWORD_SUPPORT.popitem(last=False)
+    return report
+
+
+def _compute_query_support(
     query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()
 ) -> dict[str, Any]:
     """Specificity-weighted query support with proper-noun, compound-noun, and focal-object grounding."""
@@ -24703,36 +25235,14 @@ def query_support(
         if (q_ie := _token_ie_alt(q_tok)) is not None:
             query_ies_alts[normalise_query_term(q_tok.lower())] = q_ie
 
-    _NOUN_WOUND_PREVS = frozenset(
-        {
-            "a",
-            "an",
-            "the",
-            "my",
-            "our",
-            "your",
-            "his",
-            "her",
-            "their",
-            "this",
-            "that",
-            "any",
-            "deep",
-            "open",
-            "bad",
-            "small",
-            "fresh",
-            "old",
-            "new",
-            "minor",
-            "severe",
-            "gunshot",
-            "knife",
-            "stab",
-        }
-    )
+
+    hit_token_cache: dict[tuple[str, int], list[str]] = {}
+    variants_by_token: dict[str, tuple[str, ...]] = {}
 
     def _hit_toks_with_variants(text: str, min_len: int = 1) -> list[str]:
+        key = (text, min_len)
+        if key in hit_token_cache:
+            return hit_token_cache[key]
         toks = tokenize(text)
         out: list[str] = []
         for idx_t, t in enumerate(toks):
@@ -24741,10 +25251,16 @@ def query_support(
             if t.lower() == "wound" and idx_t >= 1 and toks[idx_t - 1].lower() in _NOUN_WOUND_PREVS:
                 out.append("wound_noun")
                 continue
-            out.extend(_normalise_token_variants(t))
+            variants = variants_by_token.get(t)
+            if variants is None:
+                variants = variants_by_token[t] = _normalise_token_variants(t)
+            out.extend(variants)
+        hit_token_cache[key] = out
         return out
 
     def _term_matches_cands(term: str, cands: Sequence[str]) -> bool:
+        if term != "wound_noun" and term in cands:
+            return True
         alt = query_ies_alts.get(term)
         return any(
             (term == "wound" if c == "wound_noun" else (
@@ -24913,114 +25429,6 @@ def query_support(
             "nights",
             "hour",
             "hours",
-        }
-    )
-    _TEMPORAL_INTERVENING_MODS = frozenset(
-        {
-            "other",
-            "single",
-            "alternate",
-            "alternating",
-            "first",
-            "second",
-            "third",
-            "fourth",
-            "fifth",
-            "sixth",
-            "seventh",
-            "eighth",
-            "ninth",
-            "tenth",
-            "last",
-            "next",
-            "past",
-            "previous",
-            "following",
-            "coming",
-            "early",
-            "mid",
-            "late",
-            "entire",
-            "whole",
-            "full",
-            "one",
-            "two",
-            "three",
-            "four",
-            "five",
-            "six",
-            "seven",
-            "eight",
-            "nine",
-            "ten",
-            "eleven",
-            "twelve",
-            "thirteen",
-            "fourteen",
-            "fifteen",
-            "sixteen",
-            "seventeen",
-            "eighteen",
-            "nineteen",
-            "twenty",
-            "thirty",
-            "forty",
-            "fifty",
-            "hundred",
-            "few",
-            "several",
-            "couple",
-            "pair",
-            "many",
-            "multiple",
-            "half",
-        }
-    )
-    _WEEKDAY_NIGHT_TITLE_FOLLOWS = frozenset(
-        {
-            "lights",
-            "live",
-            "fever",
-            "football",
-            "special",
-            "show",
-            "movie",
-            "movies",
-            "game",
-            "games",
-            "club",
-            "series",
-            "edition",
-            "massacre",
-            "news",
-            "report",
-            "reports",
-            "broadcast",
-            "program",
-            "programme",
-            "hour",
-            "update",
-            "briefing",
-            "roundup",
-            "review",
-            "journal",
-            "magazine",
-            "digest",
-            "comedy",
-            "cinema",
-            "concert",
-            "opera",
-            "fights",
-            "boxing",
-            "hockey",
-            "baseball",
-            "basketball",
-            "soccer",
-            "countdown",
-            "sports",
-            "talk",
-            "replay",
-            "lineup",
         }
     )
     _WEEKDAY_DAYPART_NEXT = frozenset({"morning", "afternoon", "evening", "night"})
@@ -25665,38 +26073,6 @@ def query_support(
         for i, m in enumerate(_qa_matches)
     ]
     _qa_low = [w.lower().replace("’", "'") for w in _qa_orig]
-    _qa_non_verb = (
-        QUERY_SUPPORT_STOPWORDS
-        | _CONVERSATIONAL_FRAMING_TERMS
-        | _LOW_WEIGHT_PREDICATES
-        | _CLAUSE_AUXILIARIES
-        | _COPULAR_LINKING_VERBS
-        | _GENERIC_DESCRIPTORS
-        | _QUALIFIER_TERMS
-        | _COMMON_ADJECTIVES
-        | _PURE_NON_VERB_ADJECTIVES
-        | _FOCAL_OBJECT_TERMS
-        | _RELATIONAL_SUBJECT_TERMS
-        | _NON_ATTR_TEMPORAL_NOUNS
-        | _CLAUSE_PREPOSITIONS
-        | _NP_PP_PREPOSITIONS
-        | _CLAUSE_SUBORDINATORS
-        | _PURE_NP_DETS
-        | _PRONOMINAL_NP_DETS
-        | {"my", "our", "your", "his", "her", "their", "its", "and", "or", "but", "not", "no", "then", "than"}
-    )
-    _qa_slot_non_verb = _qa_non_verb - {"answer", "empty"}
-    _qa_yesno_non_verb = (_qa_slot_non_verb - _LOW_WEIGHT_PREDICATES - {"apply"}) | _CLAUSE_LIGHT_VERBS | {
-        "have", "has", "had", "do", "did", "done", "get", "got", "gotten",
-        "make", "made", "see", "saw", "seen", "go", "went", "gone", "come", "came",
-        "live", "lived", "name", "named", "current", "currently", "every", "left",
-        "initial", "initially", "previous", "previously", "frequently",
-        "approximate", "approximately", "related", "six", "five", "four", "three",
-        "event", "events", "activity", "activities", "money", "faster", "slower",
-        "longer", "shorter", "older", "younger", "newer", "compare", "compared",
-        "comparing", "difference", "earliest", "latest", "become", "became",
-    }
-    _qa_coord_non_verb = _qa_yesno_non_verb - {"take", "apply"}
 
     def _is_explain_req_framing_at(
         idx_e: int, low_seq: Sequence[str], orig_seq: Sequence[str] = ()
@@ -25720,136 +26096,7 @@ def query_support(
         ):
             return True
         return False
-    _QA_AUX_SET = frozenset(
-        {
-            "did", "didn't", "do", "don't", "does", "doesn't",
-            "will", "won't", "would", "wouldn't", "can", "can't", "cannot",
-            "could", "couldn't", "should", "shouldn't", "might", "mightn't", "may", "mayn't",
-            "must", "mustn't", "shall", "shan't",
-            "has", "hasn't", "have", "haven't", "had", "hadn't",
-        }
-    )
-    _QA_SUBJ_PRONS = frozenset(
-        {"i", "we", "they", "you", "he", "she", "it", "someone", "anyone", "everyone", "nobody", "somebody", "anybody", "everybody"}
-    )
-    _QA_DETS = _PURE_NP_DETS | _PRONOMINAL_NP_DETS | {"my", "our", "your", "his", "her", "their", "its"}
-    _QA_OBJ_STOP = (
-        QUERY_SUPPORT_STOPWORDS
-        | _CLAUSE_AUXILIARIES
-        | _COPULAR_LINKING_VERBS
-        | _CLAUSE_PREPOSITIONS
-        | _NP_PP_PREPOSITIONS
-        | _CLAUSE_SUBORDINATORS
-        | _QA_DETS
-        | _NON_ATTR_TEMPORAL_NOUNS
-        | _CLAUSE_COMPARATIVE_FRAMING_TERMS
-        | _COMMON_ADJECTIVES
-        | _PURE_NON_VERB_ADJECTIVES
-        | _QUALIFIER_TERMS
-        | _GENERIC_DESCRIPTORS
-        | comp_er_terms
-        | {"me", "you", "us", "him", "her", "them", "it", "and", "or", "but", "not", "no", "then", "than"}
-    )
-    _QA_ZCP_VERBS = _ZERO_CHANGE_PAST_VERBS | frozenset({"bet"})
-    _QA_COMPLEMENT_VERBS = _CLAUSE_COMPLEMENT_TAKING_VERBS | frozenset(
-        {
-            "mention",
-            "mentioned",
-            "recall",
-            "recalled",
-            "remember",
-            "remembered",
-            "note",
-            "noted",
-            "explain",
-            "explained",
-            "confirm",
-            "confirmed",
-            "learn",
-            "learned",
-            "realize",
-            "realized",
-            "notice",
-            "noticed",
-            "discover",
-            "discovered",
-        }
-    )
-    _QA_MODAL_AUX_SET = frozenset(
-        {
-            "will", "won't", "would", "wouldn't", "can", "can't", "cannot",
-            "could", "couldn't", "should", "shouldn't", "might", "mightn't", "may", "mayn't",
-            "must", "mustn't", "shall", "shan't",
-        }
-    )
-    _QA_PERF_AUX_SET = frozenset({"has", "hasn't", "have", "haven't", "had", "hadn't"})
-    _QA_NON_PROPER_SUBJ = (
-        QUERY_SUPPORT_STOPWORDS
-        | _CLAUSE_AUXILIARIES
-        | _COPULAR_LINKING_VERBS
-        | _CLAUSE_PREPOSITIONS
-        | _NP_PP_PREPOSITIONS
-        | _CLAUSE_SUBORDINATORS
-        | _QA_DETS
-        | frozenset(_MONTHS)
-        | frozenset(_WEEKDAYS)
-    )
-    _QA_CLAUSE_INTRO = (
-        _CLAUSE_SUBORDINATORS
-        | frozenset({"that", "who", "whom", "which", "what", "when", "where", "why", "how", "if", "whether"})
-    )
-    _QA_SUBJ_HEAD_EXCL = (
-        _QA_NON_PROPER_SUBJ
-        | _CLAUSE_AUXILIARIES
-        | _COPULAR_LINKING_VERBS
-        | _CLAUSE_PREPOSITIONS
-        | _NP_PP_PREPOSITIONS
-        | _CLAUSE_SUBORDINATORS
-        | _QA_DETS
-        | _NON_ATTR_TEMPORAL_NOUNS
-        | _COMMON_ADJECTIVES
-        | _PURE_NON_VERB_ADJECTIVES
-        | _QUALIFIER_TERMS
-        | _QA_COMPLEMENT_VERBS
-        | {"not", "no", "and", "or", "but", "then", "than", "else"}
-    )
-    _QA_TEMPORAL_HEAD_NORMS = (
-        _NON_ATTR_TEMPORAL_NOUNS
-        | frozenset({"day", "week", "month", "year", "time", "hour", "minute", "second", "decade", "century"})
-    )
-    _QA_MOD_EXCL = (
-        _CLAUSE_AUXILIARIES
-        | _COPULAR_LINKING_VERBS
-        | _CLAUSE_PREPOSITIONS
-        | _NP_PP_PREPOSITIONS
-        | _CLAUSE_SUBORDINATORS
-        | _QA_DETS
-        | _QA_SUBJ_PRONS
-        | _QA_COMPLEMENT_VERBS
-        | _QA_CLAUSE_INTRO
-        | frozenset(_MONTHS)
-        | frozenset(_WEEKDAYS)
-        | frozenset(
-            {
-                "today", "tonight", "yesterday", "tomorrow", "now",
-                "someone", "anyone", "everyone", "nobody",
-                "somebody", "anybody", "everybody",
-                "something", "anything", "everything", "nothing",
-                "me", "you", "us", "him", "her", "them", "it",
-                "say", "tell", "ask", "do", "does", "did",
-                "have", "has", "had", "make", "made", "let",
-                "and", "or", "but", "not", "no", "then", "than",
-            }
-        )
-    )
-    _QA_NON_PLURAL_S = frozenset(
-        {
-            "always", "sometimes", "perhaps", "nowadays", "besides",
-            "towards", "backwards", "forwards", "afterwards",
-            "ours", "yours", "theirs", "hers", "yes", "this", "thus",
-            "less", "plus", "news", "series", "species",
-        }
-    )
+    _QA_OBJ_STOP = _QA_OBJ_STOP_BASE | comp_er_terms if comp_er_terms else _QA_OBJ_STOP_BASE
 
     def _in_date_span_qa(tok_i: int) -> bool:
         sp_t = _qa_matches[tok_i].span()
@@ -25869,43 +26116,6 @@ def query_support(
             return False
         return True
 
-    _COMMON_AL_NOUNS_5D = frozenset(
-        {
-            "hospital", "metal", "material", "signal", "animal", "canal", "journal",
-            "mineral", "trial", "medal", "pedal", "capital", "festival", "manual",
-            "cereal", "general", "crystal", "sandal", "portal", "coral", "mural",
-        }
-    )
-    _NON_ADJ_AR_ERN_NOUNS_5D = frozenset(
-        {
-            "cedar", "sugar", "guitar", "collar", "dollar", "pillar", "cellar",
-            "scholar", "beggar", "burglar", "grammar", "calendar", "nectar",
-            "cigar", "radar", "vinegar", "cougar", "jaguar", "altar", "mortar",
-            "hangar", "lantern", "cavern", "tavern", "pattern", "cistern",
-            "lectern", "bittern",
-        }
-    )
-    _SUBJ_MOD_NOUN_EXCL_5D = frozenset({
-        "baby", "lady", "puppy", "pony", "bunny", "boy", "guy", "daddy", "mommy",
-        "monkey", "donkey", "turkey", "family", "company", "army", "party",
-        "story", "city", "body", "study", "copy", "reply",
-        "lily", "ally", "bully", "belly", "jelly", "folly", "holly", "gully",
-        "rally", "tally", "trolley", "homily", "butterfly", "firefly", "dragonfly",
-        "bakery", "factory", "nursery", "granary", "library", "diary", "salary",
-        "category", "history", "memory", "territory", "victory", "directory",
-        "inventory", "dormitory", "laboratory", "canary", "aviary", "sanctuary",
-        "observatory", "cemetery", "boundary", "glory", "ivory", "theory",
-        "constable", "timetable", "vegetable", "syllable", "parable", "crucible", "mandible",
-        "clinic", "critic", "medic", "mimic", "picnic", "frolic", "tunic", "attic",
-    })
-    _BASE_V_OK_5D = frozenset(
-        {
-            "answer", "check", "compare", "count", "describe", "drink", "explain",
-            "find", "get", "give", "identify", "know", "list", "mention", "name",
-            "own", "produce", "recall", "remember", "remind", "say", "search",
-            "show", "tell", "travel", "use", "make", "hold",
-        }
-    )
 
     def _is_inanimate_nonverb_noun_5d(w_in: str) -> bool:
         return (
@@ -25918,9 +26128,6 @@ def query_support(
     def _is_non_noun_ive_verb_5d(w_iv: str) -> bool:
         return len(w_iv) >= 6 and w_iv.endswith(("rive", "vive", "eive", "give"))
 
-    _AV_SUBJ_PRONS_5D = frozenset(
-        {"i", "we", "you", "he", "she", "they", "someone", "anyone", "everyone", "nobody", "somebody", "anybody", "everybody"}
-    )
 
     _qa_low_norms_5d = {normalise_query_term(t) for t in _qa_low}
 
@@ -26352,46 +26559,18 @@ def query_support(
             or w_m in (_COMMON_ADJECTIVES | _COPULA_DEGREE_ADVERBS)
         )
 
-    _STRICT_IRREGULAR_PLURALS_5D = frozenset(
-        {
-            "men", "women", "children", "people", "mice", "geese",
-            "teeth", "feet", "oxen", "lice", "cattle", "dice",
-            "dormice", "fieldmice", "brethren",
-            "cacti", "fungi", "alumni", "nuclei", "radii", "stimuli",
-            "foci", "loci", "syllabi", "bacilli", "bronchi", "termini",
-            "larvae", "algae", "antennae", "vertebrae", "nebulae",
-            "formulae", "alumnae", "pupae", "hyphae", "amoebae",
-            "criteria", "phenomena", "bacteria", "strata", "curricula",
-            "memoranda", "addenda", "errata",
-        }
-    )
 
     def _is_strict_irregular_plural_5d(w: str) -> bool:
         return w in _STRICT_IRREGULAR_PLURALS_5D or (
             len(w) >= 5 and w.endswith("ae") and not w.endswith("dae")
         )
 
-    _SINGULAR_AS_NOUNS_5D = frozenset(
-        {
-            "bias", "alas", "xmas", "atlas", "canvas", "alias", "pancreas",
-            "christmas", "whereas", "madras", "sassafras", "caritas", "veritas", "ananas",
-        }
-    )
 
     def _is_singular_as_word_5d(w_as: str) -> bool:
         return w_as in _SINGULAR_AS_NOUNS_5D or (
             len(w_as) == 4 and w_as.endswith("as") and not w_as.endswith(("eas", "oas"))
         )
 
-    _SINGULAR_LATIN_MEN_5D = frozenset(
-        {
-            "abdomen", "acumen", "albumen", "agmen", "amen", "bitumen", "carmen",
-            "certamen", "cognomen", "cyclamen", "dolmen", "examen", "flamen",
-            "foramen", "gravamen", "hymen", "limen", "lumen", "nomen", "numen",
-            "omen", "praenomen", "putamen", "regimen", "rumen", "semen",
-            "specimen", "stamen", "tegmen", "velamen", "vimen",
-        }
-    )
 
     def _is_qa_subj_head_noun(idx_h: int) -> bool:
         if idx_h < 1 or not _qa_orig[idx_h][:1].islower():
@@ -26921,13 +27100,13 @@ def query_support(
             return False
         w_n = normalise_query_term(w_l)
         if coord_slot:
-            nv_set = _qa_coord_non_verb
+            nv_set = _QA_COORD_NON_VERB
         elif yesno_slot:
-            nv_set = _qa_yesno_non_verb
+            nv_set = _QA_YESNO_NON_VERB
         elif explicit_slot:
-            nv_set = _qa_slot_non_verb
+            nv_set = _QA_SLOT_NON_VERB
         else:
-            nv_set = _qa_non_verb
+            nv_set = _QA_NON_VERB
         if _is_explain_req_framing_at(idx_q, _qa_low, _qa_orig):
             return False
         if w_l in {"tell", "tells", "told"} and _is_factual_tell_at(idx_q):
@@ -27135,13 +27314,6 @@ def query_support(
             return idx_bp
         return idx_bp
 
-    _QA_RES_ADJ_MODS = frozenset(
-        {
-            "open", "shut", "loose", "free", "clean", "clear", "flat",
-            "still", "quiet", "wide", "tight", "dry", "wet", "cold",
-            "warm", "hot", "cool", "straight", "empty", "full",
-        }
-    )
 
     def _is_qa_obj_mod_at(k_om: int) -> bool:
         if k_om >= len(_qa_orig) or not (_qa_orig[k_om][:1].islower() or _qa_orig[k_om].isdigit()):
@@ -29134,13 +29306,6 @@ def query_support(
         {"he", "she", "someone", "anyone", "everyone", "nobody", "somebody", "anybody", "everybody"}
     )
 
-    _QA_CAUS_PERC_VERBS = frozenset(
-        {
-            "have", "had", "has", "make", "made", "makes", "let", "lets",
-            "help", "helps", "helped", "see", "sees", "saw", "watch", "watches", "watched",
-            "hear", "hears", "heard", "feel", "feels", "felt",
-        }
-    )
     _comp_anchor_qa = (
         max(
             (
@@ -30205,6 +30370,14 @@ def query_support(
         if _term_matches_cands(term, evidence_terms)
     ]
     missing_terms = [term for term in query_terms if term not in matched_terms]
+    inferred: set[str] = set()
+    if personal_recall and missing_terms and (
+        _ACHIEVEMENT_NOUNS.intersection(query_terms) or any(t.endswith("ical") for t in missing_terms)
+    ):
+        inferred = _personal_summary_support(query_terms, user_hit_texts, missing_terms)
+        if inferred:
+            matched_terms = [t for t in query_terms if t in matched_terms or t in inferred]
+            missing_terms = [t for t in missing_terms if t not in inferred]
 
     _matched_act_set = {t.lower() for t in matched_terms}
     _or_satisfied_terms = {
@@ -30238,19 +30411,6 @@ def query_support(
                     missing_focal.append(_at_l)
 
     missing_locatives: list[str] = []
-    _NON_AGENT_ISTS_5D = frozenset(
-        {
-            "assists", "consists", "desists", "insists", "persists", "resists", "subsists",
-            "exists", "coexists", "preexists",
-            "twists", "entwists", "retwists", "untwists",
-            "lists", "enlists", "relists", "delists", "unlists", "sublists",
-            "checklists", "shortlists", "playlists", "blacklists", "whitelists",
-            "waitlists", "watchlists", "wishlists", "booklists", "tracklists",
-            "backlists", "wordlists",
-            "fists", "mists", "demists", "bemists", "wrists", "gists",
-            "hoists", "rehoists", "foists", "heists", "waists", "midsts",
-        }
-    )
 
     def _is_productive_agent_plural_5d(tok_pl: str) -> bool:
         if _is_strict_irregular_plural_5d(tok_pl):
@@ -30282,17 +30442,6 @@ def query_support(
         and not has_than_vs_comp
         and user_hit_texts
     ):
-        _ATTR_GROUND_SKIP = frozenset(
-            {
-                "kind", "type", "sort", "time", "date", "day", "month", "year",
-                "week", "way", "part", "thing", "things", "one", "ones", "much",
-                "many", "long", "often", "far", "old", "tall", "fast", "soon",
-                "high", "well", "good", "bad", "number", "amount", "role",
-                "title", "side", "half", "percent", "percentage", "city",
-                "town", "country", "state", "place", "book", "song", "movie",
-                "film", "game", "person", "animal", "item", "runner", "player",
-            }
-        )
         _NON_ATTR_COP_PREDS = (
             frozenset(
                 {
@@ -30315,12 +30464,6 @@ def query_support(
             | _DIRECTIONAL_PARTICLES
             | frozenset({"out", "up", "down", "off", "back", "around", "like", "unlike", "as"})
         )
-        _PRENOM_DETS = frozenset(
-            {
-                "a", "an", "the", "my", "your", "our", "his", "her", "their",
-                "this", "that", "these", "those", "some",
-            }
-        )
         _GENERIC_PRENOM_MODS = (
             QUERY_SUPPORT_STOPWORDS
             | _GENERIC_DESCRIPTORS
@@ -30336,45 +30479,47 @@ def query_support(
         _ATTR_COP_WH = r"(?:(?:what|which)\s+(?:is|are|was|were)|what['’]s)"
         _p4_owner_owned: tuple[str, str] | None = None
         _is_prenom_interrog = False
-        attr_m = (
-            re.match(
-                rf"^\s*(?:what|which)\s+{_ATTR_QUAL}(?P<attr>[a-z]{{3,}})\s+(?:is|are|was|were)\s+(?P<rest>.+?)[?.!]*$",
-                q_lower,
-            )
-            or re.match(
-                rf"^\s*{_ATTR_COP_WH}\s+(?:(?:the|my|your|our|his|her|their|a|an)\s+)?{_ATTR_QUAL}(?P<attr>[a-z]{{3,}})\s+of\s+(?P<rest>.+?)[?.!]*$",
-                q_lower,
-            )
-            or re.match(
-                rf"^\s*(?:what|which)\s+{_ATTR_QUAL}(?P<attr>[a-z]{{3,}})\s+of\s+(?P<rest>.+?)(?:\s+(?:do|does|did|can|could|will|would|should|have|has|had|am|is|are|was|were)\b.*)?[?.!]*$",
-                q_lower,
-            )
-        )
-        if attr_m is None:
-            p4_m = re.match(
-                rf"^\s*{_ATTR_COP_WH}\s+(?P<rest>.+?)['’]s\s+(?P<p4_suffix>{_ATTR_QUAL}(?P<attr>[a-z]{{3,}}))"
-                r"(?:\s+(?:(?:(?:way|far|well|very|quite|much|even|still|already|back|early|late|later|earlier|right|just|clear)\s+){0,3}(?:in|on|at|during|as\s+of|since|until|till|before|after|for|around|throughout|by|when|while|then|now|today|yesterday|last|this|next)|currently|previously|originally|these\s+days)\b.*)?[?.!]*$",
-                q_lower,
-            )
-            if p4_m is not None:
-                attr_m = p4_m
-                _p4_rest_toks = p4_m.group("rest").split()
-                _p4_suff_toks = p4_m.group("p4_suffix").split()
-                if _p4_rest_toks and _p4_suff_toks:
-                    _p4_owner = re.sub(r"['’]s$", "", _p4_rest_toks[-1]).strip()
-                    _p4_owned = _p4_suff_toks[0].strip()
-                    if _p4_owner and _p4_owned:
-                        _p4_owner_owned = (_p4_owner, _p4_owned)
-            else:
-                p5_m = re.match(
-                    rf"^\s*(?:what|which)\s+{_ATTR_QUAL}(?P<attr>[a-z]{{3,}})\s+"
-                    rf"(?P<rest>(?:[a-z0-9'’-]+\s+){{0,2}}[a-z0-9'’-]+?)\s+"
-                    rf"(?:do|does|did|can|could|will|would|should|have|has|had|am|is|are|was|were)\b",
+        attr_m = None
+        if q_lower.lstrip().startswith(("what", "which")):
+            attr_m = (
+                re.match(
+                    rf"^\s*(?:what|which)\s+{_ATTR_QUAL}(?P<attr>[a-z]{{3,}})\s+(?:is|are|was|were)\s+(?P<rest>.+?)[?.!]*$",
                     q_lower,
                 )
-                if p5_m is not None:
-                    attr_m = p5_m
-                    _is_prenom_interrog = True
+                or re.match(
+                    rf"^\s*{_ATTR_COP_WH}\s+(?:(?:the|my|your|our|his|her|their|a|an)\s+)?{_ATTR_QUAL}(?P<attr>[a-z]{{3,}})\s+of\s+(?P<rest>.+?)[?.!]*$",
+                    q_lower,
+                )
+                or re.match(
+                    rf"^\s*(?:what|which)\s+{_ATTR_QUAL}(?P<attr>[a-z]{{3,}})\s+of\s+(?P<rest>.+?)(?:\s+(?:do|does|did|can|could|will|would|should|have|has|had|am|is|are|was|were)\b.*)?[?.!]*$",
+                    q_lower,
+                )
+            )
+            if attr_m is None:
+                p4_m = re.match(
+                    rf"^\s*{_ATTR_COP_WH}\s+(?P<rest>.+?)['’]s\s+(?P<p4_suffix>{_ATTR_QUAL}(?P<attr>[a-z]{{3,}}))"
+                    r"(?:\s+(?:(?:(?:way|far|well|very|quite|much|even|still|already|back|early|late|later|earlier|right|just|clear)\s+){0,3}(?:in|on|at|during|as\s+of|since|until|till|before|after|for|around|throughout|by|when|while|then|now|today|yesterday|last|this|next)|currently|previously|originally|these\s+days)\b.*)?[?.!]*$",
+                    q_lower,
+                )
+                if p4_m is not None:
+                    attr_m = p4_m
+                    _p4_rest_toks = p4_m.group("rest").split()
+                    _p4_suff_toks = p4_m.group("p4_suffix").split()
+                    if _p4_rest_toks and _p4_suff_toks:
+                        _p4_owner = re.sub(r"['’]s$", "", _p4_rest_toks[-1]).strip()
+                        _p4_owned = _p4_suff_toks[0].strip()
+                        if _p4_owner and _p4_owned:
+                            _p4_owner_owned = (_p4_owner, _p4_owned)
+                else:
+                    p5_m = re.match(
+                        rf"^\s*(?:what|which)\s+{_ATTR_QUAL}(?P<attr>[a-z]{{3,}})\s+"
+                        rf"(?P<rest>(?:[a-z0-9'’-]+\s+){{0,2}}[a-z0-9'’-]+?)\s+"
+                        rf"(?:do|does|did|can|could|will|would|should|have|has|had|am|is|are|was|were)\b",
+                        q_lower,
+                    )
+                    if p5_m is not None:
+                        attr_m = p5_m
+                        _is_prenom_interrog = True
         if attr_m:
             attr_raw = attr_m.group("attr")
             attr_norm = normalise_query_term(attr_raw)
@@ -46801,6 +46946,11 @@ def query_support(
             and _attested_wh_subject(query, user_hit_texts)):
         missing_arguments.clear()
         missing_focal.clear()
+
+    if inferred and _ACHIEVEMENT_NOUNS.intersection(inferred):
+        # A signed first contract or a first publication grounds the event's
+        # significance even when the speaker did not call it "significant".
+        missing_focal = [term for term in missing_focal if term not in inferred]
 
     # 7. Enforce Anchor Grounding Gating Rule
     anchor_satisfied = not (

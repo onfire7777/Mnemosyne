@@ -249,6 +249,20 @@ class Hit:
         return asdict(self)
 
 
+def is_passage(hit: Hit) -> bool:
+    return (
+        hit.kind == "evidence"
+        and hit.metadata.get("source_type")
+        not in {
+            "consolidation-summary",
+            "statistical-trace",
+            "provider-proposal",
+        }
+        and not hit.metadata.get("summary")
+        and hit.metadata.get("reality_class") not in {"self_generated", "simulated"}
+    )
+
+
 @dataclass(slots=True)
 class RetrievalResult:
     query: str

@@ -56,8 +56,8 @@ def _tokenize_pure(text: str) -> list[str]:
             "NFC", _ACCENT_RE.sub("", unicodedata.normalize("NFD", text.casefold()))
         )
         token_re = _UNICODE_TOKEN_RE
-    for match in token_re.finditer(text):
-        token = match.group(0).lower().strip("./:+-")
+    for matched in token_re.findall(text):
+        token = matched.lower().strip("./:+-")
         if token:
             tokens.append(token)
             if "-" in token:
@@ -491,16 +491,18 @@ def bm25_lexical_scan(
 
 
 def _hashing_embedding_pure(text: str, dims: int) -> tuple[float, ...]:
-    vec = [0.0] * dims
-    for token in _tokenize_pure(text):
+    counts: dict[int, int] = {}
+    for token, occurrences in Counter(_tokenize_pure(text)).items():
         digest = blake2b(token.encode("utf-8"), digest_size=8).digest()
         bucket = int.from_bytes(digest[:4], "big") % dims
-        sign = 1.0 if digest[4] % 2 == 0 else -1.0
-        vec[bucket] += sign
-    norm = math.sqrt(sum(x * x for x in vec))
-    if norm == 0.0:
-        return tuple(vec)
-    return tuple(x / norm for x in vec)
+        delta = -occurrences if digest[4] & 1 else occurrences
+        counts[bucket] = counts.get(bucket, 0) + delta
+    norm = math.sqrt(sum(value * value for value in counts.values()))
+    vec = [0.0] * dims
+    if norm:
+        for bucket, value in counts.items():
+            vec[bucket] = value / norm
+    return tuple(vec)
 
 
 @lru_cache(maxsize=8192)

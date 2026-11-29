@@ -3362,8 +3362,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         source: str = "embedder",
         only_if_missing: bool = False,
     ) -> bool:
-        with self._lock:
+        with self._lock, ExitStack() as scope:
             conn = self._connect(tenant_id)
+            if only_if_missing and not conn.in_transaction:
+                scope.enter_context(self.embedding_transaction(tenant_id))
             row = conn.execute(
                 "SELECT status, sensitivity, access_policy, trust_tier, source_evidence_cids, embedding "
                 "FROM assertions WHERE tenant_id = ? AND branch = ? AND id = ?",
@@ -3426,8 +3428,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         source: str = "embedder",
         only_if_missing: bool = False,
     ) -> bool:
-        with self._lock:
+        with self._lock, ExitStack() as scope:
             conn = self._connect(tenant_id)
+            if only_if_missing and not conn.in_transaction:
+                scope.enter_context(self.embedding_transaction(tenant_id))
             row = conn.execute(
                 "SELECT status, sensitivity, access_policy, source_evidence_cids, embedding "
                 "FROM observations WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
@@ -3488,8 +3492,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         source: str = "embedder",
         only_if_missing: bool = False,
     ) -> bool:
-        with self._lock:
+        with self._lock, ExitStack() as scope:
             conn = self._connect(tenant_id)
+            if only_if_missing and not conn.in_transaction:
+                scope.enter_context(self.embedding_transaction(tenant_id))
             row = conn.execute(
                 "SELECT record, embedding FROM preferences WHERE tenant_id = ? AND id = ?",
                 (tenant_id, pref_id),
@@ -3543,8 +3549,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         source: str = "embedder",
         only_if_missing: bool = False,
     ) -> bool:
-        with self._lock:
+        with self._lock, ExitStack() as scope:
             conn = self._connect(tenant_id)
+            if only_if_missing and not conn.in_transaction:
+                scope.enter_context(self.embedding_transaction(tenant_id))
             row = conn.execute(
                 "SELECT status, sensitivity, access_policy, source_evidence_cids, maintenance, embedding "
                 "FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND page_id = ?",
@@ -3597,6 +3605,27 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (blob, tenant_id, branch, page_id),
                 )
             return True
+
+    def next_embedding_canary(self, tenant_id: str, user_id: str, after: int = 0):
+        """Round-robin among canary snapshots that still have unindexed records."""
+        with self._lock:
+            row = self._connect(tenant_id).execute(
+                """SELECT b.rowid, b.name FROM branches b
+                   WHERE b.tenant_id = ? AND b.kind = 'canary' AND (
+                       EXISTS (SELECT 1 FROM assertions a WHERE a.tenant_id = b.tenant_id
+                           AND a.branch = b.name AND a.user_id = ? AND a.embedding IS NULL
+                           AND a.status IN ('active', 'contested')) OR
+                       EXISTS (SELECT 1 FROM evidence e WHERE e.tenant_id = b.tenant_id
+                           AND e.branch = b.name AND e.user_id = ? AND e.embedding IS NULL
+                           AND e.erased = 0 AND e.retired_at IS NULL AND e.modality = 'text'
+                           AND e.trust_tier <= ?
+                           AND COALESCE(json_extract(e.metadata, '$.quarantine_reason'), '') = ''
+                           AND COALESCE(json_extract(e.access_policy, '$.embed_ok'), 1) != 0
+                           AND e.source_type != 'learning_tool_result' AND e.content != ''))
+                   ORDER BY (b.rowid <= ?), b.rowid LIMIT 1""",
+                (tenant_id, user_id, user_id, self.policy.max_trust_tier, after),
+            ).fetchone()
+            return (int(row[0]), str(row[1])) if row else None
 
     def list_unembedded_targets(
         self,
@@ -7043,6 +7072,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     assertion.branch = name
                     assertion.id = new_id()
                     self._insert_assertion_row(conn, assertion)
+                    if row["embedding"] is not None:
+                        conn.execute(
+                            "UPDATE assertions SET embedding = ? WHERE tenant_id = ? AND branch = ? AND id = ?",
+                            (row["embedding"], tenant_id, name, assertion.id),
+                        )
                     conn.execute(_BRANCH_COPY_INSERT, (tenant_id, name, "assertion", assertion.id, row["id"]))
                 for row in conn.execute(
                     "SELECT * FROM relations WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
