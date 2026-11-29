@@ -19,6 +19,8 @@ from types import SimpleNamespace
 from typing import Any
 import uuid
 
+from unittest.mock import patch
+
 import pytest
 
 from mnemosyne.hosts.query_embedding import (
@@ -234,6 +236,8 @@ def test_tier1_f11_qwen3_mrl_presets_end_to_end(
         server.server_close()
 
 
+# The rendered configuration writes process-wide provider settings during this test.
+@patch.dict(os.environ)
 def test_tier1_f11_render_retrieval_config_and_configure_retrieval_interactive_timeout(
     tmp_path: Path,
     short_socket_dir: Path,

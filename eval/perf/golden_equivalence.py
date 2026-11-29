@@ -177,6 +177,15 @@ def deterministic_runtime() -> Any:
 
         patched.append((LearningStore, "_seal_event", LearningStore.__dict__["_seal_event"]))
         LearningStore._seal_event = staticmethod(authenticated_seal)
+
+        # These fixtures were recorded on a Pacific calendar. Resolve their
+        # implicit query zone consistently even when replayed by a UTC runner.
+        from mnemosyne import retrieval
+        original_zone = retrieval.resolve_query_timezone
+        patched.append((retrieval, "resolve_query_timezone", original_zone))
+        def fixture_zone(value):
+            return original_zone("America/Los_Angeles" if value is None else value)
+        retrieval.resolve_query_timezone = fixture_zone
         for name, module in list(sys.modules.items()):
             if module is None or not any(name == p or name.startswith(p + ".") for p in ("mnemosyne", "eval")):
                 continue
