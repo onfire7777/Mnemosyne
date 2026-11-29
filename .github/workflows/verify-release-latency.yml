@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: c0bbfb2afaa3b98b0f1afd3e1a5b399248ab1774
+          ref: 67d76075894975efcbb246926f3f62e81e16179b
           fetch-depth: 0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
