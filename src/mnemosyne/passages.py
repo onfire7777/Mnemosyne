@@ -40,22 +40,8 @@ from typing import Any, Literal
 
 from mnemosyne import text as text_kernels
 from mnemosyne._temporal_anchors import lexical_index_text_for_hit
-from mnemosyne.models import Hit, parse_dt
+from mnemosyne.models import Hit, is_passage, parse_dt
 from mnemosyne.text import TAXONOMIC_EXPANSIONS, damerau_levenshtein_at_most_one, tokenize
-
-
-def is_passage(hit: Hit) -> bool:
-    return (
-        hit.kind == "evidence"
-        and hit.metadata.get("source_type")
-        not in {
-            "consolidation-summary",
-            "statistical-trace",
-            "provider-proposal",
-        }
-        and not hit.metadata.get("summary")
-        and hit.metadata.get("reality_class") not in {"self_generated", "simulated"}
-    )
 
 
 @dataclass(slots=True)

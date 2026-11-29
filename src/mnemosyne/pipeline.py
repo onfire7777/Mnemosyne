@@ -55,7 +55,7 @@ from mnemosyne.calibration import (
     should_abstain,
 )
 from mnemosyne.cid_lists import shared_or_copy
-from mnemosyne.models import Hit, RetrievalResult, parse_dt, utc_now
+from mnemosyne.models import Hit, RetrievalResult, is_passage, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
 from mnemosyne.retrieval import (
@@ -1639,7 +1639,6 @@ def _source_only_local_routes(adapters: RetrievalAdapters, routes: list[list[Hit
     They must not erase BM25's rare-term signal in source-only search. Keep
     provider-backed, customized, and mixed-memory rankings on their existing path.
     """
-    from mnemosyne.passages import is_passage
 
     dense, lexical, graph, prospective, working = routes
     return (
@@ -2747,7 +2746,6 @@ def run_retrieval_pipeline(
                 prospective = _win_prospective()
                 working, working_explain = _win_working()
     elif semantic:
-        from mnemosyne.passages import is_passage
 
         dense = (
             ops._mark_retrieved_text_as_data(graph_ranked)
@@ -2790,7 +2788,6 @@ def run_retrieval_pipeline(
             else ([], {})
         )
     elif passage_mode:
-        from mnemosyne.passages import is_passage
 
         width = max(100, policy.rerank_width, k * 4)
         if graph_ranked is not None:

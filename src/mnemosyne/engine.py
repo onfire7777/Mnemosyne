@@ -95,6 +95,7 @@ from mnemosyne.models import (
     iso_utc,
     parse_dt,
     utc_now,
+    is_passage,
 )
 from mnemosyne.observations import (
     Observation,
@@ -5714,7 +5715,6 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
         """Every source passage ``filt`` may read, as memoized read-only rows - clone to change."""
-        from mnemosyne.passages import is_passage
 
         scoped = {**filt, "query_mode": "passages"}
         templates = self._candidate_templates(scoped)
@@ -8281,7 +8281,6 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
             )
         if filt.get("query_mode") == "passages":
-            from mnemosyne.passages import is_passage
 
             return [hit for hit in hits if is_passage(hit)]
         # Consolidation interns a batch's source list across many projections.
