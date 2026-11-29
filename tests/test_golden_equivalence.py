@@ -65,6 +65,12 @@ thin/full parity and repeated-run determinism checks passed (g0-write-gating was
 * ``ConsolidationWorker`` defaults to ``ContextualEntityResolver`` and emits ``disambiguated_keys``,
   ``merge_count`` and ``merge_history`` in consolidation details.
 
+The November 28 recovery refreshed growth, conflicts and write-gating after
+exact thin/full agreement. Live consolidation now records observations and
+contradictions, and two growth questions retrieve direct supporting evidence
+that the interrupted baseline missed. The write-gating receipt also lists the
+observation synthesizer among the skipped passes for data-only sources.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json

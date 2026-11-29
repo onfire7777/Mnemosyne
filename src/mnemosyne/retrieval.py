@@ -24514,6 +24514,90 @@ def _parse_comparative_sides(
     return parsed_sides
 
 
+def _attested_wh_subject(question: str, statements: Sequence[str]) -> bool:
+    """Recognize a subject question repeated in a single affirmative statement."""
+    words = tokenize(question.casefold())
+    if len(words) < 5 or words[0] not in {"what", "which"}:
+        return False
+    phrase = words[1:]
+    uncertain = {"not", "never", "if", "unless", "whether", "might", "may", "would", "could"}
+    for text in statements:
+        for match in re.finditer(r"([^.!?;\n]+)([.!?;\n]|$)", text):
+            if match.group(2) == "?":
+                continue
+            tokens = tokenize(re.sub(r"^\s*user:\s*", "", match.group(1), flags=re.I).casefold())
+            if uncertain.intersection(tokens):
+                continue
+            if tokens[:len(phrase)] == phrase:
+                return True
+            # A named or numbered member can answer a question about its type,
+            # e.g. "station unit 4 reports ..." for "which station reports ...".
+            for i in range(1, len(phrase) - 1):
+                if (len(tokens) >= len(phrase) + 2 and tokens[:i] == phrase[:i]
+                        and tokens[i + 1].isdigit()
+                        and tokens[i + 2:len(phrase) + 2] == phrase[i:]):
+                    return True
+    return False
+
+
+def _directly_attested_predicate(question: str, predicate: str, statements: Sequence[str]) -> bool:
+    """Match an affirmative do-question to a single, unqualified declarative clause.
+
+    Preserve the order of subject, verb, and complements. A subject may carry a
+    short prepositional modifier that the question omits. Do not carry the
+    match across speakers, sentence boundaries, negation, or subordinate clauses.
+    """
+    q = tokenize(question.lower())
+    if not q or q[0] not in {"did", "does", "do"}:
+        return False
+    q = q[1:]
+    positions = [i for i, word in enumerate(q) if normalise_query_term(word) == predicate]
+    if len(positions) != 1 or positions[0] == 0:
+        return False
+    pivot = positions[0]
+    subject, tail = q[:pivot], q[pivot + 1:]
+    if any(word in {"and", "or", "that", "which", "who", "not", "never"} for word in subject):
+        return False
+
+    def noun_modifier(tokens: list[str]) -> bool:
+        if not tokens:
+            return True
+        return (
+            tokens[0] in {"in", "on", "at", "with", "of"}
+            and 2 <= len(tokens) <= 7
+            and all(
+                word not in _CLAUSE_AUXILIARIES | _CLAUSE_SUBORDINATORS
+                and not _is_finite_past_tok(word)
+                for word in tokens[1:]
+            )
+        )
+
+    for statement in statements:
+        for match in re.finditer(r"([^.!?;\n]+)([.!?;\n]|$)", statement):
+            if match.group(2) == "?":
+                continue
+            words = tokenize(re.sub(r"^\s*user:\s*", "", match.group(1), flags=re.I).lower())
+            if words[:pivot] != subject or any(w in {"not", "never", "if", "unless", "might", "maybe"} for w in words):
+                continue
+            for i in range(pivot, min(pivot + 8, len(words))):
+                if predicate not in _normalise_token_variants(words[i]) or not noun_modifier(words[pivot:i]):
+                    continue
+                rest = words[i + 1:]
+                if rest == tail:
+                    return True
+                # A temporal adjunct can follow an unmentioned direct object.
+                if tail and tail[0] in {"in", "on", "during"} and rest[-len(tail):] == tail:
+                    obj = rest[:-len(tail)]
+                    if 1 <= len(obj) <= 3 and all(
+                        w not in _CLAUSE_PREPOSITIONS | _CLAUSE_AUXILIARIES | _CLAUSE_SUBORDINATORS
+                        and w not in {"and", "or", "but", "instead"}
+                        and not _is_finite_past_tok(w)
+                        for w in obj
+                    ):
+                        return True
+    return False
+
+
 def query_support(
     query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()
 ) -> dict[str, Any]:
@@ -24946,7 +25030,7 @@ def query_support(
                     multiword_proper.append(list(current_mw))
                 current_mw = []
                 continue
-            if norm not in QUERY_SUPPORT_STOPWORDS and len(norm) > 1:
+            if w.lower() not in {"do", "does", "did"} and norm not in QUERY_SUPPORT_STOPWORDS and len(norm) > 1:
                 is_weekday_night_title = (
                     norm in _WEEKDAYS
                     and i + 1 < len(words)
@@ -25747,6 +25831,86 @@ def query_support(
         for _ht_av in user_hit_texts[:5]:
             _av_orig = re.findall(r"[A-Za-z0-9'’-]+", _ht_av)
             _av_toks = [t.lower().replace("’", "'") for t in _av_orig]
+
+            def _av_is_bare_np_obj_at(start_o: int) -> bool:
+                for _m_ao in (0, 1, 2):
+                    _oh_a = start_o + _m_ao
+                    if _oh_a >= len(_av_toks):
+                        break
+                    if not all(
+                        _av_orig[start_o + _j][:1].islower()
+                        and (
+                            _is_pure_adjective_not_verb(_av_toks[start_o + _j])
+                            or _is_np_modifier_adjective(_av_toks[start_o + _j])
+                            or _is_adverb_tok(_av_toks[start_o + _j])
+                            or (
+                                bool(re.fullmatch(r"[a-z]{3,}(?:-[a-z]{2,})*", _av_toks[start_o + _j]))
+                                and _av_toks[start_o + _j] not in (
+                                    _CLAUSE_AUXILIARIES | _COPULAR_LINKING_VERBS
+                                    | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _CLAUSE_SUBORDINATORS
+                                    | _PURE_NP_DETS | _PRONOMINAL_NP_DETS
+                                    | {"my", "our", "your", "his", "her", "their", "its"}
+                                    | _CLAUSE_NP_QUANTIFIERS | QUERY_SUPPORT_STOPWORDS
+                                    | {"and", "or", "but", "not", "no"}
+                                )
+                                and not _is_finite_past_tok(_av_toks[start_o + _j])
+                                and not _is_3sg_s_verb_tok(_av_toks[start_o + _j])
+                                and not _is_ing_participle_tok(_av_toks[start_o + _j])
+                            )
+                        )
+                        for _j in range(_m_ao)
+                    ):
+                        break
+                    if not _av_orig[_oh_a][:1].islower():
+                        continue
+                    _oh_aw = _av_toks[_oh_a]
+                    _is_ao_pl = (
+                        _oh_aw in _STRICT_IRREGULAR_PLURALS_5D
+                        or (
+                            len(_oh_aw) >= 4
+                            and _oh_aw.endswith("s")
+                            and not _oh_aw.endswith(("ss", "us", "is", "os", "'s"))
+                            and not _is_singular_as_word_5d(_oh_aw)
+                            and not _is_singular_ics_discipline(_oh_aw)
+                            and _oh_aw not in (_QA_NON_PLURAL_S | _NON_ATTR_TEMPORAL_NOUNS | QUERY_SUPPORT_STOPWORDS)
+                            and not _is_adverb_tok(_oh_aw)
+                            and not _is_finite_past_tok(_oh_aw)
+                        )
+                    )
+                    _is_ao_mass = (
+                        bool(re.fullmatch(r"[a-z]{3,}(?:-[a-z]{2,})*", _oh_aw))
+                        and _oh_aw not in (
+                            _PURE_NP_DETS | _PRONOMINAL_NP_DETS
+                            | {"my", "our", "your", "his", "her", "their", "its"}
+                            | _CLAUSE_NP_QUANTIFIERS | _CLAUSE_AUXILIARIES | _COPULAR_LINKING_VERBS
+                            | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _CLAUSE_SUBORDINATORS
+                            | _NON_ATTR_TEMPORAL_NOUNS | _POST_VERBAL_ADVERBS | _DIRECTIONAL_PARTICLES
+                            | _PURE_NON_VERB_ADJECTIVES | _COMMON_ADJECTIVES
+                            | (_COMMON_NP_MODIFIER_ADJECTIVES - {"gold", "silver"})
+                            | QUERY_SUPPORT_STOPWORDS
+                            | {"and", "or", "but", "not", "no", "else", "then", "than"}
+                        )
+                        and not _is_adverb_tok(_oh_aw)
+                        and (not _is_finite_past_tok(_oh_aw) or _oh_aw == "ground")
+                        and not _is_3sg_s_verb_tok(_oh_aw)
+                        and not _is_ing_participle_tok(_oh_aw)
+                        and not _is_non_noun_ive_verb_5d(_oh_aw)
+                    )
+                    if not (_is_ao_pl or _is_ao_mass):
+                        continue
+                    if (
+                        _oh_a + 1 >= len(_av_toks)
+                        or _av_toks[_oh_a + 1] in (
+                            _CLAUSE_PREPOSITIONS
+                            | _NP_PP_PREPOSITIONS
+                            | _CLAUSE_SUBORDINATORS
+                            | (_POST_VERBAL_ADVERBS - {"ahead", "along", "apart", "around", "aside", "away", "back", "down", "off", "out", "over", "together", "up"})
+                            | {"and", "or"}
+                        )
+                        or _is_adverb_tok(_av_toks[_oh_a + 1])
+                    ):
+                        return True
+                return False
             for _ai, _at in enumerate(_av_toks):
                 _an = normalise_query_term(_at)
                 _e_match = (
@@ -25902,7 +26066,8 @@ def query_support(
                                             and not _is_np_modifier_adjective(_nx_s_v)
                                             and not _is_adverb_tok(_nx_s_v)
                                             and _nx_s_v not in (
-                                                _CLAUSE_PREPOSITIONS
+                                                _COMMON_ADJECTIVES
+                                                | _CLAUSE_PREPOSITIONS
                                                 | _NP_PP_PREPOSITIONS
                                                 | _CLAUSE_SUBORDINATORS
                                                 | _PURE_NP_DETS
@@ -25910,7 +26075,21 @@ def query_support(
                                                 | {"my", "our", "your", "his", "her", "their", "its"}
                                                 | _CLAUSE_NP_QUANTIFIERS
                                                 | QUERY_SUPPORT_STOPWORDS
-                                                | {"and", "or", "but", "not", "no"}
+                                                | {
+                                                    "and", "or", "but", "not", "no",
+                                                    "orange", "purple", "pink", "gray", "grey", "beige", "tan",
+                                                    "navy", "teal", "maroon", "violet", "indigo", "turquoise",
+                                                    "crimson", "scarlet", "ivory", "dark", "bright", "pale",
+                                                }
+                                            )
+                                            and not (
+                                                _at not in _qa_low
+                                                and any(
+                                                    _qa_low[_qi_av] == v_base
+                                                    and _qi_av + 1 < len(_qa_low)
+                                                    and _qa_low[_qi_av + 1] == _nx_s_v
+                                                    for _qi_av in range(len(_qa_low))
+                                                )
                                             )
                                             and _ai + 2 < len(_av_toks)
                                             and (
@@ -25928,6 +26107,40 @@ def query_support(
                                                     and _is_3sg_s_verb_tok(_av_toks[_ai + 2])
                                                     and not _is_singular_ics_discipline(_av_toks[_ai + 2])
                                                     and not _is_singular_as_word_5d(_av_toks[_ai + 2])
+                                                    and (
+                                                        _ai + 3 >= len(_av_toks)
+                                                        or _av_toks[_ai + 3] in (
+                                                            _CLAUSE_PREPOSITIONS
+                                                            | _NP_PP_PREPOSITIONS
+                                                            | _CLAUSE_SUBORDINATORS
+                                                            | _POST_VERBAL_ADVERBS
+                                                            | {"and", "or"}
+                                                        )
+                                                        or _is_adverb_tok(_av_toks[_ai + 3])
+                                                    )
+                                                )
+                                                or _av_is_bare_np_obj_at(_ai + 2)
+                                                or (
+                                                    _av_orig[_ai + 2][:1].isupper()
+                                                    and _av_toks[_ai + 2] not in (frozenset(_MONTHS) | frozenset(_WEEKDAYS) | _PURE_NP_DETS | _PRONOMINAL_NP_DETS)
+                                                    and (
+                                                        _ai + 3 >= len(_av_toks)
+                                                        or _av_toks[_ai + 3] in (
+                                                            _CLAUSE_PREPOSITIONS
+                                                            | _NP_PP_PREPOSITIONS
+                                                            | _CLAUSE_SUBORDINATORS
+                                                            | _POST_VERBAL_ADVERBS
+                                                        )
+                                                        or _is_adverb_tok(_av_toks[_ai + 3])
+                                                    )
+                                                )
+                                                or (
+                                                    _at in _qa_low
+                                                    and _nx_s_v in _qa_low
+                                                    and (
+                                                        _av_toks[_ai + 2] in (_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _CLAUSE_SUBORDINATORS | _POST_VERBAL_ADVERBS | _DIRECTIONAL_PARTICLES | {"and", "or"})
+                                                        or _is_adverb_tok(_av_toks[_ai + 2])
+                                                    )
                                                 )
                                             )
                                         )
@@ -25983,6 +26196,20 @@ def query_support(
                     _at == v_base
                     and _ai >= 1
                     and _av_orig[_ai][:1].islower()
+                    and not _is_pure_adjective_not_verb(_at)
+                    and not (_is_np_modifier_adjective(_at) and not _is_non_adverb_ly_verb_tok(_at))
+                    and _at not in (_COMMON_ADJECTIVES | {"dark", "bright", "pale"})
+                    and not (
+                        normalise_query_term(_av_toks[_ai - 1]) != _av_toks[_ai - 1]
+                        and normalise_query_term(_av_toks[_ai - 1]) in _qa_low
+                        and _av_toks[_ai - 1] not in _qa_low
+                        and any(
+                            _qa_low[_qi_av] == normalise_query_term(_av_toks[_ai - 1])
+                            and _qi_av + 1 < len(_qa_low)
+                            and _qa_low[_qi_av + 1] == _at
+                            for _qi_av in range(len(_qa_low))
+                        )
+                    )
                     and (
                         (
                             len(_av_toks[_ai - 1]) >= 4
@@ -26000,6 +26227,7 @@ def query_support(
                         or _av_toks[_ai + 1].isdigit()
                         or _is_adverb_tok(_av_toks[_ai + 1])
                         or _is_3sg_s_verb_tok(_av_toks[_ai + 1])
+                        or _av_is_bare_np_obj_at(_ai + 1)
                     )
                 ):
                     return True
@@ -27898,6 +28126,153 @@ def query_support(
                 and _qa_low[0] not in _QA_PERF_AUX_SET
                 and len(_qa_orig) >= 4
             ):
+                if _is_ing_participle_tok(_qa_low[1]) and _qa_orig[1][:1].islower():
+                    def _is_valid_gerund_subj_qa(_end_i: int) -> bool:
+                        if _end_i == 2:
+                            return True
+                        _gi = 1
+                        _g_conjs = 0
+                        while _gi < _end_i and _g_conjs < 2:
+                            if not (_is_ing_participle_tok(_qa_low[_gi]) and _qa_orig[_gi][:1].islower()):
+                                return False
+                            _gi += 1
+                            _obj_n = 0
+                            _saw_obj_det = False
+                            while _gi < _end_i and _obj_n < 4:
+                                _gw = _qa_low[_gi]
+                                if _gw in (_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS):
+                                    break
+                                if _gw in {"and", "or"}:
+                                    if _gi + 1 < _end_i and _is_ing_participle_tok(_qa_low[_gi + 1]):
+                                        break
+                                    if (
+                                        _obj_n >= 1
+                                        and _gi + 1 < _end_i
+                                        and not _is_finite_past_tok(_qa_low[_gi + 1])
+                                        and not _is_3sg_s_verb_tok(_qa_low[_gi + 1])
+                                        and _qa_low[_gi + 1] not in (_CLAUSE_AUXILIARIES | _COPULAR_LINKING_VERBS | _CLAUSE_SUBORDINATORS | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS)
+                                    ):
+                                        _gi += 1
+                                        continue
+                                    return False
+                                if _gw in _QA_DETS and _obj_n == 0 and not _saw_obj_det:
+                                    _saw_obj_det = True
+                                    _gi += 1
+                                    continue
+                                if (
+                                    _gw in (_QA_SUBJ_PRONS | _QA_DETS | _CLAUSE_AUXILIARIES | _CLAUSE_SUBORDINATORS | _COPULAR_LINKING_VERBS | {"but"})
+                                    or _is_finite_past_tok(_gw)
+                                    or _is_3sg_s_verb_tok(_gw)
+                                    or _is_ing_participle_tok(_gw)
+                                    or (_gw in (set(_MONTHS) | set(_WEEKDAYS)))
+                                    or not (
+                                        (_qa_orig[_gi][:1].islower() and bool(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", _gw)))
+                                        or (_qa_orig[_gi][:1].isupper() and bool(re.fullmatch(r"[a-z]{2,}(?:-[a-z]+)*", _gw)))
+                                    )
+                                ):
+                                    return False
+                                _gi += 1
+                                _obj_n += 1
+                            if _gi < _end_i and _qa_low[_gi] in (_NP_PP_PREPOSITIONS | (_CLAUSE_PREPOSITIONS - _CLAUSE_SUBORDINATORS)):
+                                _gi += 1
+                                if _gi < _end_i and (_qa_low[_gi] in _QA_DETS or _qa_low[_gi].isdigit()):
+                                    _gi += 1
+                                _pp_gn = 0
+                                while _gi < _end_i and _pp_gn < 3:
+                                    _gpw = _qa_low[_gi]
+                                    if _gpw in {"and", "or"} and _gi + 1 < _end_i and _is_ing_participle_tok(_qa_low[_gi + 1]):
+                                        break
+                                    if (
+                                        _gpw in (_QA_SUBJ_PRONS | _QA_DETS | _CLAUSE_AUXILIARIES | _CLAUSE_SUBORDINATORS | _COPULAR_LINKING_VERBS | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | {"and", "or", "but"})
+                                        or _is_finite_past_tok(_gpw)
+                                        or _is_3sg_s_verb_tok(_gpw)
+                                        or _is_ing_participle_tok(_gpw)
+                                        or (_gpw in (set(_MONTHS) | set(_WEEKDAYS)))
+                                        or not (
+                                            (_qa_orig[_gi][:1].islower() and bool(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", _gpw)))
+                                            or (_qa_orig[_gi][:1].isupper() and bool(re.fullmatch(r"[a-z]{2,}(?:-[a-z]+)*", _gpw)))
+                                        )
+                                    ):
+                                        return False
+                                    _gi += 1
+                                    _pp_gn += 1
+                                if _pp_gn == 0:
+                                    return False
+                            if _gi < _end_i and _qa_low[_gi] in {"and", "or"} and _gi + 1 < _end_i and _is_ing_participle_tok(_qa_low[_gi + 1]):
+                                _gi += 1
+                                _g_conjs += 1
+                                continue
+                            break
+                        return _gi == _end_i
+
+                    _g_cands: list[int] = []
+                    for _k_g in range(2, min(len(_qa_orig), 10)):
+                        if not _is_valid_gerund_subj_qa(_k_g):
+                            continue
+                        if (
+                            (_k_g == 2 or (
+                                _qa_low[_k_g - 1] not in (_PURE_NON_VERB_ADJECTIVES | _COMMON_ADJECTIVES | _QA_DETS | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | {"and", "or"})
+                                and not (_is_adverb_tok(_qa_low[_k_g - 1]) and not _is_non_adverb_ly_verb_tok(_qa_low[_k_g - 1]))
+                            ))
+                            and _qa_orig[_k_g][:1].islower()
+                            and bool(re.fullmatch(r"[a-z]{3,}", _qa_low[_k_g]))
+                            and not (_is_adverb_tok(_qa_low[_k_g]) and not _is_non_adverb_ly_verb_tok(_qa_low[_k_g]))
+                            and not _is_3sg_s_verb_tok(_qa_low[_k_g])
+                            and not _is_ing_participle_tok(_qa_low[_k_g])
+                            and not _is_finite_past_tok(_qa_low[_k_g])
+                            and normalise_query_term(_qa_low[_k_g]) == _qa_low[_k_g]
+                            and _is_qa_verb_tok(_k_g, explicit_slot=True, yesno_slot=True, allow_zcp=True)
+                            and (
+                                _k_g + 1 >= len(_qa_orig)
+                                or _qa_low[_k_g + 1]
+                                in (
+                                    _QA_DETS
+                                    | _CLAUSE_PREPOSITIONS
+                                    | _NP_PP_PREPOSITIONS
+                                    | _DIRECTIONAL_PARTICLES
+                                    | _POST_VERBAL_ADVERBS
+                                    | {"it", "them", "him", "her", "me", "us", "you", "something", "anything", "everything", "nothing"}
+                                )
+                                or _qa_orig[_k_g + 1][:1].isupper()
+                                or _qa_low[_k_g + 1].isdigit()
+                                or _is_adverb_tok(_qa_low[_k_g + 1])
+                                or _is_qa_bare_plural_head(_k_g + 1)
+                                or (
+                                    _qa_orig[_k_g + 1][:1].islower()
+                                    and bool(re.fullmatch(r"[a-z]{3,}(?:-[a-z]{2,})*", _qa_low[_k_g + 1]))
+                                    and _qa_low[_k_g + 1] not in (_QA_OBJ_STOP | _CLAUSE_AUXILIARIES | _COPULAR_LINKING_VERBS | _ZERO_CHANGE_PAST_VERBS)
+                                    and not _is_adverb_tok(_qa_low[_k_g + 1])
+                                    and not _is_finite_past_tok(_qa_low[_k_g + 1])
+                                    and not _is_3sg_s_verb_tok(_qa_low[_k_g + 1])
+                                    and not _is_qa_bare_plural_head(_k_g + 1)
+                                    and not _is_ing_participle_tok(_qa_low[_k_g + 1])
+                                    and (
+                                        _k_g + 2 >= len(_qa_orig)
+                                        or _qa_low[_k_g + 2] in (_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _CLAUSE_SUBORDINATORS | _POST_VERBAL_ADVERBS | {"and", "or"})
+                                        or _is_adverb_tok(_qa_low[_k_g + 2])
+                                    )
+                                )
+                            )
+                        ):
+                            _g_cands.append(_k_g)
+                    if _g_cands:
+                        if len(_g_cands) == 1:
+                            return _g_cands[0]
+                        _hits_join_qa = " ".join(user_hit_texts[:5]).lower()
+                        def _g_cand_score(_kc: int) -> tuple[int, int, int, int]:
+                            _vw_c = normalise_query_term(_qa_low[_kc])
+                            _act_c = int(_has_active_verb_occ_in_hits_5d(_vw_c))
+                            _bg_pen = int(
+                                _kc == 2
+                                and bool(re.search(rf"\b{re.escape(_qa_low[1])}\s+{re.escape(_qa_low[2])}\b", _hits_join_qa))
+                            )
+                            _adj_v_pen = int(
+                                _kc == 2
+                                and _kc + 1 in _g_cands
+                                and _qa_low[_kc + 1] not in (_QA_DETS | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _DIRECTIONAL_PARTICLES | _POST_VERBAL_ADVERBS | {"it", "them", "him", "her", "me", "us", "you"})
+                            )
+                            return (_act_c, -_bg_pen, -_adj_v_pen, -_kc)
+                        return max(_g_cands, key=_g_cand_score)
                 for _k_bm in (2, 3, 4, 5):
                     if _k_bm >= len(_qa_orig):
                         break
@@ -29531,6 +29906,8 @@ def query_support(
     q_toks_clean = tokenize(re.sub(r"(?i)\b\w+n['’]t\b", " ", query))
     _q_toks_clean_low = [t.lower() for t in q_toks_clean]
     for tok_i, token in enumerate(q_toks_clean):
+        if token.lower() == "does":
+            continue
         if (
             token.lower() == "wound"
             and tok_i >= 1
@@ -29755,6 +30132,40 @@ def query_support(
                     missing_focal.append(_at_l)
 
     missing_locatives: list[str] = []
+    _NON_AGENT_ISTS_5D = frozenset(
+        {
+            "assists", "consists", "desists", "insists", "persists", "resists", "subsists",
+            "exists", "coexists", "preexists",
+            "twists", "entwists", "retwists", "untwists",
+            "lists", "enlists", "relists", "delists", "unlists", "sublists",
+            "checklists", "shortlists", "playlists", "blacklists", "whitelists",
+            "waitlists", "watchlists", "wishlists", "booklists", "tracklists",
+            "backlists", "wordlists",
+            "fists", "mists", "demists", "bemists", "wrists", "gists",
+            "hoists", "rehoists", "foists", "heists", "waists", "midsts",
+        }
+    )
+
+    def _is_productive_agent_plural_5d(tok_pl: str) -> bool:
+        if _is_strict_irregular_plural_5d(tok_pl):
+            return True
+        if len(tok_pl) >= 6 and tok_pl.endswith("ians"):
+            return True
+        if (
+            len(tok_pl) >= 7
+            and tok_pl.endswith("ists")
+            and tok_pl not in _NON_AGENT_ISTS_5D
+        ):
+            return True
+        if (
+            len(tok_pl) >= 6
+            and tok_pl.endswith(("men", "women"))
+            and tok_pl not in _SINGULAR_LATIN_MEN_5D
+            and tok_pl.rsplit("-", 1)[-1] not in _SINGULAR_LATIN_MEN_5D
+        ):
+            return True
+        return False
+
     _cap0_iso_verbs_5d: set[str] = set()
 
     # 5c. Copular & prenominal asked-attribute grounding:
@@ -31559,7 +31970,8 @@ def query_support(
                                                         )
                                                         and _is_rel_clause_verb_5c(_rc_toks[_gap_v_idx_5c].lower(), allow_plural_base=True)
                                                     )
-                                                    if not _is_pl_pres_v_5c and not _is_finite_past_tok(vn_l):
+                                                    _IRREG_PASSIVE_RC_5C = _CLAUSE_PAST_PARTICIPLES - {"been", "gone", "gotten"}
+                                                    if not _is_pl_pres_v_5c and not _is_finite_past_tok(vn_l) and vn_l not in _IRREG_PASSIVE_RC_5C:
                                                         return False
                                                     if _is_obj_gap_pl_subj_5c and (_is_pl_pres_v_5c or _is_rc_ed_participle_mod_5c(vn_l)):
                                                         return False
@@ -31568,7 +31980,7 @@ def query_support(
                                                     if _is_reg_ed_participle_tok(vn_l) and not _is_rc_ed_participle_mod_5c(vn_l) and vn_l not in _DITR_PASSIVE_5C and nxt2_l != "by":
                                                         return True
                                                     if (
-                                                        _is_reg_ed_participle_tok(vn_l)
+                                                        (_is_reg_ed_participle_tok(vn_l) or vn_l in _IRREG_PASSIVE_RC_5C)
                                                         and vn_l not in _DITR_PASSIVE_5C
                                                         and vn_idx + 2 < len(_rc_toks)
                                                         and nxt2_l in ((_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS) - {"as", "like", "unlike"})
@@ -32772,6 +33184,7 @@ def query_support(
                                                     (_is_art_5c or _is_quant_det_5c)
                                                     and bool(np_toks)
                                                     and attr_norm in _BRAND_ATTRS_5C
+                                                    and np_toks[-1] not in _BRAND_ATTRS_5C
                                                     and any(
                                                         _ot_5c[:1].isupper()
                                                         and _ot_5c.lower() not in (set(_MONTHS) | set(_WEEKDAYS) | _ATTR_TEMPORAL_EXCL)
@@ -32793,6 +33206,10 @@ def query_support(
                                                     | _INTERROGATIVE_CLASSIFIERS
                                                 )
                                                 and _is_attr_qualifying_mod_5c(m_t)
+                                                and (
+                                                    np_toks[-1] not in _BRAND_ATTRS_5C
+                                                    or _is_attr_compat_common_mod_5c(m_t, normalise_query_term(m_t))
+                                                )
                                                 and (
                                                     attr_norm in _BRAND_ATTRS_5C
                                                     or _is_attr_compat_common_mod_5c(m_t, normalise_query_term(m_t))
@@ -33142,40 +33559,6 @@ def query_support(
         _IRREGULAR_PLURAL_NOUNS_5D = _STRICT_IRREGULAR_PLURALS_5D | frozenset(
             {"deer", "sheep", "moose", "elk", "bison", "swine"}
         )
-        _NON_AGENT_ISTS_5D = frozenset(
-            {
-                "assists", "consists", "desists", "insists", "persists", "resists", "subsists",
-                "exists", "coexists", "preexists",
-                "twists", "entwists", "retwists", "untwists",
-                "lists", "enlists", "relists", "delists", "unlists", "sublists",
-                "checklists", "shortlists", "playlists", "blacklists", "whitelists",
-                "waitlists", "watchlists", "wishlists", "booklists", "tracklists",
-                "backlists", "wordlists",
-                "fists", "mists", "demists", "bemists", "wrists", "gists",
-                "hoists", "rehoists", "foists", "heists", "waists", "midsts",
-            }
-        )
-
-        def _is_productive_agent_plural_5d(tok_pl: str) -> bool:
-            if _is_strict_irregular_plural_5d(tok_pl):
-                return True
-            if len(tok_pl) >= 6 and tok_pl.endswith("ians"):
-                return True
-            if (
-                len(tok_pl) >= 7
-                and tok_pl.endswith("ists")
-                and tok_pl not in _NON_AGENT_ISTS_5D
-            ):
-                return True
-            if (
-                len(tok_pl) >= 6
-                and tok_pl.endswith(("men", "women"))
-                and tok_pl not in _SINGULAR_LATIN_MEN_5D
-                and tok_pl.rsplit("-", 1)[-1] not in _SINGULAR_LATIN_MEN_5D
-            ):
-                return True
-            return False
-
         def _is_bare_plural_head_5d(w_bp: str) -> bool:
             if w_bp in _IRREGULAR_PLURAL_NOUNS_5D or _is_productive_agent_plural_5d(w_bp):
                 return True
@@ -34072,6 +34455,7 @@ def query_support(
                         )
                         or v_w in (_Q_VERB_PARTICLES_5D | _DIRECTIONAL_PARTICLES)
                         or _is_nonverb_noun_morph_5d(v_w)
+                        or _is_pure_adjective_not_verb(v_w)
                         or (_is_adverb_tok(v_w) and not _is_non_adverb_ly_verb_tok(v_w))
                         or _is_3sg_s_verb_tok(v_w)
                         or _is_ing_participle_tok(v_w)
@@ -34642,6 +35026,23 @@ def query_support(
                                             _ly_res_ambig_pair_5d = (idx_s + 1, _ly_v_5d)
                                 if _ly_suppressed_5d:
                                     _ly_suppressed_5d_step = True
+                            if (
+                                _is_strict_mod
+                                and idx_s + 2 < len(q_words)
+                                and q_words[idx_s + 1][:1].islower()
+                                and q_lows[idx_s + 1] not in (_Q_HEAD_EXCL_5D | _Q_VERB_EXCL_EFF_5D)
+                                and not _is_pure_adjective_not_verb(q_lows[idx_s + 1])
+                                and not _is_nonverb_noun_morph_5d(q_lows[idx_s + 1])
+                                and not _is_3sg_s_verb_tok(q_lows[idx_s + 1])
+                                and not _is_finite_past_tok(q_lows[idx_s + 1])
+                                and q_lows[idx_s + 2] in (_SUBJ_DET_5D | {"it", "them", "him", "her", "me", "us", "you"})
+                                and not any(
+                                    _is_wh_matrix_verb_tok_5d(_kv_t)
+                                    for _kv_t in range(idx_s + 3, len(q_words))
+                                )
+                            ):
+                                _broke_on_nxt_v_5d = True
+                                break
                             if not _is_strict_mod and not _ly_suppressed_5d and _noun_adjunct_skip_5d(idx_s) == 0:
                                 _nxt_sw = q_lows[idx_s + 1]
                                 _nxt_is_res_v = (
@@ -34954,22 +35355,313 @@ def query_support(
                     and q_lows[0] in _Q_DO_MODAL_AUX_5D
                     and len(q_words) >= 3
                 ):
-                    for _k_bm_5d in (2, 3, 4, 5):
-                        if _k_bm_5d >= len(q_words):
-                            break
-                        _bm_v_w = q_lows[_k_bm_5d]
-                        _bm_res_ok = (
-                            _bm_v_w not in _Q_RES_PRED_ADJ_5D
-                            or (
-                                _k_bm_5d + 1 >= len(q_words)
-                                and _has_active_verb_occ_in_hits_5d(normalise_query_term(_bm_v_w))
+                    if _is_ing_participle_tok(q_lows[1]) and q_words[1][:1].islower():
+                        def _is_valid_gerund_subj_5d(_end_i_5d: int) -> bool:
+                            if _end_i_5d == 2:
+                                return True
+                            _gi = 1
+                            _g_conjs = 0
+                            while _gi < _end_i_5d and _g_conjs < 2:
+                                if not (_is_ing_participle_tok(q_lows[_gi]) and q_words[_gi][:1].islower()):
+                                    return False
+                                _gi += 1
+                                _obj_n = 0
+                                _saw_obj_det = False
+                                while _gi < _end_i_5d and _obj_n < 4:
+                                    _gw = q_lows[_gi]
+                                    if _gw in (_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS):
+                                        break
+                                    if _gw in {"and", "or"}:
+                                        if _gi + 1 < _end_i_5d and _is_ing_participle_tok(q_lows[_gi + 1]):
+                                            break
+                                        if (
+                                            _obj_n >= 1
+                                            and _gi + 1 < _end_i_5d
+                                            and not _is_finite_past_tok(q_lows[_gi + 1])
+                                            and not _is_3sg_s_verb_tok(q_lows[_gi + 1])
+                                            and q_lows[_gi + 1] not in (_CLAUSE_AUXILIARIES | _COPULAR_LINKING_VERBS | _CLAUSE_SUBORDINATORS | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS)
+                                        ):
+                                            _gi += 1
+                                            continue
+                                        return False
+                                    if _gw in _SUBJ_DET_5D and _obj_n == 0 and not _saw_obj_det:
+                                        _saw_obj_det = True
+                                        _gi += 1
+                                        continue
+                                    if (
+                                        _gw in (_SUBJ_PRON_5D | _SUBJ_DET_5D | _CLAUSE_AUXILIARIES | _CLAUSE_SUBORDINATORS | _COPULAR_LINKING_VERBS | {"but"})
+                                        or _is_finite_past_tok(_gw)
+                                        or _is_3sg_s_verb_tok(_gw)
+                                        or _is_ing_participle_tok(_gw)
+                                        or (_gw in (set(_MONTHS) | set(_WEEKDAYS)))
+                                        or not (
+                                            (q_words[_gi][:1].islower() and bool(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", _gw)))
+                                            or (q_words[_gi][:1].isupper() and bool(re.fullmatch(r"[a-z]{2,}(?:-[a-z]+)*", _gw)))
+                                        )
+                                    ):
+                                        return False
+                                    _gi += 1
+                                    _obj_n += 1
+                                if _gi < _end_i_5d and q_lows[_gi] in (_NP_PP_PREPOSITIONS | (_CLAUSE_PREPOSITIONS - _CLAUSE_SUBORDINATORS)):
+                                    _gi += 1
+                                    if _gi < _end_i_5d and (q_lows[_gi] in _SUBJ_DET_5D or q_lows[_gi].isdigit()):
+                                        _gi += 1
+                                    _pp_gn = 0
+                                    while _gi < _end_i_5d and _pp_gn < 3:
+                                        _gpw = q_lows[_gi]
+                                        if _gpw in {"and", "or"} and _gi + 1 < _end_i_5d and _is_ing_participle_tok(q_lows[_gi + 1]):
+                                            break
+                                        if (
+                                            _gpw in (_SUBJ_PRON_5D | _SUBJ_DET_5D | _CLAUSE_AUXILIARIES | _CLAUSE_SUBORDINATORS | _COPULAR_LINKING_VERBS | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | {"and", "or", "but"})
+                                            or _is_finite_past_tok(_gpw)
+                                            or _is_3sg_s_verb_tok(_gpw)
+                                            or _is_ing_participle_tok(_gpw)
+                                            or (_gpw in (set(_MONTHS) | set(_WEEKDAYS)))
+                                            or not (
+                                                (q_words[_gi][:1].islower() and bool(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", _gpw)))
+                                                or (q_words[_gi][:1].isupper() and bool(re.fullmatch(r"[a-z]{2,}(?:-[a-z]+)*", _gpw)))
+                                            )
+                                        ):
+                                            return False
+                                        _gi += 1
+                                        _pp_gn += 1
+                                    if _pp_gn == 0:
+                                        return False
+                                if _gi < _end_i_5d and q_lows[_gi] in {"and", "or"} and _gi + 1 < _end_i_5d and _is_ing_participle_tok(q_lows[_gi + 1]):
+                                    _gi += 1
+                                    _g_conjs += 1
+                                    continue
+                                break
+                            return _gi == _end_i_5d
+
+                        _g_cands_5d: list[int] = []
+                        for _k_g_5d in range(2, min(len(q_words), 10)):
+                            if not _is_valid_gerund_subj_5d(_k_g_5d):
+                                continue
+                            _gv_w = q_lows[_k_g_5d]
+                            _gv_res_ok = (
+                                _gv_w not in _Q_RES_PRED_ADJ_5D
+                                or (
+                                    _k_g_5d + 1 >= len(q_words)
+                                    and _has_active_verb_occ_in_hits_5d(normalise_query_term(_gv_w))
+                                )
+                                or (
+                                    _k_g_5d + 1 < len(q_words)
+                                    and (
+                                        q_lows[_k_g_5d + 1] in (_SUBJ_DET_5D | _Q_VERB_PARTICLES_5D | _DIRECTIONAL_PARTICLES | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | {"it", "them", "him", "her", "me", "us", "you"})
+                                        or q_words[_k_g_5d + 1][:1].isupper()
+                                        or q_lows[_k_g_5d + 1].isdigit()
+                                        or _is_bare_plural_head_5d(q_lows[_k_g_5d + 1])
+                                        or (
+                                            _k_g_5d + 2 < len(q_words)
+                                            and _is_obj_mod_5d(_k_g_5d + 1)
+                                            and _is_bare_plural_head_5d(q_lows[_k_g_5d + 2])
+                                        )
+                                        or (
+                                            _has_active_verb_occ_in_hits_5d(normalise_query_term(_gv_w))
+                                            and _is_bare_np_obj_5d(_k_g_5d + 1, allow_plural=True, allow_unbounded_pl=True)
+                                        )
+                                    )
+                                )
                             )
-                            or (
-                                _k_bm_5d + 1 < len(q_words)
+                            if (
+                                (_k_g_5d == 2 or (
+                                    q_lows[_k_g_5d - 1] not in (_PURE_NON_VERB_ADJECTIVES | (_COMMON_NP_MODIFIER_ADJECTIVES - {"gold", "silver", "hand"}) | _SUBJ_DET_5D | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | {"and", "or"})
+                                    and not _is_pure_adjective_not_verb(q_lows[_k_g_5d - 1])
+                                    and not (_is_adverb_tok(q_lows[_k_g_5d - 1]) and not _is_non_adverb_ly_verb_tok(q_lows[_k_g_5d - 1]))
+                                ))
+                                and q_words[_k_g_5d][:1].islower()
+                                and bool(re.fullmatch(r"[a-z]{3,}", _gv_w))
+                                and _gv_w not in (_Q_VERB_EXCL_EFF_5D | _PURE_NON_VERB_ADJECTIVES | _COMMON_ADJECTIVES)
+                                and _gv_res_ok
+                                and not (_is_adverb_tok(_gv_w) and not _is_non_adverb_ly_verb_tok(_gv_w))
+                                and not _is_3sg_s_verb_tok(_gv_w)
+                                and not _is_ing_participle_tok(_gv_w)
                                 and (
-                                    q_lows[_k_bm_5d + 1] in (_SUBJ_DET_5D | _Q_VERB_PARTICLES_5D | _DIRECTIONAL_PARTICLES | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | {"it", "them", "him", "her", "me", "us", "you"})
+                                    (
+                                        _has_perf_aux_5d
+                                        and (
+                                            _is_finite_past_tok(_gv_w)
+                                            or _gv_w in _CLAUSE_PAST_PARTICIPLES
+                                            or _gv_w in _ZERO_CHANGE_PAST_VERBS
+                                        )
+                                    )
+                                    or (
+                                        not _has_perf_aux_5d
+                                        and normalise_query_term(_gv_w) == _gv_w
+                                        and not _is_finite_past_tok(_gv_w)
+                                    )
+                                )
+                                and (
+                                    _k_g_5d + 1 >= len(q_words)
+                                    or q_lows[_k_g_5d + 1]
+                                    in (
+                                        _SUBJ_DET_5D
+                                        | _CLAUSE_PREPOSITIONS
+                                        | _NP_PP_PREPOSITIONS
+                                        | _Q_VERB_PARTICLES_5D
+                                        | _DIRECTIONAL_PARTICLES
+                                        | _POST_VERBAL_ADVERBS
+                                        | {"it", "them", "him", "her", "me", "us", "you", "something", "anything", "everything", "nothing"}
+                                    )
+                                    or q_words[_k_g_5d + 1][:1].isupper()
+                                    or q_lows[_k_g_5d + 1].isdigit()
+                                    or _is_adverb_tok(q_lows[_k_g_5d + 1])
+                                    or _is_bare_plural_head_5d(q_lows[_k_g_5d + 1])
+                                    or (
+                                        _k_g_5d + 2 < len(q_words)
+                                        and _is_obj_mod_5d(_k_g_5d + 1)
+                                        and _is_bare_plural_head_5d(q_lows[_k_g_5d + 2])
+                                    )
+                                    or (
+                                        _has_active_verb_occ_in_hits_5d(normalise_query_term(_gv_w))
+                                        and _is_bare_np_obj_5d(_k_g_5d + 1, allow_plural=True, allow_unbounded_pl=True)
+                                    )
+                                    or (
+                                        q_words[_k_g_5d + 1][:1].islower()
+                                        and bool(re.fullmatch(r"[a-z]{3,}(?:-[a-z]{2,})*", q_lows[_k_g_5d + 1]))
+                                        and q_lows[_k_g_5d + 1] not in (_Q_HEAD_EXCL_5D | _Q_VERB_EXCL_5D | _NON_ATTR_TEMPORAL_NOUNS | _POST_VERBAL_ADVERBS | _ZERO_CHANGE_PAST_VERBS | {"and", "or", "but", "not", "no", "else", "then", "than"})
+                                        and not _is_adverb_tok(q_lows[_k_g_5d + 1])
+                                        and not _is_finite_past_tok(q_lows[_k_g_5d + 1])
+                                        and not _is_3sg_s_verb_tok(q_lows[_k_g_5d + 1])
+                                        and not _is_bare_plural_head_5d(q_lows[_k_g_5d + 1])
+                                        and not _is_ing_participle_tok(q_lows[_k_g_5d + 1])
+                                        and not (
+                                            _has_active_verb_occ_in_hits_5d(normalise_query_term(q_lows[_k_g_5d + 1]))
+                                            and not _has_active_verb_occ_in_hits_5d(normalise_query_term(_gv_w))
+                                        )
+                                        and (
+                                            _k_g_5d + 2 >= len(q_words)
+                                            or q_lows[_k_g_5d + 2] in (_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _CLAUSE_SUBORDINATORS | _POST_VERBAL_ADVERBS | {"and", "or"})
+                                            or _is_adverb_tok(q_lows[_k_g_5d + 2])
+                                        )
+                                    )
+                                )
+                            ):
+                                _g_cands_5d.append(_k_g_5d)
+                        if _g_cands_5d:
+                            if len(_g_cands_5d) == 1:
+                                qi = _g_cands_5d[0]
+                            else:
+                                _hits_join_5d = " ".join(user_hit_texts[:5]).lower()
+                                def _g_cand_score_5d(_kc: int) -> tuple[int, int, int, int]:
+                                    _vw_c = normalise_query_term(q_lows[_kc])
+                                    _act_c = int(_has_active_verb_occ_in_hits_5d(_vw_c))
+                                    _bg_pen = int(
+                                        _kc == 2
+                                        and bool(re.search(rf"\b{re.escape(q_lows[1])}\s+{re.escape(q_lows[2])}\b", _hits_join_5d))
+                                    )
+                                    _adj_v_pen = int(
+                                        _kc == 2
+                                        and _kc + 1 in _g_cands_5d
+                                        and q_lows[_kc + 1] not in (_SUBJ_DET_5D | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _DIRECTIONAL_PARTICLES | _POST_VERBAL_ADVERBS | {"it", "them", "him", "her", "me", "us", "you"})
+                                    )
+                                    return (_act_c, -_bg_pen, -_adj_v_pen, -_kc)
+                                qi = max(_g_cands_5d, key=_g_cand_score_5d)
+                    if qi == _subj_start_5d == 1:
+                        for _k_bm_5d in (2, 3, 4, 5):
+                            if _k_bm_5d >= len(q_words):
+                                break
+                            _bm_v_w = q_lows[_k_bm_5d]
+                            _bm_res_ok = (
+                                _bm_v_w not in _Q_RES_PRED_ADJ_5D
+                                or (
+                                    _k_bm_5d + 1 >= len(q_words)
+                                    and _has_active_verb_occ_in_hits_5d(normalise_query_term(_bm_v_w))
+                                )
+                                or (
+                                    _k_bm_5d + 1 < len(q_words)
+                                    and (
+                                        q_lows[_k_bm_5d + 1] in (_SUBJ_DET_5D | _Q_VERB_PARTICLES_5D | _DIRECTIONAL_PARTICLES | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | {"it", "them", "him", "her", "me", "us", "you"})
+                                        or q_words[_k_bm_5d + 1][:1].isupper()
+                                        or q_lows[_k_bm_5d + 1].isdigit()
+                                        or _is_bare_plural_head_5d(q_lows[_k_bm_5d + 1])
+                                        or (
+                                            _k_bm_5d + 2 < len(q_words)
+                                            and _is_obj_mod_5d(_k_bm_5d + 1)
+                                            and _is_bare_plural_head_5d(q_lows[_k_bm_5d + 2])
+                                        )
+                                        or (
+                                            _has_active_verb_occ_in_hits_5d(normalise_query_term(_bm_v_w))
+                                            and _is_bare_np_obj_5d(
+                                                _k_bm_5d + 1, allow_plural=True, allow_unbounded_pl=True
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                            if (
+                                all(
+                                    q_words[_sj][:1].islower()
+                                    and bool(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", q_lows[_sj]))
+                                    and q_lows[_sj]
+                                    not in (
+                                        _SUBJ_PRON_5D
+                                        | _SUBJ_DET_5D
+                                        | _CLAUSE_AUXILIARIES
+                                        | _CLAUSE_PREPOSITIONS
+                                        | _NP_PP_PREPOSITIONS
+                                        | _CLAUSE_SUBORDINATORS
+                                        | _COPULAR_LINKING_VERBS
+                                        | {"and", "or", "but"}
+                                    )
+                                    and not _is_finite_past_tok(q_lows[_sj])
+                                    and not _is_3sg_s_verb_tok(q_lows[_sj])
+                                    and not (_is_bare_plural_head_5d(q_lows[_sj]) and q_lows[_sj] not in _QA_NON_PLURAL_S)
+                                    and (not _is_ing_participle_tok(q_lows[_sj]) or _sj == _k_bm_5d - 1)
+                                    and (
+                                        q_lows[_sj] not in _ZERO_CHANGE_PAST_VERBS
+                                        or (
+                                            _k_bm_5d >= 3
+                                            and _sj < _k_bm_5d - 1
+                                            and (
+                                                q_lows[_sj] in _Q_RES_PRED_ADJ_5D
+                                                or _has_active_verb_occ_in_hits_5d(normalise_query_term(_bm_v_w))
+                                            )
+                                        )
+                                    )
+                                    for _sj in range(1, _k_bm_5d)
+                                )
+                                and q_lows[_k_bm_5d - 1] not in (_PURE_NON_VERB_ADJECTIVES | (_COMMON_NP_MODIFIER_ADJECTIVES - {"gold", "silver", "hand"}))
+                                and not _is_pure_adjective_not_verb(q_lows[_k_bm_5d - 1])
+                                and not (_is_adverb_tok(q_lows[_k_bm_5d - 1]) and not _is_non_adverb_ly_verb_tok(q_lows[_k_bm_5d - 1]))
+                                and q_words[_k_bm_5d][:1].islower()
+                                and bool(re.fullmatch(r"[a-z]{3,}", _bm_v_w))
+                                and _bm_v_w not in (_Q_VERB_EXCL_EFF_5D | _PURE_NON_VERB_ADJECTIVES | _COMMON_ADJECTIVES)
+                                and _bm_res_ok
+                                and not (_is_adverb_tok(_bm_v_w) and not _is_non_adverb_ly_verb_tok(_bm_v_w))
+                                and not _is_3sg_s_verb_tok(_bm_v_w)
+                                and not _is_ing_participle_tok(_bm_v_w)
+                                and (
+                                    (
+                                        _has_perf_aux_5d
+                                        and (
+                                            _is_finite_past_tok(_bm_v_w)
+                                            or _bm_v_w in _CLAUSE_PAST_PARTICIPLES
+                                            or _bm_v_w in _ZERO_CHANGE_PAST_VERBS
+                                        )
+                                    )
+                                    or (
+                                        not _has_perf_aux_5d
+                                        and normalise_query_term(_bm_v_w) == _bm_v_w
+                                        and not _is_finite_past_tok(_bm_v_w)
+                                    )
+                                )
+                                and (
+                                    _k_bm_5d + 1 >= len(q_words)
+                                    or q_lows[_k_bm_5d + 1]
+                                    in (
+                                        _SUBJ_DET_5D
+                                        | _CLAUSE_PREPOSITIONS
+                                        | _NP_PP_PREPOSITIONS
+                                        | _Q_VERB_PARTICLES_5D
+                                        | _DIRECTIONAL_PARTICLES
+                                        | _POST_VERBAL_ADVERBS
+                                        | {"it", "them", "him", "her", "me", "us", "you", "something", "anything", "everything", "nothing"}
+                                    )
                                     or q_words[_k_bm_5d + 1][:1].isupper()
                                     or q_lows[_k_bm_5d + 1].isdigit()
+                                    or _is_adverb_tok(q_lows[_k_bm_5d + 1])
                                     or _is_bare_plural_head_5d(q_lows[_k_bm_5d + 1])
                                     or (
                                         _k_bm_5d + 2 < len(q_words)
@@ -34982,116 +35674,29 @@ def query_support(
                                             _k_bm_5d + 1, allow_plural=True, allow_unbounded_pl=True
                                         )
                                     )
-                                )
-                            )
-                        )
-                        if (
-                            all(
-                                q_words[_sj][:1].islower()
-                                and bool(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", q_lows[_sj]))
-                                and q_lows[_sj]
-                                not in (
-                                    _SUBJ_PRON_5D
-                                    | _SUBJ_DET_5D
-                                    | _CLAUSE_AUXILIARIES
-                                    | _CLAUSE_PREPOSITIONS
-                                    | _NP_PP_PREPOSITIONS
-                                    | _CLAUSE_SUBORDINATORS
-                                    | _COPULAR_LINKING_VERBS
-                                    | {"and", "or", "but"}
-                                )
-                                and not _is_finite_past_tok(q_lows[_sj])
-                                and not _is_3sg_s_verb_tok(q_lows[_sj])
-                                and not (_is_bare_plural_head_5d(q_lows[_sj]) and q_lows[_sj] not in _QA_NON_PLURAL_S)
-                                and (not _is_ing_participle_tok(q_lows[_sj]) or _sj == _k_bm_5d - 1)
-                                and (
-                                    q_lows[_sj] not in _ZERO_CHANGE_PAST_VERBS
                                     or (
-                                        _k_bm_5d >= 3
-                                        and _sj < _k_bm_5d - 1
+                                        q_words[_k_bm_5d + 1][:1].islower()
+                                        and bool(re.fullmatch(r"[a-z]{3,}(?:-[a-z]{2,})*", q_lows[_k_bm_5d + 1]))
+                                        and q_lows[_k_bm_5d + 1] not in (_Q_HEAD_EXCL_5D | _Q_VERB_EXCL_5D | _NON_ATTR_TEMPORAL_NOUNS | _POST_VERBAL_ADVERBS | _ZERO_CHANGE_PAST_VERBS | {"and", "or", "but", "not", "no", "else", "then", "than"})
+                                        and not _is_adverb_tok(q_lows[_k_bm_5d + 1])
+                                        and not _is_finite_past_tok(q_lows[_k_bm_5d + 1])
+                                        and not _is_3sg_s_verb_tok(q_lows[_k_bm_5d + 1])
+                                        and not _is_bare_plural_head_5d(q_lows[_k_bm_5d + 1])
+                                        and not _is_ing_participle_tok(q_lows[_k_bm_5d + 1])
+                                        and not (
+                                            _has_active_verb_occ_in_hits_5d(normalise_query_term(q_lows[_k_bm_5d + 1]))
+                                            and not _has_active_verb_occ_in_hits_5d(normalise_query_term(_bm_v_w))
+                                        )
                                         and (
-                                            q_lows[_sj] in _Q_RES_PRED_ADJ_5D
-                                            or _has_active_verb_occ_in_hits_5d(normalise_query_term(_bm_v_w))
+                                            _k_bm_5d + 2 >= len(q_words)
+                                            or q_lows[_k_bm_5d + 2] in (_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _CLAUSE_SUBORDINATORS | _POST_VERBAL_ADVERBS | {"and", "or"})
+                                            or _is_adverb_tok(q_lows[_k_bm_5d + 2])
                                         )
                                     )
                                 )
-                                for _sj in range(1, _k_bm_5d)
-                            )
-                            and q_lows[_k_bm_5d - 1] not in (_PURE_NON_VERB_ADJECTIVES | (_COMMON_NP_MODIFIER_ADJECTIVES - {"gold", "silver", "hand"}))
-                            and not _is_pure_adjective_not_verb(q_lows[_k_bm_5d - 1])
-                            and not (_is_adverb_tok(q_lows[_k_bm_5d - 1]) and not _is_non_adverb_ly_verb_tok(q_lows[_k_bm_5d - 1]))
-                            and q_words[_k_bm_5d][:1].islower()
-                            and bool(re.fullmatch(r"[a-z]{3,}", _bm_v_w))
-                            and _bm_v_w not in (_Q_VERB_EXCL_EFF_5D | _PURE_NON_VERB_ADJECTIVES | _COMMON_ADJECTIVES)
-                            and _bm_res_ok
-                            and not (_is_adverb_tok(_bm_v_w) and not _is_non_adverb_ly_verb_tok(_bm_v_w))
-                            and not _is_3sg_s_verb_tok(_bm_v_w)
-                            and not _is_ing_participle_tok(_bm_v_w)
-                            and (
-                                (
-                                    _has_perf_aux_5d
-                                    and (
-                                        _is_finite_past_tok(_bm_v_w)
-                                        or _bm_v_w in _CLAUSE_PAST_PARTICIPLES
-                                        or _bm_v_w in _ZERO_CHANGE_PAST_VERBS
-                                    )
-                                )
-                                or (
-                                    not _has_perf_aux_5d
-                                    and normalise_query_term(_bm_v_w) == _bm_v_w
-                                    and not _is_finite_past_tok(_bm_v_w)
-                                )
-                            )
-                            and (
-                                _k_bm_5d + 1 >= len(q_words)
-                                or q_lows[_k_bm_5d + 1]
-                                in (
-                                    _SUBJ_DET_5D
-                                    | _CLAUSE_PREPOSITIONS
-                                    | _NP_PP_PREPOSITIONS
-                                    | _Q_VERB_PARTICLES_5D
-                                    | _DIRECTIONAL_PARTICLES
-                                    | _POST_VERBAL_ADVERBS
-                                    | {"it", "them", "him", "her", "me", "us", "you", "something", "anything", "everything", "nothing"}
-                                )
-                                or q_words[_k_bm_5d + 1][:1].isupper()
-                                or q_lows[_k_bm_5d + 1].isdigit()
-                                or _is_adverb_tok(q_lows[_k_bm_5d + 1])
-                                or _is_bare_plural_head_5d(q_lows[_k_bm_5d + 1])
-                                or (
-                                    _k_bm_5d + 2 < len(q_words)
-                                    and _is_obj_mod_5d(_k_bm_5d + 1)
-                                    and _is_bare_plural_head_5d(q_lows[_k_bm_5d + 2])
-                                )
-                                or (
-                                    _has_active_verb_occ_in_hits_5d(normalise_query_term(_bm_v_w))
-                                    and _is_bare_np_obj_5d(
-                                        _k_bm_5d + 1, allow_plural=True, allow_unbounded_pl=True
-                                    )
-                                )
-                                or (
-                                    q_words[_k_bm_5d + 1][:1].islower()
-                                    and bool(re.fullmatch(r"[a-z]{3,}(?:-[a-z]{2,})*", q_lows[_k_bm_5d + 1]))
-                                    and q_lows[_k_bm_5d + 1] not in (_Q_HEAD_EXCL_5D | _Q_VERB_EXCL_5D | _NON_ATTR_TEMPORAL_NOUNS | _POST_VERBAL_ADVERBS | _ZERO_CHANGE_PAST_VERBS | {"and", "or", "but", "not", "no", "else", "then", "than"})
-                                    and not _is_adverb_tok(q_lows[_k_bm_5d + 1])
-                                    and not _is_finite_past_tok(q_lows[_k_bm_5d + 1])
-                                    and not _is_3sg_s_verb_tok(q_lows[_k_bm_5d + 1])
-                                    and not _is_bare_plural_head_5d(q_lows[_k_bm_5d + 1])
-                                    and not _is_ing_participle_tok(q_lows[_k_bm_5d + 1])
-                                    and not (
-                                        _has_active_verb_occ_in_hits_5d(normalise_query_term(q_lows[_k_bm_5d + 1]))
-                                        and not _has_active_verb_occ_in_hits_5d(normalise_query_term(_bm_v_w))
-                                    )
-                                    and (
-                                        _k_bm_5d + 2 >= len(q_words)
-                                        or q_lows[_k_bm_5d + 2] in (_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _CLAUSE_SUBORDINATORS | _POST_VERBAL_ADVERBS | {"and", "or"})
-                                        or _is_adverb_tok(q_lows[_k_bm_5d + 2])
-                                    )
-                                )
-                            )
-                        ):
-                            qi = _k_bm_5d
-                            break
+                            ):
+                                qi = _k_bm_5d
+                                break
             _adv_pre_5d = 0
             while (
                 qi + 1 < len(q_words)
@@ -37964,6 +38569,7 @@ def query_support(
                                     "promise", "promises", "promised", "promising",
                                     "assign", "assigns", "assigned", "assigning",
                                     "feed", "feeds", "fed", "feeding",
+                                    "sell", "sells", "sold", "selling",
                                     "serve", "serves", "served", "serving",
                                     "toss", "tosses", "tossed", "tossing",
                                 }
@@ -38373,7 +38979,39 @@ def query_support(
                                     prev_w in (_NP_PP_PREPOSITIONS - {"to"})
                                     or prev_w in _COPULAR_LINKING_VERBS
                                     or _is_ing_participle_tok(prev_w)
-                                    or _is_3sg_verb_not_plural_np_5d(idx_w, _track_cap0=_track_cap0)
+                                    or (
+                                        _is_3sg_verb_not_plural_np_5d(idx_w, _track_cap0=_track_cap0)
+                                        and not (
+                                            verb_idx >= 2
+                                            and idx_w == verb_idx - 1
+                                            and _qv_idx_5d >= 2
+                                            and normalise_query_term(s_toks[verb_idx]) == q_verb
+                                            and q_verb not in (_Q_RES_PRED_ADJ_5D | _COMMON_ADJECTIVES | _PURE_NON_VERB_ADJECTIVES | _COMMON_NP_MODIFIER_ADJECTIVES)
+                                            and not _is_pure_adjective_not_verb(q_verb)
+                                            and s_toks[idx_w] in q_lows[:_qv_idx_5d]
+                                            and _is_bare_plural_head_5d(s_toks[idx_w])
+                                            and s_toks[idx_w] not in _QA_NON_PLURAL_S
+                                            and not _has_active_verb_occ_in_hits_5d(normalise_query_term(s_toks[idx_w]))
+                                            and any(
+                                                _qm_i >= 0
+                                                and (
+                                                    (_qm_i == 0 and orig_toks[0][:1].isupper() and s_toks[0] not in proper_noun_norms_set)
+                                                    or (_qm_i >= 1 and _is_det_poss_tok_at_5d(_qm_i - 1, _DET_POSS_5D | _CLAUSE_NP_QUANTIFIERS))
+                                                )
+                                                and all(
+                                                    orig_toks[_qj][:1].islower()
+                                                    and not s_toks[_qj].endswith(("able", "ible", "ful", "less"))
+                                                    and s_toks[_qj] not in (_DET_POSS_5D | _CLAUSE_AUXILIARIES | _COPULAR_LINKING_VERBS | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _CLAUSE_SUBORDINATORS | {"and", "or", "but", "not", "no"})
+                                                    and not _is_finite_past_tok(s_toks[_qj])
+                                                    and not _is_3sg_s_verb_tok(s_toks[_qj])
+                                                    and not _is_ing_participle_tok(s_toks[_qj])
+                                                    for _qj in range(_qm_i, idx_w)
+                                                )
+                                                and any(s_toks[_qj] in _q_subj_content_norms_5d for _qj in range(_qm_i, idx_w))
+                                                for _qm_i in range(max(0, idx_w - 4), idx_w)
+                                            )
+                                        )
+                                    )
                                     or (
                                         prev_w in {"has", "have"}
                                         and q_verb not in _ZERO_CHANGE_PAST_VERBS
@@ -39371,7 +40009,85 @@ def query_support(
                                             for _spn_i in _idxs
                                         )
 
-                                    _sb_pre_ok = (
+                                    def _skip_prenom_desc_left_5d(start_k: int) -> tuple[int, bool]:
+                                        if start_k < 0:
+                                            return start_k, False
+                                        if s_toks[start_k] in (_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS):
+                                            return start_k, False
+                                        _pk = start_k
+                                        _steps = 0
+                                        _saw_prenom = False
+                                        while _pk >= 0 and _steps < 5:
+                                            if _pk < len(has_comma_after) and has_comma_after[_pk]:
+                                                break
+                                            _pt_l = s_toks[_pk]
+                                            if _pt_l in (_DET_POSS_5D | _CLAUSE_NP_QUANTIFIERS) or _pt_l.isdigit():
+                                                _pk -= 1
+                                                _saw_prenom = True
+                                                break
+                                            if _pt_l.endswith(("'s", "’s", "s'", "s’")):
+                                                _is_cap_poss = orig_toks[_pk][:1].isupper()
+                                                _pk -= 1
+                                                _steps += 1
+                                                _saw_prenom = True
+                                                if _is_cap_poss:
+                                                    _cp_c = 0
+                                                    while _pk >= 0 and _cp_c < 3 and orig_toks[_pk][:1].isupper():
+                                                        if (
+                                                            (_pk < len(has_comma_after) and has_comma_after[_pk])
+                                                            or s_toks[_pk] in (set(_MONTHS) | set(_WEEKDAYS) | _DET_POSS_5D | _SUBJ_PRON_5D)
+                                                            or (_pk == 0 and orig_toks[0] in _SENT_STARTER_CAP_5D)
+                                                        ):
+                                                            break
+                                                        _pk -= 1
+                                                        _cp_c += 1
+                                                    break
+                                                continue
+                                            if (
+                                                orig_toks[_pk][:1].islower()
+                                                and _pt_l not in (
+                                                    _CLAUSE_PREPOSITIONS
+                                                    | _NP_PP_PREPOSITIONS
+                                                    | _CLAUSE_AUXILIARIES
+                                                    | _COPULAR_LINKING_VERBS
+                                                    | _CLAUSE_SUBORDINATORS
+                                                    | {"and", "or", "but", "who", "whom", "whose", "which", "that"}
+                                                )
+                                                and (
+                                                    not _is_finite_past_tok(_pt_l)
+                                                    or (_is_reg_ed_participle_tok(_pt_l) and _pk < start_k)
+                                                )
+                                                and not _is_3sg_s_verb_tok(_pt_l)
+                                                and not _is_ing_participle_tok(_pt_l)
+                                            ):
+                                                _pk -= 1
+                                                _steps += 1
+                                                _saw_prenom = True
+                                                continue
+                                            if (
+                                                _pk == 0
+                                                and _steps >= 1
+                                                and orig_toks[0][:1].isupper()
+                                                and _pt_l not in (
+                                                    _CLAUSE_PREPOSITIONS
+                                                    | _NP_PP_PREPOSITIONS
+                                                    | _CLAUSE_AUXILIARIES
+                                                    | _COPULAR_LINKING_VERBS
+                                                    | _CLAUSE_SUBORDINATORS
+                                                    | set(_MONTHS)
+                                                    | set(_WEEKDAYS)
+                                                    | {"and", "or", "but", "who", "whom", "whose", "which", "that"}
+                                                )
+                                                and not _is_finite_past_tok(_pt_l)
+                                                and not _is_3sg_s_verb_tok(_pt_l)
+                                                and not _is_ing_participle_tok(_pt_l)
+                                            ):
+                                                _pk -= 1
+                                                _saw_prenom = True
+                                            break
+                                        return _pk, _saw_prenom
+
+                                    _sb_direct_pre_ok = (
                                         _sb_k == -1
                                         or (
                                             _sb_k >= 0
@@ -39387,15 +40103,37 @@ def query_support(
                                     )
                                     if (
                                         _sb_pns
-                                        and _sb_pre_ok
+                                        and not _sb_direct_pre_ok
+                                        and _sb_k >= 0
+                                        and s_toks[_sb_k] in ((_CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS) - _CLAUSE_SUBORDINATORS)
+                                    ):
+                                        return True
+                                    _sb_pre_k, _sb_saw_prenom = (
+                                        (_sb_k, False)
+                                        if _sb_direct_pre_ok
+                                        else _skip_prenom_desc_left_5d(_sb_k)
+                                    )
+                                    _sb_pre_ok = (
+                                        _sb_pre_k == -1
+                                        or (
+                                            _sb_pre_k >= 0
+                                            and (
+                                                (_sb_pre_k < len(has_comma_after) and has_comma_after[_sb_pre_k])
+                                                or s_toks[_sb_pre_k] in (_CLAUSE_SUBORDINATORS | {"and", "or", "but"})
+                                            )
+                                        )
+                                    )
+                                    if (
+                                        _sb_pns
+                                        and (_sb_pre_ok or _sb_saw_prenom)
                                         and _valid_pn_idxs_5d(_sb_pn_idxs)
                                         and not _pn_seq_matches_q_5d(list(reversed(_sb_pns)))
                                     ):
-                                        if _sb_k >= 1 and (
-                                            s_toks[_sb_k] in {"and", "or"}
-                                            or (_sb_k < len(has_comma_after) and has_comma_after[_sb_k])
+                                        if _sb_pre_k >= 1 and (
+                                            s_toks[_sb_pre_k] in {"and", "or"}
+                                            or (_sb_pre_k < len(has_comma_after) and has_comma_after[_sb_pre_k])
                                         ):
-                                            _cj_k = _sb_k
+                                            _cj_k = _sb_pre_k
                                             for _ in range(3):
                                                 if _cj_k >= 0 and s_toks[_cj_k] in {"and", "or"}:
                                                     _cj_k -= 1
@@ -39434,16 +40172,22 @@ def query_support(
                                                         _cj_pn_idxs.append(_cp_k)
                                                         _cp_k -= 1
                                                         _cp_c += 1
-                                                    _cj_pre_ok = (
+                                                    _cj_direct_pre = (
                                                         _cp_k == -1
                                                         or (_cp_k < len(has_comma_after) and has_comma_after[_cp_k])
                                                         or s_toks[_cp_k] in (_CLAUSE_SUBORDINATORS | {"and", "or", "but"})
+                                                    )
+                                                    _cj_pre_k = _cp_k if _cj_direct_pre else _skip_prenom_desc_left_5d(_cp_k)[0]
+                                                    _cj_pre_ok = (
+                                                        _cj_pre_k == -1
+                                                        or (_cj_pre_k < len(has_comma_after) and has_comma_after[_cj_pre_k])
+                                                        or s_toks[_cj_pre_k] in (_CLAUSE_SUBORDINATORS | {"and", "or", "but"})
                                                     )
                                                     if not _cj_pre_ok or not _cj_pns or not _valid_pn_idxs_5d(_cj_pn_idxs):
                                                         break
                                                     if _pn_seq_matches_q_5d(list(reversed(_cj_pns))):
                                                         return False
-                                                    _cj_k = _cp_k
+                                                    _cj_k = _cj_pre_k
                                                     continue
                                                 break
                                         return True
@@ -39677,8 +40421,8 @@ def query_support(
                                     if (
                                         not orig_toks[_sh_end][:1].islower()
                                         or not bool(re.fullmatch(r"[a-z]+(?:-[a-z]+)*", _sh_hw))
-                                        or _sh_hw in _qa_low_norms_5d
-                                        or normalise_query_term(_sh_hw) in _qa_low_norms_5d
+                                        or _sh_hw in _q_subj_content_norms_5d
+                                        or normalise_query_term(_sh_hw) in _q_subj_content_norms_5d
                                         or _sh_hw
                                         in (
                                             _DET_POSS_5D
@@ -39709,15 +40453,21 @@ def query_support(
                                     ):
                                         return False
                                     _sh_k = _sh_end - 1
-                                    _sh_min = max(0, _sh_end - 3)
+                                    _sh_min = max(0, _sh_end - 10)
+                                    _sh_saw_coord = False
                                     while _sh_k >= _sh_min:
                                         _sh_w = s_toks[_sh_k]
-                                        if _sh_k < len(has_comma_after) and has_comma_after[_sh_k]:
+                                        if (
+                                            _sh_k < len(has_comma_after)
+                                            and has_comma_after[_sh_k]
+                                            and not _sh_saw_coord
+                                        ):
                                             break
                                         if _sh_w == _q_subj_last:
                                             if (
                                                 (_sh_k == 0 or orig_toks[_sh_k][:1].islower())
                                                 and s_toks[_sh_k + 1] not in {"and", "or"}
+                                                and not (_sh_k < len(has_comma_after) and has_comma_after[_sh_k])
                                             ):
                                                 return True
                                             break
@@ -39728,6 +40478,7 @@ def query_support(
                                                 and orig_toks[_sh_k + 1][:1].islower()
                                                 and orig_toks[_sh_k - 1][:1].islower()
                                             ):
+                                                _sh_saw_coord = True
                                                 _sh_k -= 1
                                                 continue
                                             break
@@ -40841,22 +41592,14 @@ def query_support(
                                                     and (
                                                         (
                                                             _is_np_modifier_adjective(_pw_j)
-                                                            and not (len(_pw_j) == 6 and _pw_j.endswith(("able", "ible")))
+                                                            and not _pw_j.endswith(("able", "ible"))
                                                             and not _is_finite_past_tok(_pw_j)
                                                             and not _is_non_adverb_ly_verb_5d(_pw_j)
                                                             and not _is_adverb_tok(_pw_j)
                                                         )
                                                         or (
-                                                            (
-                                                                (
-                                                                    len(_pw_j) >= 4
-                                                                    and _pw_j.endswith(("ic", "ous", "ful", "less", "ish", "ary", "ory"))
-                                                                )
-                                                                or (
-                                                                    len(_pw_j) >= 7
-                                                                    and _pw_j.endswith(("able", "ible"))
-                                                                )
-                                                            )
+                                                            len(_pw_j) >= 4
+                                                            and _pw_j.endswith(("ic", "ous", "ful", "less", "ish", "ary", "ory"))
                                                             and _pw_j not in (_COMMON_AL_NOUNS_5D | _NON_ADJ_AR_ERN_NOUNS_5D | _SUBJ_MOD_NOUN_EXCL_5D)
                                                         )
                                                         or (
@@ -41487,6 +42230,10 @@ def query_support(
                                                         and _is_bare_plural_head_5d(s_toks[_pv_k2 + 2])
                                                         and s_toks[_pv_k2 + 2] not in _QA_NON_PLURAL_S
                                                     )
+                                                    or (
+                                                        _mv_pl2 not in _Q_RES_PRED_ADJ_5D
+                                                        and _is_sent_bare_np_obj_5d(_pv_k2 + 1)
+                                                    )
                                                 ) and not _is_obj_rc_after_mv_5d(_pv_k2 + 1)
                                             if _pv_k2 < len(s_toks) and (
                                                 (_is_finite_past_tok(_mv_pl2) and not _mv_pl2_is_prenom_ed)
@@ -41532,7 +42279,29 @@ def query_support(
                                                         | (QUERY_SUPPORT_STOPWORDS - _BASE_V_OK_5D)
                                                         | {"and", "or", "but", "not", "no", "else", "down", "up", "out", "off", "away", "back", "over", "around"}
                                                     )
-                                                    and _overt_obj_pl2
+                                                    and (
+                                                        _overt_obj_pl2
+                                                        or (
+                                                            len(s_toks[_pl_j]) >= 6
+                                                            and s_toks[_pl_j].endswith(("able", "ible"))
+                                                            and s_toks[_pl_j] not in _SUBJ_MOD_NOUN_EXCL_5D
+                                                            and (not _q_subj_content_norms_5d or s_toks[_pl_j] not in _q_subj_content_norms_5d)
+                                                            and not (_mv_pl2 in _qa_low_norms_5d and _mv_pl2 not in _q_subj_content_norms_5d)
+                                                            and (
+                                                                _pv_k2 + 1 >= len(s_toks)
+                                                                or s_toks[_pv_k2 + 1]
+                                                                in (
+                                                                    _CLAUSE_PREPOSITIONS
+                                                                    | _NP_PP_PREPOSITIONS
+                                                                    | _CLAUSE_SUBORDINATORS
+                                                                    | _POST_VERBAL_ADVERBS
+                                                                    | _DIRECTIONAL_PARTICLES
+                                                                    | {"and", "or"}
+                                                                )
+                                                                or _is_adverb_tok(s_toks[_pv_k2 + 1])
+                                                            )
+                                                        )
+                                                    )
                                                 )
                                             ):
                                                 _is_pl_noun_hom = True
@@ -42084,6 +42853,30 @@ def query_support(
                                                     _nx_pp_i = _pp_fk + 1
                                                     if _nx_pp_i < len(s_toks):
                                                         _nx_pp_w = s_toks[_nx_pp_i]
+                                                        _nx_pp_is_comma_pl_v = (
+                                                            _pp_fk - 1 < len(has_comma_after)
+                                                            and has_comma_after[_pp_fk - 1]
+                                                            and orig_toks[_nx_pp_i][:1].islower()
+                                                            and bool(re.fullmatch(r"[a-z]{3,}", _nx_pp_w))
+                                                            and normalise_query_term(_nx_pp_w) == _nx_pp_w
+                                                            and not _is_3sg_s_verb_tok(_nx_pp_w)
+                                                            and not _is_finite_past_tok(_nx_pp_w)
+                                                            and not _is_ing_participle_tok(_nx_pp_w)
+                                                            and not _is_strict_irregular_plural_5d(_nx_pp_w)
+                                                            and not _is_productive_agent_plural_5d(_nx_pp_w)
+                                                            and not (_is_adverb_tok(_nx_pp_w) and not _is_non_adverb_ly_verb_5d(_nx_pp_w))
+                                                            and _nx_pp_w not in _COPULA_DEGREE_ADVERBS
+                                                            and not _is_pure_adjective_not_verb(_nx_pp_w)
+                                                            and not (_is_np_modifier_adjective(_nx_pp_w) and not _is_non_adverb_ly_verb_5d(_nx_pp_w))
+                                                            and not _is_nonverb_noun_morph_5d(_nx_pp_w)
+                                                            and _nx_pp_w not in (_NON_NOUN_FOLLOW_5D | _DET_POSS_5D | _SUBJ_PRON_5D | _Q_VERB_EXCL_5D | _LOW_WEIGHT_PREDICATES)
+                                                            and (
+                                                                _nx_pp_i + 1 >= len(s_toks)
+                                                                or s_toks[_nx_pp_i + 1] in (_NON_NOUN_FOLLOW_5D | _DET_POSS_5D | _CLAUSE_PREPOSITIONS | _NP_PP_PREPOSITIONS | _DIRECTIONAL_PARTICLES | _POST_VERBAL_ADVERBS)
+                                                                or _is_adverb_tok(s_toks[_nx_pp_i + 1])
+                                                                or _is_sent_bare_np_obj_5d(_nx_pp_i + 1)
+                                                            )
+                                                        )
                                                         if (
                                                             _is_finite_past_tok(_nx_pp_w)
                                                             or _nx_pp_w in (_CLAUSE_AUXILIARIES | _COPULAR_LINKING_VERBS)
@@ -42091,6 +42884,7 @@ def query_support(
                                                                 _is_3sg_s_verb_tok(_nx_pp_w)
                                                                 and not (_is_bare_plural_head_5d(_nx_pp_w) and _nx_pp_w not in _QA_NON_PLURAL_S)
                                                             )
+                                                            or _nx_pp_is_comma_pl_v
                                                         ):
                                                             break
                                                     _used_pp_coord_5d = True
@@ -42157,7 +42951,16 @@ def query_support(
                                         _adv_fk += 1
                                     if _fk >= len(s_toks):
                                         return False
-                                    if _fk - 1 < len(has_comma_after) and has_comma_after[_fk - 1]:
+                                    _comma_coord_v_5d = (
+                                        _fk >= p_i + 3
+                                        and _fk - 1 < len(has_comma_after)
+                                        and has_comma_after[_fk - 1]
+                                        and s_toks[_fk] in {"and", "or"}
+                                        and _fk + 1 < len(s_toks)
+                                    )
+                                    if _comma_coord_v_5d:
+                                        _fk += 1
+                                    elif _fk - 1 < len(has_comma_after) and has_comma_after[_fk - 1]:
                                         return False
                                     _ft = s_toks[_fk]
                                     if _ft in (
@@ -42502,10 +43305,7 @@ def query_support(
                                             and not _is_wh_3sg_verb_hit_match_5d(d_idx)
                                         ):
                                             is_prenom_trap = True
-                                        elif (
-                                            d_idx >= 1
-                                            and q_verb not in _ZERO_CHANGE_PAST_VERBS
-                                        ):
+                                        elif d_idx >= 1:
                                             _GENERIC_DITR_EXCL_5D = (
                                                 QUERY_SUPPORT_STOPWORDS
                                                 | _CLAUSE_AUXILIARIES
@@ -42818,6 +43618,10 @@ def query_support(
                                             if (
                                                 v_io >= 0
                                                 and _generic_ditr_ok
+                                                and (
+                                                    q_verb not in _ZERO_CHANGE_PAST_VERBS
+                                                    or _is_reduced_obj_rc_ditr_io_5d(v_io)
+                                                )
                                                 and s_toks[v_io]
                                                 not in (
                                                     _PERCEPTION_CAUSATIVE_VERBS_5D
@@ -43724,9 +44528,116 @@ def query_support(
                                                 )
                                                 if _ant_ok:
                                                     _is_zcp_obj_rc_5d = True
+                                        _subj_pp_ok_5d = False
+                                        if (
+                                            q_verb not in _ZERO_CHANGE_PAST_VERBS
+                                            and not _is_finite_past_tok(tok)
+                                            and not _is_3sg_s_verb_tok(tok)
+                                            and p_idx >= 3
+                                        ):
+                                            _sp_i = h_idx
+                                            if (
+                                                _sp_i >= 5
+                                                and h_steps == 0
+                                                and s_toks[_sp_i] not in (_NP_PP_PREPOSITIONS - {"to"})
+                                                and _is_3sg_s_verb_tok(s_toks[_sp_i])
+                                                and not _is_singular_ics_discipline(s_toks[_sp_i])
+                                                and not _is_singular_as_word_5d(s_toks[_sp_i])
+                                                and s_toks[_sp_i] not in (_NON_PLURAL_S_5D | QUERY_SUPPORT_STOPWORDS)
+                                            ):
+                                                _ox_k = _sp_i - 1
+                                                _ox_m = 0
+                                                while _ox_k >= 2 and _ox_m < 2 and _is_head_noun_mod_5d(_ox_k):
+                                                    _ox_k -= 1
+                                                    _ox_m += 1
+                                                if _ox_k >= 2 and s_toks[_ox_k] in {"and", "or"}:
+                                                    _ox_k -= 1
+                                                    _ox_conj = 0
+                                                    while _ox_k >= 1 and _ox_conj < 3:
+                                                        _ox_cm = 0
+                                                        while (
+                                                            _ox_k >= 1
+                                                            and _ox_cm < 3
+                                                            and _ox_k < len(has_comma_after)
+                                                            and (
+                                                                _is_head_noun_mod_5d(_ox_k)
+                                                                or (_ox_cm == 0 and s_toks[_ox_k] in _IRREGULAR_PLURAL_NOUNS_5D)
+                                                            )
+                                                            and s_toks[_ox_k] not in (_NP_PP_PREPOSITIONS - {"to"})
+                                                        ):
+                                                            _ox_k -= 1
+                                                            _ox_cm += 1
+                                                        if _ox_cm == 0:
+                                                            break
+                                                        if _ox_k >= 1 and s_toks[_ox_k] in (_NP_PP_PREPOSITIONS - {"to"}):
+                                                            _sp_i = _ox_k
+                                                            break
+                                                        if _ox_k < len(has_comma_after) and has_comma_after[_ox_k]:
+                                                            _ox_conj += 1
+                                                            continue
+                                                        break
+                                            if (
+                                                _sp_i >= 1
+                                                and s_toks[_sp_i] in (_NP_PP_PREPOSITIONS - {"to"})
+                                                and _sp_i - 1 < len(has_comma_after)
+                                                and not has_comma_after[_sp_i - 1]
+                                            ):
+                                                _hd_i = _sp_i - 1
+                                                _hd_w = s_toks[_hd_i]
+                                                _hd_is_pl = (
+                                                    _hd_w in (_SUBJ_PRON_5D - {"it", "you", "one", "someone", "anyone", "everyone", "nobody", "somebody", "anybody", "everybody"})
+                                                    or _hd_w in _IRREGULAR_PLURAL_NOUNS_5D
+                                                    or _is_strict_irregular_plural_5d(_hd_w)
+                                                    or _is_productive_agent_plural_5d(_hd_w)
+                                                    or (
+                                                        orig_toks[_hd_i][:1].islower()
+                                                        and len(_hd_w) >= 4
+                                                        and _hd_w.endswith("s")
+                                                        and not _hd_w.endswith(("ss", "us", "is", "os", "'s", "’s"))
+                                                        and not _is_singular_as_word_5d(_hd_w)
+                                                        and not _is_singular_ics_discipline(_hd_w)
+                                                        and _hd_w not in (_NON_PLURAL_S_5D | QUERY_SUPPORT_STOPWORDS)
+                                                    )
+                                                )
+                                                if _hd_is_pl:
+                                                    _hd_l = _hd_i - 1
+                                                    _hd_m = 0
+                                                    while _hd_l >= 0 and _hd_m < 3 and (
+                                                        _is_explicit_adj_adv_mod_5d(_hd_l)
+                                                        or _is_head_noun_mod_5d(_hd_l)
+                                                    ):
+                                                        _hd_l -= 1
+                                                        _hd_m += 1
+                                                    _hd_start_ok = (
+                                                        _hd_l == -1
+                                                        or (
+                                                            _hd_l >= 0
+                                                            and (
+                                                                _is_det_poss_tok_at_5d(_hd_l, _DET_POSS_5D | _CLAUSE_NP_QUANTIFIERS)
+                                                                or s_toks[_hd_l].isdigit()
+                                                            )
+                                                            and (
+                                                                _hd_l == 0
+                                                                or s_toks[_hd_l - 1] in (_CLAUSE_SUBORDINATORS | {"and", "or", "but"})
+                                                            )
+                                                        )
+                                                        or (_hd_l >= 0 and s_toks[_hd_l] in (_CLAUSE_SUBORDINATORS | {"but"}))
+                                                    )
+                                                    _hd_norm = normalise_query_term(_hd_w)
+                                                    _q_subj_match = (
+                                                        _hd_norm in _q_subj_content_norms_5d
+                                                        or (
+                                                            _hd_w in (_SUBJ_PRON_5D - {"it", "you"})
+                                                            and bool({"they", "we", "you", "i"} & set(q_lows[:2]))
+                                                        )
+                                                    )
+                                                    if _hd_start_ok and _q_subj_match:
+                                                        _subj_pp_ok_5d = True
                                         if is_perception_bare_inf:
                                             pass
                                         elif _is_zcp_bare_pl_obj_5d or _is_zcp_obj_rc_5d:
+                                            pass
+                                        elif _subj_pp_ok_5d:
                                             pass
                                         elif det_at_h and not (
                                             q_verb not in _ZERO_CHANGE_PAST_VERBS
@@ -45768,6 +46679,19 @@ def query_support(
                     )
                 ):
                     missing_focal.append(_wh_mv_n.lower())
+
+    if (
+        len(missing_focal) == 1
+        and missing_focal[0] not in _cap0_iso_verbs_5d
+        and _directly_attested_predicate(query, missing_focal[0], user_hit_texts)
+    ):
+        missing_focal.clear()
+
+    if (missing_arguments == ["wh_ambig_pair_co_support"] and len(missing_focal) <= 1
+            and not (missing_proper or missing_compounds or missing_locatives or missing_conjunctions)
+            and _attested_wh_subject(query, user_hit_texts)):
+        missing_arguments.clear()
+        missing_focal.clear()
 
     # 7. Enforce Anchor Grounding Gating Rule
     anchor_satisfied = not (

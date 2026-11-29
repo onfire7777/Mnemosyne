@@ -651,6 +651,8 @@ def test_partial_overlap_conversational_requests_excluded_unless_historical_or_r
 def test_observe_turn_tags_requests_and_prepare_context_hydrates_exclusion(tmp_path, backend: str) -> None:
     engine = LocalMemoryEngine() if backend == "local" else SqliteEngine(tmp_path / "db")
     try:
+        # Exercise request filtering against the whole fixture, including low-ranked facts.
+        engine.policy.top_k = 64
         engine.policy.token_budget = 16000
         engine.policy.learning_modes["exploration"] = "off"
         runtime = LearningRuntime(engine)

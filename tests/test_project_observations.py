@@ -701,5 +701,3 @@ def test_diff_predicate_tails_index_ab_noprefix_and_prose_path_variants_blocked(
         "CI/CD", "TCP/IP", "macOS/Linux", "v2.0",
     ):
         assert _is_raw_repo_path(non_path) is False, non_path
-
-

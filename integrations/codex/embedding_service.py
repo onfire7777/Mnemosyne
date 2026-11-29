@@ -420,9 +420,19 @@ def handle_rpc_request(backend: Any, request: dict[str, Any]) -> dict[str, Any]:
 class _UnixEmbeddingHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         try:
-            raw = self.rfile.readline(MAX_REQUEST_BYTES)
+            raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
             if not raw:
                 return
+            if len(raw) > MAX_REQUEST_BYTES:
+                # Drain a bounded tail so a client finishing sendall can read
+                # the error frame before this one-request connection closes.
+                self.connection.settimeout(0.25)
+                if not raw.endswith(b"\n"):
+                    try:
+                        self.rfile.readline(64 * 1024)
+                    except TimeoutError:
+                        pass
+                raise ValueError("request exceeds frame limit")
             request = json.loads(raw)
             reply = handle_rpc_request(self.server.backend, request)
         except Exception as error:
@@ -543,6 +553,7 @@ def _collect_reembed_targets(
 ) -> dict[str, list[dict[str, Any]]]:
     """Collect all active, non-erased, embeddable rows across all 5 tables."""
     from mnemosyne.access_policy import may_embed_item
+    from mnemosyne.knowledge_maintenance import SCHEMA as automatic_page_schema, automatic_page_embedding_text
 
     all_branches = branch is None or branch == "ALL"
     targets: dict[str, list[dict[str, Any]]] = {
@@ -625,7 +636,7 @@ def _collect_reembed_targets(
                 targets["preferences"].append({"id": row[0], "branch": pref_branch, "text": text})
 
         kp_sql = (
-            "SELECT page_id, branch, title, content_markdown, sensitivity, access_policy "
+            "SELECT page_id, branch, title, content_markdown, sensitivity, access_policy, maintenance, source_evidence_cids "
             "FROM knowledge_pages WHERE tenant_id = ? "
             + ("" if all_branches else "AND branch = ? ")
             + "AND status = 'active'"
@@ -635,7 +646,14 @@ def _collect_reembed_targets(
             policy = json.loads(row[5]) if isinstance(row[5], str) and row[5] else {}
             if not may_embed_item(sensitivity=int(row[4]), access_policy=policy, erased=False):
                 continue
-            text = f"{row[2]}\n{row[3]}".strip() if row[2] else str(row[3]).strip()
+            cids = json.loads(row[7] or "[]")
+            if not engine._sources_allow_embedding_sql(conn, tenant_id, row[1], cids):
+                continue
+            maintenance = json.loads(row[6] or "{}")
+            if maintenance.get("schema") == automatic_page_schema:
+                text = automatic_page_embedding_text(row[2], maintenance.get("claims") or [])
+            else:
+                text = f"{row[2]}\n{row[3]}".strip() if row[2] else str(row[3]).strip()
             if text:
                 targets["knowledge_pages"].append({"id": row[0], "branch": row[1], "text": text})
     else:

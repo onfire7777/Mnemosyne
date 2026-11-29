@@ -913,7 +913,7 @@ class _EngineCommonMixin:
             ranked_lists,
             k,
             rrf_k=self.policy.rrf_k,
-            annotate_channel_scores=self._rrf_annotate_channel_scores,
+            annotate_channel_scores=getattr(self, "_rrf_annotate_channel_scores", True),
             channel_weights=channel_weights,
         )
 

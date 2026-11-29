@@ -279,6 +279,32 @@ def test_from_env_validation(monkeypatch, tmp_path):
         UnixSocketEmbeddingProvider.from_env()
 
 
+def test_managed_page_migration_uses_authorized_claims(tmp_path):
+    from mnemosyne.knowledge_maintenance import SCHEMA
+
+    emb = _load_embedding_service()
+    engine = SqliteEngine(tmp_path / "store")
+    try:
+        cid = engine.append_evidence(Evidence(
+            tenant_id="tenant", user_id="user", actor="user", source_type="chat",
+            content="Atlas runs on Linux.",
+        ))
+        for page_id, allowed in (("allowed", True), ("withheld", False)):
+            engine.knowledge_page_create("tenant", KnowledgePage(
+                tenant_id="tenant", user_id="user", page_id=page_id,
+                title="Atlas", path=page_id, content_markdown="## Generated index with citations",
+                source_evidence_cids=[cid],
+                maintenance={"schema": SCHEMA, "claims": [{
+                    "subject": "Atlas", "predicate": "runs_on", "object": "Linux",
+                    "embedding_allowed": allowed,
+                }]},
+            ))
+        targets = emb._collect_reembed_targets(engine, "tenant", "ALL")["knowledge_pages"]
+        assert [(row["id"], row["text"]) for row in targets] == [("allowed", "Atlas\nAtlas runs on Linux")]
+    finally:
+        engine.close()
+
+
 def test_reembed_store_multibranch_wal_backup_and_phase1_rollback(tmp_path):
     emb = _load_embedding_service()
     engine = SqliteEngine(tmp_path / "store")

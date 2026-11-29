@@ -2983,6 +2983,13 @@ def run_retrieval_pipeline(
             source_ranked = sources
             for hit in source_ranked:
                 hit.metadata.setdefault("score_scale", "bm25")
+        else:
+            # Retain newly discovered sources in the lexical route. Fusion and
+            # reranking convert their ranks before the confidence gate runs.
+            wide_ids = {(hit.kind, hit.id) for hit in sources}
+            ranked_routes[1] = sources + [
+                hit for hit in lexical if (hit.kind, hit.id) not in wide_ids
+            ]
     # An embeddings-only index scores every passage by cosine, one scale for every question:
     # its order is final and its scores are kept; what only the other channels found follows.
     cosine_ranked = (

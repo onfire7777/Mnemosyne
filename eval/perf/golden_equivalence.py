@@ -156,9 +156,10 @@ def deterministic_runtime() -> Any:
 
         def authenticated_seal(state: Any, event: Any) -> Any:
             sealed = original_seal(state, event)
+            opened = LearningStore._open_event(state, sealed)
             # Authenticate the returned envelopes with their actual referenced key,
             # while it is live: source erasure intentionally destroys it later.
-            for change in sealed["changes"]:
+            for change, plaintext in zip(sealed["changes"], opened["changes"], strict=True):
                 for side in ("before", "after"):
                     envelope = change[side]
                     if not isinstance(envelope, dict) or "sealed" not in envelope:
@@ -169,7 +170,7 @@ def deterministic_runtime() -> Any:
                     token = envelope["sealed"].encode()
                     clock.sealed_payloads[envelope["sealed"]] = {
                         "key_id": key_id,
-                        "authenticated_payload": json.loads(cipher.decrypt(token)),
+                        "authenticated_payload": plaintext[side],
                         "encrypted_at": cipher.extract_timestamp(token),
                     }
             return sealed

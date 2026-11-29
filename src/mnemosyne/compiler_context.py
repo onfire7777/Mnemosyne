@@ -79,6 +79,11 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.text import TAXONOMIC_EXPANSIONS, tokenize
 
+_REPORTED_STATE_CHANGE = re.compile(
+    r"\b(?:switched|changed|moved|updated|migrated|transferred|transitioned)\b"
+    r"\s+(?:(?P<entity>[^.!?\n]{1,160}?)\s+)?from\s+[^.!?\n]{1,120}?\s+to\s+\S+", re.I,
+)
+
 _STOP_QUERY_STEMS: frozenset[str] = frozenset(
     _stem_passage_token(w)
     for w in (
@@ -735,6 +740,43 @@ class MemoryContextCompiler:
 
         return core, extended, chunks
 
+    def _pack_retrieved_rounds(
+        self, question: str, sessions: Sequence[SessionInput], indices: Sequence[int],
+        evaluated_at: datetime, token_budget: int,
+    ) -> tuple[list[int], dict[int, list[int]]]:
+        """Pack complete attributed turns, giving each retrieved session a first round."""
+        by_index = {s.index: s for s in sessions if s.timestamp <= evaluated_at}
+        ranked = [i for i in dict.fromkeys(indices) if i in by_index]
+        rounds = [
+            (i, group) for i in ranked for group in _rounds_of_turns(by_index[i].turns)
+        ]
+        if not rounds:
+            return [], {}
+        documents = ["\n".join(by_index[i].turns[t][1] for t in group) for i, group in rounds]
+        scores = PassageIndex(documents).scores(question)
+        by_session: dict[int, list[int]] = {i: [] for i in ranked}
+        for position in sorted(range(len(rounds)), key=lambda j: (-scores.get(j, 0), j)):
+            by_session[rounds[position][0]].append(position)
+
+        remaining = max(0, token_budget) * 4
+        chunks: dict[int, list[int]] = {}
+        for depth in range(max(map(len, by_session.values()))):
+            for i in ranked:
+                if depth >= len(by_session[i]):
+                    continue
+                _, group = rounds[by_session[i][depth]]
+                for t in group:
+                    role, content = by_index[i].turns[t]
+                    cost = len(json.dumps({"role": role, "content": content})) + 2
+                    if role == "user" and cost > remaining:
+                        break
+                    if content.strip() and cost <= remaining:
+                        chunks.setdefault(i, []).append(t)
+                        remaining -= cost
+        for turns in chunks.values():
+            turns.sort()
+        return ranked, chunks
+
     def compile_memory(
         self,
         question: str,
@@ -744,6 +786,8 @@ class MemoryContextCompiler:
         *,
         include_digest: bool = True,
         annotate_session_headers: bool = True,
+        retrieved_indices: Sequence[int] | None = None,
+        round_token_budget: int = 4000,
     ) -> CompiledMemoryPlan:
         """Rank, window, and compile structured chronological memory context."""
         eval_utc = (
@@ -752,12 +796,19 @@ class MemoryContextCompiler:
             else evaluated_at.astimezone(UTC)
         )
         query_d = eval_utc.date()
-        ranked_indices, top_rounds_map, fused_scores = self.rank_sessions_and_rounds(
-            question, eval_utc, sessions
-        )
-        core, extended, chunks = self.select_compiled_turn_windows(
-            question, sessions, ranked_indices, top_rounds_map, fused_scores
-        )
+        if retrieved_indices is None:
+            ranked_indices, top_rounds_map, fused_scores = self.rank_sessions_and_rounds(
+                question, eval_utc, sessions
+            )
+            core, extended, chunks = self.select_compiled_turn_windows(
+                question, sessions, ranked_indices, top_rounds_map, fused_scores
+            )
+        else:
+            ranked_indices, chunks = self._pack_retrieved_rounds(
+                question, sessions, retrieved_indices, eval_utc, round_token_budget
+            )
+            delivered = [i for i in ranked_indices if i in chunks]
+            core, extended = delivered[:self.core_top_k], delivered[self.core_top_k:]
 
         sess_by_idx = {s.index: s for s in sessions}
         ordered_selected = sorted(
@@ -838,7 +889,7 @@ class MemoryContextCompiler:
             digest_lines: list[str] = [
                 f"### Compiled Memory Index (Current Date: {_format_date_with_wd(query_d)}, Raw: {raw_question_date})",
                 "Note: Machine-compiled chronological index of retrieved sessions, exact calendar day deltas, "
-                "resolved relative dates, and verbatim [USER] statements. Full session transcripts follow below.",
+                "resolved relative dates, and verbatim [USER] statements. Retrieved turns follow below.",
                 "",
                 "#### 1. Session Calendar & Exact Elapsed Time to Current Date:",
             ]
@@ -883,6 +934,24 @@ class MemoryContextCompiler:
                     digest_lines.append(
                         f"- [Session {disp_num} | {ts_u.strftime('%Y-%m-%d %H:%M')} | USER]{latest_tag}: {text_u}"
                     )
+
+            transitions = []
+            for row in user_evidence_rows:
+                match = _REPORTED_STATE_CHANGE.search(row["content"])
+                if match and (not q_stems or q_stems.intersection(
+                    _stem_passage_token(t) for t in tokenize(row["content"])
+                )):
+                    transitions.append((match.group("entity") or "", row))
+            if transitions:
+                digest_lines.extend(["", "#### Reported Entity State Transitions"])
+                by_entity: dict[str, list[dict[str, str]]] = {}
+                for entity, row in transitions[-12:]:
+                    by_entity.setdefault(entity.casefold().strip(), []).append(row)
+                for entity, rows in by_entity.items():
+                    if entity:
+                        digest_lines.append(entity)
+                    for row in rows:
+                        digest_lines.append(f"- [{row['created_at'][:10]} | {row['cid']}] {row['content'][:520]}")
 
             if premise_alert:
                 digest_lines.append("")

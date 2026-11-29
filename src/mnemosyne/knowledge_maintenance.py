@@ -149,6 +149,20 @@ def _embedding_identity(engine) -> str:
     return _digest([getattr(provider, name, None) for name in ("name", "dims", "model", "model_revision", "url")])
 
 
+def automatic_page_embedding_text(title: str, claims: list[dict]) -> str:
+    """Use the same permitted claim text for publication and store migration."""
+    if not claims or not all(
+        isinstance(claim, dict) and claim.get("embedding_allowed") is True
+        and all(isinstance(claim.get(key), str) for key in ("subject", "predicate", "object"))
+        for claim in claims
+    ):
+        return ""
+    return title + "\n" + "\n".join(
+        f"{claim['subject']} {claim['predicate'].replace('_', ' ')} {claim['object']}"
+        for claim in claims
+    )
+
+
 def _embedding(engine, text: str, *, query=False) -> list[float]:
     provider = getattr(getattr(engine, "adapters", None), "embedding", None)
     if provider is None:
@@ -864,8 +878,8 @@ class KnowledgeMaintenanceWorker:
                     if previous.maintenance.get("embedding") or not embedding_allowed or retry_at and retry_at > utc_now():
                         report["unchanged"] += 1
                         continue
-                embedding = _embedding(self.engine, titles[key] + "\n" + "\n".join(
-                    f"{c['subject']} {c['predicate'].replace('_', ' ')} {c['object']}" for c in claims)) if embedding_allowed else []
+                embedding_text = automatic_page_embedding_text(titles[key], claims)
+                embedding = _embedding(self.engine, embedding_text) if embedding_text else []
                 page = KnowledgePage(tenant_id=self.context.tenant_id, user_id=self.context.user_id or "",
                     branch=self.context.branch, path=_path(self.context.user_id or "", canonical_key), title=titles[key],
                     page_id=previous.page_id if previous else "kp-auto-" + _digest([self.context.tenant_id,

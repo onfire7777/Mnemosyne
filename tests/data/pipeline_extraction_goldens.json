@@ -10,15 +10,15 @@
     },
     "channels": {
       "dense_hash": 2,
-      "graph_ppr": 1,
+      "graph_ppr": 2,
       "lexical": 1,
       "working_memory": 0
     },
-    "confidence": "0x1.1e2c5ddd3952ap-1",
+    "confidence": "0x1.1fdf921431075p-1",
     "confidence_block": {
-      "answer_score": "0x1.1e2c5ddd3952ap-1",
+      "answer_score": "0x1.1fdf921431075p-1",
       "prediction_set_size": 2,
-      "score": "0x1.1e2c5ddd3952ap-1",
+      "score": "0x1.1fdf921431075p-1",
       "source": "evidence_quality",
       "threshold": "0x1.ccccccccccccdp-2"
     },
@@ -47,19 +47,19 @@
       [
         "relation",
         "33333333-3333-3333-3333-333333333333",
-        "0x1.2be4e6fef7faep+0",
+        "0x1.78ca217f1295ap+0",
         "graph_ppr+rerank"
       ],
       [
         "evidence",
         "8806ebd91f0559ba3999176a896381179a4db78201c9ed7e6c203793bd7d41f3",
-        "0x1.1146bc7a57dcbp-1",
-        "dense_hash+lexical+rerank"
+        "0x1.3dbb2a977e2bdp-1",
+        "dense_hash+graph_ppr+lexical+rerank"
       ],
       [
         "evidence",
         "0ee9d316a95986bbef080abeb9a4b8c71996ba1572de71e9d372e54d07fc5965",
-        "0x1.960242b6ea7bdp-5",
+        "0x1.a0769c254e5fcp-5",
         "dense_hash+rerank"
       ]
     ],
@@ -213,11 +213,11 @@
       "lexical": 2,
       "working_memory": 0
     },
-    "confidence": "0x1.16bfc8cb5f5b3p-1",
+    "confidence": "0x1.178b5c0b78dfap-1",
     "confidence_block": {
-      "answer_score": "0x1.16bfc8cb5f5b3p-1",
+      "answer_score": "0x1.178b5c0b78dfap-1",
       "prediction_set_size": 2,
-      "score": "0x1.16bfc8cb5f5b3p-1",
+      "score": "0x1.178b5c0b78dfap-1",
       "source": "evidence_quality",
       "threshold": "0x1.ccccccccccccdp-2"
     },
@@ -246,13 +246,13 @@
       [
         "assertion",
         "11111111-1111-1111-1111-111111111111",
-        "0x1.ecf5efd1beb19p-1",
+        "0x1.3556b1c573ad7p+0",
         "dense_hash+lexical+rerank"
       ],
       [
         "evidence",
         "f1d73067327c146e0158efcd6d0c624acb2bb86f3856b638fb227178f9f63409",
-        "0x1.4ecb770657946p-1",
+        "0x1.92d0c0b60e447p-1",
         "dense_hash+lexical+rerank"
       ]
     ],
@@ -312,7 +312,7 @@
     },
     "channels": {
       "dense_hash": 1,
-      "graph_ppr": 1,
+      "graph_ppr": 2,
       "lexical": 1,
       "working_memory": 0
     },
@@ -349,14 +349,14 @@
       [
         "relation",
         "33333333-3333-3333-3333-333333333333",
-        "0x1.7eac01aaecd49p-2",
+        "0x1.e0cad0b8869b2p-2",
         "graph_ppr+rerank"
       ],
       [
         "evidence",
         "8806ebd91f0559ba3999176a896381179a4db78201c9ed7e6c203793bd7d41f3",
-        "0x1.5dee366ecfc31p-3",
-        "dense_hash+lexical+rerank"
+        "0x1.96f8b60ab94b3p-3",
+        "dense_hash+graph_ppr+lexical+rerank"
       ]
     ],
     "mmr_lambda": 0.72,

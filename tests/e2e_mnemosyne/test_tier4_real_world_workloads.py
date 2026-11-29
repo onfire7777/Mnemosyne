@@ -595,7 +595,7 @@ def test_tier4_scenario3_longmemeval_dense_temporal_and_knowledge_update_pipelin
 
     assert len(retrieve_calls) >= 2, "--mode dense must execute engine.retrieve()"
     summary = json.loads((out_dir / "t4-s3-smoke.summary.json").read_text(encoding="utf-8"))
-    assert summary["overall"]["accuracy"] == 1.0
+    assert summary["accuracy"] == 1.0
     assert any("2026-05-01" in p or "2026-03-14" in p for p in reader_prompts)
 
 

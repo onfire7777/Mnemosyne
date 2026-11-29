@@ -35,11 +35,6 @@ if TYPE_CHECKING:
     from mnemosyne.observations import Observation
     from mnemosyne.postgres_engine import PostgresEngine
 
-LIVE_PG_SOCKET_DIR = "/Users/admin/.hermes/cache/scratch/mn-quality-pg-w8s6jmqx/socket"
-LIVE_PG_DEFAULT_DSN = (
-    f"postgresql://consolidator_user@/mn_quality?host={LIVE_PG_SOCKET_DIR}"
-)
-
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 _READ_STOPWORDS: frozenset[str] = frozenset(
@@ -1240,18 +1235,13 @@ def probe_pg_dsn(dsn: str) -> tuple[bool, str]:
 
 
 def resolve_pg_dsn() -> str | None:
-    """Resolve live PostgreSQL DSN via env var or verified local scratch socket."""
+    """Use the PostgreSQL test database configured for this run."""
     if os.environ.get("MNEMOSYNE_E2E_LIVE_PG") == "0":
         return None
     env_dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN", "").strip()
     if env_dsn:
         ok, _ = probe_pg_dsn(env_dsn)
         return env_dsn if ok else None
-    socket_file = Path(LIVE_PG_SOCKET_DIR) / ".s.PGSQL.5432"
-    if socket_file.exists():
-        ok, _ = probe_pg_dsn(LIVE_PG_DEFAULT_DSN)
-        if ok:
-            return LIVE_PG_DEFAULT_DSN
     return None
 
 

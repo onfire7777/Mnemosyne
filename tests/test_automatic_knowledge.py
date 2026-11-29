@@ -345,5 +345,3 @@ def test_short_segment_raw_paths_and_body_overlap_gating_and_slash_entities(engi
     # Specific queries targeting context_composer.py still succeed.
     assert [p['title'] for p in read_knowledge_context(engine, context, 'context composer')] == ['src/mnemosyne/context_composer.py']
     assert [p['title'] for p in read_knowledge_context(engine, context, 'context composer mnemosyne')] == ['src/mnemosyne/context_composer.py']
-
-

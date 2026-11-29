@@ -13,6 +13,7 @@ from collections.abc import Iterator, Mapping
 from functools import lru_cache
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import fields as dataclass_fields
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
@@ -5725,7 +5726,17 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
     ) -> Assertion | Preference | None:
         with self._lock:
             if kind == "assertion":
-                row = self.assertions.get(self._branch_key(tenant_id, branch, item_id))
+                key = self._branch_key(tenant_id, branch, item_id)
+                overlay = (self._overlays or {}).get(branch)
+                if overlay is not None and overlay.tenant_id == tenant_id:
+                    row = self._assertion_items.get(key)
+                    if row is None:
+                        row = self._overlay_parent_row(
+                            self._assertion_items, tenant_id, branch, item_id, evidence=False
+                        )
+                        return replace(copy.deepcopy(row), branch=branch) if row is not None else None
+                else:
+                    row = self.assertions.get(key)
             elif kind == "preference":
                 row = self.preferences.get(item_id)
             else:
@@ -5870,7 +5881,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if getattr(self, "_overlays", None)
             else getattr(self, "_graph_ppr_auth_memo", None)
         )
-        graph_memo_key = (
+        graph_memo_key = None if graph_memo is None else (
             getattr(self, "_store_version", 0),
             evidence_epoch(),
             len(self.relations),

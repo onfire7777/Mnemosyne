@@ -39,6 +39,20 @@ def retrieve(engine, query="quasar observatory", **kwargs):
     return engine.retrieve(query, tenant_id="t", filt=filt, record_access=False, **kwargs)
 
 
+def simulate_narrow_channel_cutoff(engine, monkeypatch, excluded):
+    """Make the narrow scan miss these sources independently of its scoring kernel."""
+    for name in ("lexical_search", "vector_search"):
+        channel = getattr(engine, name)
+
+        def limited(query, k, filt, channel=channel):
+            hits = channel(query, k, filt)
+            if filt.get("query_mode") == "passages":
+                return hits
+            return [hit for hit in hits if hit.id not in excluded]
+
+        monkeypatch.setattr(engine, name, limited)
+
+
 def test_default_recovers_long_rare_term_sources_beyond_channel_cutoff(engine, monkeypatch):
     relevant = {
         append(engine, "The quasar observatory is in Cedar Valley. "
@@ -49,6 +63,7 @@ def test_default_recovers_long_rare_term_sources_beyond_channel_cutoff(engine, m
     for number in range(120):
         append(engine, f"Where is the meeting? The meeting is in room {number}.")
     query = "Where is the quasar observatory?"
+    simulate_narrow_channel_cutoff(engine, monkeypatch, relevant)
     old_candidates = engine.lexical_search(query, engine.policy.rerank_width, {"tenant_id": "t"})
     assert relevant.isdisjoint(hit.id for hit in old_candidates)
 
@@ -233,13 +248,14 @@ def test_explicit_confidence_keeps_existing_probability_semantics(engine, monkey
     assert "source_only_local_fallback" not in result.explain
 
 
-def test_explicit_confidence_discovered_beyond_channel_cutoff_keeps_old_route(engine):
+def test_explicit_confidence_discovered_beyond_channel_cutoff_keeps_old_route(engine, monkeypatch):
     source = append(engine, "The quasar observatory is in Cedar Valley. "
                     + "Astronomy field notes discuss weather and equipment. " * 20,
                     metadata={"confidence": 0.1})
     for number in range(120):
         append(engine, f"Where is the meeting? The meeting is in room {number}.")
     query = "Where is the quasar observatory?"
+    simulate_narrow_channel_cutoff(engine, monkeypatch, {source})
     filt = {"tenant_id": "t", "branch": "main"}
     for channel in [engine.vector_search, engine.lexical_search]:
         assert source not in {hit.id for hit in channel(query, engine.policy.rerank_width, filt)}

@@ -964,6 +964,3 @@ def fit_isotonic_calibrator_from_examples(
         [ex.confidence for ex in parsed],
         [ex.correct for ex in parsed],
     )
-
-
-

@@ -307,7 +307,18 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         server = self.server
         try:
-            request = json.loads(self.rfile.readline(MAX_REQUEST))
+            frame = self.rfile.readline(MAX_REQUEST + 1)
+            if len(frame) > MAX_REQUEST:
+                # Allow a client finishing its write to receive the error. Bound
+                # both the discard and the wait on a client that never finishes.
+                self.connection.settimeout(0.25)
+                if not frame.endswith(b'\n'):
+                    try:
+                        self.rfile.readline(64 * 1024)
+                    except TimeoutError:
+                        pass
+                raise ValueError('request exceeds frame limit')
+            request = json.loads(frame)
             tool = request.get('tool')
             agent = request.get('agent_id') or AGENT
             if agent not in HOST_AGENTS:

@@ -252,12 +252,14 @@ def _make_consolidation_worker(
     engine: Any,
     *,
     candidate_extractor: Any | None = None,
+    grounded_provider_factory: Any | None = None,
     min_steps: int = 0,
 ) -> ConsolidationWorker:
     return ConsolidationWorker(
         engine,
         gate_cases=[],
         candidate_extractor=candidate_extractor or DeterministicCandidateExtractor(),
+        grounded_provider_factory=grounded_provider_factory,
         summarizer=DeterministicEvidenceSummarizer(),
         lesson_distiller=DeterministicLessonStub(),
         procedure_inducer=DeterministicProcedureStub(),
@@ -697,7 +699,9 @@ def test_tier1_consolidation_triggers_mental_model_refresh(
     cid = local_engine.append_evidence(
         make_evidence(e2e_tenant_id, "Orion uses PostgreSQL.", user_id="jake", trust_tier=1)
     )
-    worker = _make_consolidation_worker(local_engine)
+    worker = _make_consolidation_worker(
+        local_engine, grounded_provider_factory=lambda: deterministic_grounded_stub
+    )
     run_res = worker.run_queue_payload(
         {
             "tenant_id": e2e_tenant_id,
