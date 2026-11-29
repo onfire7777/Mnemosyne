@@ -4543,7 +4543,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     found[successor.id] = successor
                     if successor.status == "superseded" and successor.superseded_by:
                         chain.append(successor.superseded_by)
-            return [copy.deepcopy(item) for item in found.values()]
+            # Timestamps and scalar fields are immutable. Detach the mutable
+            # fields without recursively copying every datetime on the read path.
+            return [replace(item, scope=copy.deepcopy(item.scope),
+                            calibration=copy.deepcopy(item.calibration),
+                            access_policy=copy.deepcopy(item.access_policy),
+                            source_evidence_cids=list(item.source_evidence_cids))
+                    for item in found.values()]
 
     def list_raptor_summaries(
         self, tenant_id: str, branch: str = "main"
@@ -7717,6 +7723,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     self.assertions[
                         self._branch_key(cloned.tenant_id, name, cloned.id)
                     ] = cloned
+                    self._copy_assertion_embedding(cloned.tenant_id, frm, name, cloned.id)
             for rel in list(self.relations.branch_view(tenant_id, frm).values()):
                 if rel.branch == frm and (
                     tenant_id is None or rel.tenant_id == tenant_id
@@ -7867,12 +7874,23 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._persist()
             return report
 
+    def _copy_assertion_embedding(self, tenant_id: str, parent: str, branch: str, item_id: str) -> None:
+        vector = self._item_embeddings.get(("assertion", tenant_id, parent, item_id))
+        if vector:
+            self._item_embeddings[("assertion", tenant_id, branch, item_id)] = list(vector)
+
+    def _discard_branch_embeddings(self, branch: str, tenant_id: str | None) -> None:
+        for key in list(self._item_embeddings):
+            if key[2] == branch and (tenant_id is None or key[1] == tenant_id):
+                del self._item_embeddings[key]
+
     def discard(self, branch: str, tenant_id: str | None = None) -> None:
         if branch == "main":
             raise ValueError("main branch cannot be discarded")
         if self._overlays and branch in self._overlays:
             with self._lock:
                 self._discard_overlay(branch, tenant_id)
+                self._discard_branch_embeddings(branch, tenant_id)
                 self.mental_models = {
                     key: row
                     for key, row in self.mental_models.items()
@@ -7889,6 +7907,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             return None
         with self._lock:
             self._require_branch(branch)
+            self._discard_branch_embeddings(branch, tenant_id)
             discarded_assertion_ids = {
                 item.id
                 for item in self.assertions.branch_view(tenant_id, branch).values()

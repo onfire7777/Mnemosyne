@@ -255,6 +255,8 @@ class CanaryOverlayMixin:
                     clone = copy.deepcopy(item)
                     clone.branch = name
                     store[key] = clone
+                    if store is self._assertion_items:
+                        self._copy_assertion_embedding(tenant_id, overlay.parent, name, ident)
             for key, item in local:
                 if key not in copied and dict.get(store, key) is item:
                     del store[key]
@@ -314,6 +316,7 @@ class CanaryOverlayMixin:
                 clone = copy.deepcopy(item)
                 clone.branch = name
                 self._assertion_items[key] = clone
+                self._copy_assertion_embedding(tenant_id, overlay.parent, name, item.id)
         # Superseding a canary assertion also closes its relations. Detach only
         # those peers so that this write cannot alter the parent's graph. The
         # superseded member names its relations by its own spelling.

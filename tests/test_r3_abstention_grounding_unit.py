@@ -2768,3 +2768,31 @@ def test_grounded_personal_achievement_requires_a_completed_event_and_topic(stat
     hit = _hit("record", "user: " + statement + "\nassistant: Congratulations on your astronomy milestone!")
     report = query_support(question, [hit])
     assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) == expected
+
+
+def test_repeated_keyword_grounding_is_independent_and_tracks_changed_sources():
+    from mnemosyne.retrieval import _compute_query_support
+
+    hits = [_hit("fixture", "A cobalt sailboat won the race.")]
+    query = "cobalt sailboat"
+    expected = _compute_query_support(query, hits)
+    assert expected["score"] == 1.0
+    assert query_support(query, hits) == expected
+    query_support(query, hits)["matched_terms"].clear()
+    assert query_support(query, hits) == expected
+    hits[0].text = "Tomorrow there will be another race."
+    assert query_support(query, hits) == _compute_query_support(query, hits)
+    assert query_support(query, hits)["score"] < expected["score"]
+
+
+@pytest.mark.parametrize(("question", "text", "wish"), [
+    ("How often do I practice swimming?", "I practice swimming on Mondays.", "I hope to practice swimming on Fridays."),
+    ("How much did I earn from selling posters?", "I sold six posters for $30.", "I plan to sell ten posters for $50."),
+])
+def test_quantified_sources_prefer_firsthand_measurements(question, text, wish):
+    from mnemosyne.pipeline import _rank_quantified_self_reports
+
+    hits = [_hit("wish", "user: " + wish), _hit("advice", "assistant: " + text),
+            _hit("actual", "user: " + text), _hit("extra", "user: I ran on Mondays.")]
+    _rank_quantified_self_reports(question, hits)
+    assert [hit.id for hit in hits] == ["actual", "wish", "advice", "extra"]

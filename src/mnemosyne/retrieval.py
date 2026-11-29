@@ -25155,7 +25155,73 @@ _NON_AGENT_ISTS_5D = frozenset(
 )
 
 
-def query_support(
+# Remember only token positions for fully verified, small keyword lookups.
+# The keyed digest identifies exact inputs without retaining queries or source text.
+_KEYWORD_SUPPORT_KEY = os.urandom(32)
+_KEYWORD_SUPPORT: OrderedDict[bytes, tuple[int, ...]] = OrderedDict()
+_KEYWORD_SUPPORT_LOCK = RLock()
+
+
+def _full_keyword_support(terms: Sequence[str]) -> dict[str, Any]:
+    return {
+        "score": 1.0, "base_score": 1.0, "threshold": QUERY_SUPPORT_THRESHOLD,
+        "matched_terms": list(terms), "missing_terms": [], "query_terms": list(terms),
+        "date_specs_matched": True, "syntactic_nli_eligible": False,
+        "syntactic_nli_focal_isomorphic": False,
+        "anchor_grounding": {"satisfied": True, "missing_proper": [], "missing_compounds": [],
+                             "missing_focal": [], "missing_locatives": [], "missing_arguments": [],
+                             "missing_conjunctions": [], "capped": False},
+    }
+
+
+def query_support(query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()) -> dict[str, Any]:
+    """Evaluate the current evidence; reuse only identical, fully grounded keyword decisions."""
+    if (extra_texts or not 0 < len(hits) <= 8 or len(query) > 80
+            or not re.fullmatch(r"[a-z]+(?: [a-z]+){0,5}", query)
+            or re.search(r"\b(today|yesterday|tomorrow|last|next|ago|current|this|recent)\b", query)
+            or sum(len(hit.text) for hit in hits) > 8192):
+        return _compute_query_support(query, hits, extra_texts)
+    # The grounding algorithm consumes hit text, temporal metadata and neural
+    # verification. Ordinary score decay cannot change non-neural grounding.
+    inputs = []
+    for hit in hits:
+        metadata = {k: v for k, v in (hit.metadata or {}).items() if k not in {"last_accessed", "access_count"}}
+        lifecycle = metadata.get("lifecycle")
+        if isinstance(lifecycle, dict):
+            lifecycle = {k: v for k, v in lifecycle.items() if k not in {"last_accessed", "access_count"}}
+            if lifecycle:
+                metadata["lifecycle"] = lifecycle
+            else:
+                metadata.pop("lifecycle")
+        score_is_grounding_input = (is_neural_rerank_metadata(metadata)
+                                    or metadata.get("stored_embedding_used") is True
+                                    or metadata.get("stored_embedding") is True
+                                    or metadata.get("score_scale") == "cosine")
+        inputs.append((hit.tenant_id, hit.branch, hit.id, hit.kind, hit.text, metadata,
+                       hit.channel, hit.provenance, hit.trust_tier, hit.sensitivity,
+                       hit.score if score_is_grounding_input else None))
+    try:
+        encoded = json.dumps([query, inputs], separators=(",", ":"), allow_nan=False).encode()
+    except (ValueError, TypeError):
+        return _compute_query_support(query, hits, extra_texts)
+    key = hashlib.blake2b(encoded, key=_KEYWORD_SUPPORT_KEY, digest_size=24).digest()
+    terms = [normalise_query_term(t) for t in query.split()]
+    with _KEYWORD_SUPPORT_LOCK:
+        positions = _KEYWORD_SUPPORT.get(key)
+        if positions is not None:
+            _KEYWORD_SUPPORT.move_to_end(key)
+            return _full_keyword_support([terms[i] for i in positions])
+    report = _compute_query_support(query, hits, extra_texts)
+    selected = report["query_terms"]
+    if all(t in terms for t in selected) and report == _full_keyword_support(selected):
+        with _KEYWORD_SUPPORT_LOCK:
+            _KEYWORD_SUPPORT[key] = tuple(terms.index(t) for t in selected)
+            if len(_KEYWORD_SUPPORT) > 256:
+                _KEYWORD_SUPPORT.popitem(last=False)
+    return report
+
+
+def _compute_query_support(
     query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()
 ) -> dict[str, Any]:
     """Specificity-weighted query support with proper-noun, compound-noun, and focal-object grounding."""

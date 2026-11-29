@@ -92,6 +92,19 @@ def main():
             report["stage"] = "retrieval_index"
             from mnemosyne.retrieval_maintenance import maintain_retrieval_index
             report["retrieval_index"] = maintain_retrieval_index(facade.engine, TENANT, USER)
+            next_canary = getattr(facade.engine, "next_embedding_canary", None)
+            if next_canary is not None:
+                try:
+                    previous = json.loads((STATE / "worker-status.json").read_text())
+                    cursor = int(previous.get("embedding_canary_cursor", 0))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    cursor = 0
+                selected = next_canary(TENANT, USER, cursor)
+                if selected:
+                    report["embedding_canary_cursor"], branch = selected
+                    report["canary_retrieval_index"] = maintain_retrieval_index(
+                        facade.engine, TENANT, USER, branch=branch,
+                    )
         # Model generation runs outside the hook lock. Its own lease protects
         # concurrent refreshes while completion capture can continue.
         report["stage"] = "maintained_answers"

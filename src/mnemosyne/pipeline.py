@@ -68,6 +68,7 @@ from mnemosyne.retrieval import (
     PROSPECTIVE_MEMORY_CHANNEL,
     RetrievalAdapters,
     WORKING_MEMORY_CHANNEL,
+    _extract_user_grounding_text,
     activation_explain,
     answer_grounding_floor_report,
     apply_activation_scores,
@@ -676,6 +677,58 @@ def _same_words(first: str, second: str, *, spoken: bool = False) -> bool:
 
 _SPEAKER_VERBS_USER = frozenset({"ask", "asked", "say", "said", "tell", "told", "mention", "mentioned", "want", "wanted", "request", "requested"})
 _SPEAKER_VERBS_ASSISTANT = frozenset({"say", "said", "tell", "told", "answer", "answered", "reply", "replied", "suggest", "suggested"})
+
+
+_SCHEDULE_QUERY = re.compile(
+    r"\bhow (?:many (?:days|times) (?:a|per|each) week|often) do I "
+    r"(?:attend|take|go to|practice|train|visit)\s+(.+?)[?.!]*$", re.I,
+)
+_SALES_QUERY = re.compile(
+    r"\bhow much (?:have|did) I (?:make|made|earn|earned|receive|received) "
+    r"(?:from|by) selling (.+?)[?.!]*$", re.I,
+)
+_WEEKLY_SCHEDULE = re.compile(
+    r"\b(?:mon|tues|wednes|thurs|fri|satur|sun)days?\b|\b(?:once|twice|\d+ times) "
+    r"(?:a|per|each) week\b", re.I,
+)
+_SALE_QUANTITY = re.compile(
+    r"[$£€]\s*\d|\b(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten)\b", re.I,
+)
+
+
+def _rank_quantified_self_reports(query: str, hits: list[Hit]) -> None:
+    """Prefer first-person schedule or sales measurements among already admitted sources."""
+    schedule = _SCHEDULE_QUERY.search(query)
+    sales = None if schedule else _SALES_QUERY.search(query)
+    match = schedule or sales
+    if match is None or len(hits) < 2:
+        return
+    topic = re.split(r"\b(?:this|last|in the|during|since|over the)\b", match[1], maxsplit=1, flags=re.I)[0]
+    nouns = {normalise_query_term(t) for t in tokenize(topic) if len(t) > 2} - QUERY_SUPPORT_STOPWORDS
+    if not nouns:
+        return
+
+    def measured(hit: Hit) -> bool:
+        if hit.kind != "evidence" or (hit.metadata or {}).get("actor") == "assistant":
+            return False
+        text = _extract_user_grounding_text(hit.text, require_user=True)
+        for sentence in re.split(r"(?<=[.!?;])\s+|\n", text):
+            if (sentence.endswith("?") or not re.search(r"\b(?:I|my|we|our)\b", sentence, re.I)
+                    or re.search(r"\b(?:if|unless|might|would|never|not|hope|plan|want|considering|thinking)\b", sentence, re.I)):
+                continue
+            if not nouns.intersection(normalise_query_term(t) for t in tokenize(sentence)):
+                continue
+            if schedule and _WEEKLY_SCHEDULE.search(sentence):
+                return True
+            if sales and _SALE_QUANTITY.search(sentence) and re.search(
+                r"\b(?:sell|selling|sold|charged|earned|received)\b", sentence, re.I
+            ):
+                return True
+        return False
+
+    # Preserve the admitted set, relevance order within each group, and all
+    # positions outside the five-source grounding window.
+    hits[:5] = sorted(hits[:5], key=measured, reverse=True)
 
 
 def _asked_speaker(question: str) -> str | None:
@@ -3544,6 +3597,10 @@ def run_retrieval_pipeline(
         budgeted, used = _fit_budget_packed(ops, deduped_hits, token_budget, query=query)
     else:
         budgeted, used = _fit_budget_packed(ops, ordered, token_budget, query=query)
+    if (query.lower().startswith("how ") and _is_default_local_adapters(ops.adapters)
+            and not chronological_order and not (window_explain or {}).get("order")
+            and workspace_retrieval_advisory.get("status") != "applied"):
+        _rank_quantified_self_reports(window_support_query(window) if window else query, budgeted)
     budgeted = ops._mark_retrieved_text_as_data(budgeted)
     _stamp_hit_origin(ops, budgeted, tenant_id=tenant_id, branch=branch)
     if working_requested:

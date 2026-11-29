@@ -116,3 +116,35 @@ def test_dense_projection_candidates_survive_without_embedding_them_on_read(tmp_
     engine.forget("t", source)
     assert not engine.vector_search("Atlas", 8, {"tenant_id": "t", "user_id": "u", "role": "reader"})
     engine.close()
+
+
+@pytest.mark.parametrize("kind", ["scratch", "canary"])
+def test_memory_fork_copies_assertion_vector_and_discard_releases_it(kind):
+    engine = LocalMemoryEngine()
+    aid = engine.upsert_assertion(Assertion("t", "station", "runs", "radio", user_id="u"))
+    assert engine.set_assertion_embedding("t", aid, [1., 0.])
+    engine.branch("trial", kind=kind, tenant_id="t")
+    assert not engine.list_unembedded_targets("t", branch="trial")["assertions"]
+    assert engine._item_embeddings["assertion", "t", "trial", aid] == [1., 0.]
+    engine.discard("trial", tenant_id="t")
+    assert ("assertion", "t", "trial", aid) not in engine._item_embeddings
+    assert engine._item_embeddings["assertion", "t", "main", aid] == [1., 0.]
+
+
+def test_existing_canaries_index_in_turn_and_keep_user_scope(tmp_path):
+    engine = SqliteEngine(tmp_path)
+    try:
+        aid = engine.upsert_assertion(Assertion("t", "station", "runs", "radio", user_id="u"))
+        for branch in ("trial-a", "trial-b"):
+            engine.branch(branch, kind="canary", tenant_id="t")
+        assert not engine.next_embedding_canary("t", "other")
+        first, second = engine.next_embedding_canary("t", "u"), None
+        assert first is not None
+        second = engine.next_embedding_canary("t", "u", first[0])
+        assert second and second[1] != first[1]
+        assert engine.next_embedding_canary("t", "u", second[0]) == first
+        assert maintain_retrieval_index(engine, "t", "u", branch=first[1])["assertions_indexed"] == 1
+        assert engine.next_embedding_canary("t", "u") == second
+        assert [row["id"] for row in engine.list_unembedded_targets("t", branch="main")["assertions"]] == [aid]
+    finally:
+        engine.close()
