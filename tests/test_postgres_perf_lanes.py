@@ -1662,3 +1662,13 @@ def test_vector_backfill_apply_is_noop_when_backlog_empty(
     assert report["before"]["live_rows"] == report["after"]["live_rows"]
     assert conn.assertion_update_params is None
     assert not any(sql.startswith("UPDATE ") for sql in conn.statements)
+
+
+def test_schema_adds_lexical_columns_before_indexing_existing_evidence() -> None:
+    from pathlib import Path
+
+    schema = (Path(__file__).resolve().parents[1] / "sql" / "schema.sql").read_text()
+    for column in ("lexeme", "temporal_lexeme"):
+        add_column = schema.index(f"ALTER TABLE evidence ADD COLUMN IF NOT EXISTS {column} ")
+        create_index = schema.index(f"CREATE INDEX IF NOT EXISTS evidence_{column}_gin ")
+        assert add_column < create_index
