@@ -27,6 +27,7 @@ from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezone
 
 from mnemosyne._temporal_anchors import (
     _MONTH_MAP as _ANCHOR_MONTH_MAP,
+    _NUMBER_WORDS,
     extract_write_time_temporal_anchors,
     lexical_index_text_for_hit,
     normalize_temporal_anchors,
@@ -24516,6 +24517,94 @@ def _parse_comparative_sides(
     return parsed_sides
 
 
+def _scoped_conversation_count(query: str, texts: Sequence[str]) -> bool | None:
+    """Check a recalled quantity in the exchange about the explicitly named topic."""
+    request = re.search(
+        r"\b(?:previous|earlier|last|our)\s+(?:conversation|chat|discussion)\s+about\s+"
+        r"(?P<topic>[^,;.!?\n]{3,160})[,;].*?\bhow many\s+(?P<items>[^,;.!?\n]{1,65}?)"
+        r"\s+did you\s+(?:say|recommend|suggest|mention)\b",
+        query, re.I,
+    )
+    if not request or not texts or not all(re.search(r"^\s*(?:user|assistant):", t, re.I | re.M) for t in texts):
+        return None
+    topic = re.sub(r"^\w+ing\s+(?:a|an|the)\s+", "", request["topic"], flags=re.I)
+    topic_terms = [normalise_query_term(w) for w in tokenize(topic) if w not in QUERY_SUPPORT_STOPWORDS]
+    item_terms = [normalise_query_term(w) for w in tokenize(request["items"]) if w not in QUERY_SUPPORT_STOPWORDS]
+    if not topic_terms or not item_terms:
+        return None
+
+    def covers(terms: Sequence[str], text: str) -> bool:
+        words = {normalise_query_term(w) for w in tokenize(text)}
+        return all(any(similar_query_terms(term, w) for w in words) for term in terms)
+
+    for text in texts:
+        previous_user = ""
+        for turn in re.finditer(r"^\s*(user|assistant):[ \t]*(.*?)(?=^\s*(?:user|assistant):|\Z)", text, re.I | re.M | re.S):
+            body = turn[2]
+            if turn[1].lower() == "user":
+                previous_user = body
+                continue
+            if covers(topic_terms, previous_user + " " + body):
+                for sentence in re.split(r"[.!?;\n]", body):
+                    words = tokenize(sentence)
+                    numbers = {w for w in words if w.isdecimal() or w in {"zero", "dozen"}
+                               or (w not in {"a", "an"} and w in _NUMBER_WORDS)}
+                    if not numbers:
+                        continue
+                    if covers(item_terms, sentence):
+                        return True
+                    quantity_only = set(words) - numbers <= {"about", "approximately", "exactly", "total", "roughly"}
+                    if quantity_only and covers(item_terms, previous_user):
+                        return True
+            previous_user = ""
+    return False
+
+
+def _attested_event_list(query: str, hits: Sequence[Hit]) -> bool:
+    """Allow separate dated sources to support an explicitly enumerated chronology."""
+    frame, separator, listing = query.partition(":")
+    if not separator or not re.search(r"\b(?:chronological order|first to last|earliest to latest)\b", frame, re.I):
+        return False
+    clauses = re.split(r"\s*[,;]\s*(?:and\s+)?(?=the (?:day|time) I\b)", listing.strip(), flags=re.I)
+    if not 2 <= len(clauses) <= 8:
+        return False
+
+    def event_words(text: str) -> list[str]:
+        return [word for word in tokenize(text) if word not in {"a", "an", "the", "some", "just"}]
+
+    events = []
+    for clause in clauses:
+        statement = re.fullmatch(r"the (?:day|time) (I\b[^?;:]{3,300})\??", clause.strip(), re.I)
+        if statement is None:
+            return False
+        events.append(event_words(statement[1]))
+
+    dates: list[set[date]] = [set() for _ in events]
+    for hit in hits[:5]:
+        if hit.kind != "evidence" or hit.metadata.get("actor") == "assistant":
+            continue
+        raw_time = hit.metadata.get("event_start") or hit.metadata.get("created_at")
+        if not isinstance(raw_time, (str, date)):
+            continue
+        try:
+            timestamp = parse_dt(raw_time)
+        except (ValueError, TypeError):
+            continue
+        if timestamp is None:
+            continue
+        for match in re.finditer(r"([^.!?;\n]+)([.!?;\n]|$)", _extract_user_grounding_text(hit.text, require_user=True)):
+            sentence = match[1]
+            if match[2] == "?" or re.search(r"\b(?:if|unless|not|never|might|would|could)\b|n['’]t\b", sentence, re.I):
+                continue
+            if not hit.metadata.get("event_start") and not re.search(r"\b(?:just|today)\b", sentence, re.I):
+                continue
+            words = event_words(sentence)
+            for i, event in enumerate(events):
+                if any(words[j:j + len(event)] == event for j in range(len(words) - len(event) + 1)):
+                    dates[i].add(timestamp.date())
+    return all(len(days) == 1 for days in dates) and len(set.union(*dates)) == len(events)
+
+
 def _attested_wh_subject(question: str, statements: Sequence[str]) -> bool:
     """Recognize a subject question repeated in a single affirmative statement."""
     words = tokenize(question.casefold())
@@ -46425,6 +46514,9 @@ def query_support(
             if not co_supported_0:
                 missing_arguments.append("date_entity_co_support")
 
+    if allow_assistant and not extra_texts and _scoped_conversation_count(query, hit_texts) is False:
+        missing_arguments.append("quantity_in_referenced_exchange")
+
     # 6c. Single-Hit Topical Coherence (preventing cross-session bag-of-words scatter):
     # When a query references a specific past conversation or specifies >= 4 domain terms
     # without multi-hop bridge context, at least one candidate hit must cover a coherent
@@ -46491,7 +46583,7 @@ def query_support(
                 )
                 best_single_cov = max(best_single_cov, covered_w / max(_eff_domain_w, 0.001))
             req_cov = 0.55 if single_conv_ref else 0.45
-            if best_single_cov < req_cov:
+            if best_single_cov < req_cov and not _attested_event_list(query, hits):
                 missing_arguments.append(
                     f"topical_coherence({best_single_cov:.2f}<{req_cov:.2f})"
                 )

@@ -71,3 +71,61 @@ def test_external_rank_cannot_reintroduce_future_sessions_or_orphan_replies():
     assert "I switched my roaster from A to B." in plan.compiled_history_text
     assert "orphan reply" not in plan.compiled_history_text
     assert "future roaster" not in plan.compiled_history_text
+
+
+def test_temporal_fusion_keeps_date_and_topic_in_the_ranking():
+    from datetime import timedelta
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    now = datetime(2026, 10, 15, 12, tzinfo=UTC)
+    engine = LocalMemoryEngine()
+    sources = [
+        ("I sent a cedar parcel to the library.", 7),
+        ("I send the blue parcel to the library. The parcel was sent by post.", 27),
+        ("The carpenter replaced the rafters with cedar.", 7),
+        ("The blue jar was in the pantry.", 27),
+    ]
+    ids = [
+        engine.append_evidence(Evidence(tenant_id="tenant", user_id="tom", actor="user",
+                                        source_type="chat", content=text, created_at=now - timedelta(days=age)))
+        for text, age in sources
+    ]
+    result = engine.retrieve("Which parcel did I send a week ago?", tenant_id="tenant",
+                             filt={"evaluated_at": now.isoformat(), "query_timezone": "UTC"}, record_access=False)
+    assert [hit.id for hit in result.hits[:2]] == ids[:2]
+    assert result.hits[0].metadata["temporal_fallback"] is False
+    assert result.hits[1].metadata["temporal_fallback"] is True
+
+
+@pytest.mark.parametrize(("dialogue", "supported"), [
+    ("User: How many panels for the north greenhouse?\nAssistant: Use twelve panels.", True),
+    ("User: How many panels for the north greenhouse?\nAssistant: Twelve.", True),
+    ("User: How many panels for the south greenhouse?\nAssistant: Use twelve panels.\n"
+     "User: The north greenhouse is closed.\nAssistant: Thanks.", False),
+    ("User: How many panels for the north greenhouse?\nAssistant: Delivery is July 10. I have no count for the panels.", False),
+])
+def test_recalled_quantity_stays_in_the_named_exchange(dialogue, supported):
+    hit = Hit(id="panels", kind="evidence", tenant_id="tenant", branch="main", text=dialogue, score=1.0, channel="lexical")
+    result = query_support("In our previous chat about the north greenhouse, how many panels did you recommend?", [hit])
+    assert (result["score"] >= result["threshold"]) == supported
+
+
+def test_chronological_list_requires_a_dated_affirmative_statement_for_every_event():
+    from dataclasses import replace
+
+    from mnemosyne.retrieval import _attested_event_list
+
+    question = ("Which events happened from first to last: the day I repaired the tall fence, "
+                "the day I installed the oak desk, and the day I planted the pear tree?")
+    sources = [
+        Hit(id=str(i), kind="evidence", tenant_id="tenant", branch="main", text="User: I just " + action + ".",
+            score=1.0, channel="lexical", metadata={"created_at": f"2026-04-0{i}T12:00:00Z"})
+        for i, action in enumerate(("repaired the tall fence", "installed the oak desk", "planted the pear tree"), 1)
+    ]
+    assert _attested_event_list(question, sources)
+    for altered in (replace(sources[-1], text="User: I might have planted the pear tree."),
+                    replace(sources[-1], text="Assistant: I just planted the pear tree."),
+                    replace(sources[-1], metadata={}), replace(sources[-1], metadata=sources[0].metadata)):
+        assert not _attested_event_list(question, [*sources[:-1], altered])

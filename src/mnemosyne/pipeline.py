@@ -2559,6 +2559,7 @@ def run_retrieval_pipeline(
                 semantic = False
                 passage_graph_explain["fallback"] = "default"
     window_dense_aux: list[Hit] = []
+    mixed_temporal_fusion = False
     if window is not None:
         dense = ops._mark_retrieved_text_as_data(window_hits)
         date_only_win = bool((window_explain or {}).get("date_only"))
@@ -3060,6 +3061,9 @@ def run_retrieval_pipeline(
                 else hit
                 for hit in fused_win
             ]
+            temporal_classes = {bool(h.metadata.get("temporal_fallback")) for h in fused
+                                if "temporal_proximity" in h.metadata}
+            mixed_temporal_fusion = temporal_classes == {True, False}
     elif cosine_ranked:
         found = {(hit.kind, hit.id) for hit in dense}
         fused = dense + [
@@ -3347,16 +3351,18 @@ def run_retrieval_pipeline(
         schema_fast_path = {"applied": False, "reason": "explicit_temporal_order", "boosted_hit_ids": []}
     elif window is not None:
         schema_fast_path = {"applied": False, "reason": "time_window_route", "boosted_hit_ids": []}
-        # Preserve temporal proximity preference AFTER cross-encoder reranking so
-        # soft-fallback reranking never wipes out the 1.35x in-window preference.
+        # Fusion replaces relevance scores with ranks, and a cross-encoder can
+        # replace those again. Restore the temporal preference on either path.
         adjusted_win: list[Hit] = []
         for hit in reranked:
-            if hit.metadata.get("reranker") and "temporal_proximity" in hit.metadata:
+            if (mixed_temporal_fusion or hit.metadata.get("reranker")) and "temporal_proximity" in hit.metadata:
                 prox = float(hit.metadata.get("temporal_proximity", 0.5))
                 if hit.metadata.get("temporal_fallback"):
                     adj_score = float(hit.score or 0.0) * (0.65 + 0.35 * prox)
                 else:
-                    adj_score = max(float(hit.score or 0.0) * 1.35, 0.01)
+                    adj_score = float(hit.score or 0.0) * 1.35
+                    if hit.metadata.get("reranker"):
+                        adj_score = max(adj_score, 0.01)
                 adjusted_win.append(replace(hit, score=adj_score))
             else:
                 adjusted_win.append(hit)

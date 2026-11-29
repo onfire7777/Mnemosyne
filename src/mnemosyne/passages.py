@@ -1256,6 +1256,15 @@ class PassageIndex:
             query_counts = {t: float(c) for t, c in raw_query_counts.items()}
 
         expanded_counts = dict(query_counts)
+        named_kinship = re.search(
+            r"\b(?:my|our|your|his|her|their)\s+(relatives\b|relative(?=\s+(?:who|that|was|is|had|has)\b|\s*[?.!,;:]|$))",
+            query, re.I,
+        )
+        if named_kinship:
+            weight = query_counts.get(named_kinship[1].lower(), 1.0) * 0.80
+            for member in ("cousin", "sibling", "sister", "brother", "aunt", "uncle", "niece", "nephew",
+                           "grandmother", "grandfather", "parent", "mother", "father", "daughter", "son"):
+                expanded_counts.setdefault(member, weight)
         for term, query_count in list(content_counts.items()):
             for lookup_term in (term, _stem_passage_token(term)):
                 syns = TAXONOMIC_EXPANSIONS.get(lookup_term)

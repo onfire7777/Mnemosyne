@@ -2106,6 +2106,10 @@ Quarantine
   dependency merge without advancing the historical canonical baseline or
   claiming any new product measurement/admission gate.
 
+- PR #222: preserves the Antigravity recovery checkpoint and integrates its
+  retrieval, grounding, embedding and host changes. The recovery report in
+  `docs/plans/2026-11-28-antigravity-recovery.md` records the verification.
+
 - PR #213: dependency lock update merged on 2026-10-04 at
   `34c521eecb12037dd611fb153e84c4aa5334fb47`, from exact reviewed head
   `c61332ba64a40e50b7739613ff09ce8d1af04941`. The only changed file was
