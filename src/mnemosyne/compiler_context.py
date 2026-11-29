@@ -1386,6 +1386,8 @@ def compile_host_sections(context: Mapping[str, Any], citations: Mapping[str, st
         return compact
 
     sections = {}
+    if context.get("memory_use_reporting") and context.get("receipt_id"):
+        sections.update(receipt_id=context["receipt_id"], memory_use_reporting=context["memory_use_reporting"])
     profile = context.get("user_model")
     if isinstance(profile, Mapping):
         selected = {key: [with_handles(row) for row in rows] for key, rows in profile.items() if rows}
@@ -1409,6 +1411,7 @@ def compile_retrieved_context(
     procedures: Sequence[Any] = (),
     skills: Sequence[Any] = (),
     evaluated_at: datetime | None = None,
+    reporting_references: Mapping[str, tuple[str, str]] | None = None,
     max_items: int = 16,
     max_bytes: int | None = None,
 ) -> dict[str, Any]:
@@ -1496,6 +1499,9 @@ def compile_retrieved_context(
             cid_suffix = (
                 f" (sources: {', '.join(handles)})" if handles else ""
             )
+            if reporting_references and entry["id"] in reporting_references:
+                field, reference = reporting_references[entry["id"]]
+                cid_suffix += f" ({field}: {reference})"
             inline_suffix = ""
             if entry["inline_dates"]:
                 resolved_bits = [

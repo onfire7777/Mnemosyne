@@ -259,3 +259,44 @@ def test_compiled_host_context_preserves_admitted_profile_and_verification_at_bo
     context["compiled_context"]["text"] = digest + " detail" * 300
     context["context_delivery"]["delivery_byte_budget"] = token_bound(composed["text"])
     assert CodexAdapter._context_text(context) == composed["text"]
+
+
+@pytest.mark.parametrize(("kind", "query"), [
+    ("lesson", "Format the build summary"),
+    ("item", "What is the deployment date for the build summary?"),
+])
+def test_compiled_host_reports_the_memory_identified_in_delivered_text(tmp_path, kind, query):
+    import re
+    from tests.test_codex_lifecycle import LocalHost
+
+    host = LocalHost(tmp_path)
+    host.adapter.report_command = ["python", "/local/report.py", "--report-use"]
+    tools = MemoryTools(host.engine)
+    host.adapter.invoke = lambda facade, name, args, session: getattr(tools, name)(
+        "t", "u", **args, session_identity=_identity(session))
+    host.engine.policy.learning_exploration_rate = 1
+    old = host.runtime.observe_turn("t", "u", "earlier", "Format the build summary", "Draft")
+    host.runtime.record_signal("t", episode_id=old["episode_id"], kind="correction", value=-1,
+                               evidence="Use JSON for build summaries.", final=True)
+    host.runtime.consolidate("t")
+    output = host.event("UserPromptSubmit", turn_id="turn", prompt=query)
+    text = output["hookSpecificOutput"]["additionalContext"]
+    assert "### Compiled Memory Context" in text
+    controls = json.loads(text.splitlines()[1])
+    receipt = controls["receipt_id"]
+    reporting = controls["memory_use_reporting"]
+    assert reporting["command"] == host.adapter.report_command
+    assert (reporting["session_id"], reporting["turn_id"]) == ("session", "turn")
+    field = "used_lessons" if kind == "lesson" else "used_items"
+    line = next(line for line in text.splitlines()
+                if f"({field}:" in line and "Use JSON for build summaries." in line)
+    handle = re.search(r"\[M\d+\]", line).group()
+    rows = host.runtime.writer.read("t")["receipts"][receipt]["items"]
+    expected, = [row["item_id"] for row in rows if row["kind"] == kind]
+    assert expected not in line
+    report = host.event("MemoryUse", receipt_id=receipt, **{field: [handle]},
+                        verifications=[{f"{kind}_id": handle, "call_id": "check", "check_id": "date"}])
+    assert report[field] == [expected]
+    assert not report["verified"]
+    with pytest.raises(ValueError, match="served by this receipt"):
+        host.event("MemoryUse", receipt_id=receipt, used_items=["[M99999]"])

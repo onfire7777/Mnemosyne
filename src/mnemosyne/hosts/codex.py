@@ -1141,34 +1141,48 @@ class CodexAdapter:
     def _report_use(self, facade, state, path, session, payload):
         """Retain explicit usage independently of any externally observed verdict."""
         receipt = self._current_receipt(facade, state, session, payload)
+        from mnemosyne.experience.receipts import reporting_references
+
         receipt_id = receipt["id"]
+        aliases = {reference: key for key, (_, reference) in reporting_references(receipt.get("items", [])).items()
+                   if key != reference}
+
+        def canonical_ids(values):
+            if not isinstance(values, list):
+                return values
+            return [aliases.get(value, value) if isinstance(value, str) else value for value in values]
+
         lesson_ids = {item["item_id"] for item in receipt.get("items", [])
                       if item.get("kind") == "lesson"}
-        lessons = payload.get("used_lessons", [])
+        lessons = canonical_ids(payload.get("used_lessons", []))
         if (not isinstance(lessons, list) or any(not isinstance(key, str) for key in lessons)
                 or not set(lessons).issubset(lesson_ids)):
             raise ValueError("used_lessons must contain only lessons served by this receipt")
         item_ids = {item["item_id"] for item in receipt.get("items", [])
                     if item.get("kind") == "item"}
-        items = payload.get("used_items", [])
+        items = canonical_ids(payload.get("used_items", []))
         if (not isinstance(items, list) or any(not isinstance(key, str) for key in items)
                 or not set(items).issubset(item_ids)):
             raise ValueError("used_items must contain only memory items served by this receipt")
         skill_ids = {item["item_id"] for item in receipt.get("items", [])
                      if item.get("kind") in {"skill", "chunk", "procedure"}}
-        skills = payload.get("used_skills", [])
+        skills = canonical_ids(payload.get("used_skills", []))
         if (not isinstance(skills, list) or any(not isinstance(key, str) for key in skills)
                 or not set(skills).issubset(skill_ids)):
             raise ValueError("used_skills must contain only skills or procedures served by this receipt")
         reports = payload.get("verifications", [])
         if not isinstance(reports, list):
             raise ValueError("verifications must be a list of evidence references")
+        canonical_reports = []
         for report in reports:
             if not isinstance(report, dict):
                 raise ValueError("verification must be an evidence reference")
             target_key = ("lesson_id" if "lesson_id" in report else
                           "skill_id" if "skill_id" in report else "item_id")
             targets = {"lesson_id": lessons, "item_id": items, "skill_id": skills}[target_key]
+            if isinstance(report.get(target_key), str):
+                report = {**report, target_key: aliases.get(report[target_key], report[target_key])}
+            canonical_reports.append(report)
             if (set(report) != {target_key, "call_id", "check_id"}
                     or any(not isinstance(value, str) or not value for value in report.values())
                     or report[target_key] not in targets):
@@ -1179,7 +1193,7 @@ class CodexAdapter:
         state["used_items"] = list(dict.fromkeys(state.get("used_items", []) + items))
         state["used_skills"] = list(dict.fromkeys(state.get("used_skills", []) + skills))
         references = state.setdefault("verification_reports", [])
-        references.extend(report for report in reports if report not in references)
+        references.extend(report for report in canonical_reports if report not in references)
         state.setdefault("memory_uses", {})[state["turn_id"]] = {
             "receipt_id": receipt_id, "used_lessons": state["used_lessons"],
             "used_items": state["used_items"],

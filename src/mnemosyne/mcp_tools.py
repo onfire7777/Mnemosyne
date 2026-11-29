@@ -4276,6 +4276,7 @@ class MemoryTools:
                 observations=prepared.get("observations", ()),
                 mental_models=prepared.get("mental_models", ()),
                 knowledge_pages=prepared.get("knowledge_pages", ()),
+                reporting_references=prepared.get("reporting_references"),
                 lessons=prepared.get("lessons", ()),
                 procedures=prepared.get("procedures", ()),
                 skills=prepared.get("skills", ()),

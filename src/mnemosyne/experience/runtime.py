@@ -15,7 +15,7 @@ from mnemosyne.models import Evidence
 from mnemosyne.learning import Trajectory
 from mnemosyne.retrieval import is_neural_rerank_metadata
 from .guards import require
-from .receipts import ContextReceipt, ROUTE_OF_CHANNEL, ServedItem, digest, source_segment_id
+from .receipts import ContextReceipt, ROUTE_OF_CHANNEL, ServedItem, digest, reporting_references, source_segment_id
 from .signals import (
     OUTCOME_VERSION, current_signals, reward, same_tool_event, signal, tool_signals, user_signals,
     verified_target_outcome, receipt_target,
@@ -1143,6 +1143,9 @@ class LearningRuntime:
                 "inferred": [row for row in profiles if row.get("kind") == "inferred_preference"],
                 "support_strategies": [row for row in profiles if row.get("kind") == "support_strategy"],
             }
+            if rendered.get("memory_use_reporting"):
+                result["memory_use_reporting"] = rendered["memory_use_reporting"]
+                result["reporting_references"] = reporting_references(receipt["items"])
             result["_context_text"] = composed["text"]
             result["context_delivery"] = receipt["context_delivery"]
             return result
