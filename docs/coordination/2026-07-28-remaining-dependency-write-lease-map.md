@@ -2110,6 +2110,20 @@ Quarantine
   retrieval, grounding, embedding and host changes. The recovery report in
   `docs/plans/2026-11-28-antigravity-recovery.md` records the verification.
 
+- PR #223, the Antigravity audit repairs, merged on 2026-11-29 at
+  `c2a3fda02c444edbe36b797f662ce2d449fa5396` from
+  `1f5410fe3266382fbfe57e93f387c4722f06a128`. The release repaired
+  retrieval quality and latency, bounded citation delivery, branch embedding
+  indexing and the development Keycloak realm. All 420 checks mapped to the
+  original 14 acceptance criteria passed. The merge retained the recovery
+  checkpoint in its ancestry. [Pull request](https://github.com/onfire7777/Mnemosyne/pull/223)
+  and [pre-merge CI](https://github.com/onfire7777/Mnemosyne/actions/runs/46291780173).
+
+- PR #224, the release-ledger follow-up for PR #223, records the product
+  merge and this documentation change in the lifecycle history. The commit
+  and CI receipts for this entry are tracked in the
+  [pull request](https://github.com/onfire7777/Mnemosyne/pull/224).
+
 - PR #213: dependency lock update merged on 2026-10-04 at
   `34c521eecb12037dd611fb153e84c4aa5334fb47`, from exact reviewed head
   `c61332ba64a40e50b7739613ff09ce8d1af04941`. The only changed file was
