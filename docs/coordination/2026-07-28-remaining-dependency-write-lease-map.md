@@ -2119,6 +2119,11 @@ Quarantine
   checkpoint in its ancestry. [Pull request](https://github.com/onfire7777/Mnemosyne/pull/223)
   and [pre-merge CI](https://github.com/onfire7777/Mnemosyne/actions/runs/46291780173).
 
+- PR #224, the release-ledger follow-up for PR #223, records the product
+  merge and this documentation change in the lifecycle history. The commit
+  and CI receipts for this entry are tracked in the
+  [pull request](https://github.com/onfire7777/Mnemosyne/pull/224).
+
 - PR #213: dependency lock update merged on 2026-10-04 at
   `34c521eecb12037dd611fb153e84c4aa5334fb47`, from exact reviewed head
   `c61332ba64a40e50b7739613ff09ce8d1af04941`. The only changed file was
