@@ -148,3 +148,21 @@ def test_existing_canaries_index_in_turn_and_keep_user_scope(tmp_path):
         assert [row["id"] for row in engine.list_unembedded_targets("t", branch="main")["assertions"]] == [aid]
     finally:
         engine.close()
+
+
+def test_canary_worker_does_not_schedule_withheld_evidence(tmp_path):
+    engine = SqliteEngine(tmp_path)
+    try:
+        engine.branch("trial", kind="canary", tenant_id="t")
+        for text, metadata, tier, policy in [
+            ("Unreviewed observation.", {}, 5, {}),
+            ("Quarantined observation.", {"quarantine_reason": "pending review"}, 0, {}),
+            ("Text only.", {}, 0, {"embed_ok": False}),
+        ]:
+            cid = engine.append_evidence(Evidence("t", "u", "user", "chat", text,
+                trust_tier=tier, metadata=metadata, access_policy=policy), branch="trial")
+            with engine._connect("t") as conn:
+                conn.execute("UPDATE evidence SET embedding=NULL WHERE branch='trial' AND cid=?", (cid,))
+        assert engine.next_embedding_canary("t", "u") is None
+    finally:
+        engine.close()

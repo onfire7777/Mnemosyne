@@ -3618,9 +3618,12 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                        EXISTS (SELECT 1 FROM evidence e WHERE e.tenant_id = b.tenant_id
                            AND e.branch = b.name AND e.user_id = ? AND e.embedding IS NULL
                            AND e.erased = 0 AND e.retired_at IS NULL AND e.modality = 'text'
+                           AND e.trust_tier <= ?
+                           AND COALESCE(json_extract(e.metadata, '$.quarantine_reason'), '') = ''
+                           AND COALESCE(json_extract(e.access_policy, '$.embed_ok'), 1) != 0
                            AND e.source_type != 'learning_tool_result' AND e.content != ''))
                    ORDER BY (b.rowid <= ?), b.rowid LIMIT 1""",
-                (tenant_id, user_id, user_id, after),
+                (tenant_id, user_id, user_id, self.policy.max_trust_tier, after),
             ).fetchone()
             return (int(row[0]), str(row[1])) if row else None
 
