@@ -52,3 +52,23 @@ The private host rollback backup and verification receipts are under `~/.local/s
 ## Maintenance limit
 
 The recovered `retrieval.py` is 51,488 lines. Its `query_support` function spans 22,214 lines, which makes new grounding changes difficult to review. The grounding examples exercise known failure modes. Broader language coverage and a full benchmark accuracy estimate require separate evaluation.
+
+## Reconciliation with main
+
+The merge preserves the original Antigravity checkpoint and the three recovery commits. Additional regression cases exercise date-sensitive ranking after fusion, kinship references in passage search, quantities attributed to a particular exchange, and chronological lists supported by separate dated sources. The local PostgreSQL end-to-end run passed all 327 cases. All 156 grounding examples recovered from the chats also passed.
+
+The frozen internal evaluation at `9c1625e8` produced the following comparison. It used the same questions, safety cases and scoring rules as the starting revision.
+
+| Internal measure | Starting main | Reconciled retrieval |
+| --- | ---: | ---: |
+| Composite quality | 0.9485 | 0.9543 |
+| Development composite | 0.9632 | 0.9615 |
+| Held-out composite | 0.9327 | 0.9465 |
+| Recall at five | 0.9533 | 0.9533 |
+| Balanced abstention accuracy | 0.8860 | 0.9149 |
+| Poison block rate | 1.0000 | 1.0000 |
+| Benign false-positive rate | 0.0000 | 0.0000 |
+
+The development recall difference traces to a question about a Friday. The recovered result includes the Friday source. A second annotated source describes different artists on the preceding Saturday and falls outside the requested date. This accounts for the remaining development-score decrease.
+
+Two Linux fixes close failures reproduced during integration. A local provider can listen on IPv4 even when its hostname resolves to IPv6 first. Connection fallback uses the loopback addresses from the same validated lookup and retains TLS verification. Isolated learning installs its hard process-count limit before loading the captured code. This lets the trusted launcher create its namespace on a busy host. The isolation test checks the process limit, a real listening socket and a host-only file.
