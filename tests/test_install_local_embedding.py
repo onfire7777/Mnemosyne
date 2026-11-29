@@ -361,3 +361,46 @@ def test_keep_reembedding_obeys_the_installed_provider(tmp_path, monkeypatch, mo
     assert calls and set(calls) == {(model, dims)}
     assert manifest["reembed"]["model"] == model and manifest["reembed"]["after_space"]["dimensions"] == [dims]
     assert (dest / "retrieval_config.py").read_text() == config
+
+
+def test_keep_updates_local_services_and_clients_with_the_retained_space_and_socket(tmp_path, monkeypatch):
+    dest = tmp_path / "codex"
+    dest.mkdir()
+    (dest / "reader.json").write_text("{}")
+    model, dims = "Qwen/Qwen3-Embedding-0.6B", 1024
+    socket = tmp_path / "retained-state" / "retained.sock"
+    config = _load_emb().render_retrieval_config(mode="local", model=model, dims=dims, root=tmp_path, state=socket.parent)
+    config = config.replace("SOCKET = STATE / 'embedding.sock'", "SOCKET = STATE / 'retained.sock'")
+    (dest / "retrieval_config.py").write_text(config)
+    monkeypatch.setenv("MNEMOSYNE_LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+    launchd = tmp_path / "LaunchAgents"
+    launchd.mkdir()
+    recall = launchd / "com.jake.mnemosyne-recall.plist"
+    recall.write_bytes(plistlib.dumps({"Label": "com.jake.mnemosyne-recall", "EnvironmentVariables": {}}))
+    clients = tmp_path / "antigravity.json"
+    clients.write_text(json.dumps({"mcpServers": {"memory": {"command": "test", "env": {}}}}))
+    _load_install().install(dest, tmp_path / "backup", install_launchagents_flag=True, update_host_configs_flag=True,
+                            state_dir=tmp_path / "logs", launchd_dir=launchd, providers_python=tmp_path / "python",
+                            codex_config=tmp_path / "absent.toml", claude_config=tmp_path / "absent.json",
+                            antigravity_config=clients)
+    args = plistlib.loads((launchd / "com.jake.mnemosyne-embedding.plist").read_bytes())["ProgramArguments"]
+    assert all(args[args.index(flag)+1] == value for flag, value in
+               (("--model", model), ("--dims", str(dims)), ("--socket", str(socket))))
+    for env in (plistlib.loads(recall.read_bytes())["EnvironmentVariables"],
+                json.loads(clients.read_text())["mcpServers"]["memory"]["env"]):
+        assert (env["MNEMOSYNE_EMBEDDING_MODEL"], env["MNEMOSYNE_EMBEDDING_DIMS"],
+                env["MNEMOSYNE_EMBEDDING_SOCKET"]) == (model, str(dims), str(socket))
+    assert (dest / "retrieval_config.py").read_text() == config
+
+
+def test_keep_remote_configuration_rejects_local_host_rewiring_before_writes(tmp_path):
+    dest = tmp_path / "codex"
+    dest.mkdir()
+    (dest / "reader.json").write_text("{}")
+    config = _load_emb().render_retrieval_config(mode="openrouter", root=tmp_path)
+    (dest / "retrieval_config.py").write_text(config)
+    with pytest.raises(ValueError, match="requires a local vector space"):
+        _load_install().install(dest, tmp_path / "backup", install_launchagents_flag=True, launchd_dir=tmp_path / "daemons")
+    assert not (tmp_path / "backup").exists()
+    assert not (tmp_path / "daemons").exists()
+    assert (dest / "retrieval_config.py").read_text() == config

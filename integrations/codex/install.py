@@ -110,6 +110,7 @@ def render_embedding_plist(
     providers_python: Path,
     model: str,
     dims: int,
+    socket_path: Path | None = None,
 ) -> bytes:
     """Render LaunchAgent plist for the offline local MPS/CoreML embedding daemon."""
     payload = {
@@ -119,7 +120,7 @@ def render_embedding_plist(
             str(destination / "embedding_service.py"),
             "serve",
             "--socket",
-            str(state_dir / "embedding.sock"),
+            str(socket_path or state_dir / "embedding.sock"),
             "--model",
             model,
             "--dims",
@@ -148,6 +149,7 @@ def install_launchagents(
     providers_python: Path | None = None,
     model: str = "BAAI/bge-small-en-v1.5",
     dims: int = 384,
+    socket_path: Path | None = None,
 ) -> dict[str, str]:
     """Install/update Mnemosyne LaunchAgent plists for local Unix-socket embeddings."""
     target_launchd = Path(launchd_dir or Path.home() / "Library/LaunchAgents")
@@ -164,6 +166,7 @@ def install_launchagents(
     emb_bytes = render_embedding_plist(
         destination,
         state_dir=target_state,
+        socket_path=socket_path,
         providers_python=target_python,
         model=model,
         dims=dims,
@@ -180,7 +183,7 @@ def install_launchagents(
         for key in _STALE_EMBEDDING_ENV_KEYS:
             env.pop(key, None)
         env["MNEMOSYNE_EMBEDDING_PROVIDER"] = "local"
-        env["MNEMOSYNE_EMBEDDING_SOCKET"] = str(target_state / "embedding.sock")
+        env["MNEMOSYNE_EMBEDDING_SOCKET"] = str(socket_path or target_state / "embedding.sock")
         env["MNEMOSYNE_EMBEDDING_MODEL"] = model
         env["MNEMOSYNE_EMBEDDING_DIMS"] = str(int(dims))
         env["MNEMOSYNE_RECALL_EMBED_TIMEOUT"] = "1.5"
@@ -298,13 +301,14 @@ def update_host_configs(
     state_dir: Path | None = None,
     model: str = "BAAI/bge-small-en-v1.5",
     dims: int = 384,
+    socket_path: Path | None = None,
     codex_config: Path | None = None,
     claude_config: Path | None = None,
     antigravity_config: Path | None = None,
 ) -> dict[str, str]:
     """Surgically update Codex, Claude Code, and Antigravity MCP env blocks for local embeddings."""
     target_state = Path(state_dir or os.environ.get("MNEMOSYNE_HOST_STATE", Path.home() / ".local/state/mnemosyne"))
-    socket_path = target_state / "embedding.sock"
+    socket_path = socket_path or target_state / "embedding.sock"
     backup_dir = backup / "host-configs"
     codex_path = Path(codex_config or Path.home() / ".codex/config.toml")
     claude_path = Path(claude_config or Path.home() / ".claude.json")
@@ -343,25 +347,29 @@ def update_host_configs(
     return updated
 
 
-def _retained_embedding_provider(config_path, *, provider, model, dims, socket_path):
+def _retained_embedding_config(config_path, *, model, dims, socket_path):
     """Resolve the exact configured provider before modifying any installed files."""
     config = runpy.run_path(str(config_path))
     expected_model = config.get("MODEL")
     expected_dims = config.get("DIMENSIONS")
     if not isinstance(expected_model, str) or not expected_model.strip() or type(expected_dims) is not int or expected_dims <= 0:
-        raise ValueError("keep-mode re-embedding requires MODEL and DIMENSIONS in retrieval_config.py")
+        raise ValueError("keep mode requires MODEL and DIMENSIONS in retrieval_config.py")
     if (model is not None and model != expected_model) or (dims is not None and dims != expected_dims):
         raise ValueError("keep-mode embedding overrides must match the retained vector space")
     if socket_path is not None and (not config.get("SOCKET") or Path(socket_path) != Path(config["SOCKET"])):
         raise ValueError("keep-mode embedding socket must match the retained provider")
+    return config
+
+
+def _retained_embedding_provider(config, provider):
     if provider is None:
         factory = config.get("embedding_provider")
         if not callable(factory):
             raise ValueError("keep-mode re-embedding requires the configured embedding_provider")
         provider = factory()
-    if getattr(provider, "model", None) != expected_model or getattr(provider, "dims", None) != expected_dims:
+    if getattr(provider, "model", None) != config["MODEL"] or getattr(provider, "dims", None) != config["DIMENSIONS"]:
         raise ValueError("re-embedding provider does not match the retained vector space")
-    return provider, expected_model, expected_dims
+    return provider
 
 
 def install(
@@ -406,12 +414,27 @@ def install(
     if reembed and not confirm_vector_space_switch:
         raise ValueError("running --reembed requires confirm_vector_space_switch=True")
 
+    local_host_update = install_launchagents_flag or update_host_configs_flag
     retained = None
-    if reembed and effective_mode == "keep":
-        retained = _retained_embedding_provider(
-            destination / "retrieval_config.py", provider=reembed_provider, model=embedding_model,
-            dims=embedding_dims, socket_path=embedding_socket,
+    if effective_mode == "keep" and (reembed or local_host_update):
+        retained = _retained_embedding_config(
+            destination / "retrieval_config.py", model=embedding_model, dims=embedding_dims,
+            socket_path=embedding_socket,
         )
+        if reembed:
+            reembed_provider = _retained_embedding_provider(retained, reembed_provider)
+    if local_host_update and not (effective_mode == "local" or (retained and retained.get("SOCKET"))):
+        raise ValueError("Updating local embedding services and host configurations requires a local vector space")
+
+    emb_mod = _load_sibling_module("embedding_service.py", "_mnemosyne_install_embedding_service")
+    target_state = Path(state_dir or os.environ.get("MNEMOSYNE_HOST_STATE", Path.home() / ".local/state/mnemosyne"))
+    local_preset = {}
+    service_socket = target_state / "embedding.sock"
+    if effective_mode == "local":
+        local_preset = emb_mod.resolve_local_model(embedding_model, embedding_dims)
+    elif local_host_update:
+        local_preset = {"model": retained["MODEL"], "dims": retained["DIMENSIONS"]}
+        service_socket = Path(retained["SOCKET"])
 
     backup.mkdir(parents=True, mode=0o700, exist_ok=False)
     if (destination / "active-release.json").exists():
@@ -431,12 +454,6 @@ def install(
         reranker_bytes = rt_mod.render_reranker_service().encode("utf-8")
         manifest["files"]["reranker_service.py"] = _atomic_write_bytes(destination, reranker_path, reranker_bytes)
 
-    emb_mod = _load_sibling_module("embedding_service.py", "_mnemosyne_install_embedding_service")
-    target_state = Path(state_dir or os.environ.get("MNEMOSYNE_HOST_STATE", Path.home() / ".local/state/mnemosyne"))
-    local_preset = {}
-    if effective_mode == "local" or install_launchagents_flag or update_host_configs_flag:
-        local_preset = emb_mod.resolve_local_model(embedding_model, embedding_dims)
-
     if reembed:
         from mnemosyne.hosts.query_embedding import (
             UnixSocketEmbeddingProvider,
@@ -445,7 +462,7 @@ def install(
         from mnemosyne.sqlite_engine import SqliteEngine
 
         if retained is not None:
-            reembed_provider, re_model, re_dims = retained
+            re_model, re_dims = retained["MODEL"], retained["DIMENSIONS"]
         elif effective_mode in {"openrouter-4096", "openrouter-1024"}:
             re_model = embedding_model or "qwen/qwen3-embedding-8b"
             re_dims = (1024 if effective_mode == "openrouter-1024" else 4096) if embedding_dims is None else int(embedding_dims)
@@ -528,6 +545,7 @@ def install(
             backup,
             launchd_dir=launchd_dir,
             state_dir=target_state,
+            socket_path=service_socket,
             providers_python=providers_python,
             model=local_preset["model"],
             dims=local_preset["dims"],
@@ -537,6 +555,7 @@ def install(
         manifest["host_configs"] = update_host_configs(
             backup,
             state_dir=target_state,
+            socket_path=service_socket,
             model=local_preset["model"],
             dims=local_preset["dims"],
             codex_config=codex_config,
