@@ -13,6 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -22,6 +23,7 @@ import threading
 import tomllib
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 import uuid
 
 import pytest
@@ -159,6 +161,7 @@ def _unix_rpc(
 # =============================================================================
 
 
+@patch.dict(os.environ)
 def test_tier4_scenario1_codex_coding_session_noise_filtering_consolidation_and_compact_delivery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
