@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import shutil
 import tempfile
 import tomllib
@@ -342,6 +343,27 @@ def update_host_configs(
     return updated
 
 
+def _retained_embedding_provider(config_path, *, provider, model, dims, socket_path):
+    """Resolve the exact configured provider before modifying any installed files."""
+    config = runpy.run_path(str(config_path))
+    expected_model = config.get("MODEL")
+    expected_dims = config.get("DIMENSIONS")
+    if not isinstance(expected_model, str) or not expected_model.strip() or type(expected_dims) is not int or expected_dims <= 0:
+        raise ValueError("keep-mode re-embedding requires MODEL and DIMENSIONS in retrieval_config.py")
+    if (model is not None and model != expected_model) or (dims is not None and dims != expected_dims):
+        raise ValueError("keep-mode embedding overrides must match the retained vector space")
+    if socket_path is not None and (not config.get("SOCKET") or Path(socket_path) != Path(config["SOCKET"])):
+        raise ValueError("keep-mode embedding socket must match the retained provider")
+    if provider is None:
+        factory = config.get("embedding_provider")
+        if not callable(factory):
+            raise ValueError("keep-mode re-embedding requires the configured embedding_provider")
+        provider = factory()
+    if getattr(provider, "model", None) != expected_model or getattr(provider, "dims", None) != expected_dims:
+        raise ValueError("re-embedding provider does not match the retained vector space")
+    return provider, expected_model, expected_dims
+
+
 def install(
     destination,
     backup,
@@ -384,6 +406,13 @@ def install(
     if reembed and not confirm_vector_space_switch:
         raise ValueError("running --reembed requires confirm_vector_space_switch=True")
 
+    retained = None
+    if reembed and effective_mode == "keep":
+        retained = _retained_embedding_provider(
+            destination / "retrieval_config.py", provider=reembed_provider, model=embedding_model,
+            dims=embedding_dims, socket_path=embedding_socket,
+        )
+
     backup.mkdir(parents=True, mode=0o700, exist_ok=False)
     if (destination / "active-release.json").exists():
         shutil.copy2(destination / "active-release.json", backup / "active-release.json")
@@ -404,9 +433,9 @@ def install(
 
     emb_mod = _load_sibling_module("embedding_service.py", "_mnemosyne_install_embedding_service")
     target_state = Path(state_dir or os.environ.get("MNEMOSYNE_HOST_STATE", Path.home() / ".local/state/mnemosyne"))
-    local_preset = emb_mod.resolve_local_model(embedding_model, embedding_dims)
-    target_local_model = local_preset["model"]
-    target_local_dims = local_preset["dims"]
+    local_preset = {}
+    if effective_mode == "local" or install_launchagents_flag or update_host_configs_flag:
+        local_preset = emb_mod.resolve_local_model(embedding_model, embedding_dims)
 
     if reembed:
         from mnemosyne.hosts.query_embedding import (
@@ -415,12 +444,14 @@ def install(
         )
         from mnemosyne.sqlite_engine import SqliteEngine
 
-        if effective_mode in {"openrouter-4096", "openrouter-1024"}:
+        if retained is not None:
+            reembed_provider, re_model, re_dims = retained
+        elif effective_mode in {"openrouter-4096", "openrouter-1024"}:
             re_model = embedding_model or "qwen/qwen3-embedding-8b"
             re_dims = (1024 if effective_mode == "openrouter-1024" else 4096) if embedding_dims is None else int(embedding_dims)
         else:
-            re_model = target_local_model
-            re_dims = target_local_dims
+            re_model = local_preset["model"]
+            re_dims = local_preset["dims"]
         engine = SqliteEngine(Path(store_path or (destination.parent / "codex-memory")))
         try:
             provider = reembed_provider
@@ -470,8 +501,8 @@ def install(
         if effective_mode == "local":
             rendered = emb_mod.render_retrieval_config(
                 mode="local",
-                model=target_local_model,
-                dims=target_local_dims,
+                model=local_preset["model"],
+                dims=local_preset["dims"],
                 root=destination.parent,
                 state=target_state,
                 tenant_id=tenant_id,
@@ -498,16 +529,16 @@ def install(
             launchd_dir=launchd_dir,
             state_dir=target_state,
             providers_python=providers_python,
-            model=target_local_model,
-            dims=target_local_dims,
+            model=local_preset["model"],
+            dims=local_preset["dims"],
         )
 
     if update_host_configs_flag:
         manifest["host_configs"] = update_host_configs(
             backup,
             state_dir=target_state,
-            model=target_local_model,
-            dims=target_local_dims,
+            model=local_preset["model"],
+            dims=local_preset["dims"],
             codex_config=codex_config,
             claude_config=claude_config,
             antigravity_config=antigravity_config,

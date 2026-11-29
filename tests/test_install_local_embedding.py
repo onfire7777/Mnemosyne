@@ -318,3 +318,46 @@ def test_install_reembed_openrouter_uses_openrouter_provider(tmp_path, monkeypat
     ]
     assert manifest["reembed"]["after_space"]["dimensions"] == [1024]
     assert "qwen/qwen3-embedding-8b" in (dest / "retrieval_config.py").read_text()
+
+
+@pytest.mark.parametrize(("mode", "model", "dims"), [
+    ("openrouter", "qwen/qwen3-embedding-8b", 4096), ("local", "BAAI/bge-small-en-v1.5", 384),
+])
+def test_keep_reembedding_obeys_the_installed_provider(tmp_path, monkeypatch, mode, model, dims):
+    installer, emb = _load_install(), _load_emb()
+    dest = tmp_path / "codex"
+    dest.mkdir()
+    (dest / "reader.json").write_text("{}")
+    config = emb.render_retrieval_config(mode=mode, model=model, dims=dims, root=tmp_path, state=tmp_path)
+    (dest / "retrieval_config.py").write_text(config)
+    if mode == "openrouter":
+        (dest / "openrouter-api-key").write_text("test-only")
+    store = tmp_path / "codex-memory"
+    engine = SqliteEngine(store)
+    cid = engine.append_evidence(Evidence(tenant_id="personal", user_id="jake", actor="user", source_type="chat",
+                                          content="Keep the configured space.", embedding=[1.0, 0.0]))
+    engine.close()
+    backup = tmp_path / "backup"
+    wrong = emb.DeterministicTestBackend("other-model", dims)
+    with pytest.raises(ValueError, match="retained vector space"):
+        installer.install(dest, backup, reembed=True, confirm_vector_space_switch=True, store_path=store,
+                          reembed_provider=wrong)
+    assert not backup.exists()
+    engine = SqliteEngine(store)
+    assert engine.get_evidence("personal", cid).embedding == [1.0, 0.0]
+    engine.close()
+
+    from mnemosyne.hosts.query_embedding import UnixSocketEmbeddingProvider
+    from mnemosyne.retrieval import HttpEmbeddingProvider
+
+    calls = []
+    def embed_many(provider, texts):
+        calls.append((provider.model, provider.dims))
+        return [[1.0] + [0.0] * (provider.dims - 1) for text in texts]
+
+    monkeypatch.setattr(HttpEmbeddingProvider if mode == "openrouter" else UnixSocketEmbeddingProvider,
+                        "embed_many", embed_many)
+    manifest = installer.install(dest, backup, reembed=True, confirm_vector_space_switch=True, store_path=store)
+    assert calls and set(calls) == {(model, dims)}
+    assert manifest["reembed"]["model"] == model and manifest["reembed"]["after_space"]["dimensions"] == [dims]
+    assert (dest / "retrieval_config.py").read_text() == config
