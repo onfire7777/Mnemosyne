@@ -863,6 +863,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         self._connections: dict[str, sqlite3.Connection] = {}
         self._mental_model_guard_state: tuple[str, sqlite3.Connection] | None = None
         self._source_transaction_state: dict[str, Any] | None = None
+        self._embedding_batch_connection: sqlite3.Connection | None = None
         self._source_operation_depth = 0
         self._integrity_checked: set[str] = set()
         self._retrieval_result_cache_nonce = secrets.token_hex(16)
@@ -3235,6 +3236,28 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
             return True
 
+    @contextmanager
+    def embedding_transaction(self, tenant_id: str):
+        """Commit an offline batch of embedding updates and its cache invalidation together."""
+        with self._lock:
+            conn = self._connect(tenant_id)
+            if conn.in_transaction or self._embedding_batch_connection is not None:
+                raise RuntimeError("embedding migration requires its own transaction")
+            conn.execute("BEGIN IMMEDIATE")
+            self._embedding_batch_connection = conn
+            try:
+                with conn:
+                    yield conn
+            finally:
+                self._embedding_batch_connection = None
+
+    def _embedding_write(self, conn: sqlite3.Connection, *, source=False):
+        if self._embedding_batch_connection is not None:
+            if conn is not self._embedding_batch_connection or not conn.in_transaction:
+                raise RuntimeError("embedding migration connection mismatch")
+            return nullcontext()
+        return self._source_write(conn) if source else conn
+
     def set_evidence_embedding(
         self,
         tenant_id: str,
@@ -3248,7 +3271,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
     ) -> bool:
         # The missing check and policy snapshot must share the write lock
         # across independently opened engines, not only this instance's RLock.
-        with self.source_transaction(tenant_id, branch), self._source_operation(tenant_id, branch):
+        with self._lock, ExitStack() as scope:
+            if self._embedding_batch_connection is None:
+                scope.enter_context(self.source_transaction(tenant_id, branch))
+            scope.enter_context(self._source_operation(tenant_id, branch))
             conn = self._connect(tenant_id)
             ev = self._fetch_evidence(tenant_id, cid, branch)
             if ev is None or ev.erased or (only_if_missing and ev.embedding):
@@ -3258,7 +3284,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 access_policy=ev.access_policy,
                 erased=ev.erased,
             ):
-                with self._source_write(conn):
+                with self._embedding_write(conn, source=True):
                     self._audit_row(
                         conn,
                         tenant_id,
@@ -3281,7 +3307,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 sensitivity=int(ev.sensitivity),
                 access_policy=ev.access_policy,
             )
-            with self._source_write(conn):
+            with self._embedding_write(conn, source=True):
                 self._write_evidence_mutable(conn, ev)
                 self._audit_row(
                     conn,
@@ -3346,7 +3372,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if row is None:
                 return False
             if embedding is None:
-                with conn:
+                with self._embedding_write(conn):
                     conn.execute(
                         "UPDATE assertions SET embedding = NULL "
                         "WHERE tenant_id = ? AND branch = ? AND id = ?",
@@ -3368,7 +3394,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             ) or not self._sources_allow_embedding_sql(
                 conn, tenant_id, branch, source_cids
             ):
-                with conn:
+                with self._embedding_write(conn):
                     self._audit_row(
                         conn,
                         tenant_id,
@@ -3381,7 +3407,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                 return False
             blob = pack_embedding([float(v) for v in embedding])
-            with conn:
+            with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE assertions SET embedding = ? "
                     "WHERE tenant_id = ? AND branch = ? AND id = ?",
@@ -3410,7 +3436,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if row is None:
                 return False
             if embedding is None:
-                with conn:
+                with self._embedding_write(conn):
                     conn.execute(
                         "UPDATE observations SET embedding = NULL "
                         "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
@@ -3432,7 +3458,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             ) or not self._sources_allow_embedding_sql(
                 conn, tenant_id, branch, source_cids
             ):
-                with conn:
+                with self._embedding_write(conn):
                     self._audit_row(
                         conn,
                         tenant_id,
@@ -3444,7 +3470,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                 return False
             blob = pack_embedding([float(v) for v in embedding])
-            with conn:
+            with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE observations SET embedding = ? "
                     "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
@@ -3471,7 +3497,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if row is None:
                 return False
             if embedding is None:
-                with conn:
+                with self._embedding_write(conn):
                     conn.execute(
                         "UPDATE preferences SET embedding = NULL WHERE tenant_id = ? AND id = ?",
                         (tenant_id, pref_id),
@@ -3487,7 +3513,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 access_policy=pref.access_policy,
                 status=pref.status,
             ):
-                with conn:
+                with self._embedding_write(conn):
                     self._audit_row(
                         conn,
                         tenant_id,
@@ -3499,7 +3525,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                 return False
             blob = pack_embedding([float(v) for v in embedding])
-            with conn:
+            with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE preferences SET embedding = ? WHERE tenant_id = ? AND id = ?",
                     (blob, tenant_id, pref_id),
@@ -3530,7 +3556,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 maint = json.loads(row["maintenance"] or "{}")
                 if isinstance(maint, dict) and "embedding" in maint:
                     maint.pop("embedding", None)
-                with conn:
+                with self._embedding_write(conn):
                     conn.execute(
                         "UPDATE knowledge_pages SET embedding = NULL, maintenance = ? "
                         "WHERE tenant_id = ? AND branch = ? AND page_id = ?",
@@ -3552,7 +3578,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             ) or not self._sources_allow_embedding_sql(
                 conn, tenant_id, branch, source_cids
             ):
-                with conn:
+                with self._embedding_write(conn):
                     self._audit_row(
                         conn,
                         tenant_id,
@@ -3564,7 +3590,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                 return False
             blob = pack_embedding([float(v) for v in embedding])
-            with conn:
+            with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE knowledge_pages SET embedding = ? "
                     "WHERE tenant_id = ? AND branch = ? AND page_id = ?",

@@ -557,3 +557,34 @@ def test_media_embedding_uses_retrieval_config_provider(tmp_path, monkeypatch):
         sys.modules.pop("retrieval_config", None)
         if saved_rc is not None:
             sys.modules["retrieval_config"] = saved_rc
+
+
+def test_offline_reembedding_rolls_back_all_branches_and_cache_on_readback_failure(tmp_path, monkeypatch):
+    emb = _load_embedding_service()
+    engine = SqliteEngine(tmp_path / "store")
+    try:
+        old = [1.0, 0.0]
+        engine.branch("draft", tenant_id="tenant")
+        items = [(branch, engine.append_evidence(Evidence(tenant_id="tenant", user_id="user", actor="user",
+                  source_type="chat", branch=branch, content="Evidence for " + branch, embedding=old), branch=branch))
+                 for branch in ("main", "draft")]
+        conn = engine._connect("tenant")
+        with conn:
+            conn.execute("INSERT INTO embedding_cache (tenant_id,cache_key,model_id,embedding,dims,sensitivity,created_at)"
+                         " VALUES ('tenant','cache','old',X'00',2,0,'2026-01-01T00:00:00Z')")
+        backend = emb.DeterministicTestBackend("new", 4)
+        def interrupt(*args):
+            assert all(len(engine.get_evidence("tenant", cid, branch).embedding) == 4 for branch, cid in items)
+            assert conn.execute("SELECT count(*) FROM embedding_cache").fetchone()[0] == 0
+            raise RuntimeError("interrupted readback")
+        with monkeypatch.context() as patch:
+            patch.setattr(emb, "_verify_sqlite_table_dims", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted readback"):
+                emb.reembed_store(engine, "tenant", backend, model="new", dims=4, branch="ALL", confirm_reembed=True)
+        assert not conn.in_transaction
+        assert all(engine.get_evidence("tenant", cid, branch).embedding == old for branch, cid in items)
+        assert conn.execute("SELECT count(*) FROM embedding_cache").fetchone()[0] == 1
+        result = emb.reembed_store(engine, "tenant", backend, model="new", dims=4, branch="ALL", confirm_reembed=True)
+        assert result["after_space"]["dimensions"] == [4]
+    finally:
+        engine.close()

@@ -17,6 +17,7 @@ import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from contextlib import nullcontext
 import math
 import os
 from pathlib import Path
@@ -794,6 +795,9 @@ def reembed_store(
             "planned_total": sum(counts.values()),
         }
 
+    if hasattr(engine, "_connect") and not callable(getattr(engine, "embedding_transaction", None)):
+        raise ValueError("SQLite re-embedding requires an engine with transactional embedding updates")
+
     if backup_path is not None and hasattr(engine, "_tenant_db_path"):
         _backup_sqlite_store(engine, tenant_id, Path(backup_path))
 
@@ -823,68 +827,73 @@ def reembed_store(
                 paired.append((row, normed))
         computed[table] = paired
 
-    # Phase 2: persist all vectors and clear stale SQLite embedding_cache.
-    embedded_counts = {table: 0 for table in targets}
-    for row, vec in computed["evidence"]:
-        ok = engine.set_evidence_embedding(
-            tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-        )
-        if not ok:
-            raise RuntimeError("An evidence record became unavailable during re-embedding")
-        embedded_counts["evidence"] += 1
-
-    if hasattr(engine, "set_assertion_embedding"):
-        for row, vec in computed["assertions"]:
-            if engine.set_assertion_embedding(
+    batch = engine.embedding_transaction(tenant_id) if hasattr(engine, "embedding_transaction") else nullcontext(None)
+    with batch as batch_conn:
+        if batch_conn is not None and _collect_reembed_targets(engine, tenant_id, branch=branch_label) != targets:
+            raise RuntimeError("Embeddable records changed during vector computation; retry the migration")
+        # Phase 2: persist all vectors and clear stale SQLite embedding_cache.
+        embedded_counts = {table: 0 for table in targets}
+        for row, vec in computed["evidence"]:
+            ok = engine.set_evidence_embedding(
                 tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+            )
+            if not ok:
+                raise RuntimeError("An evidence record became unavailable during re-embedding")
+            embedded_counts["evidence"] += 1
+
+        if hasattr(engine, "set_assertion_embedding"):
+            for row, vec in computed["assertions"]:
+                if engine.set_assertion_embedding(
+                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+                ):
+                    embedded_counts["assertions"] += 1
+                else:
+                    raise RuntimeError("A assertions record became unavailable during re-embedding")
+
+        if hasattr(engine, "set_observation_embedding"):
+            for row, vec in computed["observations"]:
+                if engine.set_observation_embedding(
+                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+                ):
+                    embedded_counts["observations"] += 1
+                else:
+                    raise RuntimeError("A observations record became unavailable during re-embedding")
+
+        if hasattr(engine, "set_preference_embedding"):
+            for row, vec in computed["preferences"]:
+                if engine.set_preference_embedding(
+                    tenant_id, row["id"], vec, source=target_space.model, only_if_missing=False
+                ):
+                    embedded_counts["preferences"] += 1
+                else:
+                    raise RuntimeError("A preferences record became unavailable during re-embedding")
+
+        if hasattr(engine, "set_knowledge_page_embedding"):
+            for row, vec in computed["knowledge_pages"]:
+                if engine.set_knowledge_page_embedding(
+                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+                ):
+                    embedded_counts["knowledge_pages"] += 1
+                else:
+                    raise RuntimeError("A knowledge_pages record became unavailable during re-embedding")
+
+        if batch_conn is not None:
+            batch_conn.execute("DELETE FROM embedding_cache WHERE tenant_id = ?", (tenant_id,))
+
+        # Phase 3: readback verification across evidence content/dims and all projection tables.
+        for row, _vec in computed["evidence"]:
+            saved = engine.get_evidence(tenant_id, row["id"], row["branch"])
+            if (
+                saved is None
+                or not saved.embedding
+                or len(saved.embedding) != target_space.dims
+                or hashlib.sha256(saved.content.encode("utf-8")).hexdigest()
+                != evidence_hashes[(row["branch"], row["id"])]
             ):
-                embedded_counts["assertions"] += 1
+                raise RuntimeError("Re-embedding readback verification failed")
+        _verify_sqlite_table_dims(engine, tenant_id, computed, target_space.dims)
 
-    if hasattr(engine, "set_observation_embedding"):
-        for row, vec in computed["observations"]:
-            if engine.set_observation_embedding(
-                tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-            ):
-                embedded_counts["observations"] += 1
-
-    if hasattr(engine, "set_preference_embedding"):
-        for row, vec in computed["preferences"]:
-            if engine.set_preference_embedding(
-                tenant_id, row["id"], vec, source=target_space.model, only_if_missing=False
-            ):
-                embedded_counts["preferences"] += 1
-
-    if hasattr(engine, "set_knowledge_page_embedding"):
-        for row, vec in computed["knowledge_pages"]:
-            if engine.set_knowledge_page_embedding(
-                tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-            ):
-                embedded_counts["knowledge_pages"] += 1
-
-    if hasattr(engine, "_connect"):
-        conn = engine._connect(tenant_id)
-        lock = getattr(engine, "_lock", None)
-        if lock is not None:
-            with lock, conn:
-                conn.execute("DELETE FROM embedding_cache WHERE tenant_id = ?", (tenant_id,))
-        else:
-            with conn:
-                conn.execute("DELETE FROM embedding_cache WHERE tenant_id = ?", (tenant_id,))
-
-    # Phase 3: readback verification across evidence content/dims and all projection tables.
-    for row, _vec in computed["evidence"]:
-        saved = engine.get_evidence(tenant_id, row["id"], row["branch"])
-        if (
-            saved is None
-            or not saved.embedding
-            or len(saved.embedding) != target_space.dims
-            or hashlib.sha256(saved.content.encode("utf-8")).hexdigest()
-            != evidence_hashes[(row["branch"], row["id"])]
-        ):
-            raise RuntimeError("Re-embedding readback verification failed")
-    _verify_sqlite_table_dims(engine, tenant_id, computed, target_space.dims)
-
-    after_space = inspect_store_vector_space(engine, tenant_id, branch=branch_label)
+        after_space = inspect_store_vector_space(engine, tenant_id, branch=branch_label)
     elapsed = round(time.monotonic() - t0, 3)
     return {
         "dry_run": False,
