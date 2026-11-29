@@ -861,6 +861,16 @@ def _extract_query_facets(query: str) -> list[set[str]]:
         if len(q_facets) >= 2:
             return q_facets
 
+    # In a comparison with named alternatives, the opening question describes
+    # their shared predicate. Diversifying on it can promote an unrelated source
+    # which mentions the predicate but neither alternative.
+    prompt, comma, alternatives = query.partition(",")
+    if (
+        comma and re.match(r"\s*(?:who|what|which)\b", prompt, re.I)
+        and re.search(r"\b(?:first|last|earlier|later|earliest|latest)\b", prompt, re.I)
+        and re.search(r"\bor\b", alternatives, re.I)
+    ):
+        query = alternatives
     cleaned = re.sub(
         r"^(?:(?:what|which)\s+(?:[a-z]+\s+){0,3}?(?:is|are|was|were|did|do|does)\s+(?:i\s+[a-z]+\s+(?:first|last|most\s+recently)[,\s]*|(?:the\s+)?)|(?:tell\s+me\s+about\s+(?:the\s+)?)|(?:how\s+(?:many|much)\s+(?:total\s+)?))",
         "",
@@ -1082,7 +1092,16 @@ def _hit_window_bounds(
                         interval = cand
                         break
                 if interval is None:
-                    interval = first_interval
+                    # A date in one turn does not date an entire conversation.
+                    # Keep the recorded time available for topical recall when
+                    # none of the turn-level anchors intersects the window.
+                    recorded = times.get(hit.id)
+                    multiple_speakers = (
+                        hit.kind == "evidence" and not bare_happen and recorded is not None
+                        and re.search(r"^user:\s", hit.text, re.I | re.M)
+                        and re.search(r"^assistant:\s", hit.text, re.I | re.M)
+                    )
+                    interval = (recorded, recorded) if multiple_speakers else first_interval
         if interval is None:
             source_created = times.get(hit.id) if not bare_happen else None
             if source_created is not None:

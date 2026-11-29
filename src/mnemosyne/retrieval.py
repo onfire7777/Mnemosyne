@@ -4912,7 +4912,9 @@ def _has_semantically_verified_hit(hits: Sequence[Hit]) -> bool:
     return False
 
 
-def _extract_user_grounding_text(text: str, allow_assistant: bool = False) -> str:
+def _extract_user_grounding_text(
+    text: str, allow_assistant: bool = False, *, require_user: bool = False
+) -> str:
     if allow_assistant:
         return text
     lines = text.splitlines()
@@ -4933,7 +4935,7 @@ def _extract_user_grounding_text(text: str, allow_assistant: bool = False) -> st
         elif not in_assistant:
             user_lines.append(line)
     extracted = "\n".join(user_lines).strip()
-    return extracted if extracted else text
+    return extracted if require_user or extracted else text
 
 
 _QS_ISO_DATE_RE = re.compile(
@@ -24675,10 +24677,18 @@ def query_support(
             re.I,
         )
     )
+    personal_recall = bool(
+        re.search(r"\b(?:I|my|mine|myself)\b", query, re.I)
+        and not re.search(r"\b(?:you|your|assistant)\b", query, re.I)
+    )
     user_hit_texts = [
-        _extract_user_grounding_text(t, allow_assistant=allow_assistant)
+        _extract_user_grounding_text(t, allow_assistant=allow_assistant, require_user=personal_recall)
         for t in hit_texts
     ]
+    # A suggestion in an assistant turn cannot attest to the user's own action.
+    # Score personal recollections against the same speakers used for grounding.
+    term_texts = user_hit_texts if personal_recall else hit_texts
+    personal_dialogue = personal_recall and hit_texts != user_hit_texts
     (
         query_date_specs,
         hit_anchor_norms,
@@ -29905,6 +29915,13 @@ def query_support(
     _has_factual_find = any(_is_factual_find_at(_ti) for _ti in range(len(_qa_low)))
     q_toks_clean = tokenize(re.sub(r"(?i)\b\w+n['’]t\b", " ", query))
     _q_toks_clean_low = [t.lower() for t in q_toks_clean]
+    # When recalling one event, a verb repeated across unrelated turns is weak
+    # evidence for its object. For counts and alternatives, the action still
+    # identifies which events belong in the answer.
+    aggregate_or_alternative = re.search(
+        r"\b(?:how (?:many|much|often)|in addition to|or)\b", query, re.I
+    )
+    boost_action_terms = not has_than_vs_comp and (not personal_dialogue or bool(aggregate_or_alternative))
     for tok_i, token in enumerate(q_toks_clean):
         if token.lower() == "does":
             continue
@@ -29957,11 +29974,11 @@ def query_support(
         )
         if norm in proper_noun_norms_set:
             base_w = 3.5
-        elif norm in _q_action_verb_norms and not has_than_vs_comp:
+        elif boost_action_terms and norm in _q_action_verb_norms:
             base_w = 12.0
-        elif norm in _q_wh_obj_norms and not has_than_vs_comp:
+        elif boost_action_terms and norm in _q_wh_obj_norms:
             base_w = max(1.5, 12.0 / max(1, len(_q_wh_obj_norms)))
-        elif norm in _q_action_obj_norms and not has_than_vs_comp:
+        elif boost_action_terms and norm in _q_action_obj_norms:
             base_w = 9.5
         elif norm in _FOCAL_OBJECT_TERMS:
             base_w = 3.0
@@ -29995,7 +30012,7 @@ def query_support(
 
         # Dynamic corpus IDF: log((N + 1) / (df + 0.5)), keeping matched terms at >= 1.0
         df = 0
-        for idx, text in enumerate(hit_texts):
+        for idx, text in enumerate(term_texts):
             if (
                 idx < len(hit_anchor_norms)
                 and _term_matches_cands(norm, list(hit_anchor_norms[idx]))
@@ -30018,7 +30035,7 @@ def query_support(
             dynamic_factor = max(1.0, min(2.0, corpus_idf / 1.5))
         term_weights[term] = base_w * dynamic_factor
 
-    if (_has_embedded_qa_verb or (_qa_to_inf_last_v >= 0 and (_has_factual_tell or _has_factual_ask))) and not has_than_vs_comp:
+    if boost_action_terms and (_has_embedded_qa_verb or (_qa_to_inf_last_v >= 0 and (_has_factual_tell or _has_factual_ask))):
         _active_act_terms = [t for t in query_terms if t.lower() in _q_action_verb_norms]
         if len(_active_act_terms) >= 2:
             _non_act_w = sum(
@@ -30087,7 +30104,7 @@ def query_support(
         }
 
     evidence_terms: list[str] = []
-    for idx, text in enumerate(hit_texts):
+    for idx, text in enumerate(term_texts):
         evidence_terms.extend(_hit_toks_with_variants(text, min_len=3))
         if idx < len(hit_anchor_norms):
             evidence_terms.extend(

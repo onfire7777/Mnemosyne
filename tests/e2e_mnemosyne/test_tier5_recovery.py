@@ -34,6 +34,25 @@ def test_grounding_preserves_subject_predicate_and_attribute(source, question, s
         assert score <= 0.35
 
 
+def test_personal_recall_attributes_concert_purchase_to_the_speaker():
+    question = "Where did I buy the concert ticket?"
+    suggested = "Assistant: You could buy the concert ticket at the theater."
+    for text in (suggested, "User: I went to the park.\n" + suggested):
+        hit = Hit(id="ticket", tenant_id="tenant", kind="evidence", branch="main",
+                  text=text, score=1.0, channel="lexical")
+        assert query_support(question, [hit])["score"] <= 0.35
+    confirmed = Hit(id="ticket", tenant_id="tenant", kind="evidence", branch="main",
+                    text="User: I bought the concert ticket at the theater.\nAssistant: Enjoy the show!",
+                    score=1.0, channel="lexical")
+    assert query_support(question, [confirmed])["score"] >= 0.7
+
+    unrelated = Hit(id="instrument", tenant_id="tenant", kind="evidence", branch="main",
+                    text="User: I initially thought my lamp was a vase. I borrowed a musical instrument.\nAssistant: Interesting!",
+                    score=1.0, channel="lexical")
+    result = query_support("What instrument did I initially think was a violin?", [unrelated])
+    assert result["score"] < result["threshold"]
+
+
 def test_external_rank_cannot_reintroduce_future_sessions_or_orphan_replies():
     now = datetime(2026, 11, 1, tzinfo=UTC)
     later = datetime(2026, 12, 1, tzinfo=UTC)

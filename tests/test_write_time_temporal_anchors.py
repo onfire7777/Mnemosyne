@@ -434,6 +434,25 @@ def test_redacted_read_never_leaks_unredacted_temporal_anchors(
 # ---------------------------------------------------------------------------
 
 
+def test_an_unrelated_turn_date_does_not_replace_a_conversation_timestamp() -> None:
+    recorded = datetime(2026, 5, 8, 9, tzinfo=UTC)
+    window = TimeWindow(
+        axis="event", label="May", start=datetime(2026, 5, 1, tzinfo=UTC),
+        end=datetime(2026, 6, 1, tzinfo=UTC), rest="Which desk did I buy?",
+    )
+    hit = Hit(
+        id="desk", kind="evidence", tenant_id="t", branch="main", score=1.0,
+        channel="candidate", text="User: I bought an oak desk.\nAssistant: Your delivery is next month.",
+        metadata={"temporal_anchors": ["2026-06-08"]},
+    )
+    times = {hit.id: recorded}
+    assert _hit_window_bounds(hit, window, times, bare_happen=False) == (recorded, recorded)
+    anchored = (datetime(2026, 6, 8, tzinfo=UTC), datetime(2026, 6, 9, tzinfo=UTC))
+    assert _hit_window_bounds(hit, window, times, bare_happen=True) == anchored
+    single = replace(hit, text="I am buying an oak desk next month.")
+    assert _hit_window_bounds(single, window, times, bare_happen=False) == anchored
+
+
 def test_hit_window_bounds_tz_alignment_and_bare_happen_invariant() -> None:
     # Simulate machine in America/Los_Angeles (-07:00) where window.start is 2026-05-01T00:00:00-07:00
     la = ZoneInfo("America/Los_Angeles")

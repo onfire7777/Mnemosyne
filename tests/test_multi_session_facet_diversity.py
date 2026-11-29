@@ -104,6 +104,17 @@ def test_facet_extraction_and_coverage_diversification() -> None:
     assert "h5" in diversified_ids
 
 
+def test_comparison_diversifies_over_the_named_alternatives() -> None:
+    query = "Who joined the choir earlier, Nora or Sam?"
+    assert _extract_query_facets(query) == [{"nora"}, {"sam"}]
+    hits = [
+        _make_hit("nora", "Nora joined the choir in January.", score=0.95),
+        _make_hit("other", "The choir joined the procession earlier.", score=0.9),
+        _make_hit("sam", "Sam started singing in February.", score=0.7),
+    ]
+    assert {hit.id for hit in _diversify_facets(query, hits, k=2)[:2]} == {"nora", "sam"}
+
+
 def test_trim_hit_window_preserves_salient_passage() -> None:
     # Build a long multi-turn text exceeding 600 tokens
     paragraphs = [
