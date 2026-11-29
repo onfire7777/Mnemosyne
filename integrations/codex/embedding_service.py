@@ -17,11 +17,13 @@ import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from contextlib import nullcontext
 import math
 import os
 from pathlib import Path
 import shutil
 import socketserver
+import sqlite3
 import sys
 import threading
 import time
@@ -378,10 +380,12 @@ def handle_rpc_request(backend: Any, request: dict[str, Any]) -> dict[str, Any]:
     req_dims = request.get("dimensions")
     if req_dims is None:
         target_dims = backend.dims
-    elif type(req_dims) is int and 1 <= req_dims <= backend.native_dims:
-        target_dims = req_dims
-    else:
+    elif type(req_dims) is not int or req_dims <= 0:
         return {"error": "invalid_dimensions"}
+    elif req_dims != backend.dims:
+        return {"error": "vector_space_mismatch"}
+    else:
+        target_dims = req_dims
     raw_input = request.get("input")
     if isinstance(raw_input, str):
         if not raw_input:
@@ -417,9 +421,19 @@ def handle_rpc_request(backend: Any, request: dict[str, Any]) -> dict[str, Any]:
 class _UnixEmbeddingHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         try:
-            raw = self.rfile.readline(MAX_REQUEST_BYTES)
+            raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
             if not raw:
                 return
+            if len(raw) > MAX_REQUEST_BYTES:
+                # Drain a bounded tail so a client finishing sendall can read
+                # the error frame before this one-request connection closes.
+                self.connection.settimeout(0.25)
+                if not raw.endswith(b"\n"):
+                    try:
+                        self.rfile.readline(64 * 1024)
+                    except TimeoutError:
+                        pass
+                raise ValueError("request exceeds frame limit")
             request = json.loads(raw)
             reply = handle_rpc_request(self.server.backend, request)
         except Exception as error:
@@ -433,6 +447,7 @@ class _UnixEmbeddingHandler(socketserver.StreamRequestHandler):
 
 class EmbeddingUnixServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, socket_path: str | Path, backend: Any) -> None:
         self.backend = backend
@@ -501,10 +516,47 @@ def _start_loopback_http(backend: Any, *, host: str = "127.0.0.1", port: int = 8
     return httpd
 
 
-def _collect_reembed_targets(engine: Any, tenant_id: str, branch: str = "main") -> dict[str, list[dict[str, Any]]]:
+def _list_branches(engine: Any, tenant_id: str) -> list[str]:
+    """Discover all branches present for a tenant without falling back to a single branch."""
+    found: set[str] = set()
+    if hasattr(engine, "_connect"):
+        conn = engine._connect(tenant_id)
+        lock = getattr(engine, "_lock", None)
+
+        def _fetch(sql: str, params: tuple[Any, ...]) -> list[Any]:
+            try:
+                if lock is not None:
+                    with lock:
+                        return conn.execute(sql, params).fetchall()
+                return conn.execute(sql, params).fetchall()
+            except Exception:
+                return []
+
+        for sql in (
+            "SELECT name FROM branches WHERE tenant_id = ?",
+            "SELECT DISTINCT branch FROM evidence WHERE tenant_id = ?",
+            "SELECT DISTINCT branch FROM assertions WHERE tenant_id = ?",
+            "SELECT DISTINCT branch FROM observations WHERE tenant_id = ?",
+            "SELECT DISTINCT branch FROM knowledge_pages WHERE tenant_id = ?",
+        ):
+            for row in _fetch(sql, (tenant_id,)):
+                if row and row[0]:
+                    found.add(str(row[0]))
+    else:
+        exported = engine.export_tenant(tenant_id)
+        for row in exported.get("evidence", []):
+            found.add(str(row.get("branch", "main")))
+    return sorted(found) if found else ["main"]
+
+
+def _collect_reembed_targets(
+    engine: Any, tenant_id: str, branch: str | None = "main"
+) -> dict[str, list[dict[str, Any]]]:
     """Collect all active, non-erased, embeddable rows across all 5 tables."""
     from mnemosyne.access_policy import may_embed_item
+    from mnemosyne.knowledge_maintenance import SCHEMA as automatic_page_schema, automatic_page_embedding_text
 
+    all_branches = branch is None or branch == "ALL"
     targets: dict[str, list[dict[str, Any]]] = {
         "evidence": [],
         "assertions": [],
@@ -523,24 +575,28 @@ def _collect_reembed_targets(engine: Any, tenant_id: str, branch: str = "main") 
                     return conn.execute(sql, params).fetchall()
             return conn.execute(sql, params).fetchall()
 
-        for row in _fetch(
+        ev_sql = (
             "SELECT cid, branch, content, sensitivity, access_policy, erased "
-            "FROM evidence WHERE tenant_id = ? AND branch = ? "
-            "AND erased = 0 AND retired_at IS NULL AND modality = 'text' "
-            "AND source_type != 'learning_tool_result' AND content != ''",
-            (tenant_id, branch),
-        ):
+            "FROM evidence WHERE tenant_id = ? "
+            + ("" if all_branches else "AND branch = ? ")
+            + "AND erased = 0 AND retired_at IS NULL AND modality = 'text' "
+            "AND source_type != 'learning_tool_result' AND content != ''"
+        )
+        ev_params = (tenant_id,) if all_branches else (tenant_id, branch)
+        for row in _fetch(ev_sql, ev_params):
             policy = json.loads(row[4]) if isinstance(row[4], str) and row[4] else {}
             if not may_embed_item(sensitivity=int(row[3]), access_policy=policy, erased=bool(row[5])):
                 continue
             targets["evidence"].append({"id": row[0], "branch": row[1], "text": row[2]})
 
-        for row in _fetch(
+        as_sql = (
             "SELECT id, branch, subject, predicate, object, sensitivity, access_policy "
-            "FROM assertions WHERE tenant_id = ? AND branch = ? "
-            "AND status IN ('active', 'contested')",
-            (tenant_id, branch),
-        ):
+            "FROM assertions WHERE tenant_id = ? "
+            + ("" if all_branches else "AND branch = ? ")
+            + "AND status IN ('active', 'contested')"
+        )
+        as_params = (tenant_id,) if all_branches else (tenant_id, branch)
+        for row in _fetch(as_sql, as_params):
             policy = json.loads(row[6]) if isinstance(row[6], str) and row[6] else {}
             if not may_embed_item(sensitivity=int(row[5]), access_policy=policy, erased=False):
                 continue
@@ -548,11 +604,14 @@ def _collect_reembed_targets(engine: Any, tenant_id: str, branch: str = "main") 
             if text:
                 targets["assertions"].append({"id": row[0], "branch": row[1], "text": text})
 
-        for row in _fetch(
+        obs_sql = (
             "SELECT observation_id, branch, subject, topic, content, sensitivity, access_policy "
-            "FROM observations WHERE tenant_id = ? AND branch = ? AND status = 'active'",
-            (tenant_id, branch),
-        ):
+            "FROM observations WHERE tenant_id = ? "
+            + ("" if all_branches else "AND branch = ? ")
+            + "AND status = 'active'"
+        )
+        obs_params = (tenant_id,) if all_branches else (tenant_id, branch)
+        for row in _fetch(obs_sql, obs_params):
             policy = json.loads(row[6]) if isinstance(row[6], str) and row[6] else {}
             if not may_embed_item(sensitivity=int(row[5]), access_policy=policy, erased=False):
                 continue
@@ -560,6 +619,7 @@ def _collect_reembed_targets(engine: Any, tenant_id: str, branch: str = "main") 
             if text:
                 targets["observations"].append({"id": row[0], "branch": row[1], "text": text})
 
+        pref_branch = "main" if all_branches else str(branch)
         for row in _fetch(
             "SELECT id, record FROM preferences WHERE tenant_id = ?",
             (tenant_id,),
@@ -574,23 +634,33 @@ def _collect_reembed_targets(engine: Any, tenant_id: str, branch: str = "main") 
             stmt = str(rec.get("statement") or "").strip()
             text = f"{cat}: {stmt}".strip() if cat else stmt
             if text:
-                targets["preferences"].append({"id": row[0], "branch": branch, "text": text})
+                targets["preferences"].append({"id": row[0], "branch": pref_branch, "text": text})
 
-        for row in _fetch(
-            "SELECT page_id, branch, title, content_markdown, sensitivity, access_policy "
-            "FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND status = 'active'",
-            (tenant_id, branch),
-        ):
+        kp_sql = (
+            "SELECT page_id, branch, title, content_markdown, sensitivity, access_policy, maintenance, source_evidence_cids "
+            "FROM knowledge_pages WHERE tenant_id = ? "
+            + ("" if all_branches else "AND branch = ? ")
+            + "AND status = 'active'"
+        )
+        kp_params = (tenant_id,) if all_branches else (tenant_id, branch)
+        for row in _fetch(kp_sql, kp_params):
             policy = json.loads(row[5]) if isinstance(row[5], str) and row[5] else {}
             if not may_embed_item(sensitivity=int(row[4]), access_policy=policy, erased=False):
                 continue
-            text = f"{row[2]}\n{row[3]}".strip() if row[2] else str(row[3]).strip()
+            cids = json.loads(row[7] or "[]")
+            if not engine._sources_allow_embedding_sql(conn, tenant_id, row[1], cids):
+                continue
+            maintenance = json.loads(row[6] or "{}")
+            if maintenance.get("schema") == automatic_page_schema:
+                text = automatic_page_embedding_text(row[2], maintenance.get("claims") or [])
+            else:
+                text = f"{row[2]}\n{row[3]}".strip() if row[2] else str(row[3]).strip()
             if text:
                 targets["knowledge_pages"].append({"id": row[0], "branch": row[1], "text": text})
     else:
         exported = engine.export_tenant(tenant_id)
         for row in exported.get("evidence", []):
-            if row.get("branch", "main") != branch or row.get("erased") or row.get("retired_at"):
+            if (not all_branches and row.get("branch", "main") != branch) or row.get("erased") or row.get("retired_at"):
                 continue
             if row.get("source_type") == "learning_tool_result" or not row.get("content"):
                 continue
@@ -606,6 +676,75 @@ def _collect_reembed_targets(engine: Any, tenant_id: str, branch: str = "main") 
     return targets
 
 
+def _verify_sqlite_table_dims(
+    engine: Any,
+    tenant_id: str,
+    computed: dict[str, list[tuple[dict[str, Any], list[float]]]],
+    expected_dims: int,
+) -> None:
+    """Verify every written SQLite vector across assertions/observations/preferences/knowledge_pages."""
+    if not hasattr(engine, "_connect"):
+        return
+    from mnemosyne.sqlite_schema import unpack_embedding
+
+    conn = engine._connect(tenant_id)
+    lock = getattr(engine, "_lock", None)
+
+    def _fetch_one(sql: str, params: tuple[Any, ...]) -> Any:
+        if lock is not None:
+            with lock:
+                return conn.execute(sql, params).fetchone()
+        return conn.execute(sql, params).fetchone()
+
+    table_queries = (
+        ("assertions", "SELECT embedding FROM assertions WHERE tenant_id = ? AND branch = ? AND id = ?", True),
+        (
+            "observations",
+            "SELECT embedding FROM observations WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
+            True,
+        ),
+        ("preferences", "SELECT embedding FROM preferences WHERE tenant_id = ? AND id = ?", False),
+        (
+            "knowledge_pages",
+            "SELECT embedding FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND page_id = ?",
+            True,
+        ),
+    )
+    for table, sql, has_branch in table_queries:
+        for row, _vec in computed.get(table, ()):
+            params = (tenant_id, row["branch"], row["id"]) if has_branch else (tenant_id, row["id"])
+            rec = _fetch_one(sql, params)
+            if rec is None or rec[0] is None:
+                raise RuntimeError(f"Re-embedding readback verification failed for {table}")
+            saved_vec = unpack_embedding(rec[0])
+            if not saved_vec or len(saved_vec) != expected_dims:
+                raise RuntimeError(f"Re-embedding dimension verification failed for {table}")
+
+
+def _backup_sqlite_store(engine: Any, tenant_id: str, backup_path: Path) -> None:
+    """Checkpoint WAL and create a consistent SQLite backup using sqlite3.Connection.backup."""
+    src_db = Path(engine._tenant_db_path(tenant_id))
+    if not src_db.exists():
+        return
+    dst = Path(backup_path)
+    dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    src_conn = engine._connect(tenant_id) if hasattr(engine, "_connect") else None
+    lock = getattr(engine, "_lock", None)
+    if src_conn is not None:
+        if lock is not None:
+            with lock:
+                src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                with sqlite3.connect(dst) as dst_conn:
+                    src_conn.backup(dst_conn)
+        else:
+            src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with sqlite3.connect(dst) as dst_conn:
+                src_conn.backup(dst_conn)
+    else:
+        shutil.copy2(src_db, dst)
+    os.chmod(dst, 0o600)
+
+
 def reembed_store(
     engine: Any,
     tenant_id: str,
@@ -613,7 +752,7 @@ def reembed_store(
     *,
     model: str,
     dims: int,
-    branch: str = "main",
+    branch: str | None = "main",
     batch_size: int = 32,
     dry_run: bool = False,
     confirm_reembed: bool = False,
@@ -621,8 +760,10 @@ def reembed_store(
 ) -> dict[str, Any]:
     """Two-phase, fail-closed offline re-embed across evidence/assertions/observations/prefs/pages.
 
-    Computes and validates every vector BEFORE mutating a single row in the store so an
-    interrupted or failing provider call can never leave a mixed-dimension vector space.
+    Pass ``branch="ALL"`` or ``branch=None`` to re-embed every branch for the tenant
+    (while processing tenant-wide ``preferences`` once). Computes and validates every vector
+    BEFORE mutating a single row in the store so an interrupted or failing provider call
+    can never leave a mixed-dimension vector space.
     """
     from mnemosyne.hosts.query_embedding import VectorSpaceIdentity, inspect_store_vector_space
 
@@ -631,15 +772,19 @@ def reembed_store(
             "Refusing to overwrite existing embeddings without explicit confirm_reembed=True "
             "(or pass dry_run=True to inspect)."
         )
+    all_branches = branch is None or branch == "ALL"
+    branch_label = "ALL" if all_branches else branch
+    branches_included = _list_branches(engine, tenant_id) if all_branches else [str(branch)]
     target_space = VectorSpaceIdentity(model=model, dims=int(dims))
-    before_space = inspect_store_vector_space(engine, tenant_id, branch=branch)
-    targets = _collect_reembed_targets(engine, tenant_id, branch=branch)
+    before_space = inspect_store_vector_space(engine, tenant_id, branch=branch_label)
+    targets = _collect_reembed_targets(engine, tenant_id, branch=branch_label)
     counts = {table: len(rows) for table, rows in targets.items()}
     if dry_run:
         return {
             "dry_run": True,
             "tenant_id": tenant_id,
-            "branch": branch,
+            "branch": branch_label,
+            "branches": branches_included,
             "before_space": before_space,
             "target_space": {
                 "model": target_space.model,
@@ -650,13 +795,11 @@ def reembed_store(
             "planned_total": sum(counts.values()),
         }
 
+    if hasattr(engine, "_connect") and not callable(getattr(engine, "embedding_transaction", None)):
+        raise ValueError("SQLite re-embedding requires an engine with transactional embedding updates")
+
     if backup_path is not None and hasattr(engine, "_tenant_db_path"):
-        src_db = Path(engine._tenant_db_path(tenant_id))
-        if src_db.exists():
-            dst = Path(backup_path)
-            dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            shutil.copy2(src_db, dst)
-            os.chmod(dst, 0o600)
+        _backup_sqlite_store(engine, tenant_id, Path(backup_path))
 
     t0 = time.monotonic()
     # Phase 1: embed every row and validate exact dimensions before any write.
@@ -684,72 +827,79 @@ def reembed_store(
                 paired.append((row, normed))
         computed[table] = paired
 
-    # Phase 2: persist all vectors atomically per target and clear stale SQLite embedding_cache.
-    embedded_counts = {table: 0 for table in targets}
-    for row, vec in computed["evidence"]:
-        ok = engine.set_evidence_embedding(
-            tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-        )
-        if not ok:
-            raise RuntimeError("An evidence record became unavailable during re-embedding")
-        embedded_counts["evidence"] += 1
-
-    if hasattr(engine, "set_assertion_embedding"):
-        for row, vec in computed["assertions"]:
-            if engine.set_assertion_embedding(
+    batch = engine.embedding_transaction(tenant_id) if hasattr(engine, "embedding_transaction") else nullcontext(None)
+    with batch as batch_conn:
+        if batch_conn is not None and _collect_reembed_targets(engine, tenant_id, branch=branch_label) != targets:
+            raise RuntimeError("Embeddable records changed during vector computation; retry the migration")
+        # Phase 2: persist all vectors and clear stale SQLite embedding_cache.
+        embedded_counts = {table: 0 for table in targets}
+        for row, vec in computed["evidence"]:
+            ok = engine.set_evidence_embedding(
                 tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+            )
+            if not ok:
+                raise RuntimeError("An evidence record became unavailable during re-embedding")
+            embedded_counts["evidence"] += 1
+
+        if hasattr(engine, "set_assertion_embedding"):
+            for row, vec in computed["assertions"]:
+                if engine.set_assertion_embedding(
+                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+                ):
+                    embedded_counts["assertions"] += 1
+                else:
+                    raise RuntimeError("A assertions record became unavailable during re-embedding")
+
+        if hasattr(engine, "set_observation_embedding"):
+            for row, vec in computed["observations"]:
+                if engine.set_observation_embedding(
+                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+                ):
+                    embedded_counts["observations"] += 1
+                else:
+                    raise RuntimeError("A observations record became unavailable during re-embedding")
+
+        if hasattr(engine, "set_preference_embedding"):
+            for row, vec in computed["preferences"]:
+                if engine.set_preference_embedding(
+                    tenant_id, row["id"], vec, source=target_space.model, only_if_missing=False
+                ):
+                    embedded_counts["preferences"] += 1
+                else:
+                    raise RuntimeError("A preferences record became unavailable during re-embedding")
+
+        if hasattr(engine, "set_knowledge_page_embedding"):
+            for row, vec in computed["knowledge_pages"]:
+                if engine.set_knowledge_page_embedding(
+                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+                ):
+                    embedded_counts["knowledge_pages"] += 1
+                else:
+                    raise RuntimeError("A knowledge_pages record became unavailable during re-embedding")
+
+        if batch_conn is not None:
+            batch_conn.execute("DELETE FROM embedding_cache WHERE tenant_id = ?", (tenant_id,))
+
+        # Phase 3: readback verification across evidence content/dims and all projection tables.
+        for row, _vec in computed["evidence"]:
+            saved = engine.get_evidence(tenant_id, row["id"], row["branch"])
+            if (
+                saved is None
+                or not saved.embedding
+                or len(saved.embedding) != target_space.dims
+                or hashlib.sha256(saved.content.encode("utf-8")).hexdigest()
+                != evidence_hashes[(row["branch"], row["id"])]
             ):
-                embedded_counts["assertions"] += 1
+                raise RuntimeError("Re-embedding readback verification failed")
+        _verify_sqlite_table_dims(engine, tenant_id, computed, target_space.dims)
 
-    if hasattr(engine, "set_observation_embedding"):
-        for row, vec in computed["observations"]:
-            if engine.set_observation_embedding(
-                tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-            ):
-                embedded_counts["observations"] += 1
-
-    if hasattr(engine, "set_preference_embedding"):
-        for row, vec in computed["preferences"]:
-            if engine.set_preference_embedding(
-                tenant_id, row["id"], vec, source=target_space.model, only_if_missing=False
-            ):
-                embedded_counts["preferences"] += 1
-
-    if hasattr(engine, "set_knowledge_page_embedding"):
-        for row, vec in computed["knowledge_pages"]:
-            if engine.set_knowledge_page_embedding(
-                tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-            ):
-                embedded_counts["knowledge_pages"] += 1
-
-    if hasattr(engine, "_connect"):
-        conn = engine._connect(tenant_id)
-        lock = getattr(engine, "_lock", None)
-        if lock is not None:
-            with lock, conn:
-                conn.execute("DELETE FROM embedding_cache WHERE tenant_id = ?", (tenant_id,))
-        else:
-            with conn:
-                conn.execute("DELETE FROM embedding_cache WHERE tenant_id = ?", (tenant_id,))
-
-    # Phase 3: readback verification of evidence content & dimensions.
-    for row, _vec in computed["evidence"]:
-        saved = engine.get_evidence(tenant_id, row["id"], row["branch"])
-        if (
-            saved is None
-            or not saved.embedding
-            or len(saved.embedding) != target_space.dims
-            or hashlib.sha256(saved.content.encode("utf-8")).hexdigest()
-            != evidence_hashes[(row["branch"], row["id"])]
-        ):
-            raise RuntimeError("Re-embedding readback verification failed")
-
-    after_space = inspect_store_vector_space(engine, tenant_id, branch=branch)
+        after_space = inspect_store_vector_space(engine, tenant_id, branch=branch_label)
     elapsed = round(time.monotonic() - t0, 3)
     return {
         "dry_run": False,
         "tenant_id": tenant_id,
-        "branch": branch,
+        "branch": branch_label,
+        "branches": branches_included,
         "model": target_space.model,
         "dimensions": target_space.dims,
         "vector_space_id": target_space.space_id,
@@ -820,6 +970,7 @@ def render_retrieval_config(
             "        extra_body_json=EXTRA_BODY_JSON,\n"
             "    )\n\n\n"
             "def configure_environment():\n"
+            "    os.environ.pop('MNEMOSYNE_EMBEDDING_SOCKET', None)\n"
             "    values = {\n"
             "        'MNEMOSYNE_EMBEDDING_PROVIDER': 'http',\n"
             "        'MNEMOSYNE_EMBEDDING_URL': URL,\n"
@@ -862,8 +1013,17 @@ def render_retrieval_config(
             "        timeout_seconds=5.0,\n"
             "    )\n\n\n"
             "def configure_environment():\n"
+            "    for stale_key in (\n"
+            "        'MNEMOSYNE_EMBEDDING_URL',\n"
+            "        'MNEMOSYNE_EMBEDDING_API_KEY',\n"
+            "        'MNEMOSYNE_EMBEDDING_CACHE_PATH',\n"
+            "        'MNEMOSYNE_EMBEDDING_CACHE_SCOPE',\n"
+            "        'MNEMOSYNE_EMBEDDING_EXTRA_BODY_JSON',\n"
+            "        'MNEMOSYNE_EMBEDDING_MODEL_REVISION',\n"
+            "    ):\n"
+            "        os.environ.pop(stale_key, None)\n"
             "    values = {\n"
-            "        'MNEMOSYNE_EMBEDDING_PROVIDER': 'local_unix',\n"
+            "        'MNEMOSYNE_EMBEDDING_PROVIDER': 'local',\n"
             "        'MNEMOSYNE_EMBEDDING_SOCKET': str(SOCKET),\n"
             "        'MNEMOSYNE_EMBEDDING_MODEL': MODEL,\n"
             "        'MNEMOSYNE_EMBEDDING_DIMS': str(DIMENSIONS),\n"
@@ -890,12 +1050,12 @@ def _main(argv: list[str] | None = None) -> int:
     p_inspect = sub.add_parser("inspect", help="Inspect store vector space and cached local HF models")
     p_inspect.add_argument("--store", type=Path, default=ROOT / "codex-memory")
     p_inspect.add_argument("--tenant", type=str, default=os.environ.get("MNEMOSYNE_TENANT", "personal"))
-    p_inspect.add_argument("--branch", type=str, default="main")
+    p_inspect.add_argument("--branch", type=str, default="main", help="Branch name or ALL for every branch")
 
     p_reembed = sub.add_parser("reembed", help="Explicit opt-in offline re-embed into a target vector space")
     p_reembed.add_argument("--store", type=Path, default=ROOT / "codex-memory")
     p_reembed.add_argument("--tenant", type=str, default=os.environ.get("MNEMOSYNE_TENANT", "personal"))
-    p_reembed.add_argument("--branch", type=str, default="main")
+    p_reembed.add_argument("--branch", type=str, default="main", help="Branch name or ALL for every branch")
     p_reembed.add_argument("--provider", choices=["local", "openrouter"], default="local")
     p_reembed.add_argument("--model", type=str, default=None)
     p_reembed.add_argument("--dims", type=int, default=None)

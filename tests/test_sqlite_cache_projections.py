@@ -386,7 +386,7 @@ def test_vec0_projection_registered_and_buildable_when_available(tmp_path: Path)
     engine = SqliteEngine(tmp_path / "root")
     tenant = "t"
     cid = _append(engine, tenant, "u", "vec0 candidate document", sensitivity=0)
-    engine.set_evidence_embedding(tenant, cid, [0.1] * HashingEmbeddingProvider.dims)
+    engine.set_evidence_embedding(tenant, cid, [0.1] * HashingEmbeddingProvider().dims)
     assert "evidence-vec0" in engine.projection_status(tenant)
     engine.ensure_projections(tenant)
     assert engine.dense_channel(tenant) in {"sqlite-vec-vec0", "packed-blob-exact-scan"}

@@ -171,6 +171,7 @@ required_tables = [
   "merges",
   "deletion_log",
   "conformal_calibration",
+  "isotonic_calibrators",
   "audit_log",
   "runtime_jobs",
   "runtime_state",

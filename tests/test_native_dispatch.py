@@ -203,23 +203,19 @@ def test_vector_search_native_single_dense_scan_crossing(monkeypatch):
     assert calls == [20]  # one crossing, all 20 candidates in the batch
 
 
-def test_lexical_search_native_single_lexical_scan_crossing(monkeypatch):
-    """Native adapterless lexical_search makes exactly ONE lexical_scan FFI
-    crossing covering every candidate text."""
+def test_lexical_search_scores_all_candidates_in_one_bm25_batch(monkeypatch):
+    """The adapterless engine scores the authorized corpus in one BM25 batch."""
     from mnemosyne import text as text_mod
-
-    if text_mod.NATIVE is None:
-        pytest.skip("pure mode active (MNEMOSYNE_PURE=1); no batch path")
 
     engine = _seed_engine()
     calls: list[int] = []
-    real = native.lexical_scan
+    real = text_mod.bm25_lexical_scan
 
     def counting(query, texts):
         calls.append(len(texts))
         return real(query, texts)
 
-    monkeypatch.setattr(native, "lexical_scan", counting)
+    monkeypatch.setattr(text_mod, "bm25_lexical_scan", counting)
     hits = engine.lexical_search("alpha beta item", 12, {"tenant_id": TENANT})
     assert len(hits) == 12
     assert calls == [20]  # one crossing, all 20 candidate texts in the batch

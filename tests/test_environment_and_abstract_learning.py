@@ -171,14 +171,28 @@ def test_failed_pytest_snapshot_generates_actual_isolated_repair_experiment(tmp_
 
 
 def test_python_environment_cannot_read_host_files_or_open_network(tmp_path):
+    import socket
+
     from mnemosyne.experience.environment_experiments import _python_variant
+
     secret = tmp_path / "outside.txt"
     secret.write_text("must remain outside the sandbox")
-    source = ("import unittest,socket\nclass Isolation(unittest.TestCase):\n"
-              " def test_file(self):\n"
-              "  with self.assertRaises(PermissionError): open(" + repr(str(secret)) + ").read()\n"
-              " def test_network(self):\n"
-              "  with socket.socket() as s:\n"
-              "   with self.assertRaises(PermissionError): s.connect(('127.0.0.1',9))\n")
-    result = _python_variant({"files": {"test_isolation.py": source}}, {})
-    assert result["passed"] == 2 and result["failed"] == 0, result
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        address = listener.getsockname()
+        with socket.create_connection(address):
+            pass
+        source = (
+            "import resource, socket, unittest\n"
+            "class Isolation(unittest.TestCase):\n"
+            " def test_file(self):\n"
+            f"  with self.assertRaises((PermissionError, FileNotFoundError)): open({str(secret)!r}).read()\n"
+            " def test_network(self):\n"
+            "  with self.assertRaises((PermissionError, ConnectionRefusedError)):\n"
+            f"   socket.create_connection({address!r}, timeout=1).close()\n"
+            " def test_process_limit(self):\n"
+            "  self.assertEqual(resource.getrlimit(resource.RLIMIT_NPROC), (16, 16))\n"
+        )
+        result = _python_variant({"files": {"test_isolation.py": source}}, {})
+    assert result["passed"] == 3 and result["failed"] == 0, result

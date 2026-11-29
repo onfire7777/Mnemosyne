@@ -482,3 +482,327 @@ def test_working_expire_with_episodic_consolidation() -> None:
     assert any(a["predicate"] == "residence" and a["object"] == "Halden" for a in assertions)
     assert any("Wrenfield" in a["object"] for a in assertions)
     assert len(relations) >= 2
+
+
+def test_working_consolidate_filters_tautologies_and_preserves_taxonomy_parity() -> None:
+    from mnemosyne.episodic_facts import extract_open_domain_facts
+
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    identity = _make_identity()
+
+    now = datetime.now(UTC)
+    samples = [
+        "Mnemosyne is a kind of memory.",
+        "The basis is bases.",
+        "The OS is OSes.",
+        "The CLI is still a CLI.",
+        "Postgres is a kind of relational database.",
+        "The sessions cache uses Redis.",
+        "The APIs use REST and the CLIs use Python.",
+    ]
+    for idx, sample in enumerate(samples):
+        od = extract_open_domain_facts(sample)
+        ep = extract_episodic_facts(sample)
+        assert [(a.subject, a.predicate, a.object) for a in od.assertions] == [
+            (a.subject, a.predicate, a.object) for a in ep.assertions
+        ]
+        cid = _seed_evidence(engine, TENANT, USER, sample)
+        tools.working_seed(
+            tenant_id=TENANT,
+            session_id=SESSION,
+            user_id=USER,
+            agent_id=AGENT,
+            task_id="task-taut",
+            branch="main",
+            kind="conversation_turn",
+            content=sample,
+            evidence_ids=[cid],
+            ttl_seconds=3600,
+            created_at=(now + timedelta(seconds=idx)).isoformat(),
+            session_identity=identity,
+        )
+
+    res = tools.working_consolidate(
+        tenant_id=TENANT,
+        session_id=SESSION,
+        user_id=USER,
+        agent_id=AGENT,
+        task_id="task-taut",
+        branch="main",
+        as_of=(now + timedelta(seconds=10)).isoformat(),
+        session_identity=identity,
+    )
+    triples = {(a["subject"], a["predicate"], a["object"]) for a in res["assertions"]}
+    assert ("Postgres", "is", "a kind of relational database") in triples
+    assert ("sessions cache", "uses", "Redis") in triples
+    assert ("APIs", "use", "REST") in triples
+    assert ("CLIs", "use", "Python") in triples
+    assert all(subj not in {"Mnemosyne", "basis", "OS", "CLI"} for subj, _, _ in triples)
+
+
+@pytest.mark.parametrize("engine_type", ["local", "sqlite"])
+def test_working_consolidate_handles_coordinated_subjects_and_ed_modifiers(
+    tmp_path: Any, engine_type: str
+) -> None:
+    from mnemosyne.episodic_facts import extract_open_domain_facts
+
+    engine: Any = LocalMemoryEngine() if engine_type == "local" else SqliteEngine(tmp_path / "db")
+    try:
+        tools = MemoryTools(engine)
+        identity = _make_identity()
+        now = datetime.now(UTC)
+        samples = [
+            "Mnemosyne has always been a memory.",
+            "The quiz is quizzes.",
+            "Mnemosyne is types of memory.",
+            "The harness tests cached responses.",
+            "The unit tests in CI and the integration tests passed yesterday.",
+            "Zephyr is a tool and the workers drain RabbitMQ queues.",
+            "The service runs on port 8080 and the servers use TLS.",
+        ]
+        for idx, sample in enumerate(samples):
+            od = extract_open_domain_facts(sample)
+            ep = extract_episodic_facts(sample)
+            assert [(a.subject, a.predicate, a.object) for a in od.assertions] == [
+                (a.subject, a.predicate, a.object) for a in ep.assertions
+            ]
+            cid = _seed_evidence(engine, TENANT, USER, sample)
+            tools.working_seed(
+                tenant_id=TENANT,
+                session_id=SESSION,
+                user_id=USER,
+                agent_id=AGENT,
+                task_id="task-iter6",
+                branch="main",
+                kind="conversation_turn",
+                content=sample,
+                evidence_ids=[cid],
+                ttl_seconds=3600,
+                created_at=(now + timedelta(seconds=idx)).isoformat(),
+                session_identity=identity,
+            )
+
+        res = tools.working_consolidate(
+            tenant_id=TENANT,
+            session_id=SESSION,
+            user_id=USER,
+            agent_id=AGENT,
+            task_id="task-iter6",
+            branch="main",
+            as_of=(now + timedelta(seconds=20)).isoformat(),
+            session_identity=identity,
+        )
+        triples = {(a["subject"], a["predicate"], a["object"]) for a in res["assertions"]}
+        assert ("harness", "tests", "cached responses") in triples
+        assert ("unit tests in CI and the integration tests", "passed", "yesterday") in triples
+        assert ("workers", "drain", "RabbitMQ queues") in triples
+        assert ("service", "runs_on", "port 8080") in triples
+        assert ("servers", "use", "TLS") in triples
+        assert all(subj not in {"Mnemosyne", "quiz", "Zephyr"} for subj, _, _ in triples)
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("engine_type", ["local", "sqlite"])
+def test_working_consolidate_iteration7_svo_morphology_coordination_and_negation(
+    tmp_path: Any, engine_type: str
+) -> None:
+    from mnemosyne.episodic_facts import extract_open_domain_facts
+
+    engine: Any = LocalMemoryEngine() if engine_type == "local" else SqliteEngine(tmp_path / "db")
+    try:
+        tools = MemoryTools(engine)
+        identity = _make_identity()
+        now = datetime.now(UTC)
+        samples = [
+            "The services access Redis.",
+            "The MacBooks use M3.",
+            "The automated optical sensors captured crisp spectra.",
+            "The telemetry nodes in LEO and the ground stations passed calibration.",
+            "The cryo pumps in lab B and Chamber 2 operated smoothly.",
+            "The pressure sensors in tank A and the relief valves opened automatically.",
+            "The legacy sharded Postgres cluster dropped packets.",
+            "The worker processed batch encrypted CSV.",
+            "The system reset script reloads configs.",
+            "The workers cannot access S3.",
+            "The server hasn't crashed since Monday.",
+            "The test runs and retries failed completely in CI.",
+        ]
+        for idx, sample in enumerate(samples):
+            od = extract_open_domain_facts(sample)
+            ep = extract_episodic_facts(sample)
+            assert [(a.subject, a.predicate, a.object) for a in od.assertions] == [
+                (a.subject, a.predicate, a.object) for a in ep.assertions
+            ]
+            cid = _seed_evidence(engine, TENANT, USER, sample)
+            tools.working_seed(
+                tenant_id=TENANT,
+                session_id=SESSION,
+                user_id=USER,
+                agent_id=AGENT,
+                task_id="task-iter7",
+                branch="main",
+                kind="conversation_turn",
+                content=sample,
+                evidence_ids=[cid],
+                ttl_seconds=3600,
+                created_at=(now + timedelta(seconds=idx)).isoformat(),
+                session_identity=identity,
+            )
+
+        res = tools.working_consolidate(
+            tenant_id=TENANT,
+            session_id=SESSION,
+            user_id=USER,
+            agent_id=AGENT,
+            task_id="task-iter7",
+            branch="main",
+            as_of=(now + timedelta(seconds=20)).isoformat(),
+            session_identity=identity,
+        )
+        triples = {(a["subject"], a["predicate"], a["object"]) for a in res["assertions"]}
+        assert ("services", "access", "Redis") in triples
+        assert ("MacBooks", "use", "M3") in triples
+        assert ("automated optical sensors", "captured", "crisp spectra") in triples
+        assert ("telemetry nodes in LEO and the ground stations", "passed", "calibration") in triples
+        assert ("cryo pumps in lab B and Chamber 2", "operated", "smoothly") in triples
+        assert ("pressure sensors in tank A and the relief valves", "opened", "automatically") in triples
+        assert ("legacy sharded Postgres cluster", "dropped", "packets") in triples
+        assert ("worker", "processed", "batch encrypted CSV") in triples
+        assert ("system reset script", "reloads", "configs") in triples
+        assert ("workers", "cannot_access", "S3") in triples
+        assert ("server", "has_not_crashed", "since Monday") in triples
+        assert ("test runs and retries", "failed", "completely in CI") in triples
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("engine_type", ["local", "sqlite"])
+def test_working_consolidate_preserves_infinitive_and_used_to_be_assertions(
+    tmp_path: Any, engine_type: str
+) -> None:
+    from mnemosyne.episodic_facts import extract_open_domain_facts
+
+    engine: Any = LocalMemoryEngine() if engine_type == "local" else SqliteEngine(tmp_path / "db")
+    try:
+        tools = MemoryTools(engine)
+        identity = _make_identity()
+        now = datetime.now(UTC)
+        samples = [
+            "My favorite color used to be blue.",
+            "The backend used to be MySQL.",
+            "The workers used to use RabbitMQ.",
+            "The workers need to access S3.",
+            "The team plans to migrate to Postgres.",
+            "The service seems to be healthy.",
+            "Mnemosyne used to be a memory.",
+        ]
+        for idx, sample in enumerate(samples):
+            od = extract_open_domain_facts(sample)
+            ep = extract_episodic_facts(sample)
+            assert [(a.subject, a.predicate, a.object) for a in od.assertions] == [
+                (a.subject, a.predicate, a.object) for a in ep.assertions
+            ]
+            cid = _seed_evidence(engine, TENANT, USER, sample)
+            tools.working_seed(
+                tenant_id=TENANT,
+                session_id=SESSION,
+                user_id=USER,
+                agent_id=AGENT,
+                task_id="task-iter9",
+                branch="main",
+                kind="conversation_turn",
+                content=sample,
+                evidence_ids=[cid],
+                ttl_seconds=3600,
+                created_at=(now + timedelta(seconds=idx)).isoformat(),
+                session_identity=identity,
+            )
+
+        res = tools.working_consolidate(
+            tenant_id=TENANT,
+            session_id=SESSION,
+            user_id=USER,
+            agent_id=AGENT,
+            task_id="task-iter9",
+            branch="main",
+            as_of=(now + timedelta(seconds=20)).isoformat(),
+            session_identity=identity,
+        )
+        triples = {(a["subject"], a["predicate"], a["object"]) for a in res["assertions"]}
+        assert ("favorite color", "used_to", "be blue") in triples
+        assert ("backend", "used_to", "be MySQL") in triples
+        assert ("workers", "used_to", "use RabbitMQ") in triples
+        assert ("workers", "need_to", "access S3") in triples
+        assert ("team", "plans_to", "migrate to Postgres") in triples
+        assert ("service", "seems_to", "be healthy") in triples
+        assert all(subj != "Mnemosyne" for subj, _, _ in triples)
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("engine_type", ["local", "sqlite"])
+def test_working_consolidate_preserves_passive_used_to_be_participle_assertions(
+    tmp_path: Any, engine_type: str
+) -> None:
+    from mnemosyne.episodic_facts import extract_open_domain_facts
+
+    engine: Any = LocalMemoryEngine() if engine_type == "local" else SqliteEngine(tmp_path / "db")
+    try:
+        tools = MemoryTools(engine)
+        identity = _make_identity()
+        now = datetime.now(UTC)
+        samples = [
+            "The service used to be deployed on Heroku.",
+            "The service used to be hosted on AWS.",
+            "The service used to be called Atlas.",
+            "The cluster used to be managed by Terraform.",
+            "The workers used to be deployed on Heroku.",
+            "The service used to be widely used.",
+            "The workers used to be run on Kubernetes.",
+            "The CLI used to be a CLI.",
+        ]
+        for idx, sample in enumerate(samples):
+            od = extract_open_domain_facts(sample)
+            ep = extract_episodic_facts(sample)
+            assert [(a.subject, a.predicate, a.object) for a in od.assertions] == [
+                (a.subject, a.predicate, a.object) for a in ep.assertions
+            ]
+            cid = _seed_evidence(engine, TENANT, USER, sample)
+            tools.working_seed(
+                tenant_id=TENANT,
+                session_id=SESSION,
+                user_id=USER,
+                agent_id=AGENT,
+                task_id="task-iter10",
+                branch="main",
+                kind="conversation_turn",
+                content=sample,
+                evidence_ids=[cid],
+                ttl_seconds=3600,
+                created_at=(now + timedelta(seconds=idx)).isoformat(),
+                session_identity=identity,
+            )
+
+        res = tools.working_consolidate(
+            tenant_id=TENANT,
+            session_id=SESSION,
+            user_id=USER,
+            agent_id=AGENT,
+            task_id="task-iter10",
+            branch="main",
+            as_of=(now + timedelta(seconds=20)).isoformat(),
+            session_identity=identity,
+        )
+        triples = {(a["subject"], a["predicate"], a["object"]) for a in res["assertions"]}
+        assert ("service", "used_to", "be deployed on Heroku") in triples
+        assert ("service", "used_to", "be hosted on AWS") in triples
+        assert ("service", "used_to", "be called Atlas") in triples
+        assert ("cluster", "used_to", "be managed by Terraform") in triples
+        assert ("workers", "used_to", "be deployed on Heroku") in triples
+        assert ("service", "used_to", "be widely used") in triples
+        assert ("workers", "used_to", "be run on Kubernetes") in triples
+        assert all(subj != "CLI" for subj, _, _ in triples)
+    finally:
+        engine.close()

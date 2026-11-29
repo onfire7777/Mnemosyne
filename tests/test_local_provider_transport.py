@@ -331,3 +331,20 @@ def test_https_inference_still_verifies_certificate(tls_service, monkeypatch, tm
     with pytest.raises(ValueError, match="CERTIFICATE_VERIFY_FAILED"):
         infer(adapters, operation)
     assert tls_service.requests == [("GET", "/health", None)] * 2
+
+def test_localhost_provider_reaches_ipv4_listener_when_ipv6_resolves_first(service_factory, monkeypatch, tmp_path):
+    service = service_factory()
+    original_lookup = socket.getaddrinfo
+
+    def ipv6_first(host, port, *args, **kwargs):
+        if host == "localhost":
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::1", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port)),
+            ]
+        return original_lookup(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", ipv6_first)
+    adapters = cli_adapters(service, monkeypatch, tmp_path, host="localhost")
+    infer(adapters, "embed")
+    assert [call[0] for call in service.requests] == ["GET", "GET", "POST"]

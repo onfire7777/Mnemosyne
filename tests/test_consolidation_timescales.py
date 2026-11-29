@@ -1140,3 +1140,258 @@ def test_runtime_handlers_complete_every_queued_consolidation_job_for_one_tenant
     QueueWorker(queue, RuntimeJobHandlers(engine, queue, gate_cases=[]).handlers()).drain()
 
     assert [job.status for job in queue.jobs.values()] == ["complete"] * 3
+
+
+def test_sleep_authorizes_allow_principals_matching_user_and_rejects_mismatch(tmp_path) -> None:
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    for engine in (_engine(), SqliteEngine(tmp_path / "sleep_acl")):
+        try:
+            cid = engine.append_evidence(
+                Evidence(
+                    tenant_id=TENANT,
+                    user_id="alice",
+                    actor="user",
+                    source_type="learning_turn",
+                    content="Apollo uses PostgreSQL for storage.",
+                    trust_tier=1,
+                    access_policy={"tenant": TENANT, "allow_principals": ["alice"]},
+                )
+            )
+            worker = _worker(engine, consolidation_min_steps=0)
+            # 1. Payload without explicit user_id authorizes owning item.user_id ("alice").
+            ok_without_uid = worker.run_sleep_payload(
+                build_sleep_payload(
+                    tenant_id=TENANT,
+                    source_evidence_cids=[cid],
+                    requested_tier="fast",
+                    enqueued_at=NOW - timedelta(seconds=1),
+                    not_after=NOW + timedelta(minutes=10),
+                    item_limit=2,
+                    pass_limit=3,
+                    runtime_limit_seconds=30.0,
+                    now=NOW,
+                )
+            )
+            assert ok_without_uid.sleep_receipt is not None
+            assert ok_without_uid.sleep_receipt["input_cids"] == [cid]
+
+            # 2. Payload with matching user_id succeeds.
+            matching_payload = build_sleep_payload(
+                tenant_id=TENANT,
+                source_evidence_cids=[cid],
+                requested_tier="fast",
+                enqueued_at=NOW - timedelta(seconds=1),
+                not_after=NOW + timedelta(minutes=10),
+                item_limit=2,
+                pass_limit=3,
+                runtime_limit_seconds=30.0,
+                now=NOW,
+            )
+            matching_payload["user_id"] = "alice"
+            ok_with_uid = worker.run_sleep_payload(matching_payload)
+            assert ok_with_uid.sleep_receipt is not None
+            assert ok_with_uid.sleep_receipt["input_cids"] == [cid]
+
+            # 3. Payload with mismatched user_id fails closed with unauthorized source.
+            wrong_payload = build_sleep_payload(
+                tenant_id=TENANT,
+                source_evidence_cids=[cid],
+                requested_tier="fast",
+                enqueued_at=NOW - timedelta(seconds=1),
+                not_after=NOW + timedelta(minutes=10),
+                item_limit=2,
+                pass_limit=3,
+                runtime_limit_seconds=30.0,
+                now=NOW,
+            )
+            wrong_payload["user_id"] = "mallory"
+            with pytest.raises(RuntimeError, match="unauthorized source"):
+                worker.run_sleep_payload(wrong_payload)
+
+            # 4. Evidence owned by another principal in allow_principals fails closed.
+            other_cid = engine.append_evidence(
+                Evidence(
+                    tenant_id=TENANT,
+                    user_id="alice",
+                    actor="user",
+                    source_type="learning_turn",
+                    content="Private note restricted to bob.",
+                    trust_tier=1,
+                    access_policy={"tenant": TENANT, "allow_principals": ["bob"]},
+                )
+            )
+            with pytest.raises(RuntimeError, match="unauthorized source"):
+                worker.run_sleep_payload(_sleep_payload([other_cid], now=NOW))
+
+            # 5. Erased evidence fails closed even with matching allow_principals.
+            engine.forget(TENANT, cid, branch="main")
+            with pytest.raises(RuntimeError, match="erased source"):
+                worker.run_sleep_payload(_sleep_payload([cid], now=NOW))
+        finally:
+            engine.close()
+
+
+def test_sleep_audit_parity_across_local_sqlite_and_postgres(tmp_path) -> None:
+    import os
+    from typing import Any
+    from uuid import uuid4
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engines: list[tuple[str, Any, str]] = [
+        ("local", _engine(), TENANT),
+        ("sqlite", SqliteEngine(tmp_path / "sleep_audit"), TENANT),
+    ]
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if dsn:
+        from mnemosyne.postgres_engine import PostgresEngine
+
+        engines.append(("postgres", PostgresEngine(dsn, require_safe_role=True), f"sleep-audit-pg-{uuid4().hex}"))
+
+    for kind, eng, tid in engines:
+        try:
+            cid = eng.append_evidence(
+                Evidence(
+                    tenant_id=tid,
+                    user_id="alice",
+                    actor="user",
+                    source_type="learning_turn",
+                    content="Audit parity test evidence for sleep.",
+                    trust_tier=1,
+                    access_policy={"tenant": tid, "allow_principals": ["alice"]},
+                )
+            )
+            worker = _worker(eng, consolidation_min_steps=0)
+            payload = build_sleep_payload(
+                tenant_id=tid,
+                source_evidence_cids=[cid],
+                requested_tier="fast",
+                enqueued_at=NOW - timedelta(seconds=1),
+                not_after=NOW + timedelta(minutes=10),
+                item_limit=2,
+                pass_limit=3,
+                runtime_limit_seconds=30.0,
+                now=NOW,
+            )
+            res = worker.run_sleep_payload(payload)
+            assert res.sleep_receipt is not None
+            audit_rows = eng.export_tenant(tid)["audit_log"]
+            assert any((row.get("op") or row.get("operation")) == "sleep_consolidation" for row in audit_rows), kind
+
+            # Verify engine._audit = _boom still stops sleep via record_audit_event delegation.
+            cid2 = eng.append_evidence(
+                Evidence(
+                    tenant_id=tid,
+                    user_id="alice",
+                    actor="user",
+                    source_type="learning_turn",
+                    content="Audit failure test evidence for sleep.",
+                    trust_tier=1,
+                    access_policy={"tenant": tid, "allow_principals": ["alice"]},
+                )
+            )
+            before_count = len(eng.export_tenant(tid)["evidence"])
+
+            def _boom(*_args: object, **_kwargs: object) -> None:
+                raise RuntimeError("audit backend unavailable")
+
+            eng._audit = _boom  # type: ignore[method-assign]
+            with pytest.raises(RuntimeError, match="audit"):
+                worker.run_sleep_payload(
+                    build_sleep_payload(
+                        tenant_id=tid,
+                        source_evidence_cids=[cid2],
+                        requested_tier="fast",
+                        enqueued_at=NOW - timedelta(seconds=1),
+                        not_after=NOW + timedelta(minutes=10),
+                        item_limit=2,
+                        pass_limit=3,
+                        runtime_limit_seconds=30.0,
+                        now=NOW + timedelta(seconds=5),
+                    )
+                )
+            assert len(eng.export_tenant(tid)["evidence"]) == before_count
+        finally:
+            if kind == "postgres":
+                eng.close_connections()
+            else:
+                eng.close()
+
+
+def test_sleep_rejects_user_mismatch_without_allow_principals_and_isolates_memo(tmp_path) -> None:
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    for engine in (_engine(), SqliteEngine(tmp_path / "sleep_owner_memo")):
+        try:
+            cid_bob = engine.append_evidence(
+                Evidence(
+                    tenant_id=TENANT,
+                    user_id="bob",
+                    actor="user",
+                    source_type="learning_turn",
+                    content="Bob private storage decision without allow_principals.",
+                    trust_tier=1,
+                    access_policy={"tenant": TENANT},
+                )
+            )
+            cid_alice = engine.append_evidence(
+                Evidence(
+                    tenant_id=TENANT,
+                    user_id="alice",
+                    actor="user",
+                    source_type="learning_turn",
+                    content="Alice private storage decision without allow_principals.",
+                    trust_tier=1,
+                    access_policy={"tenant": TENANT},
+                )
+            )
+            worker = _worker(engine, consolidation_min_steps=0)
+
+            # 1. Item owned by bob (no allow_principals) must reject mallory.
+            bob_only = build_sleep_payload(
+                tenant_id=TENANT,
+                source_evidence_cids=[cid_bob],
+                requested_tier="medium",
+                enqueued_at=NOW - timedelta(seconds=1),
+                not_after=NOW + timedelta(minutes=10),
+                item_limit=2,
+                pass_limit=3,
+                runtime_limit_seconds=30.0,
+                now=NOW,
+            )
+            bob_only["user_id"] = "mallory"
+            with pytest.raises(RuntimeError, match="unauthorized source"):
+                worker.run_sleep_payload(bob_only)
+
+            # 2. Same fingerprint for bob vs alice must not share _sleep_memo entries.
+            shared_bob = build_sleep_payload(
+                tenant_id=TENANT,
+                source_evidence_cids=[cid_bob, cid_alice],
+                requested_tier="medium",
+                enqueued_at=NOW - timedelta(seconds=1),
+                not_after=NOW + timedelta(minutes=10),
+                item_limit=4,
+                pass_limit=3,
+                runtime_limit_seconds=30.0,
+                now=NOW + timedelta(seconds=2),
+            )
+            shared_bob["user_id"] = "bob"
+            res_bob = worker.run_sleep_payload(shared_bob)
+            assert res_bob.sleep_receipt is not None
+            assert res_bob.sleep_receipt["input_cids"] == [cid_bob]
+            assert res_bob.sleep_receipt["memo_hit"] is False
+
+            shared_alice = dict(shared_bob)
+            shared_alice["user_id"] = "alice"
+            res_alice = worker.run_sleep_payload(shared_alice)
+            assert res_alice.sleep_receipt is not None
+            assert res_alice.sleep_receipt["memo_hit"] is False
+            assert res_alice.sleep_receipt["input_cids"] == [cid_alice]
+
+            # 3. Re-running for alice hits alice's scoped memo entry.
+            res_alice_repeat = worker.run_sleep_payload(shared_alice)
+            assert res_alice_repeat.sleep_receipt is not None
+            assert res_alice_repeat.sleep_receipt["memo_hit"] is True
+            assert res_alice_repeat.sleep_receipt["input_cids"] == [cid_alice]
+        finally:
+            engine.close()

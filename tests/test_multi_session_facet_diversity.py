@@ -104,6 +104,17 @@ def test_facet_extraction_and_coverage_diversification() -> None:
     assert "h5" in diversified_ids
 
 
+def test_comparison_diversifies_over_the_named_alternatives() -> None:
+    query = "Who joined the choir earlier, Nora or Sam?"
+    assert _extract_query_facets(query) == [{"nora"}, {"sam"}]
+    hits = [
+        _make_hit("nora", "Nora joined the choir in January.", score=0.95),
+        _make_hit("other", "The choir joined the procession earlier.", score=0.9),
+        _make_hit("sam", "Sam started singing in February.", score=0.7),
+    ]
+    assert {hit.id for hit in _diversify_facets(query, hits, k=2)[:2]} == {"nora", "sam"}
+
+
 def test_trim_hit_window_preserves_salient_passage() -> None:
     # Build a long multi-turn text exceeding 600 tokens
     paragraphs = [
@@ -138,3 +149,13 @@ def test_fit_budget_packed_ensures_distinct_sessions_fit() -> None:
     assert len(kept) >= 4
     total_tokens = sum(approx_tokens(h.text) for h in kept)
     assert total_tokens <= budget
+
+
+def test_family_query_expands_a_possessed_relative_without_expanding_relative_humidity():
+    from mnemosyne.passages import PassageIndex
+
+    index = PassageIndex(["I went to my cousin's ceremony.", "I measured the relative humidity."])
+    weights, _ = index._prepare_query_weights("Which of my relatives attended the ceremony?")
+    assert weights["cousin"] > 0
+    humidity, _ = index._prepare_query_weights("What did my relative humidity sensor read?")
+    assert "cousin" not in humidity

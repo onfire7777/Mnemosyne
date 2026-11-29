@@ -1138,6 +1138,1229 @@ _OPEN_DOMAIN_STOP_SUBJECTS = frozenset(
         "no",
     }
 )
+_DETERMINER_TOKENS = frozenset({"the", "a", "an", "my", "our", "this", "that", "these", "those"})
+_COPULA_VERBS = frozenset({"is", "are", "was", "were", "am", "be", "been", "being"})
+_BARE_PRONOUN_OBJECTS = frozenset(
+    {
+        "it",
+        "this",
+        "that",
+        "these",
+        "those",
+        "something",
+        "anything",
+        "everything",
+        "nothing",
+        "someone",
+        "anyone",
+        "everyone",
+        "none",
+        "one",
+    }
+)
+_VACUOUS_GENERIC_NOUNS = frozenset(
+    {
+        "memory",
+        "tool",
+        "system",
+        "language",
+        "project",
+        "program",
+        "application",
+        "app",
+        "service",
+        "file",
+        "thing",
+        "item",
+        "concept",
+        "feature",
+        "bug",
+        "issue",
+        "test",
+        "helper",
+        "module",
+        "database",
+        "pet",
+        "animal",
+        "creature",
+        "software",
+        "library",
+        "package",
+        "framework",
+        "platform",
+        "server",
+        "client",
+        "script",
+        "command",
+        "function",
+        "class",
+        "method",
+        "object",
+        "entity",
+        "record",
+        "value",
+        "string",
+        "number",
+        "type",
+        "kind",
+        "category",
+        "example",
+        "placeholder",
+        "device",
+        "machine",
+        "computer",
+        "person",
+        "human",
+        "user",
+        "stuff",
+        "data",
+        "code",
+        "text",
+        "word",
+        "term",
+        "name",
+        "component",
+        "utility",
+        "engine",
+        "product",
+        "resource",
+        "asset",
+        "document",
+        "note",
+        "fact",
+        "task",
+        "process",
+        "worker",
+        "agent",
+        "bot",
+        "model",
+    }
+)
+_VACUOUS_MODIFIERS = frozenset(
+    {
+        "simple",
+        "basic",
+        "general",
+        "generic",
+        "common",
+        "standard",
+        "good",
+        "great",
+        "cool",
+        "nice",
+        "useful",
+        "helpful",
+        "trivial",
+        "plain",
+        "regular",
+        "ordinary",
+        "typical",
+        "normal",
+    }
+)
+_VACUOUS_MOD_PATTERN = "|".join(sorted(_VACUOUS_MODIFIERS))
+_HEDGING_ADVERBS = frozenset(
+    {
+        "just",
+        "simply",
+        "merely",
+        "only",
+        "basically",
+        "essentially",
+        "really",
+        "very",
+        "quite",
+        "pretty",
+        "fairly",
+        "rather",
+        "mostly",
+        "generally",
+        "literally",
+        "still",
+        "always",
+    }
+)
+_VACUOUS_MOD_OR_HEDGE_PATTERN = "|".join(sorted(_VACUOUS_MODIFIERS | _HEDGING_ADVERBS))
+_HEDGE_ADVERB_RE = re.compile(
+    rf"^(?:(?:{'|'.join(sorted(_HEDGING_ADVERBS))})\s+)+",
+    re.I,
+)
+_VACUOUS_OR_HEDGE_RE = re.compile(
+    rf"^(?:(?:{'|'.join(sorted(_VACUOUS_MODIFIERS | _HEDGING_ADVERBS))})\s+)+",
+    re.I,
+)
+_TAXONOMY_WRAPPER_RE = re.compile(
+    rf"^(?:(?:{'|'.join(sorted(_VACUOUS_MODIFIERS | _HEDGING_ADVERBS))})\s+)*"
+    r"(?:kinds?|types?|sorts?|forms?|pieces?|examples?)\s+of\s+(?:(?:a|an)\s+)?",
+    re.I,
+)
+
+
+def _strip_vacuous_mods_for_identity(phrase: str, *, unwrap_taxonomy: bool = False) -> str:
+    s = phrase.strip()
+    while True:
+        prev = s
+        s = _VACUOUS_OR_HEDGE_RE.sub("", s).strip()
+        if unwrap_taxonomy:
+            s = _TAXONOMY_WRAPPER_RE.sub("", s).strip()
+        if s == prev:
+            return s
+_AUX_COPULA_PREDS = frozenset(
+    {
+        "has_been",
+        "have_been",
+        "had_been",
+        "will_be",
+        "would_be",
+        "can_be",
+        "could_be",
+        "should_be",
+        "may_be",
+        "might_be",
+        "must_be",
+    }
+)
+_AUX_MODAL_TOKENS = frozenset(
+    {
+        "do",
+        "does",
+        "did",
+        "can",
+        "could",
+        "will",
+        "would",
+        "should",
+        "shall",
+        "must",
+        "may",
+        "might",
+        "have",
+        "has",
+        "had",
+        "cannot",
+        "not",
+        "never",
+    }
+)
+_COORD_CONJ_TOKENS = frozenset({"and", "or", "but"})
+_NON_VERB_PRED_TOKENS = frozenset(
+    {
+        "and",
+        "or",
+        "but",
+        "nor",
+        "yet",
+        "so",
+        "for",
+        "with",
+        "from",
+        "into",
+        "onto",
+        "upon",
+        "about",
+        "after",
+        "before",
+        "during",
+        "while",
+        "because",
+        "although",
+        "though",
+        "since",
+        "unless",
+        "until",
+        "than",
+        "then",
+        "also",
+        "very",
+        "too",
+        "quite",
+        "just",
+        "only",
+        "even",
+        "still",
+        "already",
+        "now",
+        "here",
+        "there",
+    }
+)
+_PLURAL_CHE_E_NOUNS = frozenset(
+    {
+        "caches",
+        "niches",
+        "psyches",
+        "cliches",
+        "avalanches",
+        "headaches",
+        "toothaches",
+        "backaches",
+        "earaches",
+        "stomachaches",
+    }
+)
+_PLURAL_S_EXCEPTIONS = frozenset(
+    {
+        "aliases",
+        "atlases",
+        "biases",
+        "bonuses",
+        "buses",
+        "campuses",
+        "canvases",
+        "censuses",
+        "choruses",
+        "circuses",
+        "consensuses",
+        "corpuses",
+        "focuses",
+        "gases",
+        "geniuses",
+        "irises",
+        "lenses",
+        "minibuses",
+        "nexuses",
+        "omnibuses",
+        "pluses",
+        "statuses",
+        "syllabuses",
+        "terminuses",
+        "viruses",
+    }
+)
+_PLURAL_ACRONYM_IS_NOUNS = frozenset(
+    {
+        "apis", "clis", "dbs", "guis", "ids", "ips", "kpis", "prs", "uis", "uris", "urls", "vms",
+        "slos", "slas", "crds", "jwts", "sdks", "orms", "cpus", "gpus",
+    }
+)
+
+
+_SINGULAR_AS_NOUNS = frozenset(
+    {"alias", "atlas", "bias", "canvas", "christmas", "gas", "pancreas"}
+)
+_IRREGULAR_PLURAL_SINGULARS = {
+    "analyses": "analysis",
+    "theses": "thesis",
+    "crises": "crisis",
+    "hypotheses": "hypothesis",
+    "syntheses": "synthesis",
+    "diagnoses": "diagnosis",
+    "synopses": "synopsis",
+    "parentheses": "parenthesis",
+    "ellipses": "ellipsis",
+    "oases": "oasis",
+    "emphases": "emphasis",
+    "geneses": "genesis",
+    "indices": "index",
+    "matrices": "matrix",
+    "vertices": "vertex",
+    "appendices": "appendix",
+    "codices": "codex",
+    "vortices": "vortex",
+    "helices": "helix",
+    "quizzes": "quiz",
+    "fezzes": "fez",
+    "whizzes": "whiz",
+    "phenomena": "phenomenon",
+    "criteria": "criterion",
+    "automata": "automaton",
+    "memoranda": "memorandum",
+    "spectra": "spectrum",
+    "strata": "stratum",
+    "addenda": "addendum",
+    "errata": "erratum",
+    "curricula": "curriculum",
+    "stimuli": "stimulus",
+    "radii": "radius",
+    "foci": "focus",
+    "nuclei": "nucleus",
+    "fungi": "fungus",
+    "cacti": "cactus",
+    "alumni": "alumnus",
+    "syllabi": "syllabus",
+    "termini": "terminus",
+    "antennae": "antenna",
+    "formulae": "formula",
+    "nebulae": "nebula",
+    "vertebrae": "vertebra",
+    "larvae": "larva",
+}
+_ALT_PLURAL_SINGULARS = {
+    "bases": ("basis", "base"),
+    "axes": ("axis", "axe", "ax"),
+}
+
+
+def _singularize_tautology_token(token: str) -> str:
+    raw = token.strip()
+    if len(raw) >= 3 and raw.endswith("s") and raw[:-1].isupper():
+        return raw[:-1].lower()
+    if len(raw) >= 4 and raw.endswith("es") and raw[:-2].isupper():
+        return raw[:-2].lower()
+    w = raw.lower()
+    if w in _PLURAL_ACRONYM_IS_NOUNS:
+        return w[:-1]
+    if w in _IRREGULAR_PLURAL_SINGULARS:
+        return _IRREGULAR_PLURAL_SINGULARS[w]
+    if w in _ALT_PLURAL_SINGULARS:
+        return _ALT_PLURAL_SINGULARS[w][0]
+    if len(w) <= 3 or w in _SINGULAR_AS_NOUNS:
+        return w
+    if w in _PLURAL_S_EXCEPTIONS:
+        return w[:-2]
+    if w in _PLURAL_CHE_E_NOUNS:
+        return w[:-1]
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith(("ches", "shes", "sses", "xes", "zes")) and len(w) > 4:
+        return w[:-2]
+    if w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        return w[:-1]
+    return w
+
+
+def _canonical_tautology_phrase(phrase: str) -> str:
+    tokens = phrase.split()
+    if not tokens:
+        return ""
+    return " ".join([*(t.lower() for t in tokens[:-1]), _singularize_tautology_token(tokens[-1])])
+
+
+def _canonical_tautology_variants(phrase: str) -> set[str]:
+    tokens = phrase.split()
+    if not tokens:
+        return set()
+    prefix = [t.lower() for t in tokens[:-1]]
+    last_raw = tokens[-1]
+    last_low = last_raw.lower()
+    singulars = [_singularize_tautology_token(last_raw)]
+    if last_low in _ALT_PLURAL_SINGULARS:
+        for alt in _ALT_PLURAL_SINGULARS[last_low]:
+            if alt not in singulars:
+                singulars.append(alt)
+    return {" ".join([*prefix, s]) for s in singulars}
+
+
+def _strip_tautology_articles(text: str) -> str:
+    s = re.sub(r"\s+", " ", text.strip().strip(",.;:!?"))
+    s = _HEDGE_ADVERB_RE.sub("", s).strip()
+    s = re.sub(r"^(?:the|a|an|my|our|this|that|these|those)\s+", "", s, flags=re.I).strip()
+    return _HEDGE_ADVERB_RE.sub("", s).strip()
+
+
+def _is_trivial_copular_tautology(
+    subj: str,
+    pred: str,
+    obj: str,
+    *,
+    raw_subj: str = "",
+    is_owned_copula: bool = False,
+) -> bool:
+    obj_clean = re.sub(r"\s+", " ", obj.strip().strip(",.;:!?"))
+    if not obj_clean:
+        return True
+    obj_low = obj_clean.lower()
+
+    # Keep explicit negations (e.g. "My server is not a toy") except bare pronoun objects
+    if obj_low in _BARE_PRONOUN_OBJECTS:
+        return True
+    pred_parts = set(pred.split("_"))
+    if obj_low.startswith(("not ", "never ")) or "not" in pred_parts or "never" in pred_parts:
+        return False
+
+    # 1. Indefinite generic subject: "A server is a program" / "An app is ..."
+    if raw_subj and re.match(r"^(?:a|an)\s+", raw_subj.strip(), re.I):
+        return True
+
+    # 2. Self-identity: "X is X" modulo articles, case, whitespace, singular/plural head noun
+    norm_subj = (
+        pred.replace("_", " ").strip()
+        if is_owned_copula
+        else _strip_tautology_articles(raw_subj or subj)
+    )
+    norm_obj = _strip_tautology_articles(obj_clean)
+    canon_subj_vars = _canonical_tautology_variants(norm_subj)
+    canon_obj_vars = _canonical_tautology_variants(norm_obj)
+    if canon_subj_vars and canon_obj_vars and (canon_subj_vars & canon_obj_vars):
+        return True
+    canon_subj_novac_vars = _canonical_tautology_variants(
+        _strip_vacuous_mods_for_identity(norm_subj)
+    )
+    canon_obj_novac_vars = _canonical_tautology_variants(
+        _strip_vacuous_mods_for_identity(norm_obj, unwrap_taxonomy=True)
+    )
+    if canon_subj_novac_vars and canon_obj_novac_vars and (canon_subj_novac_vars & canon_obj_novac_vars):
+        return True
+
+    # 3. Vacuous category: "is [just] a/an [vacuous_mods] <generic_noun>",
+    #    "are [vacuous_mods] <generic_plural_noun>", or taxonomy wrapper
+    obj_for_cat = _HEDGE_ADVERB_RE.sub("", obj_clean).strip()
+    obj_tokens = obj_for_cat.split()
+    last_obj_tok = obj_tokens[-1] if obj_tokens else ""
+    obj_is_plural = bool(
+        last_obj_tok and _singularize_tautology_token(last_obj_tok) != last_obj_tok.lower()
+    )
+    m_tax_direct = re.match(
+        rf"^(?:(?:{_VACUOUS_MOD_OR_HEDGE_PATTERN})\s+)*"
+        r"(?:(?:kind|type|sort|form|piece|example)\s+of\s+(?:a|an)\s+|"
+        r"(?:kinds|types|sorts|forms|pieces|examples)\s+of\s+)(.+)$",
+        obj_for_cat,
+        re.I,
+    )
+    if pred == "is_a":
+        after_article = obj_for_cat
+    else:
+        m_art = re.match(r"^(?:a|an)\s+(.+)$", obj_for_cat, re.I)
+        if m_art:
+            after_article = m_art.group(1).strip()
+        elif m_tax_direct:
+            after_article = obj_for_cat
+        elif pred in {"are", "were"} or ((is_owned_copula or pred in _AUX_COPULA_PREDS) and obj_is_plural):
+            after_article = obj_for_cat
+        else:
+            return False
+
+    after_article = _HEDGE_ADVERB_RE.sub("", after_article).strip()
+    m_tax = re.match(
+        rf"^(?:(?:{_VACUOUS_MOD_OR_HEDGE_PATTERN})\s+)*(?:kinds?|types?|sorts?|forms?|pieces?|examples?)\s+of\s+(?:(?:a|an)\s+)?(.+)$",
+        after_article,
+        re.I,
+    )
+    phrase = m_tax.group(1).strip() if m_tax else after_article
+    if not phrase:
+        return True
+
+    conjuncts = [
+        c.strip()
+        for c in re.split(r"\s+(?:and|or)\s+(?:(?:a|an)\s+)?", phrase, flags=re.I)
+        if c.strip()
+    ]
+    if not conjuncts:
+        return True
+
+    for conj in conjuncts:
+        tokens = conj.split()
+        # Any digit/version ("PostgreSQL 16") or capitalized token ("Beagle", "MacBook Pro", "Stripe") is non-vacuous
+        if any(any(ch.isdigit() for ch in tok) for tok in tokens):
+            return False
+        if any(tok[0].isupper() for tok in tokens if tok):
+            return False
+        while tokens and tokens[0].lower() in (_VACUOUS_MODIFIERS | _HEDGING_ADVERBS):
+            tokens = tokens[1:]
+        if not tokens:
+            return False
+        head_singular = _singularize_tautology_token(tokens[-1])
+        if len(tokens) != 1 or head_singular not in _VACUOUS_GENERIC_NOUNS:
+            return False
+    return True
+
+
+_NEG_CONTR_RE = (
+    r"isn't|aren't|wasn't|weren't|don't|doesn't|didn't|can't|couldn't|"
+    r"won't|wouldn't|shouldn't|shan't|mustn't|mightn't|hasn't|haven't|hadn't"
+)
+_CLAUSE_SUBJ_START_BLOCK = (
+    rf"(?!(?i:is|are|was|were|am|be|been|being|do|does|did|can|cannot|could|will|would|"
+    rf"should|shall|must|may|might|have|has|had|not|never|and|or|but|{_NEG_CONTR_RE})\b)"
+)
+_CLAUSE_SUBJ_CONT_BLOCK = (
+    rf"(?!(?i:is|are|was|were|am|be|been|being|do|does|did|can|cannot|could|will|would|"
+    rf"should|shall|must|may|might|have|has|had|not|never|and|or|but|"
+    rf"that|which|who|whom|whose|where|when|{_NEG_CONTR_RE})\b)"
+)
+_CLAUSE_SUBJ_RE = (
+    rf"(?:(?i:the|a|an|my|our|this|that)\s+{_CLAUSE_SUBJ_START_BLOCK}[A-Za-z][A-Za-z0-9_.-]*"
+    rf"(?:\s+{_CLAUSE_SUBJ_CONT_BLOCK}[A-Za-z0-9_.-]+){{0,4}}"
+    rf"|(?i:it|he|she|they)"
+    rf"|[A-Z][A-Za-z0-9_.-]*(?:\s+(?:and\s+)?{_CLAUSE_SUBJ_START_BLOCK}[A-Z0-9][A-Za-z0-9_.-]*){{0,4}})"
+)
+_CLAUSE_VERB_RE = (
+    r"(?i:is|are|was|were|am|isn't|aren't|wasn't|weren't)\b"
+    r"|(?i:(?:do|does|did|can|cannot|could|will|would|should|shall|may|might|must|have|has|had|"
+    r"don't|doesn't|didn't|can't|couldn't|won't|wouldn't|shouldn't|shan't|mustn't|mightn't|hasn't|haven't|hadn't)"
+    r"\s+(?:not\s+|never\s+)?(?:be|been|[a-z]{3,}))\b"
+    r"|[a-z]{3,}\b"
+)
+_CLAUSE_SUBJ_ANCHORED_RE = re.compile(rf"^(?:{_CLAUSE_SUBJ_RE})$")
+_CLAUSE_VERB_AFTER_RE = re.compile(
+    rf"^(?P<verb>{_CLAUSE_VERB_RE})(?P<after>\s+[^\n]+|[.!?]*$)"
+)
+_COORD_AND_BUT_RE = re.compile(r"\s+(?i:and|but)\s+")
+_PAST_FINITE_VERBS = frozenset(
+    {
+        "built", "made", "wrote", "ran", "sent", "kept", "held", "led", "read",
+        "got", "took", "gave", "found", "saw", "knew", "said", "told", "left",
+        "met", "lost", "won", "paid", "sold", "bought", "spent", "chose", "spoke",
+        "went", "came", "fell", "broke", "grew", "drew", "flew", "threw",
+        "caught", "taught", "brought", "thought", "fought", "sought",
+        "drove", "rode", "rose", "shook", "ate", "drank", "slept", "swam",
+        "began", "sang", "rang", "forgave", "forgot", "froze", "stole", "wore",
+        "tore", "heard", "understood", "stood", "sat", "laid", "fed", "bled",
+        "fled", "sped",
+    }
+)
+_EXTRA_TECH_PLURAL_VERBS = frozenset(
+    {
+        "report", "execute", "fix", "match", "compile", "merge", "expire",
+        "evict", "encrypt", "decrypt", "authenticate", "monitor", "respond", "scale",
+        "crash", "restart", "deploy", "listen", "connect", "accept", "reject",
+        "parse", "render", "fetch", "receive", "publish", "subscribe", "route",
+        "map", "bind", "query", "filter", "sort", "count", "compute", "generate",
+        "import", "install", "configure", "call", "drop", "solve", "enable",
+        "disable", "split", "log", "test", "exist", "occur", "happen", "remain",
+        "stay", "change", "delete", "fit", "rotate", "allocate", "flush",
+        "persist", "recover", "resolve", "sync", "throttle", "emit", "sit",
+        "commute", "start", "stop", "wait", "sleep", "retry", "succeed", "trigger",
+        "process", "dispatch", "push", "apply", "copy", "reply", "branch",
+        "commit", "modify", "notify", "specify", "verify", "record", "cover", "measure",
+        "retain", "follow", "share", "employ", "drain", "preserve", "buffer",
+        "compress", "decompress", "encode", "decode", "serialize", "deserialize",
+        "format", "forward", "lock", "unlock", "migrate", "replicate", "restore",
+        "select", "release", "protect", "guard", "warn", "control", "target",
+        "aggregate", "clear", "close", "hang", "hide", "ignore", "skip", "leak",
+        "miss", "lack", "carry", "pull", "move", "leave", "enter", "extend",
+        "reach", "span", "grant", "revoke", "assign", "acquire", "populate",
+        "calculate", "evaluate", "duplicate", "truncate", "escalate", "correlate",
+        "translate", "annotate", "activate", "deactivate", "invalidate", "mutate",
+        "appear", "seem", "become", "prove", "begin", "end", "continue",
+        "survive", "degrade", "shrink", "exceed", "equal", "differ", "correspond",
+        "exclude", "avoid", "alter", "mean", "represent", "reflect", "govern",
+        "restrict", "forbid", "impact", "insert", "reset", "permit", "deny",
+        "lead", "drive", "force", "try", "attempt", "tend", "act", "name",
+        "matter", "suffice", "prevail", "converge", "diverge", "behave", "vary",
+        "fluctuate", "demonstrate", "illustrate", "isolate", "mitigate",
+        "eliminate", "terminate", "initiate",
+        "access", "bypass", "cross", "pass", "cache", "index", "rely",
+        "reload", "purge", "rebuild", "reclaim", "spawn", "poll", "scan",
+        "replay", "snapshot", "compact", "reconnect", "detect", "capture",
+        "inspect",
+    }
+)
+_EXTRA_3SG_ES_IES_VERBS = frozenset(
+    {
+        "branches", "commits", "crashes", "matches", "fixes", "passes", "pushes",
+        "fetches", "flushes", "dispatches", "caches", "processes", "indexes",
+        "retries", "queries", "relies", "replies", "applies", "copies",
+        "verifies", "modifies", "notifies", "specifies",
+        "compresses", "decompresses", "misses", "accesses", "bypasses", "crosses",
+        "tries", "denies", "varies", "carries",
+    }
+)
+_KNOWN_FINITE_VERBS = _PAST_FINITE_VERBS | _EXTRA_TECH_PLURAL_VERBS | _EXTRA_3SG_ES_IES_VERBS | frozenset(
+    {f"{v}s" for v in _EXTRA_TECH_PLURAL_VERBS if not v.endswith(("s", "x", "z", "ch", "sh", "y"))}
+) | frozenset(
+    {
+        "is", "are", "was", "were", "am",
+        "have", "has", "had", "do", "does", "did",
+        "can", "could", "will", "would", "should", "shall", "must", "may", "might",
+        "use", "uses", "used", "prefer", "prefers", "preferred",
+        "like", "likes", "liked", "love", "loves", "loved",
+        "hate", "hates", "hated", "own", "owns", "owned",
+        "live", "lives", "lived", "work", "works", "worked",
+        "run", "runs", "reside", "resides", "resided",
+        "speak", "speaks", "study", "studies", "studied",
+        "graduated", "moved", "decided", "deployed", "started", "joined",
+        "support", "supports", "supported", "store", "stores", "stored",
+        "handle", "handles", "handled", "require", "requires", "required",
+        "need", "needs", "needed", "want", "wants", "wanted",
+        "contain", "contains", "contained", "provide", "provides", "provided",
+        "create", "creates", "created", "return", "returns", "returned",
+        "prevent", "prevents", "prevented", "expose", "exposes", "exposed",
+        "flow", "flows", "flowed", "propagate", "propagates", "propagated",
+        "hold", "holds", "relies", "rely", "relied",
+        "track", "tracks", "tracked", "manage", "manages", "managed",
+        "serve", "serves", "served", "host", "hosts", "hosted",
+        "index", "indexes", "indexed", "cache", "caches", "cached",
+        "keep", "keeps", "maintain", "maintains", "maintained",
+        "enforce", "enforces", "enforced", "ensure", "ensures", "ensured",
+        "pass", "passes", "passed", "fail", "fails", "failed",
+        "show", "shows", "showed", "emit", "emits", "emitted",
+        "sit", "sits", "listen", "listens", "listened",
+        "connect", "connects", "connected", "commute", "commutes", "commuted",
+        "accept", "accepts", "accepted", "reject", "rejects", "rejected",
+        "allow", "allows", "allowed", "block", "blocks", "blocked",
+        "check", "checks", "checked", "verify", "verifies", "verified",
+        "validate", "validates", "validated", "parse", "parses", "parsed",
+        "render", "renders", "rendered", "fetch", "fetches", "fetched",
+        "receive", "receives", "received", "save", "saves", "saved",
+        "load", "loads", "loaded", "start", "starts", "stop", "stops", "stopped",
+        "restart", "restarts", "restarted", "scale", "scales", "scaled",
+        "crash", "crashes", "crashed", "wait", "waits", "waited",
+        "sleep", "sleeps", "retry", "retries", "retried",
+        "succeed", "succeeds", "succeeded", "trigger", "triggers", "triggered",
+        "publish", "publishes", "published", "subscribe", "subscribes", "subscribed",
+        "route", "routes", "routed", "map", "maps", "mapped",
+        "bind", "binds", "point", "points", "pointed",
+        "depend", "depends", "depended", "belong", "belongs", "belonged",
+        "exist", "exists", "existed", "occur", "occurs", "occurred",
+        "happen", "happens", "happened", "remain", "remains", "remained",
+        "stay", "stays", "stayed", "change", "changes", "changed",
+        "update", "updates", "updated", "add", "adds", "added",
+        "remove", "removes", "removed", "delete", "deletes", "deleted",
+        "query", "queries", "queried", "filter", "filters", "filtered",
+        "sort", "sorts", "sorted", "count", "counts", "counted",
+        "compute", "computes", "computed", "generate", "generates", "generated",
+        "produce", "produces", "produced", "consume", "consumes", "consumed",
+        "import", "imports", "imported", "export", "exports", "exported",
+        "install", "installs", "installed", "configure", "configures", "configured",
+        "compile", "compiles", "compiled", "execute", "executes", "executed",
+        "call", "calls", "called", "raise", "raises", "raised",
+        "drop", "drops", "dropped", "fix", "fixes", "fixed",
+        "solve", "solves", "solved", "enable", "enables", "enabled",
+        "disable", "disables", "disabled", "match", "matches", "matched",
+        "split", "splits", "merge", "merges", "merged",
+        "log", "logs", "logged", "test", "tests", "tested",
+        "improve", "improves", "improved", "break", "breaks",
+        "affect", "affects", "affected", "hit", "hits",
+        "open", "opens", "opened", "clean", "cleans", "cleaned",
+        "write", "writes", "read", "reads",
+        "define", "defines", "describe", "describes", "indicate", "indicates",
+        "reveal", "reveals", "include", "includes", "send", "sends",
+        "build", "builds", "reduce", "reduces", "increase", "increases",
+        "keep", "keeps", "need", "needs", "want", "wants", "have", "has",
+        "do", "does", "make", "makes", "take", "takes", "give", "gives",
+        "get", "gets", "find", "finds", "see", "sees", "know", "knows",
+        "go", "goes", "come", "comes", "fall", "falls", "grow", "grows",
+        "draw", "draws", "fly", "flies", "throw", "throws", "catch", "catches",
+        "teach", "teaches", "think", "thinks", "bring", "brings", "help", "helps",
+        "limit", "limits", "queue", "queues", "request", "requests", "issue", "issues",
+    }
+)
+_SPLIT_QUANTIFIER_RE = re.compile(
+    r"^(?:a\s+(?:few|lot|couple|bunch)|(?:the\s+)?(?:many|several|some|various|multiple))\b",
+    re.I,
+)
+_SPLIT_PREP_TOKENS = frozenset(
+    {"in", "on", "at", "for", "of", "with", "from", "by", "to", "into", "onto", "over", "under", "about"}
+)
+_SPLIT_TRAILING_ADVERBS = frozenset(
+    {
+        "now", "today", "yesterday", "tomorrow", "again", "here", "there",
+        "too", "also", "already", "daily", "weekly", "monthly", "yearly",
+        "annually", "hourly", "nightly", "locally", "globally", "remotely",
+        "internally", "externally", "natively", "automatically", "manually",
+        "directly", "separately", "together", "forever", "alone",
+    }
+)
+_REL_CLAUSE_TOKENS = frozenset({"that", "which", "who", "whom", "whose", "where", "when"})
+_REPORTING_CLAUSE_VERBS = frozenset(
+    {
+        "says", "knows", "thinks", "believes", "shows", "proves", "means",
+        "indicates", "implies", "expects", "notes", "claims", "suggests",
+        "requires", "ensures", "remembers", "forgets", "assumes", "agrees",
+        "promises", "hopes", "wishes", "warns", "confirms", "reports",
+        "states", "adds", "explains", "finds", "sees", "hears",
+    }
+)
+_PURE_PLURAL_NOUNS = frozenset(
+    {
+        "tools", "modules", "servers", "crates", "nodes", "clients", "endpoints",
+        "packages", "libraries", "plugins", "workers", "agents", "tables", "rows",
+        "columns", "keys", "tokens", "headers", "errors", "warnings", "metrics",
+        "events", "jobs", "configs", "settings", "options", "schemas",
+        "artifacts", "versions", "messages",
+        "responses", "payloads", "files", "folders", "directories", "devices",
+        "machines", "computers", "laptops", "monitors", "guitars", "apples",
+        "oranges", "friends", "brothers", "sisters",
+        "replicas", "repos", "aliases", "statuses", "analyses", "theses", "crises", "bases",
+    }
+)
+_NOUN_FIRST_HOMOGRAPHS_PLURAL = frozenset(
+    {
+        "tests", "logs", "hosts", "caches", "builds", "checks", "updates", "fixes",
+        "calls", "links", "views", "queries", "records", "reports", "flags",
+        "locks", "plans", "posts", "tags", "routes", "maps", "scripts", "runs",
+        "branches", "commits", "queues", "requests",
+        "scans", "replays", "snapshots", "indexes", "reloads", "purges", "rebuilds",
+        "accesses", "bypasses",
+    }
+)
+_PRENOMINAL_MODIFIER_TOKENS = frozenset(
+    {
+        "new", "old", "known", "legacy", "simple", "basic", "small", "large",
+        "fast", "slow", "good", "bad", "big", "little", "hot", "cold", "full",
+        "empty", "clean", "dirty", "raw", "fresh", "stale", "prior", "previous",
+        "next", "last", "first", "main", "primary", "secondary", "local", "remote",
+        "public", "private", "internal", "external", "static", "dynamic", "active",
+        "passive", "custom", "default", "extra", "initial", "final", "current",
+        "recent", "early", "late", "modern", "heavy", "light", "open", "closed",
+        "short", "long", "high", "low", "well", "newly", "fully", "heavily",
+        "previously", "properly", "recently", "widely", "commonly",
+    }
+)
+_SPLIT_OBJ_DETERMINERS = _DETERMINER_TOKENS | frozenset(
+    {
+        "your", "his", "her", "its", "their", "some", "any", "no", "every",
+        "each", "all", "both", "many", "several", "multiple", "various",
+        "most", "more", "other", "another",
+    }
+)
+_SPLIT_MASS_NOUNS = frozenset(
+    {
+        "data", "code", "text", "json", "xml", "yaml", "toml", "html", "css",
+        "sql", "traffic", "memory", "state", "time", "work", "info", "information",
+        "metadata", "config", "content", "output", "input", "feedback", "access",
+        "storage", "cache", "logging", "billing", "auth", "security", "support", "help",
+    }
+)
+_SPLIT_DEGREE_ADVERBS = frozenset(
+    {"right", "very", "quite", "pretty", "really", "only", "just", "even", "almost", "nearly"}
+)
+_NON_CLAUSE_ED_ADJECTIVES = frozenset(
+    {
+        "hundred", "thousand", "sacred", "wicked", "naked",
+        "beloved", "alleged", "ragged", "jagged", "crooked",
+    }
+)
+
+
+_NOUN_ADJUNCT_OBJECT_MODIFIERS = frozenset(
+    {"test", "log", "build", "query", "route", "cache"}
+)
+_RUN_NOUN_MODIFIERS = frozenset(
+    {
+        "test", "tests", "dry", "ci", "cron", "batch", "job", "jobs",
+        "pipeline", "build", "builds", "benchmark", "perf", "training",
+        "smoke", "integration", "unit", "nightly", "daily", "weekly",
+        "monthly", "manual", "automated", "local", "first", "second",
+        "third", "last", "next", "previous", "prior", "recent", "earlier",
+        "multiple", "several", "few", "many", "some", "all",
+    }
+)
+_PERSON_FIRST_NAMES = frozenset(
+    {
+        "alice", "bob", "carol", "charlie", "dave", "david", "eve", "frank",
+        "grace", "heidi", "ivan", "judy", "mallory", "oscar", "peggy",
+        "trent", "victor", "walter", "john", "jane", "sarah", "tom", "alex",
+        "sam", "dan", "ben", "max", "leo", "mia", "ava", "liam", "noah",
+        "emma", "olivia", "sophia", "lucas", "ines", "mira", "arlo",
+        "tamsin", "luna",
+    }
+)
+
+
+def _prefix_can_coordinate_bare_np(prefix: str) -> bool:
+    raw_tokens = [tok.strip(".,;:!?\"'()[]{}").lower() for tok in prefix.split()]
+    tokens = [tok for tok in raw_tokens if tok]
+    if not tokens:
+        return False
+    if any(tok in _COPULA_VERBS for tok in tokens):
+        return False
+    if any(tok in _DETERMINER_TOKENS for tok in tokens[-3:]):
+        return False
+    return True
+
+
+def _prefix_has_finite_verb(
+    prefix: str,
+    *,
+    allow_prep_homograph: bool = False,
+    sec_cannot_coordinate: bool = False,
+) -> bool:
+    raw_tokens = [tok.strip(".,;:!?\"'()[]{}") for tok in prefix.split()]
+    tokens = [tok for tok in raw_tokens if tok]
+    if not tokens:
+        return False
+    starts_with_det = tokens[0].lower() in _DETERMINER_TOKENS
+    first_prep_idx = next(
+        (k for k in range(1, len(tokens)) if tokens[k].lower() in _SUBJECT_PP_PREPS),
+        None,
+    )
+    subj_bound = first_prep_idx if first_prep_idx is not None else len(tokens)
+    for idx, tok in enumerate(tokens):
+        low = tok.lower()
+        prev_is_det = idx > 0 and tokens[idx - 1].lower() in _DETERMINER_TOKENS
+        if prev_is_det:
+            continue
+        if low in _COPULA_VERBS or low in _AUX_MODAL_TOKENS:
+            return True
+        has_plural_head_before = starts_with_det and (
+            tokens[0].lower() in {"these", "those"}
+            or any(
+                _is_plural_noun_tok(tokens[k]) or tokens[k].lower() == "and"
+                for k in range(1, min(idx, subj_bound))
+            )
+        )
+        is_prenominal_ed_mod = (
+            starts_with_det
+            and idx >= 2
+            and idx + 1 < len(tokens)
+            and low.endswith("ed")
+            and low not in _NON_ED_VERB_WORDS
+            and tokens[idx + 1].islower()
+            and tokens[idx + 1].lower()
+            not in (
+                _DETERMINER_TOKENS
+                | _SUBJECT_PP_PREPS
+                | _SPLIT_TRAILING_ADVERBS
+                | _SPLIT_DEGREE_ADVERBS
+                | _COORD_CONJ_TOKENS
+            )
+            and all(
+                tokens[k].lower() in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+                or tokens[k].lower().endswith("ly")
+                for k in range(1, idx)
+            )
+        )
+        if is_prenominal_ed_mod:
+            continue
+        if low in _KNOWN_FINITE_VERBS:
+            is_3sg_s = low.endswith("s") and not low.endswith(("ss", "us", "is", "as", "os"))
+            if starts_with_det:
+                if low not in _PAST_FINITE_VERBS and not is_3sg_s and not low.endswith("ed"):
+                    if not (
+                        has_plural_head_before
+                        and (idx < len(tokens) - 1 or low in _INTRANSITIVE_SVO_VERBS)
+                    ):
+                        continue
+                allow_terminal_intrans_3sg = (
+                    idx == len(tokens) - 1
+                    and not has_plural_head_before
+                    and not (idx > 1 and _is_plural_noun_tok(tokens[idx - 1]))
+                    and (
+                        sec_cannot_coordinate
+                        or (
+                            low in _INTRANSITIVE_SVO_VERBS
+                            and low
+                            not in (
+                                _NOUN_FIRST_HOMOGRAPHS_PLURAL
+                                | _COMPOUND_PLURAL_HEAD_NOUNS
+                                | _PURE_PLURAL_NOUNS
+                            )
+                        )
+                    )
+                )
+                if (
+                    is_3sg_s
+                    and (
+                        (idx == len(tokens) - 1 and not allow_terminal_intrans_3sg)
+                        or (idx > 1 and _is_plural_noun_tok(tokens[idx - 1]))
+                        or (
+                            not allow_prep_homograph
+                            and low in _NOUN_FIRST_HOMOGRAPHS_PLURAL
+                            and idx + 1 < len(tokens)
+                            and tokens[idx + 1].lower() in _SUBJECT_PP_PREPS
+                            and not (
+                                low == "runs"
+                                and idx + 2 < len(tokens)
+                                and idx > 1
+                                and tokens[idx - 1].lower() not in _RUN_NOUN_MODIFIERS
+                                and not tokens[idx - 1][0].isdigit()
+                            )
+                        )
+                    )
+                ):
+                    continue
+            return True
+        if (
+            tok.islower()
+            and low.isalpha()
+            and len(low) >= 4
+            and low not in _NON_VERB_PRED_TOKENS
+            and low not in _SPLIT_PREP_TOKENS
+            and low not in _DETERMINER_TOKENS
+            and low
+            not in (
+                _PURE_PLURAL_NOUNS
+                | _COMPOUND_PLURAL_HEAD_NOUNS
+                | _NOUN_FIRST_HOMOGRAPHS_PLURAL
+                | _NON_VERB_MODIFIER_TOKENS
+                | _SINGULAR_S_TOKENS
+                | _SINGULAR_AS_NOUNS
+                | _PLURAL_S_EXCEPTIONS
+                | _PLURAL_ACRONYM_IS_NOUNS
+                | _IRREGULAR_PLURAL_SINGULARS.keys()
+                | _ALT_PLURAL_SINGULARS.keys()
+                | _PLURAL_CHE_E_NOUNS
+                | _OPEN_DOMAIN_STOP_SUBJECTS
+                | _COORD_CONJ_TOKENS
+                | _REL_CLAUSE_TOKENS
+                | _SPLIT_TRAILING_ADVERBS
+            )
+            and (
+                low.endswith("ed")
+                or (
+                    low.endswith("s")
+                    and not low.endswith(("ss", "us", "is", "as", "os"))
+                    and not low.endswith(_PLURAL_ONLY_NOUN_SUFFIXES)
+                    and idx < len(tokens) - 1
+                    and not (idx > 1 and _is_plural_noun_tok(tokens[idx - 1]))
+                    and not (
+                        starts_with_det
+                        and not sec_cannot_coordinate
+                        and not low.endswith(("izes", "ifies"))
+                        and tokens[idx + 1].lower() in _SUBJECT_PP_PREPS
+                    )
+                )
+            )
+        ):
+            return True
+    return False
+
+
+def _is_valid_split_second_clause(
+    subj: str, verb: str, after: str, *, prefix: str = ""
+) -> bool:
+    subj_tokens = [
+        t.strip(".,;:!?\"'()[]{}")
+        for t in subj.strip().split()
+        if t.strip(".,;:!?\"'()[]{}")
+    ]
+    if not subj_tokens or _SPLIT_QUANTIFIER_RE.match(subj.strip()):
+        return False
+    if any(t.lower() in _REL_CLAUSE_TOKENS for t in subj_tokens[1:]):
+        return False
+    subj_first_low = subj_tokens[0].lower()
+    subj_last_low = subj_tokens[-1].lower()
+    is_pronoun_subj = len(subj_tokens) == 1 and subj_first_low in {"it", "he", "she", "they"}
+    is_det_subj = subj_first_low in _DETERMINER_TOKENS
+    subj_is_plural = (
+        subj_first_low in {"these", "those", "they"}
+        or " and " in subj.lower()
+        or (is_det_subj and _is_plural_noun_tok(subj_tokens[-1]))
+        or subj_last_low in {"people", "children", "men", "women", "data", "media", "criteria"}
+    )
+    after_tokens = [
+        t.strip(".,;:!?\"'()[]{}")
+        for t in after.split()
+        if t.strip(".,;:!?\"'()[]{}")
+    ]
+
+    v_tokens = verb.lower().split()
+    v_first = v_tokens[0]
+    if (
+        v_first in _COPULA_VERBS
+        or v_first in _AUX_MODAL_TOKENS
+        or v_first in _NEG_CONTRACTION_STEMS
+    ):
+        return bool(after_tokens)
+    if not verb.islower() or not verb.isalpha():
+        return False
+    v_low = verb.lower()
+    if (
+        v_low in _NON_VERB_PRED_TOKENS
+        or v_low in _SPLIT_PREP_TOKENS
+        or v_low in _DETERMINER_TOKENS
+        or v_low in _OPEN_DOMAIN_STOP_SUBJECTS
+        or v_low in _SPLIT_TRAILING_ADVERBS
+        or v_low in _REL_CLAUSE_TOKENS
+        or v_low in _PURE_PLURAL_NOUNS
+    ):
+        return False
+    if not after_tokens:
+        if is_pronoun_subj:
+            return (
+                v_low in _KNOWN_FINITE_VERBS
+                or v_low.endswith("ed")
+                or (v_low.endswith("s") and not v_low.endswith(("ss", "us", "is", "as", "os")))
+            )
+        if v_low in _INTRANSITIVE_SVO_VERBS:
+            if v_low.endswith("s") and not v_low.endswith(("ss", "us", "is", "as", "os")):
+                return not subj_is_plural and v_low not in _NOUN_FIRST_HOMOGRAPHS_PLURAL
+            return subj_is_plural
+        return v_low in _PAST_FINITE_VERBS or (
+            v_low.endswith("ed")
+            and v_low not in _NON_ED_VERB_WORDS
+            and v_low not in _NON_CLAUSE_ED_ADJECTIVES
+        )
+
+    if v_low in {"named", "called"} and (
+        subj_first_low in {"a", "an"}
+        or (is_det_subj and len(after_tokens) <= 2 and after_tokens[0][0].isupper())
+    ):
+        return False
+
+    if is_det_subj and (v_low.endswith("ed") or v_low in _IRREGULAR_PARTICIPLES):
+        if subj_last_low in _PRENOMINAL_MODIFIER_TOKENS or (
+            subj_first_low in {"a", "an"} and subj_last_low.endswith("ed")
+        ):
+            return False
+        first_after = after_tokens[0]
+        first_after_low = first_after.lower()
+        last_after_low = after_tokens[-1].lower()
+        has_clause_obj = (
+            first_after[0].isupper()
+            or any(ch.isdigit() for ch in first_after)
+            or first_after_low
+            in (_SPLIT_OBJ_DETERMINERS | _SPLIT_PREP_TOKENS | _SPLIT_TRAILING_ADVERBS | _SPLIT_DEGREE_ADVERBS)
+            or (last_after_low.endswith("s") and not last_after_low.endswith(("ss", "us", "is")))
+            or (subj_first_low not in {"a", "an"} and last_after_low in _SPLIT_MASS_NOUNS)
+        )
+        if not has_clause_obj:
+            return False
+
+    if v_low.endswith("s") and not v_low.endswith(("ss", "us", "is")):
+        first_after_clean = after_tokens[0]
+        first_after_low = first_after_clean.lower()
+        second_after_clean = after_tokens[1] if len(after_tokens) >= 2 else ""
+        second_after_low = second_after_clean.lower()
+        if first_after_low in _REL_CLAUSE_TOKENS and v_low not in _REPORTING_CLAUSE_VERBS:
+            return False
+        first_after_is_past_ed = (
+            first_after_clean.islower()
+            and first_after_low.isalpha()
+            and len(first_after_low) >= 4
+            and first_after_low.endswith("ed")
+            and first_after_low
+            not in (_NON_ED_VERB_WORDS | _NON_CLAUSE_ED_ADJECTIVES | _NON_VERB_MODIFIER_TOKENS)
+            and not (
+                first_after_low in _PRENOMINAL_ED_ADJECTIVES
+                and second_after_clean.islower()
+                and second_after_low
+                not in (
+                    _SPLIT_PREP_TOKENS
+                    | _SPLIT_TRAILING_ADVERBS
+                    | _DETERMINER_TOKENS
+                    | _COORD_CONJ_TOKENS
+                    | _NON_VERB_PRED_TOKENS
+                )
+            )
+        )
+        is_adjunct_obj_pair = (
+            first_after_low in _NOUN_ADJUNCT_OBJECT_MODIFIERS
+            and len(after_tokens) == 2
+            and second_after_clean.islower()
+            and second_after_low.isalpha()
+            and second_after_low
+            not in (
+                _SPLIT_OBJ_DETERMINERS
+                | _SPLIT_PREP_TOKENS
+                | _SPLIT_TRAILING_ADVERBS
+                | _SPLIT_DEGREE_ADVERBS
+                | _COORD_CONJ_TOKENS
+                | _COPULA_VERBS
+                | _AUX_MODAL_TOKENS
+                | _SPLIT_MASS_NOUNS
+            )
+        )
+        if (
+            is_det_subj
+            and first_after_clean.islower()
+            and (
+                first_after_low in (_COPULA_VERBS | _AUX_MODAL_TOKENS)
+                or (len(after_tokens) == 1 and first_after_is_past_ed)
+            )
+        ):
+            return False
+        if (
+            is_det_subj
+            and (
+                v_low in (_NOUN_FIRST_HOMOGRAPHS_PLURAL | _COMPOUND_PLURAL_HEAD_NOUNS)
+                or (
+                    v_low not in _KNOWN_FINITE_VERBS
+                    and not v_low.endswith(("izes", "ises", "ifies", "ates"))
+                )
+            )
+            and first_after_clean.islower()
+            and not is_adjunct_obj_pair
+            and (
+                first_after_low in (_CLEAR_PLURAL_VERBS | _COPULA_VERBS | _AUX_MODAL_TOKENS | _PAST_FINITE_VERBS)
+                or first_after_is_past_ed
+            )
+            and (
+                len(after_tokens) >= 2
+                or first_after_low in (_COPULA_VERBS | _AUX_MODAL_TOKENS | _PAST_FINITE_VERBS | _INTRANSITIVE_SVO_VERBS)
+                or first_after_is_past_ed
+            )
+        ):
+            return False
+        prefix_has_verb = bool(prefix) and _prefix_has_finite_verb(prefix)
+        is_homograph_bare = (
+            not is_det_subj
+            and not is_pronoun_subj
+            and v_low in _NOUN_FIRST_HOMOGRAPHS_PLURAL
+            and not (
+                prefix_has_verb
+                and (v_low in _INTRANSITIVE_SVO_VERBS or subj_first_low in _PERSON_FIRST_NAMES)
+            )
+            and (not prefix or _prefix_can_coordinate_bare_np(prefix))
+        )
+        is_unlisted_s = v_low not in _KNOWN_FINITE_VERBS and not v_low.endswith(("izes", "ifies", "ates"))
+        if is_unlisted_s or is_homograph_bare:
+            if all(t.lower() in (_SPLIT_TRAILING_ADVERBS | _SPLIT_DEGREE_ADVERBS) for t in after_tokens):
+                return False
+            blocked_preps = (_SPLIT_PREP_TOKENS - {"into", "onto"}) | _COORD_CONJ_TOKENS
+            if first_after_low in blocked_preps:
+                return False
+
+    if v_low in _KNOWN_FINITE_VERBS:
+        if v_low not in _PAST_FINITE_VERBS and not v_low.endswith(("s", "ed")):
+            return subj_is_plural
+        if (
+            v_low.endswith("s")
+            and not v_low.endswith(("ss", "us", "is"))
+            and (subj_first_low in {"these", "those", "they"} or " and " in subj.lower())
+        ):
+            return False
+        return True
+    if v_low.endswith("ed") and v_low not in _NON_CLAUSE_ED_ADJECTIVES:
+        return True
+    if v_low.endswith("s") and not v_low.endswith(("ss", "us", "is")):
+        return subj_first_low not in {"these", "those", "they"} and " and " not in subj.lower()
+    return False
+
+
+def _split_coordinated_copular_clauses(sentence: str) -> list[str]:
+    pieces: list[str] = []
+    start = 0
+    for match in _COORD_AND_BUT_RE.finditer(sentence):
+        if match.start() < start:
+            continue
+        rem = sentence[match.end() :]
+        rem_spans = [(m.group(0), m.start(), m.end()) for m in re.finditer(r"\S+", rem)]
+        if len(rem_spans) < 2:
+            continue
+        prefix = sentence[start : match.start()]
+        matched_split: tuple[str, str] | None = None
+        max_split = min(len(rem_spans) - 1, 6)
+        for split_idx in range(1, max_split + 1):
+            subj_cand = rem[: rem_spans[split_idx - 1][2]].strip()
+            if not _CLAUSE_SUBJ_ANCHORED_RE.match(subj_cand):
+                continue
+            m_va = _CLAUSE_VERB_AFTER_RE.match(rem[rem_spans[split_idx][1] :])
+            if not m_va:
+                continue
+            verb_cand = m_va.group("verb")
+            if _is_valid_split_second_clause(
+                subj_cand, verb_cand, m_va.group("after"), prefix=prefix
+            ):
+                matched_split = (subj_cand, verb_cand)
+                break
+        if matched_split is None:
+            continue
+        sec_subj, sec_verb = matched_split
+        sec_subj_toks = [
+            t.strip(".,;:!?\"'()[]{}")
+            for t in sec_subj.split()
+            if t.strip(".,;:!?\"'()[]{}")
+        ]
+        sec_is_pronoun = len(sec_subj_toks) == 1 and sec_subj_toks[0].lower() in {
+            "it", "he", "she", "they",
+        }
+        sec_is_det = bool(sec_subj_toks) and sec_subj_toks[0].lower() in _DETERMINER_TOKENS
+        sec_v_toks = sec_verb.lower().split()
+        sec_v_first = sec_v_toks[0] if sec_v_toks else ""
+        sec_is_singular = sec_v_first in {"is", "was", "has", "does"} or (
+            len(sec_v_toks) == 1
+            and sec_v_first.endswith("s")
+            and not sec_v_first.endswith(("ss", "us", "is"))
+        )
+        sec_is_proper_active = (
+            not sec_is_det and not sec_is_pronoun and sec_v_first not in {"are", "were"}
+        )
+        if _prefix_has_finite_verb(
+            prefix,
+            allow_prep_homograph=(sec_is_pronoun or sec_is_singular or sec_is_proper_active),
+            sec_cannot_coordinate=(sec_is_pronoun or sec_is_singular),
+        ):
+            piece = prefix.strip()
+            if piece:
+                pieces.append(piece)
+            start = match.end()
+    tail = sentence[start:].strip()
+    if tail:
+        pieces.append(tail)
+    return pieces
 
 
 def split_episodic_clauses(text: str) -> list[str]:
@@ -1161,7 +2384,8 @@ def split_episodic_clauses(text: str) -> list[str]:
                 continue
             if index and speaker and not re.match(r"(?i)^(I|we|my|our)\b", part):
                 part = speaker.group(1) + " " + part
-            clauses.append(part)
+            for sub in _split_coordinated_copular_clauses(part):
+                clauses.append(sub)
     return clauses
 
 
@@ -1300,8 +2524,32 @@ def _normalize_open_subject(raw_subj: str, speaker_role: str = "user") -> str:
     return s
 
 
+_NEG_CONTRACTION_PRED_EXPANSIONS = {
+    "isn't": "is not",
+    "aren't": "are not",
+    "wasn't": "was not",
+    "weren't": "were not",
+    "don't": "do not",
+    "doesn't": "does not",
+    "didn't": "did not",
+    "can't": "can not",
+    "couldn't": "could not",
+    "won't": "will not",
+    "wouldn't": "would not",
+    "shouldn't": "should not",
+    "shan't": "shall not",
+    "mustn't": "must not",
+    "mightn't": "might not",
+    "hasn't": "has not",
+    "haven't": "have not",
+    "hadn't": "had not",
+}
+
+
 def _normalize_open_predicate(raw_pred: str) -> str:
     p = re.sub(r"\s+", " ", raw_pred.strip().lower())
+    p_toks = [_NEG_CONTRACTION_PRED_EXPANSIONS.get(tok, tok) for tok in p.split()]
+    p = " ".join(p_toks)
     # Strip leading auxiliary if followed by a main verb/adjective phrase
     p = re.sub(r"^(?:am|is|are|was|were|have\s+been|has\s+been|had\s+been)\s+", "", p)
     p = re.sub(r"[^a-z0-9]+", "_", p).strip("_")
@@ -1309,6 +2557,1214 @@ def _normalize_open_predicate(raw_pred: str) -> str:
     p = re.sub(r"^worked_", "work_", p)
     p = {"liked": "like", "preferred": "prefer", "owned": "own", "spoke": "speak"}.get(p, p)
     return p or "relates_to"
+
+
+_DET_SVO_STARTERS = frozenset({"my", "our", "the", "a", "an"})
+_TRAILING_PREPS = frozenset({"to", "on", "in", "for", "with", "from", "at", "into", "over"})
+_MODALS = frozenset(
+    {"can", "cannot", "could", "will", "would", "should", "shall", "must", "may", "might"}
+)
+_NEG_CONTRACTION_STEMS: dict[str, str] = {
+    "hasn't": "has",
+    "haven't": "have",
+    "hadn't": "had",
+    "doesn't": "does",
+    "don't": "do",
+    "didn't": "did",
+    "can't": "can",
+    "couldn't": "could",
+    "won't": "will",
+    "wouldn't": "would",
+    "shouldn't": "should",
+    "shan't": "shall",
+    "mustn't": "must",
+    "mightn't": "might",
+    "isn't": "is",
+    "aren't": "are",
+    "wasn't": "was",
+    "weren't": "were",
+}
+_CAPITALIZED_SINGULAR_S_TOKENS = frozenset(
+    {
+        "keras", "pandas", "windows", "jenkins", "emacs", "travis",
+        "solaris", "nagios", "databricks", "wordpress",
+    }
+)
+_NON_VERB_PLUR_SUFFIXES = (
+    "tion", "sion", "ment", "ness", "ity", "ism", "ist",
+    "ance", "ence", "ship", "hood", "able", "ible", "ful",
+    "less", "ous", "ive", "ly",
+)
+_PURE_NOUN_SS = frozenset(
+    {"class", "glass", "grass", "mass", "boss", "loss", "brass", "moss", "fuss", "chess"}
+)
+_DO_AUX = frozenset({"do", "does", "did"})
+_HAVE_AUX = frozenset({"have", "has", "had"})
+_IRREGULAR_PARTICIPLES = frozenset(
+    {
+        "been", "done", "had", "made", "built", "written", "run", "seen",
+        "kept", "held", "led", "read", "got", "gotten", "taken", "given",
+        "found", "known", "shown", "grown", "drawn", "broken", "chosen",
+        "spoken", "gone", "come", "fallen", "sent", "left", "met", "lost",
+        "won", "paid", "sold", "bought", "spent", "caught", "taught",
+        "thought", "brought", "told", "said", "used",
+    }
+)
+_INVARIABLE_PAST_VERBS = frozenset(
+    {
+        "read", "set", "put", "cut", "hit", "let", "shut", "split",
+        "reset", "cost", "cast", "spread", "hurt",
+    }
+)
+_NON_ED_VERB_WORDS = frozenset(
+    {
+        "red", "bed", "shed", "sled", "speed", "seed", "feed", "need",
+        "bleed", "breed", "reed", "weed", "steed", "creed", "deed",
+        "greed", "heed", "hundred", "naked", "wicked", "sacred", "kindred",
+    }
+)
+_SINGULAR_S_TOKENS = frozenset(
+    {
+        "redis", "postgres", "kubernetes", "atlas", "prometheus", "devops",
+        "analytics", "physics", "news", "tls", "https", "css", "aws", "gcs",
+        "macos", "ios", "alias", "basis", "status", "analysis", "bus", "gas",
+        "lens", "chaos", "cosmos", "ethos", "pathos", "bios", "dos", "series",
+        "species", "corps", "means", "compass", "canvas", "bias", "pancreas",
+        "christmas", "thesis", "crisis", "hypothesis", "synthesis", "diagnosis",
+        "genesis", "axis", "oasis", "ellipsis", "synopsis", "emphasis",
+        "parenthesis", "debris", "chassis", "its", "his", "hers", "ours",
+        "yours", "theirs", "whose", "yes", "plus", "thus", "was", "has",
+    }
+)
+_PRENOMINAL_MOD_BEFORE_ED = frozenset(
+    {
+        "new", "old", "primary", "secondary", "main", "other", "same",
+        "first", "last", "most", "more", "less", "well", "still",
+        "already", "just", "often", "also", "very", "quite",
+    }
+)
+_PRENOMINAL_ED_ADJECTIVES = frozenset(
+    {
+        "cached", "updated", "distributed", "serialized", "validated",
+        "compiled", "encrypted", "configured", "installed", "deprecated",
+        "hardcoded", "shared", "fixed", "broken", "closed", "stored",
+        "saved", "added", "enabled", "disabled", "retired", "superseded",
+    }
+)
+_COMPOUND_OBJ_ED_PARTICIPLES = _PRENOMINAL_ED_ADJECTIVES | frozenset(
+    {
+        "generated", "signed", "parsed", "formatted", "encoded", "decoded",
+        "compressed", "decompressed", "deserialized", "rendered",
+        "authenticated", "hashed", "indexed", "filtered", "sorted",
+        "supplied", "crafted",
+    }
+)
+_NON_VERB_MODIFIER_TOKENS = frozenset(
+    {
+        "settings", "metrics", "secrets", "users", "systems", "policies",
+        "constraints", "endpoints", "headers", "workers", "servers",
+        "services", "modules", "scripts", "files", "keys", "values",
+        "nodes", "jobs", "errors", "packets", "messages", "events",
+        "items", "things", "tools", "responses", "results", "entries",
+        "devices", "instances", "resources",
+        "new", "old", "primary", "secondary", "main", "fast", "slow",
+        "local", "global", "public", "private", "active", "inactive",
+        "transient", "incoming", "outgoing", "multiple", "various",
+        "several", "many", "some", "few", "all", "any", "each", "every",
+        "other", "another", "such", "same", "different", "certain",
+        "available", "possible", "recent", "current", "previous", "next",
+        "last", "first", "second", "third", "raw", "full", "empty",
+        "simple", "basic", "general", "generic", "common", "standard",
+        "high", "low", "large", "small", "big", "good", "bad", "best",
+        "better", "worse", "worst", "daily", "weekly", "monthly", "yearly",
+        "hourly", "nightly", "early", "late", "real", "true", "false",
+        "valid", "invalid", "static", "dynamic", "async",
+        "concurrent", "helper", "utility", "legacy", "internal", "external",
+        "remote", "prod", "staging", "default", "custom", "extra", "final",
+        "initial", "original", "existing", "modern", "plain", "regular",
+        "ordinary", "typical", "normal", "helpful", "useful", "tiny",
+        "huge", "heavy", "hard", "soft", "short", "long", "deep", "wide",
+        "safe", "secure", "dirty", "pure", "direct", "indirect",
+        "hardcoded", "background", "frontend", "backend",
+    }
+)
+_COMPOUND_PLURAL_HEAD_NOUNS = frozenset(
+    {
+        "logs", "processes", "updates", "calls", "hits", "runs", "tests",
+        "checks", "reads", "writes", "builds", "stores", "works", "reports",
+        "records", "links", "views", "forms", "plans", "rules", "tags",
+        "lists", "sets", "maps", "steps", "blocks", "chunks", "frames",
+        "pages", "lines", "words", "nodes", "edges", "routes", "queries",
+        "states", "hosts", "ports", "paths", "limits", "rates", "counts",
+        "matches", "misses", "issues", "bugs", "features", "tools", "apps",
+        "items", "things", "errors", "events", "policies", "constraints",
+        "endpoints", "headers", "queues", "requests", "jobs", "sessions",
+        "vectors", "keys", "values", "strings", "modules", "servers",
+        "workers", "clients", "scripts", "files", "settings", "metrics",
+        "secrets", "payments", "operations", "users", "systems",
+        "responses", "results", "entries", "devices", "instances", "resources",
+        "branches", "commits", "tokens", "artifacts", "crates", "schemas",
+        "replicas", "repos",
+    }
+)
+_PLURAL_ONLY_NOUN_SUFFIXES = (
+    "ings", "tions", "sions", "ments", "ities", "ness",
+    "ships", "hoods", "isms", "ists", "ables", "ibles", "ics",
+)
+_INTRANSITIVE_SVO_VERBS = frozenset(
+    {
+        "work", "works", "pass", "passes", "fail", "fails", "run", "runs",
+        "scale", "scales", "grow", "grows", "exist", "exists", "occur",
+        "occurs", "happen", "happens", "persist", "persists", "crash",
+        "crashes", "hang", "hangs", "wait", "waits", "sleep", "sleeps",
+        "stay", "stays", "remain", "remains", "sit", "sits", "listen",
+        "listens", "connect", "connects", "commute", "commutes",
+        "reconnect", "reconnects", "restart", "restarts", "drain", "drains",
+        "recover", "recovers", "expire", "expires", "terminate", "terminates",
+    }
+)
+_CLEAR_PLURAL_VERBS = _EXTRA_TECH_PLURAL_VERBS | frozenset(
+    {
+        "use", "run", "handle", "support", "store", "track", "parse",
+        "read", "write", "connect", "return", "export", "hold", "contain",
+        "provide", "create", "prevent", "expose", "flow", "propagate",
+        "rely", "manage", "serve", "enforce", "ensure", "maintain", "keep",
+        "need", "want", "require", "include", "allow", "cause", "block",
+        "trigger", "emit", "sit", "listen", "commute", "show", "break",
+        "pass", "fail", "improve", "reduce", "increase", "depend",
+        "belong", "prefer", "like", "love", "hate", "own", "live", "work",
+        "reside", "speak", "study", "indicate", "reveal", "describe",
+        "define", "accept", "reject", "validate", "verify", "produce",
+        "consume", "send", "receive", "fetch", "load", "save", "delete",
+        "remove", "add", "update", "check", "have", "do", "make", "take",
+        "give", "get", "find", "see", "know", "go", "come", "fall",
+        "grow", "draw", "fly", "throw", "catch", "teach", "think",
+        "bring", "build", "help", "affect", "hit", "open", "clean",
+        "limit", "queue", "request", "issue",
+    }
+)
+_EXPANDED_FINITE_VERBS = _KNOWN_FINITE_VERBS | _CLEAR_PLURAL_VERBS | _EXTRA_3SG_ES_IES_VERBS | frozenset(
+    {
+        f"{v}s" for v in _CLEAR_PLURAL_VERBS if not v.endswith(("s", "x", "z", "ch", "sh", "y"))
+    }
+)
+_SUBJECT_PP_PREPS = _SPLIT_PREP_TOKENS | frozenset(
+    {
+        "without", "across", "within", "through", "between", "around",
+        "near", "behind", "above", "below", "during", "after", "before",
+    }
+)
+_PLURAL_COPULA_AUX = frozenset(
+    {
+        "are", "were", "have", "do", "can", "could", "will", "would",
+        "should", "shall", "must", "may", "might",
+    }
+)
+_PURE_NOUN_ONLY_PLURALS = _PURE_PLURAL_NOUNS - _EXPANDED_FINITE_VERBS
+_SINGULAR_HOMOGRAPH_HEADS = frozenset(
+    {
+        w[:-1]
+        for w in (_COMPOUND_PLURAL_HEAD_NOUNS | _NOUN_FIRST_HOMOGRAPHS_PLURAL)
+        if w.endswith("s") and not w.endswith(("es", "ss"))
+    }
+) | frozenset(
+    {
+        "cache", "queue", "index", "process", "update", "store", "change",
+        "route", "rule", "frame", "page", "line", "node", "edge", "state",
+        "rate", "issue", "feature", "response", "device", "instance",
+        "resource", "release", "branch", "crate", "schema", "replica",
+        "artifact", "token", "commit", "scan", "snapshot", "replay",
+        "reload", "purge", "rebuild",
+    }
+)
+_PREVERBAL_ADVERBS_SVO = frozenset(
+    {
+        "also", "often", "usually", "always", "still", "already", "only",
+        "just", "generally", "typically", "normally", "frequently",
+        "sometimes", "rarely", "seldom", "merely", "simply", "actually",
+        "currently", "recently", "automatically",
+    }
+)
+_PREVERBAL_ADVERBS_SVO_ALT = "|".join(sorted(_PREVERBAL_ADVERBS_SVO))
+_SVO_HAVE_PARTICIPLE_ALT = "|".join(sorted(_IRREGULAR_PARTICIPLES))
+_INVARIABLE_DOWNSTREAM_PAST_VERBS = frozenset(
+    {"reset", "cost", "put", "cut", "shut", "hit", "split"}
+)
+
+
+def _is_plural_noun_tok(tok: str) -> bool:
+    clean = tok.strip(",.;:!?\"'()[]{}")
+    if len(clean) < 3 or clean.isupper():
+        return False
+    low = clean.lower()
+    if low in (
+        _SINGULAR_S_TOKENS
+        | _SINGULAR_AS_NOUNS
+        | _COPULA_VERBS
+        | _AUX_MODAL_TOKENS
+        | _NON_VERB_PRED_TOKENS
+        | _DETERMINER_TOKENS
+        | _OPEN_DOMAIN_STOP_SUBJECTS
+        | _SPLIT_PREP_TOKENS
+    ):
+        return False
+    if clean.endswith("s") and clean[:-1].isupper():
+        return True
+    if clean.endswith("es") and len(clean) >= 4 and clean[:-2].isupper():
+        return True
+    if low in _PLURAL_ACRONYM_IS_NOUNS:
+        return True
+    if low in (
+        _PURE_PLURAL_NOUNS
+        | _PLURAL_S_EXCEPTIONS
+        | _IRREGULAR_PLURAL_SINGULARS.keys()
+        | _ALT_PLURAL_SINGULARS.keys()
+    ):
+        return True
+    if clean.endswith("S"):
+        return False
+    if len(clean) >= 5 and clean[-3:] == "Ops":
+        return False
+    if clean[0].isupper() and low in _CAPITALIZED_SINGULAR_S_TOKENS:
+        return False
+    if low.endswith(("ss", "us", "is")):
+        return False
+    return low.endswith("s")
+
+
+def _is_valid_verb_word(tok: str) -> bool:
+    clean = tok.strip(",.;:!?\"'()[]{}")
+    low = clean.lower()
+    if not clean or not clean.islower() or not low.isalpha() or len(low) < 2:
+        return False
+    return low not in (
+        _NON_VERB_PRED_TOKENS
+        | _DETERMINER_TOKENS
+        | _OPEN_DOMAIN_STOP_SUBJECTS
+        | _COPULA_VERBS
+        | _AUX_MODAL_TOKENS
+        | _COORD_CONJ_TOKENS
+        | _TRAILING_PREPS
+        | _REL_CLAUSE_TOKENS
+    )
+
+
+def _clause_end_index(spans: list[tuple[str, int, int]], start_idx: int) -> int:
+    for k in range(start_idx, len(spans)):
+        if k > start_idx:
+            prev_raw = spans[k - 1][0].rstrip("\"'()[]{}")
+            if prev_raw.endswith((".", "!", "?", ";")):
+                return k
+        tok_low = spans[k][0].strip(",.;:!?\"'()[]{}").lower()
+        if tok_low in (_COORD_CONJ_TOKENS | _REL_CLAUSE_TOKENS):
+            return k
+    return len(spans)
+
+
+def _is_downstream_past_verb(
+    spans: list[tuple[str, int, int]],
+    k: int,
+    clause_end: int,
+    *,
+    anchor_idx: int | None = None,
+) -> bool:
+    if k >= clause_end:
+        return False
+    w = spans[k][0].strip(",.;:!?\"'()[]{}")
+    w_low = w.lower()
+    if not w or not w.islower() or not w_low.isalpha():
+        return False
+    prev1_low = spans[k - 1][0].strip(",.;:!?\"'()[]{}").lower() if k >= 1 else ""
+    prev2_low = spans[k - 2][0].strip(",.;:!?\"'()[]{}").lower() if k >= 2 else ""
+    in_det_mod = (prev1_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)) or (
+        prev2_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)
+        and (
+            prev1_low in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+            or prev1_low.endswith("ly")
+        )
+    )
+    if w_low in _PAST_FINITE_VERBS:
+        if w_low == "left" and prev1_low in (_DETERMINER_TOKENS | _SUBJECT_PP_PREPS):
+            return False
+        if w_low == "read":
+            if prev1_low in (_DETERMINER_TOKENS | _SUBJECT_PP_PREPS):
+                return False
+            if k + 1 < clause_end:
+                nxt_read_low = spans[k + 1][0].strip(",.;:!?\"'()[]{}").lower()
+                if nxt_read_low in {
+                    "operations", "queries", "requests", "path", "paths", "locks",
+                    "replicas", "endpoints", "rate", "rates", "latency",
+                    "throughput", "traffic", "access", "mode", "only",
+                }:
+                    return False
+        if w_low in _IRREGULAR_PARTICIPLES and in_det_mod:
+            return False
+        return True
+    if w_low in _INVARIABLE_DOWNSTREAM_PAST_VERBS:
+        if in_det_mod or prev1_low in _SUBJECT_PP_PREPS:
+            return False
+        if k + 1 >= clause_end:
+            return False
+        nxt_clean = spans[k + 1][0].strip(",.;:!?\"'()[]{}")
+        nxt_low = nxt_clean.lower()
+        if w_low == "cost":
+            return bool(
+                (nxt_clean and (nxt_clean[0].isdigit() or nxt_clean[0] == "$"))
+                or nxt_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)
+            )
+        if (
+            nxt_low
+            in (
+                _DETERMINER_TOKENS
+                | _SPLIT_OBJ_DETERMINERS
+                | _SPLIT_PREP_TOKENS
+                | _SPLIT_TRAILING_ADVERBS
+                | _SPLIT_MASS_NOUNS
+            )
+            or (nxt_clean and (nxt_clean[0].isdigit() or nxt_clean[0] == "$" or nxt_clean[0].isupper()))
+            or _is_plural_noun_tok(nxt_clean)
+            or (
+                k + 2 < clause_end
+                and spans[k + 2][0].strip(",.;:!?\"'()[]{}").lower() in _SPLIT_PREP_TOKENS
+            )
+        ):
+            return True
+        return False
+    if (
+        w_low.endswith("ed")
+        and len(w_low) >= 4
+        and w_low not in (_NON_ED_VERB_WORDS | _NON_VERB_MODIFIER_TOKENS | _NON_CLAUSE_ED_ADJECTIVES)
+    ):
+        nxt_clean = spans[k + 1][0].strip(",.;:!?\"'()[]{}") if k + 1 < clause_end else ""
+        nxt_low = nxt_clean.lower()
+        is_explicit_verb_tail = (
+            k + 1 >= clause_end
+            or nxt_low
+            in (
+                _DETERMINER_TOKENS
+                | _SPLIT_OBJ_DETERMINERS
+                | _SPLIT_PREP_TOKENS
+                | _SPLIT_TRAILING_ADVERBS
+                | _PRENOMINAL_MOD_BEFORE_ED
+                | _COORD_CONJ_TOKENS
+            )
+            or bool(nxt_clean and (nxt_clean[0].isdigit() or nxt_clean[0] == "$"))
+        )
+        if in_det_mod and not is_explicit_verb_tail:
+            return False
+        if anchor_idx is not None:
+            anchor_low = spans[anchor_idx][0].strip(",.;:!?\"'()[]{}").lower()
+            if anchor_low.endswith("ed") and anchor_low not in _NON_ED_VERB_WORDS:
+                if k == anchor_idx + 1:
+                    return False
+                if all(
+                    spans[m][0].strip(",.;:!?\"'()[]{}").lower()
+                    in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED)
+                    or spans[m][0].strip(",.;:!?\"'()[]{}").lower().endswith(("ly", "ed"))
+                    for m in range(anchor_idx + 1, k)
+                ):
+                    return False
+        if k + 1 >= clause_end or is_explicit_verb_tail:
+            return True
+        if (
+            prev1_low in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED)
+            or prev1_low.endswith("ly")
+            or (
+                nxt_low in _SPLIT_MASS_NOUNS
+                and (nxt_clean.islower() or w_low in _COMPOUND_OBJ_ED_PARTICIPLES)
+            )
+        ):
+            return False
+        if nxt_clean and nxt_clean[0].isupper():
+            if (
+                anchor_idx is not None
+                and k == anchor_idx + 2
+                and nxt_clean.isupper()
+                and spans[anchor_idx + 1][0].strip(",.;:!?\"'()[]{}").islower()
+                and w_low in _COMPOUND_OBJ_ED_PARTICIPLES
+                and not (
+                    anchor_idx == 2
+                    and (
+                        spans[1][0].strip(",.;:!?\"'()[]{}").lower()
+                        in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED)
+                        or spans[1][0].strip(",.;:!?\"'()[]{}").lower().endswith("ly")
+                    )
+                )
+            ):
+                return False
+            has_following_lowercase_noun = any(
+                spans[m][0].strip(",.;:!?\"'()[]{}").islower()
+                and spans[m][0].strip(",.;:!?\"'()[]{}").lower()
+                not in (
+                    _SPLIT_PREP_TOKENS
+                    | _SPLIT_TRAILING_ADVERBS
+                    | _DETERMINER_TOKENS
+                    | _COORD_CONJ_TOKENS
+                    | _NON_VERB_PRED_TOKENS
+                )
+                for m in range(k + 2, clause_end)
+            )
+            return not has_following_lowercase_noun
+        if nxt_clean and nxt_clean.islower():
+            if nxt_low in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED):
+                return True
+            if anchor_idx is not None:
+                anchor_low = spans[anchor_idx][0].strip(",.;:!?\"'()[]{}").lower()
+                anchor_is_prenom_ed_subj = (
+                    (
+                        k >= anchor_idx + 3
+                        and any(
+                            spans[m][0].strip(",.;:!?\"'()[]{}")[:1].isupper()
+                            for m in range(anchor_idx + 1, k)
+                        )
+                    )
+                    or (
+                        anchor_idx == 2
+                        and (
+                            spans[1][0].strip(",.;:!?\"'()[]{}").lower()
+                            in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED)
+                            or spans[1][0].strip(",.;:!?\"'()[]{}").lower().endswith("ly")
+                        )
+                    )
+                )
+                if (
+                    (
+                        anchor_low.endswith("ed")
+                        and anchor_low not in _NON_ED_VERB_WORDS
+                        and not anchor_is_prenom_ed_subj
+                    )
+                    or (
+                        anchor_low.endswith("s")
+                        and not anchor_low.endswith(("ss", "us", "is", "as", "os"))
+                        and (
+                            anchor_low in _EXPANDED_FINITE_VERBS
+                            or anchor_low.endswith(("izes", "ises", "ifies", "ates"))
+                        )
+                        and anchor_low not in _NOUN_FIRST_HOMOGRAPHS_PLURAL
+                        and anchor_low not in _COMPOUND_PLURAL_HEAD_NOUNS
+                        and anchor_low not in _PURE_PLURAL_NOUNS
+                    )
+                    or (
+                        k == anchor_idx + 1
+                        and anchor_low in _EXPANDED_FINITE_VERBS
+                        and not (
+                            anchor_low in _NOUN_FIRST_HOMOGRAPHS_PLURAL
+                            and w_low in _KNOWN_FINITE_VERBS
+                            and w_low not in _PRENOMINAL_ED_ADJECTIVES
+                        )
+                    )
+                ):
+                    return False
+            if w_low in _PRENOMINAL_ED_ADJECTIVES:
+                return False
+        return True
+    return False
+
+
+def _has_downstream_finite_verb(
+    spans: list[tuple[str, int, int]],
+    start_idx: int,
+    *,
+    anchor_idx: int | None = None,
+    subject_can_be_plural: bool = False,
+) -> bool:
+    clause_end = _clause_end_index(spans, start_idx)
+    seen_plural_noun = subject_can_be_plural
+    for k in range(start_idx, clause_end):
+        w = spans[k][0].strip(",.;:!?\"'()[]{}")
+        w_low = w.lower()
+        prev1_clean = spans[k - 1][0].strip(",.;:!?\"'()[]{}") if k >= 1 else ""
+        prev1_low = prev1_clean.lower()
+        if prev1_low == "to":
+            if _is_plural_noun_tok(w) or w_low == "data":
+                seen_plural_noun = True
+            continue
+        prev2_low = spans[k - 2][0].strip(",.;:!?\"'()[]{}").lower() if k >= 2 else ""
+        prev3_low = spans[k - 3][0].strip(",.;:!?\"'()[]{}").lower() if k >= 3 else ""
+        is_participle_after_be = (
+            w.islower()
+            and w_low.isalpha()
+            and (
+                (
+                    w_low.endswith("ed")
+                    and len(w_low) >= 4
+                    and w_low not in _NON_ED_VERB_WORDS
+                )
+                or w_low
+                in (
+                    _IRREGULAR_PARTICIPLES
+                    | _INVARIABLE_DOWNSTREAM_PAST_VERBS
+                    | {"heard", "understood", "laid", "fed", "fought", "sought"}
+                )
+            )
+        )
+        after_to_be = (prev2_low == "to" and prev1_low == "be") or (
+            prev3_low == "to"
+            and prev2_low == "be"
+            and prev1_clean.islower()
+            and prev1_low.isalpha()
+            and (
+                prev1_low.endswith("ly")
+                or prev1_low
+                in (_PRENOMINAL_MOD_BEFORE_ED | _PREVERBAL_ADVERBS_SVO | {"not", "never", "being"})
+            )
+        )
+        if after_to_be and (
+            is_participle_after_be
+            or (prev2_low == "to" and prev1_low == "be" and w_low in {"not", "never", "being"})
+        ):
+            continue
+        if w_low in _COPULA_VERBS or w_low in _AUX_MODAL_TOKENS:
+            return True
+        if _is_downstream_past_verb(spans, k, clause_end, anchor_idx=anchor_idx):
+            return True
+        in_det_np = (prev1_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)) or (
+            prev2_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)
+            and (
+                prev1_low in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+                or prev1_low.endswith("ly")
+            )
+        )
+        if (
+            w.islower()
+            and w_low.isalpha()
+            and w_low not in (
+                _NON_VERB_MODIFIER_TOKENS
+                | _COMPOUND_PLURAL_HEAD_NOUNS
+                | _PURE_PLURAL_NOUNS
+                | _TRAILING_PREPS
+                | _DETERMINER_TOKENS
+                | _NON_VERB_PRED_TOKENS
+            )
+        ):
+            if (
+                not in_det_np
+                and seen_plural_noun
+                and w_low in _CLEAR_PLURAL_VERBS
+                and (k + 1 < clause_end or w_low in _INTRANSITIVE_SVO_VERBS)
+            ):
+                return True
+            if (
+                not in_det_np
+                and w_low.endswith("s")
+                and not w_low.endswith(("ss", "us", "is", "as", "os"))
+                and w_low not in _SINGULAR_S_TOKENS
+                and w_low in _EXPANDED_FINITE_VERBS
+                and (k + 1 < clause_end or w_low in _INTRANSITIVE_SVO_VERBS)
+            ):
+                return True
+        if _is_plural_noun_tok(w) or w_low == "data":
+            seen_plural_noun = True
+    return False
+
+
+def _is_plural_following_verb(
+    spans: list[tuple[str, int, int]], idx: int, *, anchor_idx: int | None = None
+) -> bool:
+    if idx >= len(spans):
+        return False
+    tok_clean = spans[idx][0].strip(",.;:!?\"'()[]{}")
+    tok_low = tok_clean.lower()
+    if not tok_clean or not tok_clean.islower() or not tok_low.isalpha():
+        return False
+    if tok_low in _PLURAL_COPULA_AUX:
+        return idx + 1 < len(spans)
+    clause_end = _clause_end_index(spans, idx)
+    if _is_downstream_past_verb(spans, idx, clause_end, anchor_idx=anchor_idx):
+        return True
+    if tok_low in _PAST_FINITE_VERBS:
+        return True
+    if tok_low.endswith("ed") and tok_low not in _NON_ED_VERB_WORDS:
+        return False
+    if tok_low in _NOUN_ADJUNCT_OBJECT_MODIFIERS and idx + 1 < clause_end:
+        nxt_clean = spans[idx + 1][0].strip(",.;:!?\"'()[]{}")
+        nxt_low = nxt_clean.lower()
+        if (
+            nxt_clean.islower()
+            and nxt_low.isalpha()
+            and nxt_low
+            not in (
+                _DETERMINER_TOKENS
+                | _SPLIT_OBJ_DETERMINERS
+                | _TRAILING_PREPS
+                | _SPLIT_TRAILING_ADVERBS
+                | _COORD_CONJ_TOKENS
+                | _COPULA_VERBS
+                | _AUX_MODAL_TOKENS
+                | _SPLIT_MASS_NOUNS
+            )
+        ):
+            return _has_downstream_finite_verb(
+                spans, idx + 2, anchor_idx=anchor_idx, subject_can_be_plural=True
+            )
+    anchor_low_pfv = (
+        spans[anchor_idx][0].strip(",.;:!?\"'()[]{}").lower()
+        if anchor_idx is not None
+        else ""
+    )
+    anchor_is_unlisted_noun_s = bool(
+        anchor_low_pfv
+        and anchor_low_pfv.endswith("s")
+        and anchor_low_pfv not in _EXPANDED_FINITE_VERBS
+        and not anchor_low_pfv.endswith(("izes", "ises", "ifies", "ates"))
+    )
+    if (
+        (
+            tok_low in _CLEAR_PLURAL_VERBS
+            or tok_low in _KNOWN_FINITE_VERBS
+            or (
+                anchor_is_unlisted_noun_s
+                and not tok_low.endswith("ing")
+                and not tok_low.endswith(_NON_VERB_PLUR_SUFFIXES)
+                and tok_low
+                not in (
+                    _PURE_PLURAL_NOUNS
+                    | _SPLIT_MASS_NOUNS
+                    | _PRENOMINAL_MODIFIER_TOKENS
+                    | _PRENOMINAL_MOD_BEFORE_ED
+                    | _SPLIT_TRAILING_ADVERBS
+                    | _PREVERBAL_ADVERBS_SVO
+                )
+            )
+        )
+        and (not tok_low.endswith("s") or (tok_low.endswith("ss") and tok_low not in _PURE_NOUN_SS))
+        and tok_low not in (
+            _NON_VERB_MODIFIER_TOKENS
+            | _COMPOUND_PLURAL_HEAD_NOUNS
+            | _TRAILING_PREPS
+            | _DETERMINER_TOKENS
+            | _NON_VERB_PRED_TOKENS
+        )
+    ):
+        return idx + 1 < len(spans) or tok_low in _INTRANSITIVE_SVO_VERBS
+    return False
+
+
+def _has_coordinated_subject_verb_at_coord(
+    spans: list[tuple[str, int, int]], coord_idx: int
+) -> bool:
+    if coord_idx >= len(spans) or coord_idx + 1 >= len(spans):
+        return False
+    coord_low = spans[coord_idx][0].strip(",.;:!?\"'()[]{}").lower()
+    if coord_low not in _COORD_CONJ_TOKENS:
+        return False
+    after_coord_clean = spans[coord_idx + 1][0].strip(",.;:!?\"'()[]{}")
+    after_coord_low = after_coord_clean.lower()
+    _freq_adverbs = frozenset(
+        {"daily", "weekly", "monthly", "yearly", "hourly", "nightly", "quarterly"}
+    )
+    is_coord_ed_finite_verb = False
+    if coord_idx + 2 < len(spans):
+        ed_clean = spans[coord_idx + 2][0].strip(",.;:!?\"'()[]{}")
+        ed_low = ed_clean.lower()
+        if (
+            ed_clean.islower()
+            and ed_low.isalpha()
+            and ed_low.endswith("ed")
+            and ed_low not in _NON_ED_VERB_WORDS
+        ):
+            nxt_ed_low = (
+                spans[coord_idx + 3][0].strip(",.;:!?\"'()[]{}").lower()
+                if coord_idx + 3 < len(spans)
+                else ""
+            )
+            nxt_ed_is_non_prenom_ly = (
+                nxt_ed_low.endswith("ly")
+                and nxt_ed_low not in _freq_adverbs
+                and nxt_ed_low not in _PRENOMINAL_MODIFIER_TOKENS
+                and nxt_ed_low not in _PRENOMINAL_MOD_BEFORE_ED
+                and (
+                    coord_idx + 3 == len(spans) - 1
+                    or (
+                        coord_idx + 4 < len(spans)
+                        and spans[coord_idx + 4][0].strip(",.;:!?\"'()[]{}").lower()
+                        in (_SUBJECT_PP_PREPS | _TRAILING_PREPS | _COORD_CONJ_TOKENS)
+                    )
+                )
+            )
+            is_coord_ed_finite_verb = bool(
+                coord_idx + 2 == len(spans) - 1
+                or nxt_ed_low
+                in (
+                    _SUBJECT_PP_PREPS
+                    | _TRAILING_PREPS
+                    | _DETERMINER_TOKENS
+                    | _COORD_CONJ_TOKENS
+                    | (_SPLIT_TRAILING_ADVERBS - _freq_adverbs)
+                )
+                or (nxt_ed_low in _freq_adverbs and coord_idx + 3 == len(spans) - 1)
+                or nxt_ed_is_non_prenom_ly
+            )
+    is_coord_plural_noun_before_terminal_verb = (
+        coord_idx + 2 < len(spans)
+        and _is_plural_noun_tok(after_coord_clean)
+        and (
+            spans[coord_idx + 2][0].strip(",.;:!?\"'()[]{}").lower()
+            in (_PLURAL_COPULA_AUX | _PAST_FINITE_VERBS)
+            or is_coord_ed_finite_verb
+            or (
+                not spans[coord_idx + 2][0].strip(",.;:!?\"'()[]{}").lower().endswith("ed")
+                and _is_downstream_past_verb(
+                    spans, coord_idx + 2, len(spans), anchor_idx=coord_idx + 1
+                )
+            )
+        )
+    )
+    if after_coord_low not in _DETERMINER_TOKENS and not is_coord_plural_noun_before_terminal_verb and (
+        after_coord_low in (_COPULA_VERBS | _AUX_MODAL_TOKENS | _PAST_FINITE_VERBS)
+        or (
+            after_coord_clean.islower()
+            and after_coord_low.endswith("s")
+            and not after_coord_low.endswith(("ss", "us", "is", "as", "os"))
+            and after_coord_low in _EXPANDED_FINITE_VERBS
+        )
+        or (
+            after_coord_clean.islower()
+            and after_coord_low.endswith("ed")
+            and after_coord_low not in _NON_ED_VERB_WORDS
+        )
+    ):
+        return False
+    for m in range(coord_idx + 2, len(spans)):
+        w = spans[m][0].strip(",.;:!?\"'()[]{}")
+        w_low = w.lower()
+        if w_low in _PLURAL_COPULA_AUX:
+            return True
+        if _is_downstream_past_verb(spans, m, len(spans)):
+            return True
+        if (
+            w.islower()
+            and w_low.isalpha()
+            and w_low in _CLEAR_PLURAL_VERBS
+            and w_low
+            not in (
+                _NON_VERB_MODIFIER_TOKENS
+                | _COMPOUND_PLURAL_HEAD_NOUNS
+                | _PURE_PLURAL_NOUNS
+                | _TRAILING_PREPS
+                | _DETERMINER_TOKENS
+                | _NON_VERB_PRED_TOKENS
+            )
+        ):
+            return True
+    return False
+
+
+def _has_coordinated_subject_verb(spans: list[tuple[str, int, int]], i: int) -> bool:
+    coord_idx = _clause_end_index(spans, i + 1)
+    return _has_coordinated_subject_verb_at_coord(spans, coord_idx)
+
+
+def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
+    if i + 1 >= len(spans):
+        return False
+    tok_clean = spans[i][0].strip(",.;:!?\"'()[]{}")
+    tok_low = tok_clean.lower()
+    if not tok_clean or not tok_clean.islower() or not tok_low.isalpha():
+        return False
+    if len(tok_low) < 3 and tok_low not in {"go", "do"}:
+        return False
+    if tok_low in (
+        _NON_VERB_PRED_TOKENS
+        | _DETERMINER_TOKENS
+        | _OPEN_DOMAIN_STOP_SUBJECTS
+        | _COPULA_VERBS
+        | _AUX_MODAL_TOKENS
+        | _COORD_CONJ_TOKENS
+        | _TRAILING_PREPS
+        | _REL_CLAUSE_TOKENS
+        | _NON_VERB_MODIFIER_TOKENS
+    ):
+        return False
+
+    prev_clean = spans[i - 1][0].strip(",.;:!?\"'()[]{}")
+    prev_low = prev_clean.lower()
+    if prev_low in _DETERMINER_TOKENS or prev_low in _SUBJECT_PP_PREPS:
+        return False
+    prev_is_plural = _is_plural_noun_tok(prev_clean)
+    first_prep_idx = next(
+        (
+            k
+            for k in range(1, i)
+            if spans[k][0].strip(",.;:!?\"'()[]{}").lower() in _SUBJECT_PP_PREPS
+        ),
+        None,
+    )
+    if first_prep_idx is not None and first_prep_idx >= 2:
+        head_clean = spans[first_prep_idx - 1][0].strip(",.;:!?\"'()[]{}")
+    else:
+        head_clean = prev_clean
+    head_low = head_clean.lower()
+    head_is_plural = _is_plural_noun_tok(head_clean)
+    subj_head_end = first_prep_idx if first_prep_idx is not None else i
+    has_coord_and = any(
+        spans[k][0].strip(",.;:!?\"'()[]{}").lower() == "and"
+        and (
+            k < subj_head_end
+            or (
+                k + 1 < i
+                and spans[k + 1][0].strip(",.;:!?\"'()[]{}").lower() in _DETERMINER_TOKENS
+            )
+        )
+        for k in range(1, i)
+    )
+    subj_has_plural_head = (
+        head_is_plural
+        or head_low == "data"
+        or has_coord_and
+        or any(
+            _is_plural_noun_tok(spans[k][0])
+            for k in range(1, subj_head_end)
+            if spans[k][0].strip(",.;:!?\"'()[]{}").lower()
+            in (_COMPOUND_PLURAL_HEAD_NOUNS | _PURE_PLURAL_NOUNS)
+            or (
+                k + 1 < subj_head_end
+                and spans[k + 1][0].strip(",.;:!?\"'()[]{}").lower() in _SUBJECT_PP_PREPS
+            )
+        )
+    )
+
+    nxt_clean = spans[i + 1][0].strip(",.;:!?\"'()[]{}")
+    nxt_low = nxt_clean.lower()
+
+    if tok_low in _INVARIABLE_PAST_VERBS:
+        if _has_downstream_finite_verb(
+            spans, i + 1, anchor_idx=i, subject_can_be_plural=subj_has_plural_head
+        ):
+            return False
+        if (
+            tok_low in {"reset", "put", "cut", "shut"}
+            and i + 3 < len(spans)
+            and nxt_clean.islower()
+            and nxt_low.isalpha()
+            and not _is_plural_noun_tok(nxt_clean)
+            and nxt_low not in (_DETERMINER_TOKENS | _SPLIT_PREP_TOKENS | _COORD_CONJ_TOKENS)
+        ):
+            nxt2_clean = spans[i + 2][0].strip(",.;:!?\"'()[]{}")
+            nxt2_low = nxt2_clean.lower()
+            if (
+                nxt2_clean.islower()
+                and nxt2_low.isalpha()
+                and nxt2_low.endswith("s")
+                and not nxt2_low.endswith(("ss", "us", "is", "as", "os"))
+                and nxt2_low not in (_PURE_PLURAL_NOUNS | _COMPOUND_PLURAL_HEAD_NOUNS | _SINGULAR_S_TOKENS)
+            ):
+                return False
+        if prev_is_plural or prev_low == "data" or subj_has_plural_head:
+            return True
+        return bool(
+            nxt_low in (_DETERMINER_TOKENS | _TRAILING_PREPS)
+            or (nxt_clean and (nxt_clean[0].isdigit() or nxt_clean[0] == "$" or nxt_clean[0].isupper()))
+            or (
+                prev_low not in _PRENOMINAL_MODIFIER_TOKENS
+                and (
+                    _is_plural_noun_tok(nxt_clean)
+                    or nxt_low in _SPLIT_MASS_NOUNS
+                    or (
+                        (
+                            tok_low in {"reset", "put", "cut", "shut"}
+                            or (
+                                tok_low == "hit"
+                                and nxt_low
+                                not in {"rate", "rates", "ratio", "ratios", "count", "counts"}
+                            )
+                        )
+                        and nxt_clean.islower()
+                        and nxt_low.isalpha()
+                        and nxt_low
+                        not in (
+                            _COPULA_VERBS
+                            | _AUX_MODAL_TOKENS
+                            | _NON_VERB_PRED_TOKENS
+                            | _DETERMINER_TOKENS
+                        )
+                    )
+                )
+            )
+        )
+
+    if tok_low in _PAST_FINITE_VERBS or tok_low in _IRREGULAR_PARTICIPLES:
+        if (
+            (
+                prev_low.endswith("ly")
+                or prev_low in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+                or tok_low in _IRREGULAR_PARTICIPLES
+            )
+            and _has_downstream_finite_verb(
+                spans, i + 1, anchor_idx=i, subject_can_be_plural=subj_has_plural_head
+            )
+        ):
+            return False
+        if tok_low in _PAST_FINITE_VERBS:
+            return True
+
+    if tok_low.endswith("ed") and tok_low not in _NON_ED_VERB_WORDS:
+        if nxt_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS):
+            return True
+        is_prenominal_ed_candidate = (
+            prev_low.endswith("ly")
+            or prev_low in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+            or tok_low in _PRENOMINAL_ED_ADJECTIVES
+        )
+        if _has_downstream_finite_verb(
+            spans, i + 1, anchor_idx=i, subject_can_be_plural=subj_has_plural_head
+        ) or (is_prenominal_ed_candidate and _has_coordinated_subject_verb(spans, i)):
+            if is_prenominal_ed_candidate:
+                return False
+            if nxt_low not in _TRAILING_PREPS and not (nxt_clean and nxt_clean[0].isdigit()):
+                return False
+        return True
+
+    if (
+        tok_low.endswith("s")
+        and not tok_low.endswith(("ss", "us", "is", "as", "os"))
+        and tok_low not in _SINGULAR_S_TOKENS
+    ):
+        is_cap_proper_singular_before_pure_3sg = (
+            bool(head_clean)
+            and head_clean[0].isupper()
+            and not (head_clean.endswith("s") and head_clean[:-1].isupper())
+            and not (head_clean.endswith("es") and len(head_clean) >= 4 and head_clean[:-2].isupper())
+            and head_low not in (_PURE_PLURAL_NOUNS | _PLURAL_ACRONYM_IS_NOUNS)
+            and spans[0][0].strip(",.;:!?\"'()[]{}").lower() not in {"these", "those"}
+            and (
+                tok_low in _EXPANDED_FINITE_VERBS
+                or tok_low.endswith(("izes", "ises", "ifies", "ates"))
+            )
+            and tok_low not in (_NOUN_FIRST_HOMOGRAPHS_PLURAL | _COMPOUND_PLURAL_HEAD_NOUNS | _PURE_PLURAL_NOUNS)
+        )
+        if (head_is_plural and head_low != "data" and not is_cap_proper_singular_before_pure_3sg) or has_coord_and:
+            return False
+        if tok_low in _PURE_NOUN_ONLY_PLURALS:
+            return False
+        if tok_low not in _EXPANDED_FINITE_VERBS and tok_low.endswith(_PLURAL_ONLY_NOUN_SUFFIXES):
+            return False
+        if (
+            tok_low in (_COMPOUND_PLURAL_HEAD_NOUNS | _PURE_PLURAL_NOUNS | _NOUN_FIRST_HOMOGRAPHS_PLURAL)
+            or tok_low not in _EXPANDED_FINITE_VERBS
+        ):
+            if _is_plural_following_verb(spans, i + 1, anchor_idx=i):
+                return False
+            if nxt_low in _PREVERBAL_ADVERBS_SVO and _is_plural_following_verb(
+                spans, i + 2, anchor_idx=i
+            ):
+                return False
+            if nxt_low in _TRAILING_PREPS and _has_downstream_finite_verb(
+                spans,
+                i + 1,
+                anchor_idx=i,
+                subject_can_be_plural=subj_has_plural_head if nxt_low == "to" else True,
+            ):
+                return False
+            if (nxt_low in _TRAILING_PREPS or nxt_low in _COORD_CONJ_TOKENS) and _has_coordinated_subject_verb(spans, i):
+                return False
+        return True
+
+    if subj_has_plural_head and not tok_low.endswith("ing"):
+        is_candidate_verb = (
+            tok_low in _EXPANDED_FINITE_VERBS
+            or (
+                (not tok_low.endswith("s") or (tok_low.endswith("ss") and tok_low not in _PURE_NOUN_SS))
+                and not tok_low.endswith(_NON_VERB_PLUR_SUFFIXES)
+                and tok_low
+                not in (
+                    _NON_VERB_MODIFIER_TOKENS
+                    | _PURE_PLURAL_NOUNS
+                    | _COMPOUND_PLURAL_HEAD_NOUNS
+                    | _SPLIT_MASS_NOUNS
+                    | _PRENOMINAL_MODIFIER_TOKENS
+                    | _PRENOMINAL_MOD_BEFORE_ED
+                    | _SPLIT_TRAILING_ADVERBS
+                    | _PREVERBAL_ADVERBS_SVO
+                )
+            )
+        )
+        if not is_candidate_verb:
+            return False
+        if nxt_low in (_COPULA_VERBS | _AUX_MODAL_TOKENS | _PAST_FINITE_VERBS):
+            return False
+        if _is_downstream_past_verb(spans, i + 1, len(spans), anchor_idx=i):
+            return False
+        if nxt_low in _TRAILING_PREPS and _has_downstream_finite_verb(
+            spans, i + 1, anchor_idx=i, subject_can_be_plural=True
+        ):
+            return False
+        if (
+            nxt_clean.islower()
+            and nxt_low.endswith("s")
+            and not nxt_low.endswith(("ss", "us", "is"))
+            and nxt_low in _EXPANDED_FINITE_VERBS
+            and i + 2 < len(spans)
+        ):
+            after_nxt_low = spans[i + 2][0].strip(",.;:!?\"'()[]{}").lower()
+            if (
+                nxt_low not in _NOUN_FIRST_HOMOGRAPHS_PLURAL
+                or nxt_low in _INTRANSITIVE_SVO_VERBS
+                or (
+                    tok_low in _SINGULAR_HOMOGRAPH_HEADS
+                    and after_nxt_low not in _SUBJECT_PP_PREPS
+                )
+            ):
+                return False
+        if nxt_low in _PREVERBAL_ADVERBS_SVO and _has_downstream_finite_verb(
+            spans, i + 2, anchor_idx=i, subject_can_be_plural=True
+        ):
+            return False
+        if (first_prep_idx is not None or nxt_low in _TRAILING_PREPS) and _has_coordinated_subject_verb(spans, i):
+            return False
+        return True
+
+    return False
+
+
+def _parse_aux_or_neg_predicate_at(
+    spans: list[tuple[str, int, int]], i: int
+) -> tuple[int, int, int] | None:
+    tok_low = spans[i][0].strip(",.;:!?\"'()[]{}").lower()
+    stem_low = _NEG_CONTRACTION_STEMS.get(tok_low, tok_low)
+    is_neg_contraction = tok_low in _NEG_CONTRACTION_STEMS
+    if stem_low in (_MODALS | _DO_AUX | _HAVE_AUX):
+        idx = i + 1
+        has_neg = is_neg_contraction
+        if not is_neg_contraction and idx < len(spans) and spans[idx][0].strip(",.;:!?\"'()[]{}").lower() in {"not", "never"}:
+            has_neg = True
+            idx += 1
+        elif (
+            idx + 1 < len(spans)
+            and spans[idx][0].strip(",.;:!?\"'()[]{}").lower() in _PREVERBAL_ADVERBS_SVO
+        ):
+            peek_clean = spans[idx + 1][0].strip(",.;:!?\"'()[]{}")
+            peek_low = peek_clean.lower()
+            if stem_low in _HAVE_AUX:
+                if peek_low == "been" or (
+                    peek_clean.islower()
+                    and peek_low.isalpha()
+                    and (
+                        (peek_low.endswith("ed") and peek_low not in _NON_ED_VERB_WORDS)
+                        or peek_low in _IRREGULAR_PARTICIPLES
+                    )
+                ):
+                    idx += 1
+            elif peek_low == "be" or _is_valid_verb_word(peek_clean):
+                idx += 1
+        if stem_low in _HAVE_AUX:
+            if idx < len(spans):
+                nxt_clean = spans[idx][0].strip(",.;:!?\"'()[]{}")
+                nxt_low = nxt_clean.lower()
+                if nxt_low == "been":
+                    idx += 1
+                elif nxt_clean.islower() and nxt_low.isalpha() and (
+                    (nxt_low.endswith("ed") and nxt_low not in _NON_ED_VERB_WORDS)
+                    or nxt_low in _IRREGULAR_PARTICIPLES
+                ):
+                    idx += 1
+                    if idx + 1 < len(spans) and spans[idx][0].lower() in _TRAILING_PREPS:
+                        idx += 1
+                elif not has_neg:
+                    # Bare possessive have/has/had (e.g. "The server has fast caching.")
+                    pass
+                else:
+                    return None
+        else:
+            if idx >= len(spans):
+                return None
+            nxt_clean = spans[idx][0].strip(",.;:!?\"'()[]{}")
+            nxt_low = nxt_clean.lower()
+            if nxt_low == "be":
+                idx += 1
+            elif _is_valid_verb_word(nxt_clean):
+                idx += 1
+                if idx + 1 < len(spans) and spans[idx][0].lower() in _TRAILING_PREPS:
+                    idx += 1
+            else:
+                return None
+        if idx >= len(spans):
+            return None
+        return (spans[i][1], spans[idx - 1][2], idx)
+
+    neg_end: int | None = None
+    if tok_low == "no" and i + 1 < len(spans) and spans[i + 1][0].lower() == "longer":
+        neg_end = i + 2
+    elif tok_low in {"never", "not"}:
+        neg_end = i + 1
+    if neg_end is not None and neg_end < len(spans):
+        v_clean = spans[neg_end][0].strip(",.;:!?\"'()[]{}")
+        if _is_valid_verb_word(v_clean) and len(v_clean) >= 3:
+            idx = neg_end + 1
+            if idx + 1 < len(spans) and spans[idx][0].lower() in _TRAILING_PREPS:
+                idx += 1
+            if idx < len(spans):
+                return (spans[i][1], spans[idx - 1][2], idx)
+    return None
+
+
+def _match_determiner_svo(cleaned: str) -> tuple[str, str, str] | None:
+    spans = [(m.group(0), m.start(), m.end()) for m in re.finditer(r"\S+", cleaned)]
+    if len(spans) < 3:
+        return None
+    first_low = spans[0][0].lower().strip(",.;:!?")
+    if first_low not in _DET_SVO_STARTERS:
+        return None
+    w1_clean = spans[1][0].strip(",.;:!?\"'()[]{}")
+    w1_low = w1_clean.lower()
+    if not w1_clean or not w1_clean[0].isalpha():
+        return None
+    if (
+        w1_low in _COPULA_VERBS
+        or w1_low in _AUX_MODAL_TOKENS
+        or w1_low in _COORD_CONJ_TOKENS
+        or w1_low in _DETERMINER_TOKENS
+    ):
+        return None
+
+    limit = min(len(spans) - 1, 13)
+    in_coord_subj = False
+    for i in range(2, limit + 1):
+        tok_clean = spans[i][0].strip(",.;:!?\"'()[]{}")
+        tok_low = tok_clean.lower()
+        if tok_low in _COPULA_VERBS:
+            return None
+        if tok_low in _COORD_CONJ_TOKENS:
+            if (
+                tok_low == "and"
+                and not in_coord_subj
+                and i + 2 < len(spans)
+                and _has_coordinated_subject_verb_at_coord(spans, i)
+            ):
+                in_coord_subj = True
+                continue
+            return None
+        if tok_low in _REL_CLAUSE_TOKENS:
+            return None
+        if tok_low in _DETERMINER_TOKENS and tok_clean != "A":
+            prev_tok_low = spans[i - 1][0].strip(",.;:!?\"'()[]{}").lower()
+            if prev_tok_low not in _SUBJECT_PP_PREPS and prev_tok_low != "and":
+                return None
+
+        aux_match = _parse_aux_or_neg_predicate_at(spans, i)
+        if aux_match is not None:
+            p_start, p_end, obj_idx = aux_match
+            raw_subj = cleaned[:p_start].strip()
+            raw_pred = cleaned[p_start:p_end].strip()
+            raw_obj = cleaned[spans[obj_idx][1] :].strip().strip(",.;")
+            if raw_subj and raw_pred and raw_obj:
+                return (raw_subj, raw_pred, raw_obj)
+            return None
+
+        if _is_active_verb_boundary(spans, i):
+            p_start = spans[i][1]
+            p_end = spans[i][2]
+            obj_idx = i + 1
+            if obj_idx + 1 < len(spans) and spans[obj_idx][0].lower() in _TRAILING_PREPS:
+                p_end = spans[obj_idx][2]
+                obj_idx += 1
+            raw_subj = cleaned[:p_start].strip()
+            raw_pred = cleaned[p_start:p_end].strip()
+            raw_obj = cleaned[spans[obj_idx][1] :].strip().strip(",.;")
+            if raw_subj and raw_pred and raw_obj:
+                return (raw_subj, raw_pred, raw_obj)
+            return None
+    return None
 
 
 def extract_open_domain_facts(
@@ -1398,71 +3854,172 @@ def extract_open_domain_facts(
             qualifiers["temporal_precision"] = precision
 
         matched_svo: tuple[str, str, str] | None = None
+        copular_rejected = False
         m_owned = re.match(r"(?i)^(?:my|our)\s+([a-z][a-z ]{0,40}?)\s+(?:is|are|was|were)\s+(.+)$", cleaned)
         if m_owned:
-            owned_object = m_owned.group(2).strip()
+            owned_object = m_owned.group(2).strip().strip(",.;")
             negative = bool(re.match(r"(?i)^not\s+", owned_object))
-            matched_svo = (
-                _normalize_open_subject("I", speaker_role),
-                ("not_" if negative else "") + _normalize_open_predicate(m_owned.group(1)),
-                re.sub(r"(?i)^not\s+", "", owned_object),
-            )
+            cand_subj = _normalize_open_subject("I", speaker_role)
+            cand_pred = ("not_" if negative else "") + _normalize_open_predicate(m_owned.group(1))
+            cand_obj = re.sub(r"(?i)^not\s+", "", owned_object)
+            if _is_trivial_copular_tautology(
+                cand_subj,
+                cand_pred,
+                cand_obj,
+                raw_subj="",
+                is_owned_copula=True,
+            ):
+                copular_rejected = True
+            else:
+                matched_svo = (cand_subj, cand_pred, cand_obj)
         m_identity = re.match(r"(?i)^(I|we)\s+(?:am|are|was|were)\s+((?:not\s+)?(?:a|an)\s+.+)$", cleaned)
-        if m_identity:
-            obj = m_identity.group(2)
+        if m_identity and matched_svo is None and not copular_rejected:
+            obj = m_identity.group(2).strip().strip(",.;")
             negative = bool(re.match(r"(?i)^not\s+", obj))
             obj = re.sub(r"(?i)^(?:not\s+)?(?:a|an)\s+", "", obj)
-            matched_svo = (_normalize_open_subject(m_identity.group(1), speaker_role),
-                           "not_is_a" if negative else "is_a", obj)
+            cand_subj = _normalize_open_subject(m_identity.group(1), speaker_role)
+            cand_pred = "not_is_a" if negative else "is_a"
+            if _is_trivial_copular_tautology(cand_subj, cand_pred, obj):
+                copular_rejected = True
+            else:
+                matched_svo = (cand_subj, cand_pred, obj)
 
         # Pattern 1: Copula + adjective/participle + preposition
         # e.g., "I am allergic to shellfish", "The service is deployed on Kubernetes"
+        _det_subj = (
+            rf"(?:My|Our|The|A|An|my|our|the|a|an)\s+{_CLAUSE_SUBJ_START_BLOCK}[A-Za-z][A-Za-z0-9_.-]*"
+            rf"(?:\s+{_CLAUSE_SUBJ_START_BLOCK}[A-Za-z0-9_.-]+){{0,7}}"
+        )
+        _prop_subj = (
+            rf"[A-Z][A-Za-z0-9_.-]*(?:\s+(?:and\s+)?{_CLAUSE_SUBJ_START_BLOCK}[A-Z0-9][A-Za-z0-9_.-]*){{0,4}}"
+        )
         m_cop_prep = re.match(
-            r"^(?P<subj>I|We|i|we|(?:My|Our|The|A|An|my|our|the|a|an)\s+[A-Za-z][A-Za-z0-9_.-]*(?:\s+[A-Za-z0-9_.-]+){0,2}|[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})\s+"
-            r"(?:am|is|are|was|were)\s+(?P<pred>(?:not\s+)?[a-z]{3,}\s+(?:to|in|on|for|with|of|by|from|at|into))\s+"
-            r"(?P<obj>[A-Za-z0-9$][^.!?]{0,120})$",
+            rf"^(?P<subj>I|We|i|we|{_det_subj}|{_prop_subj})\s+"
+            r"(?P<cop>am|is|are|was|were|isn't|aren't|wasn't|weren't)\s+(?P<pred>(?:not\s+)?(?!(?:kinds?|sorts?|types?|forms?|pieces?|examples?)\s+of\b)[a-z]{3,}\s+(?:to|in|on|for|with|of|by|from|at|into))\s+"
+            r"(?P<obj>[A-Za-z0-9$][^\n!?]{0,120})$",
             cleaned,
         )
-        if m_cop_prep and matched_svo is None:
-            subj = _normalize_open_subject(m_cop_prep.group("subj"), speaker_role)
-            pred = _normalize_open_predicate(m_cop_prep.group("pred"))
-            obj = m_cop_prep.group("obj").strip().strip(",.;")
-            if subj and pred and obj:
-                matched_svo = (subj, pred, obj)
+        if m_cop_prep and matched_svo is None and not copular_rejected:
+            raw_cp_subj = m_cop_prep.group("subj").strip()
+            cp_subj_tokens = [tok.lower() for tok in raw_cp_subj.split()]
+            if not any(
+                tok in _COPULA_VERBS or tok in _AUX_MODAL_TOKENS
+                for tok in cp_subj_tokens
+            ) and not (
+                cp_subj_tokens
+                and cp_subj_tokens[0] in _DETERMINER_TOKENS
+                and any(tok in _COORD_CONJ_TOKENS for tok in cp_subj_tokens)
+            ):
+                subj = _normalize_open_subject(raw_cp_subj, speaker_role)
+                raw_cp_pred = m_cop_prep.group("pred")
+                if m_cop_prep.group("cop").lower() in _NEG_CONTRACTION_STEMS and not raw_cp_pred.lower().startswith("not "):
+                    raw_cp_pred = "not " + raw_cp_pred
+                pred = _normalize_open_predicate(raw_cp_pred)
+                obj = m_cop_prep.group("obj").strip().strip(",.;")
+                if subj and pred and obj:
+                    matched_svo = (subj, pred, obj)
 
         # Pattern 2: Active SVO clause
         # e.g., "We deployed the payment service on Kubernetes", "Alice prefers dark mode", "The database uses PostgreSQL 16"
-        if matched_svo is None:
-            m_svo = re.match(
-                r"^(?P<subj>I|We|i|we|(?:My|Our|The|A|An|my|our|the|a|an)\s+[A-Za-z][A-Za-z0-9_.-]*(?:\s+[A-Za-z0-9_.-]+){0,2}|[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})\s+"
-                r"(?P<pred>(?:(?:do|does|did|can|could|will|would|should|must|have|has|had)\s+(?:not\s+|never\s+)?)?"
-                r"(?:(?:no\s+longer|never|not)\s+)?[a-z]{3,}(?:ed|es|s|ing)?(?:\s+(?:to|on|in|for|with|from|at|into|over))?)\s+"
-                r"(?P<obj>[A-Za-z0-9$][^.!?]{0,120})$",
-                cleaned,
-            )
-            if m_svo:
-                raw_subj = m_svo.group("subj")
-                raw_pred = m_svo.group("pred").strip()
-                raw_obj = m_svo.group("obj").strip().strip(",.;")
+        if matched_svo is None and not copular_rejected:
+            svo_parts: tuple[str, str, str] | None = None
+            if first_word in _DET_SVO_STARTERS:
+                svo_parts = _match_determiner_svo(cleaned)
+            else:
+                m_svo = re.match(
+                    rf"^(?P<subj>I|We|i|we|{_prop_subj})\s+"
+                    r"(?P<pred>(?:(?:can|cannot|could|will|would|should|must|may|might|can't|couldn't|won't|wouldn't|shouldn't|mustn't|mightn't)\s+"
+                    rf"(?:(?:not|never|{_PREVERBAL_ADVERBS_SVO_ALT})\s+)?be\b|"
+                    rf"(?:have|has|had|haven't|hasn't|hadn't)\s+(?:(?:not|never|{_PREVERBAL_ADVERBS_SVO_ALT})\s+)?"
+                    rf"(?:been|[a-z]+ed|{_SVO_HAVE_PARTICIPLE_ALT})\b(?:\s+(?:to|on|in|for|with|from|at|into|over))?|"
+                    r"(?:have|has|had)\b|"
+                    r"(?:(?:do|does|did|can|cannot|could|will|would|should|must|may|might|don't|doesn't|didn't|can't|couldn't|won't|wouldn't|shouldn't|mustn't|mightn't)\s+(?:not\s+|never\s+)?)?"
+                    r"(?:(?:no\s+longer|never|not)\s+)?[a-z]{3,}(?:ed|es|s|ing)?(?:\s+(?:to|on|in|for|with|from|at|into|over))?))\s+"
+                    r"(?P<obj>[A-Za-z0-9$][^\n!?]{0,120})$",
+                    cleaned,
+                )
+                if m_svo:
+                    svo_parts = (
+                        m_svo.group("subj"),
+                        m_svo.group("pred").strip(),
+                        m_svo.group("obj").strip().strip(",.;"),
+                    )
+            if svo_parts is not None:
+                raw_subj, raw_pred, raw_obj = svo_parts
                 pred_first = re.sub(r"^(?:no\s+longer|never|not)\s+", "", raw_pred).split()[0].lower()
-                if pred_first not in _OPEN_DOMAIN_STOP_SUBJECTS and raw_obj:
+                subj_tokens_low = [tok.lower() for tok in raw_subj.split()]
+                obj_first = raw_obj.split()[0].lower() if raw_obj.split() else ""
+                pred_ends_with_to = raw_pred.lower().endswith(" to")
+                blocked_obj_copulas = (_COPULA_VERBS - {"be"}) if pred_ends_with_to else _COPULA_VERBS
+                if (
+                    raw_subj.strip().lower() not in _DETERMINER_TOKENS
+                    and not any(
+                        tok in _COPULA_VERBS or tok in _AUX_MODAL_TOKENS
+                        for tok in subj_tokens_low
+                    )
+                    and not (
+                        subj_tokens_low
+                        and subj_tokens_low[0] in _DETERMINER_TOKENS
+                        and any(tok in {"or", "but"} for tok in subj_tokens_low)
+                    )
+                    and pred_first not in _OPEN_DOMAIN_STOP_SUBJECTS
+                    and pred_first not in _COPULA_VERBS
+                    and pred_first not in _DETERMINER_TOKENS
+                    and pred_first not in _NON_VERB_PRED_TOKENS
+                    and obj_first not in blocked_obj_copulas
+                    and raw_obj
+                ):
                     subj = _normalize_open_subject(raw_subj, speaker_role)
                     pred = _normalize_open_predicate(raw_pred)
-                    matched_svo = (subj, pred, raw_obj)
+                    pred_tokens = raw_pred.lower().split()
+                    is_infinitive_be = pred_ends_with_to and obj_first == "be" and raw_obj.lower().startswith("be ")
+                    taut_obj = raw_obj[3:] if is_infinitive_be else raw_obj
+                    if (pred in _AUX_COPULA_PREDS or pred_tokens[-1] in {"be", "been"} or is_infinitive_be) and _is_trivial_copular_tautology(
+                        subj, pred, taut_obj, raw_subj=raw_subj
+                    ):
+                        copular_rejected = True
+                    else:
+                        matched_svo = (subj, pred, raw_obj)
 
         # Pattern 3: Simple copular statement ("X is Y")
-        if matched_svo is None:
+        if matched_svo is None and not copular_rejected:
+            _det_cop_subj = (
+                rf"(?:My|Our|The|A|An|my|our|the|a|an)\s+{_CLAUSE_SUBJ_START_BLOCK}[A-Za-z][A-Za-z0-9_.-]*"
+                rf"(?:\s+(?:and\s+)?{_CLAUSE_SUBJ_START_BLOCK}[A-Za-z0-9_.-]+){{0,7}}"
+            )
             m_cop = re.match(
-                r"^(?P<subj>(?:My|Our|The|my|our|the)\s+[A-Za-z][A-Za-z0-9_.-]*(?:\s+[A-Za-z0-9_.-]+){0,2}|[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3})\s+"
-                r"(?P<pred>is|are|was|were)\s+"
-                r"(?P<obj>[A-Za-z0-9$][^.!?]{0,120})$",
+                rf"^(?P<subj>{_det_cop_subj}|{_prop_subj})\s+"
+                r"(?P<pred>is|are|was|were|isn't|aren't|wasn't|weren't)\s+"
+                r"(?P<obj>[A-Za-z0-9$][^\n!?]{0,120})$",
                 cleaned,
             )
             if m_cop:
-                subj = _normalize_open_subject(m_cop.group("subj"), speaker_role)
-                pred = m_cop.group("pred").lower()
+                raw_cop_subj = m_cop.group("subj").strip()
+                cop_subj_tokens = [tok.lower() for tok in raw_cop_subj.split()]
+                subj = _normalize_open_subject(raw_cop_subj, speaker_role)
+                raw_cop_pred = m_cop.group("pred").lower()
+                pred = _NEG_CONTRACTION_STEMS.get(raw_cop_pred, raw_cop_pred)
                 obj = m_cop.group("obj").strip().strip(",.;")
-                if subj and obj and subj.lower() not in _OPEN_DOMAIN_STOP_SUBJECTS:
+                if raw_cop_pred in _NEG_CONTRACTION_STEMS and obj and not obj.lower().startswith(("not ", "never ")):
+                    obj = f"not {obj}"
+                if (
+                    subj
+                    and obj
+                    and raw_cop_subj.lower() not in _DETERMINER_TOKENS
+                    and subj.lower() not in _OPEN_DOMAIN_STOP_SUBJECTS
+                    and not any(
+                        tok in _COPULA_VERBS or tok in _AUX_MODAL_TOKENS
+                        for tok in cop_subj_tokens
+                    )
+                    and not (
+                        cop_subj_tokens
+                        and cop_subj_tokens[0] in _DETERMINER_TOKENS
+                        and any(tok in {"or", "but"} for tok in cop_subj_tokens)
+                    )
+                    and not _is_trivial_copular_tautology(
+                        subj, pred, obj, raw_subj=raw_cop_subj
+                    )
+                ):
                     matched_svo = (subj, pred, obj)
 
         if matched_svo is not None:
@@ -1821,7 +4378,7 @@ def extract_episodic_facts(
         # ----------------------------------------------------------------------
         # Family: "My daughter Mira", "My son Lucas", "My wife Ines", "My husband Arlo"
         for m_fam in re.finditer(
-            r"(?i)\bmy\s+(daughter|son|wife|husband|mother|father|mom|dad|brother|sister)\s+([A-Z][a-z]+)\b",
+            r"(?i:\bmy\s+(daughter|son|wife|husband|mother|father|mom|dad|brother|sister))\s+([A-Z][a-z]+)\b",
             s_clean,
         ):
             role = m_fam.group(1).lower()
@@ -1855,7 +4412,7 @@ def extract_episodic_facts(
 
         # Pets: "My dog Pepper", "My cat Miso", "My pet dog Pepper", "My pet rabbit Coco"
         for m_pet in re.finditer(
-            r"(?i)\bmy\s+(?:pet\s+)?(dog|cat|hamster|rabbit|parrot|puppy|kitten)\s+([A-Z][a-z]+)\b",
+            r"(?i:\bmy\s+(?:pet\s+)?(dog|cat|hamster|rabbit|parrot|puppy|kitten))\s+([A-Z][a-z]+)\b",
             s_clean,
         ):
             species = m_pet.group(1).lower()

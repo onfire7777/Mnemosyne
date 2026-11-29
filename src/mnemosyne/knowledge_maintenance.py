@@ -44,6 +44,58 @@ _TERM_EQUIVALENTS = {"runs": "run", "running": "run", "operates": "run", "operat
                      "depends": "dependency", "dependencies": "dependency", "uses": "use", "using": "use"}
 
 
+_REPO_PATH_PREFIXES = (
+    "./", "../", "~/", "src/", "test/", "tests/", "integrations/", "eval/",
+    "docs/", "doc/", "sql/", "infra/", "scripts/", "lib/", "app/", "pkg/",
+    "cmd/", "internal/", "config/", "configs/", ".github/", ".agents/",
+    "mnemosyne/", "a/", "b/",
+)
+_CODE_CONFIG_EXT_RE = re.compile(
+    r"\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|rs|go|sql|md|rst|json|toml|yaml|yml|ini|cfg|sh|zsh|bash|c|cc|cpp|h|hpp|java|kt|swift|rb|php|css|scss|html|xml|lock|txt|csv|diff|patch)$",
+    re.I,
+)
+_BRAND_DOT_NAMES = frozenset({
+    "node.js", "next.js", "vue.js", "react.js", "nuxt.js", "three.js",
+    "d3.js", "express.js", "bun.sh", "angular.js", "backbone.js",
+    "ember.js", "svelte.js", "solid.js", "alpine.js", "chart.js",
+    "p5.js", "pixi.js", "babylon.js", "reveal.js", "pdf.js",
+    "meteor.js", "preact.js", "lit.js", "mithril.js", "koa.js",
+})
+
+
+def _is_raw_repo_path(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    s = " ".join(value.split()).lstrip(" `'\"?!,;").rstrip(" `'\"?!,;:")
+    if s.endswith(".") and not s.endswith(".."):
+        s = s.rstrip(".")
+    if not s or "://" in s or s.startswith("git@") or not any(ch.isalnum() for ch in s):
+        return False
+    if any(ch.isspace() for ch in s):
+        tokens = s.split()
+        return 1 <= len(tokens) <= 5 and any(_is_raw_repo_path(tok) for tok in tokens)
+    if "\\" in s:
+        return True
+    base = re.sub(r"(?::\d+(?::\d+)?|#[\w.-]+)$", "", s)
+    if "/" in base:
+        lower = base.casefold()
+        if base.startswith(("/", "./", "../", "~/")) or lower.startswith(_REPO_PATH_PREFIXES):
+            return True
+        if base.count("/") >= 2 or "_" in base:
+            return True
+        segs = [seg for seg in base.split("/") if seg]
+        for seg in segs:
+            seg_cf = seg.casefold()
+            if seg_cf in _BRAND_DOT_NAMES or re.fullmatch(r"v?\d+(?:\.\d+)+", seg, re.I):
+                continue
+            if seg.islower() or _CODE_CONFIG_EXT_RE.search(seg):
+                return True
+        return False
+    if _CODE_CONFIG_EXT_RE.search(base) and base.casefold() not in _BRAND_DOT_NAMES:
+        return not re.fullmatch(r"v?\d+(?:\.\d+)+", base, re.I)
+    return False
+
+
 def _terms(text: str) -> set[str]:
     return {_TERM_EQUIVALENTS.get(term, term) for term in re.findall(r"\w+", _normal(text).replace("_", " "))
             if term not in _STOP_WORDS and len(term) > 1}
@@ -51,11 +103,11 @@ def _terms(text: str) -> set[str]:
 
 def _durable_role(predicate: str) -> str | None:
     terms = set(re.findall(r"\w+", predicate.casefold().replace("_", " ")))
-    if terms & {"decided", "decision", "chose", "chosen", "rationale"}:
+    if terms & {"decide", "decides", "decided", "deciding", "decision", "decisions", "chose", "chosen", "rationale"}:
         return "Decisions"
     if terms & {"prefer", "prefers", "preference", "requires", "constraint", "must", "prohibits"}:
         return "Preferences and constraints"
-    if terms & {"failure", "fails", "failed", "pitfall", "workaround", "avoid"}:
+    if terms & {"failure", "failures", "fails", "failed", "pitfall", "pitfalls", "workaround", "workarounds", "avoid", "avoids"}:
         return "Known failure modes"
     return None
 
@@ -95,6 +147,20 @@ def _ordered_claims(claims: list[dict[str, Any]], demand_terms: set[str] | None 
 def _embedding_identity(engine) -> str:
     provider = getattr(getattr(engine, "adapters", None), "embedding", None)
     return _digest([getattr(provider, name, None) for name in ("name", "dims", "model", "model_revision", "url")])
+
+
+def automatic_page_embedding_text(title: str, claims: list[dict]) -> str:
+    """Use the same permitted claim text for publication and store migration."""
+    if not claims or not all(
+        isinstance(claim, dict) and claim.get("embedding_allowed") is True
+        and all(isinstance(claim.get(key), str) for key in ("subject", "predicate", "object"))
+        for claim in claims
+    ):
+        return ""
+    return title + "\n" + "\n".join(
+        f"{claim['subject']} {claim['predicate'].replace('_', ' ')} {claim['object']}"
+        for claim in claims
+    )
 
 
 def _embedding(engine, text: str, *, query=False) -> list[float]:
@@ -143,7 +209,11 @@ def _normal(value: str) -> str:
 def _topic(value: Any, owner: str) -> tuple[str, str] | None:
     if not isinstance(value, str):
         return None
-    title = " ".join(value.split()).strip(" .?!\"'")
+    collapsed = " ".join(value.split())
+    if collapsed.lstrip(" ?!\"'").startswith(("./", "../")):
+        title = collapsed.lstrip(" ?!\"'").rstrip(" .?!\"'")
+    else:
+        title = collapsed.strip(" .?!\"'")
     key = _normal(title)
     if (len(key) < 2 or len(title) > 80 or len(title.split()) > 8
             or key in _PRONOUNS or key == _normal(owner) or "\n" in value):
@@ -414,26 +484,96 @@ def read_knowledge_context(engine: Any, context: AnswerReadContext, query: str, 
     if not terms:
         return []
     prepared = _cached_knowledge_pages(engine, context.tenant_id, context.branch)
+    active = [
+        (page, page_terms, title_terms)
+        for page, page_terms, title_terms in prepared
+        if page.user_id == context.user_id and page.status == "active"
+    ]
+    if not active:
+        return []
+    n_pages = len(active)
+    df_page: dict[str, int] = defaultdict(int)
+    df_title: dict[str, int] = defaultdict(int)
+    for _, page_terms, title_terms in active:
+        for term in page_terms:
+            df_page[term] += 1
+        for term in title_terms:
+            df_title[term] += 1
+
+    def _idf(df_map: dict[str, int], term: str) -> float:
+        df = max(1, df_map.get(term, 0))
+        return math.log(1.0 + max(0.0, n_pages - df + 0.5) / (df + 0.5))
+
+    provider = getattr(getattr(engine, "adapters", None), "embedding", None)
+    inner_provider = getattr(provider, "provider", provider)
+    has_semantic_provider = (
+        provider is not None
+        and not isinstance(provider, HashingEmbeddingProvider)
+        and not isinstance(inner_provider, HashingEmbeddingProvider)
+        and getattr(inner_provider, "name", None) != "local-hashing"
+    )
     identity = _embedding_identity(engine)
-    vector = _embedding(engine, query, query=True) if any(p.maintenance.get("embedding_identity") == identity
-             and p.maintenance.get("embedding") and p.user_id == context.user_id for p, _, _ in prepared) else []
-    scored = []
-    for page, page_terms, title_terms in prepared:
-        if page.user_id != context.user_id or page.status != "active":
-            continue
-        matched_terms = len(terms & page_terms)
-        title_matched = len(terms & title_terms)
-        overlap = matched_terms / len(terms)
-        title_overlap = title_matched / len(terms)
-        semantic = _cosine(vector, page.maintenance.get("embedding")) if page.maintenance.get("embedding_identity") == identity else 0.0
-        relevant = (
-            title_matched > 0
-            or (len(terms) <= 2 and matched_terms >= 1)
-            or (matched_terms >= 2 and overlap >= 0.25)
-            or semantic >= 0.35
+    vector = (
+        _embedding(engine, query, query=True)
+        if has_semantic_provider and any(
+            p.maintenance.get("embedding_identity") == identity and p.maintenance.get("embedding")
+            for p, _, _ in active
         )
+        else []
+    )
+    total_query_idf = sum(_idf(df_page, t) for t in terms)
+    single_term = next(iter(terms)) if len(terms) == 1 else None
+    scored = []
+    for page, page_terms, title_terms in active:
+        matched_set = terms & page_terms
+        title_matched_set = terms & title_terms
+        matched_terms = len(matched_set)
+        title_matched = len(title_matched_set)
+        overlap = matched_terms / len(terms)
+        title_coverage = title_matched / len(title_terms) if title_terms else 0.0
+        total_title_idf = sum(_idf(df_title, t) for t in title_terms)
+        idf_title_coverage = (
+            sum(_idf(df_title, t) for t in title_matched_set) / total_title_idf
+            if total_title_idf > 0
+            else 0.0
+        )
+        idf_query_overlap = (
+            sum(_idf(df_page, t) for t in matched_set) / total_query_idf
+            if total_query_idf > 0
+            else 0.0
+        )
+        semantic = (
+            _cosine(vector, page.maintenance.get("embedding"))
+            if has_semantic_provider and page.maintenance.get("embedding_identity") == identity
+            else 0.0
+        )
+        is_raw_path = _is_raw_repo_path(page.title)
+        raw_path_multi_part = is_raw_path and len([seg for seg in re.split(r"[/._-]+", page.title) if seg]) >= 2
+        title_relevant = (
+            title_matched >= 1
+            and title_coverage >= 0.5
+            and idf_title_coverage >= 0.45
+            and not (
+                raw_path_multi_part
+                and title_matched == 1
+            )
+        )
+        single_term_relevant = (
+            single_term is not None
+            and matched_terms == 1
+            and not (raw_path_multi_part and (title_coverage < 0.5 or title_matched == 1))
+            and (n_pages < 3 or df_page.get(single_term, 0) <= n_pages / 2)
+        )
+        body_relevant = (
+            matched_terms >= 2
+            and overlap >= 0.25
+            and idf_query_overlap >= (0.55 if is_raw_path else 0.35)
+        )
+        semantic_relevant = has_semantic_provider and semantic >= 0.45
+        relevant = title_relevant or single_term_relevant or body_relevant or semantic_relevant
         if relevant:
-            scored.append((-(overlap + 0.5 * title_overlap + max(0.0, semantic)), page.path, page))
+            score = idf_query_overlap + 0.5 * idf_title_coverage + 0.25 * title_coverage + max(0.0, semantic)
+            scored.append((-score, page.path, page))
     output = []
     remaining = max_tokens * 4
     for _, _, page in sorted(scored)[:max_pages * 3]:
@@ -696,20 +836,33 @@ class KnowledgeMaintenanceWorker:
                     seen.add(text_key)
                     claims.append(claim)
                     page_tokens = combined_tokens
-                processed += 1
-                if report["tokens"] + page_tokens > self.max_tokens:
-                    break
-                report["tokens"] += page_tokens
-                if monotonic() >= deadline:
-                    break
                 cids = sorted({cid for claim in claims for cid in claim["source_evidence_cids"]})
                 # Two independently captured facts justify a topic; an explicit goal
                 # or decision can justify immediate creation from one source.
-                useful = len(cids) >= 2 or len(set(self._requests.get(key, []))) >= 2 or any(c["section"] in {"Pending commitments", "Decisions", "Observed configuration"} for c in claims)
+                # Raw repository paths require durable decisions or known failure modes.
+                is_raw_path = _is_raw_repo_path(titles[key])
+                has_durable = any(c["section"] in {"Decisions", "Known failure modes"} for c in claims)
+                if is_raw_path:
+                    useful = has_durable
+                    if not useful:
+                        claims = []
+                else:
+                    useful = (
+                        len(cids) >= 2
+                        or len(set(self._requests.get(key, []))) >= 2
+                        or any(c["section"] in {"Pending commitments", "Decisions", "Known failure modes", "Observed configuration"} for c in claims)
+                    )
                 if not previous and not useful:
                     continue
                 if not claims and not previous:
                     continue
+                if monotonic() >= deadline:
+                    break
+                if claims:
+                    if report["tokens"] + page_tokens > self.max_tokens:
+                        break
+                    report["tokens"] += page_tokens
+                processed += 1
                 neighbors = {other for aid in topics[key] for other in self._index.get(aid, {}) if other != key}
                 links = [{"path": existing[n].path, "title": existing[n].title,
                           "source_evidence_cids": existing[n].source_evidence_cids} for n in sorted(neighbors)
@@ -725,8 +878,8 @@ class KnowledgeMaintenanceWorker:
                     if previous.maintenance.get("embedding") or not embedding_allowed or retry_at and retry_at > utc_now():
                         report["unchanged"] += 1
                         continue
-                embedding = _embedding(self.engine, titles[key] + "\n" + "\n".join(
-                    f"{c['subject']} {c['predicate'].replace('_', ' ')} {c['object']}" for c in claims)) if embedding_allowed else []
+                embedding_text = automatic_page_embedding_text(titles[key], claims)
+                embedding = _embedding(self.engine, embedding_text) if embedding_text else []
                 page = KnowledgePage(tenant_id=self.context.tenant_id, user_id=self.context.user_id or "",
                     branch=self.context.branch, path=_path(self.context.user_id or "", canonical_key), title=titles[key],
                     page_id=previous.page_id if previous else "kp-auto-" + _digest([self.context.tenant_id,

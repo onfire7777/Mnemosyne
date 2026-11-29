@@ -4130,7 +4130,7 @@ class MemoryTools:
                         "independent_source_count": int(obs_dict.get("independent_source_count", 1) or 1),
                         "created_at": obs_dict.get("created_at"),
                         "metadata": (
-                            {"reranker": "http-reranker", "rerank_score_kind": "similarity", "rerank_score": min(1.0, dense_cos)}
+                            {"dense_score": min(1.0, dense_cos), "rerank_is_neural": False}
                             if dense_cos >= 0.45
                             else {}
                         ),
@@ -4206,7 +4206,7 @@ class MemoryTools:
                         "source_cids": cids,
                         "updated_at": m_dict.get("updated_at"),
                         "metadata": (
-                            {"reranker": "http-reranker", "rerank_score_kind": "similarity", "rerank_score": min(1.0, dense_cos)}
+                            {"dense_score": min(1.0, dense_cos), "rerank_is_neural": False}
                             if dense_cos >= 0.45
                             else {}
                         ),
@@ -4267,16 +4267,25 @@ class MemoryTools:
             workspace=workspace, read_scope=read_scope, supplemental_context=supplemental,
             delivery_envelope=delivery_envelope)
         try:
-            from mnemosyne.compiler_context import compile_retrieved_context
+            from mnemosyne.compiler_context import compile_host_sections, compile_retrieved_context
 
+            delivery_budget = (prepared.get("context_delivery") or {}).get("delivery_byte_budget")
             prepared["compiled_context"] = compile_retrieved_context(
                 clean_query,
                 hits=prepared.get("hits", ()),
                 observations=prepared.get("observations", ()),
                 mental_models=prepared.get("mental_models", ()),
                 knowledge_pages=prepared.get("knowledge_pages", ()),
+                reporting_references=prepared.get("reporting_references"),
+                lessons=prepared.get("lessons", ()),
+                procedures=prepared.get("procedures", ()),
+                skills=prepared.get("skills", ()),
                 evaluated_at=datetime.now(UTC),
+                max_bytes=int(delivery_budget) if delivery_budget is not None else None,
             )
+            compiled = prepared["compiled_context"]
+            sections, citations = compile_host_sections(prepared, compiled["citation_map"])
+            compiled.update(host_sections=sections, citations=citations, citation_map=citations)
         except Exception:
             pass
         return prepared

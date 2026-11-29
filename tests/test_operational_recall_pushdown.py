@@ -2,7 +2,7 @@
 
 import pytest
 
-from mnemosyne import engine as engine_module, text
+from mnemosyne import text
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence
 from mnemosyne.pipeline import _diverse_learning_search
@@ -26,21 +26,14 @@ def test_ordinary_recall_skips_tool_log_scoring_but_retains_source_custody(
         access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
     engine.upsert_assertion(fact)
-    monkeypatch.setattr(text, "NATIVE", None)
-    original = text.lexical_scorer
+    original = text.bm25_lexical_scan
     scored = []
 
-    def tracking_scorer(query):
-        score = original(query)
+    def track_batch(query, documents, **kwargs):
+        scored.extend(documents)
+        return original(query, documents, **kwargs)
 
-        def track(content):
-            scored.append(content)
-            return score(content)
-
-        return track
-
-    monkeypatch.setattr(text, "lexical_scorer", tracking_scorer)
-    monkeypatch.setattr(engine_module, "lexical_scorer", tracking_scorer)
+    monkeypatch.setattr(text, "bm25_lexical_scan", track_batch)
     scope = {"tenant_id": "t", "user_id": "u", "principal": "u"}
 
     def recall(include_operational=False):

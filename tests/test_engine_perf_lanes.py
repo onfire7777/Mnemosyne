@@ -45,6 +45,7 @@ def _freeze_time(monkeypatch: pytest.MonkeyPatch) -> None:
     for target in (
         "mnemosyne.models.utc_now",
         "mnemosyne.engine.utc_now",
+        "mnemosyne._engine_common.utc_now",
         "mnemosyne.retrieval.utc_now",
         "mnemosyne.sqlite_engine.utc_now",
         # The retrieval pipeline reads the request instant once and hands it to activation.
@@ -332,14 +333,15 @@ def test_graph_ppr_pair_index_prefers_edge_to_seed() -> None:
     r3 = relation("alpha", "gamma")
 
     hits = engine.graph_ppr(["alpha"], k=10, tenant_id=TENANT, branch="main")
-    hit_ids = [hit.id for hit in hits]
+    hit_ids = [hit.id for hit in hits if hit.kind == "relation"]
 
     # Each ranked neighbour yields its edge to the seed, not its oldest edge:
     # node "beta" -> (alpha, beta) -> r1; node "gamma" -> (alpha, gamma) -> r3.
     # r2 (beta, gamma) does not touch the seed and both nodes have a seed edge.
     assert set(hit_ids) == {r1, r3}
     assert r2 not in hit_ids
-    assert all(hit.channel == "graph_ppr" for hit in hits)
+    assert {hit.id for hit in hits if hit.kind != "relation"} == {cid}
+    assert all(hit.channel == "graph_ppr" for hit in hits if hit.kind == "relation")
 
 
 # --------------------------------------------------------------------------- #

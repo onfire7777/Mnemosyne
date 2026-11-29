@@ -11,12 +11,27 @@ from pathlib import Path
 
 def learning_progress(state):
     """Describe observed learning evidence without equating enablement with learning."""
+    artifacts = state.get("artifacts", {})
     episodes = [row for row in state.get("episodes", {}).values()
                 if row.get("status") != "erased"]
     resolved = [row for row in episodes if row.get("status") == "resolved"]
-    applied = [row for row in resolved if any(row.get(key) for key in
-               ("cited_cids", "used_lessons", "used_skills"))]
-    verified = [row for row in applied if row.get("target_outcomes")]
+    applied = []
+    verified = []
+    for row in resolved:
+        applied_ids = set()
+        for key in ("cited_cids", "used_lessons", "used_skills"):
+            applied_ids.update(row.get(key) or ())
+        for event in row.get("tool_events") or ():
+            if not isinstance(event, dict) or event.get("source") != "tool":
+                continue
+            for tid in event.get("target_ids") or ():
+                if artifacts.get(tid, {}).get("kind") in {"procedure", "skill", "chunk"}:
+                    applied_ids.add(tid)
+        if applied_ids:
+            applied.append(row)
+            outcomes = row.get("target_outcomes") or {}
+            if applied_ids & set(outcomes.keys()):
+                verified.append(row)
     trials = [row for row in state.get("stats", {}).values()
               if row.get("randomized_served_n") or row.get("randomized_control_n")]
     if not resolved:

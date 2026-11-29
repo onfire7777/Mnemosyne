@@ -261,7 +261,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, ubuntu-latest]  # macos-14 = arm64; ubuntu-latest = x86_64
+        os: [macos-15, ubuntu-latest]  # macos-15 = arm64; ubuntu-latest = x86_64
     steps:
       # actions/checkout v7
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0

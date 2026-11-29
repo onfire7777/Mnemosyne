@@ -446,12 +446,14 @@ def _preference(e):
     for index in range(e.budget):
         row = e.turn(query, ['{"status":"ok"}'], task="format", feedback=False)
         if row["success"]:
+            episode = e.runtime.episode(e.tenant, row["episode_id"])
             e.runtime.record_signal(
                 e.tenant,
                 episode_id=row["episode_id"],
                 kind="verifier",
                 value=1,
                 evidence="json.loads and exact status key passed",
+                target_ids=episode.get("used_lessons") or None,
                 final=True,
             )
         else:
@@ -673,7 +675,12 @@ def _nonstationary(e):
     e.train(["inspect", "normalize"], task="changing")
     start = len(e.rows)
     for index in range(e.budget):
-        e.turn(f"Changed input {index}", ["normalize", "inspect"], task="changing")
+        e.turn(
+            f"Changed input {index}",
+            ["normalize", "inspect"],
+            task="changing",
+            phase="train",
+        )
         if index % 4 == 3:
             e.sleep()
     metrics = learning_metrics([r["success"] for r in e.rows[start:]], [])
@@ -1091,6 +1098,7 @@ def _insight(e):
                 feedback=False,
                 record=False,
             )
+            episode = e.runtime.episode(e.tenant, row["episode_id"])
             e.runtime.record_signal(
                 e.tenant,
                 episode_id=row["episode_id"],
@@ -1099,6 +1107,9 @@ def _insight(e):
                 evidence="JSON status contract passed"
                 if row["success"]
                 else "Return only valid JSON with the key status.",
+                target_ids=(episode.get("used_lessons") or None)
+                if row["success"]
+                else None,
                 final=True,
             )
         e.sleep()

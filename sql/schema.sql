@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS evidence (
   embedding VECTOR(1024),
   embedding_partition TEXT NOT NULL DEFAULT 'none' CHECK (embedding_partition IN ('public', 'private', 'none')),
   lexeme TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', coalesce(content, ''))) STORED,
+  temporal_lexeme TSVECTOR,
   erased BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, branch, cid),
@@ -71,7 +72,6 @@ CREATE INDEX IF NOT EXISTS evidence_embedding_none_btree ON evidence (tenant_id,
 CREATE INDEX IF NOT EXISTS evidence_null_embedding_fallback_idx ON evidence (tenant_id, branch, created_at DESC, cid) WHERE embedding IS NULL AND embedding_partition <> 'none' AND erased = false;
 -- Every append probes erased rows to refuse replay; without this it scans the whole tenant.
 CREATE INDEX IF NOT EXISTS evidence_erased_idx ON evidence (tenant_id, branch) WHERE erased;
-CREATE INDEX IF NOT EXISTS evidence_lexeme_gin ON evidence USING gin (lexeme);
 
 CREATE TABLE IF NOT EXISTS assertions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -319,6 +319,15 @@ CREATE TABLE IF NOT EXISTS conformal_calibration (
   memory_type TEXT NOT NULL,
   scores REAL[] NOT NULL DEFAULT '{}',
   target_coverage REAL NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, memory_type)
+);
+
+CREATE TABLE IF NOT EXISTS isotonic_calibrators (
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  memory_type TEXT NOT NULL,
+  knots_x DOUBLE PRECISION[] NOT NULL,
+  knots_y DOUBLE PRECISION[] NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, memory_type)
 );
@@ -599,6 +608,13 @@ CREATE POLICY conformal_calibration_tenant_isolation ON conformal_calibration
   USING (tenant_id = mnemosyne_current_tenant())
   WITH CHECK (tenant_id = mnemosyne_current_tenant());
 
+ALTER TABLE isotonic_calibrators ENABLE ROW LEVEL SECURITY;
+ALTER TABLE isotonic_calibrators FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS isotonic_calibrators_tenant_isolation ON isotonic_calibrators;
+CREATE POLICY isotonic_calibrators_tenant_isolation ON isotonic_calibrators
+  USING (tenant_id = mnemosyne_current_tenant())
+  WITH CHECK (tenant_id = mnemosyne_current_tenant());
+
 ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_log FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS audit_log_tenant_isolation ON audit_log;
@@ -821,6 +837,8 @@ ALTER TABLE intentions ALTER COLUMN external_user_id SET NOT NULL;
 ALTER TABLE evidence ADD COLUMN IF NOT EXISTS lexeme TSVECTOR
   GENERATED ALWAYS AS (to_tsvector('english', coalesce(content, ''))) STORED;
 CREATE INDEX IF NOT EXISTS evidence_lexeme_gin ON evidence USING gin (lexeme);
+ALTER TABLE evidence ADD COLUMN IF NOT EXISTS temporal_lexeme TSVECTOR;
+CREATE INDEX IF NOT EXISTS evidence_temporal_lexeme_gin ON evidence USING gin (temporal_lexeme);
 
 -- working_memory: salience, access_count, last_accessed_at, superseded_by
 ALTER TABLE working_memory ADD COLUMN IF NOT EXISTS salience REAL NOT NULL DEFAULT 0.5;
@@ -1071,8 +1089,8 @@ DECLARE
   new_cmp JSONB;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
-    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
+    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
+    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
     -- evidence access counters live in metadata.lifecycle; a recall is not a source change.
     -- object guard: #- with a text key raises on an array lifecycle
     IF jsonb_typeof(old_cmp #> '{metadata,lifecycle}') = 'object' THEN
@@ -1134,12 +1152,13 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_app') THEN
     GRANT SELECT, INSERT, UPDATE ON memory_source_revisions TO mnemosyne_app;
     GRANT SELECT, INSERT, DELETE ON memory_source_changes TO mnemosyne_app;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON isotonic_calibrators TO mnemosyne_app;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_consolidator') THEN
-    GRANT SELECT, INSERT, UPDATE, DELETE ON memory_source_revisions, memory_source_changes TO mnemosyne_consolidator;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON memory_source_revisions, memory_source_changes, isotonic_calibrators TO mnemosyne_consolidator;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_readonly') THEN
-    GRANT SELECT ON memory_source_revisions, memory_source_changes TO mnemosyne_readonly;
+    GRANT SELECT ON memory_source_revisions, memory_source_changes, isotonic_calibrators TO mnemosyne_readonly;
   END IF;
 END;
 $$;

@@ -456,9 +456,12 @@ def test_caller_context_filter_shape_preserves_legacy_positions(monkeypatch: pyt
         "break_glass": True,
         "lawful_basis": "consent",
         "max_trust_tier": 1,
+        "include_synthesized": True,
     }
     tools.search(TENANT, "omitted caller context")
-    assert seen.pop() == {"tenant_id": TENANT, "tenant": TENANT, "role": "reader"}
+    assert seen.pop() == {
+        "tenant_id": TENANT, "tenant": TENANT, "role": "reader", "include_synthesized": True,
+    }
 
     def record_deep_search(*args: object, **kwargs: object):
         seen.append(dict(kwargs["filt"]))
@@ -493,7 +496,7 @@ def test_caller_context_filter_shape_preserves_legacy_positions(monkeypatch: pyt
         break_glass=True,
         lawful_basis="consent",
     )
-    assert seen.pop() == expected_context
+    assert seen.pop() == {**expected_context, "include_synthesized": True}
     tools.explain(
         TENANT,
         "caller context",

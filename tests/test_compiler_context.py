@@ -131,3 +131,79 @@ def test_compiler_handles_multi_facet_comparison_queries():
     assert set(plan.core_session_indices) == {0, 1}
     assert "48 seconds" in plan.compiled_history_text
     assert "54 seconds" in plan.compiled_history_text
+
+
+def test_compile_retrieved_context_short_handles_and_bracket_safe_budget():
+    import re
+    from mnemosyne.compiler_context import compile_retrieved_context
+
+    cid1 = "a" * 64
+    cid2 = "b" * 64
+    cid3 = "c" * 64
+    compiled = compile_retrieved_context(
+        "Atlas storage status?",
+        hits=[
+            {
+                "id": cid1,
+                "kind": "evidence",
+                "text": f"Old note referencing [source:{cid1}:0-8] and raw {cid2}.",
+                "source_cids": [cid1],
+                "metadata": {
+                    "created_at": "2026-05-01T10:00:00+00:00",
+                    "superseded_by": cid2,
+                    "conflicting_assertion_ids": [cid3],
+                },
+            }
+        ],
+        lessons=[{"id": "les-1", "content": "Always verify checksums.", "source_cids": [cid1]}],
+        procedures=[{"id": "proc-1", "content": "Run migrations", "steps": ["backup", "migrate"], "source_cids": [cid3]}],
+        skills=[{"id": "skill-1", "content": "Deploy safely", "source_cids": [cid2]}],
+        evaluated_at=datetime(2026, 5, 10, 12, 0, tzinfo=UTC),
+    )
+    rendered = compiled["text"]
+    assert not re.search(r"\b[0-9a-f]{64}\b", rendered, re.I)
+    assert "[ref:aaaaaaaa:0-8]" in rendered
+    assert "superseded_by=bbbbbbbb" in rendered
+    assert "conflicts_with=cccccccc" in rendered
+    assert "[LESSON]" in rendered
+    assert "[PROCEDURE]" in rendered
+    assert "[SKILL]" in rendered
+    assert compiled["citations"] == compiled["citation_map"]
+    assert set(compiled["citation_map"].values()) == {cid1, cid2, cid3}
+    hit_item = next(item for item in compiled["items"] if item["id"] == cid1)
+    assert hit_item["superseded_by"] == [cid2]
+    assert hit_item["conflicting_assertion_ids"] == [cid3]
+    assert hit_item["source_cids"] == [cid1]
+
+    # Tight max_bytes enforces whole-entry / bracket-safe truncation
+    tight = compile_retrieved_context(
+        "Atlas",
+        hits=[
+            {"id": cid1, "kind": "evidence", "text": f"Entry one [source:{cid1}:0-10] " + ("detail " * 40), "source_cids": [cid1]},
+            {"id": cid2, "kind": "evidence", "text": "Entry two " + ("detail " * 40), "source_cids": [cid2]},
+        ],
+        evaluated_at=datetime(2026, 5, 10, 12, 0, tzinfo=UTC),
+        max_bytes=260,
+    )
+    assert len(tight["text"].encode("utf-8")) <= 260
+    assert tight["text"].count("[") == tight["text"].count("]")
+    assert tight["item_count"] == 1
+    assert set(tight["citation_map"].values()) == {cid1}
+
+    # List/tuple supersedes metadata is shortened in header_tag while preserved raw on item
+    list_sup = compile_retrieved_context(
+        "Atlas",
+        hits=[
+            {
+                "id": cid2,
+                "kind": "evidence",
+                "text": "Replacement note",
+                "source_cids": [cid2],
+                "metadata": {"supersedes": [cid1, cid3]},
+            }
+        ],
+        evaluated_at=datetime(2026, 5, 10, 12, 0, tzinfo=UTC),
+    )
+    assert not re.search(r"\b[0-9a-f]{64}\b", list_sup["text"], re.I)
+    assert "supersedes=aaaaaaaa,cccccccc" in list_sup["text"]
+    assert list_sup["items"][0]["supersedes"] == [cid1, cid3]

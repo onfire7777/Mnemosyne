@@ -2099,6 +2099,17 @@ Quarantine
   no pre-merge success or measured-admission claim; the original source and
   documentation ancestry is retained on the single development branch.
 
+- PR #221: dependency lock update merged on 2026-11-16 at
+  `750041e327c0ef1ebeb1b0fb87ec1e82fcdd618d`, from reviewed head
+  `a04d6a4d031d271db0a173f169c003fdf386ee57`. The only changed file was
+  `uv.lock` (`opentelemetry-api` 1.45.1 -> 1.45.2). This receipt records the
+  dependency merge without advancing the historical canonical baseline or
+  claiming any new product measurement/admission gate.
+
+- PR #222: preserves the Antigravity recovery checkpoint and integrates its
+  retrieval, grounding, embedding and host changes. The recovery report in
+  `docs/plans/2026-11-28-antigravity-recovery.md` records the verification.
+
 - PR #213: dependency lock update merged on 2026-10-04 at
   `34c521eecb12037dd611fb153e84c4aa5334fb47`, from exact reviewed head
   `c61332ba64a40e50b7739613ff09ce8d1af04941`. The only changed file was

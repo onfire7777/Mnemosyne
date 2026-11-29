@@ -1,4 +1,4 @@
-"""Warm read-only recall server for local hosts (Claude Code hooks).
+"""Warm read-only recall server for local hosts (Claude Code, Codex, Antigravity hooks).
 
 Each `runtime.py call` read starts a cold process whose caches are rebuilt on
 every prompt (~6 s). This process keeps one facade open, so a recall costs only
@@ -11,7 +11,7 @@ restarts it on the new code. Requests are served one at a time; clients set
 their own deadlines and fall back to the cold path when the socket is absent.
 
 Protocol: one JSON line {"tool", "arguments", "session_id", optional "agent_id" (a local host:
-codex or claude) and "embed_deadline" (seconds)} in, one JSON line out:
+codex, claude, or antigravity) and "embed_deadline" (seconds)} in, one JSON line out:
 {"result": ..., "mode": "provider"|"local"} or {"error": "<exception type>"}.
 """
 
@@ -35,19 +35,47 @@ from runtime import AGENT, ROOT, STATE, configure_retrieval, invoke, open_facade
 TENANT = getattr(_runtime, 'TENANT', os.environ.get('MNEMOSYNE_TENANT', 'personal'))
 USER = getattr(_runtime, 'USER', os.environ.get('MNEMOSYNE_USER', 'jake'))
 
+def _is_unix_socket_provider(provider):
+    if provider is None:
+        return False
+    return getattr(provider, 'name', '') == 'unix-local-embedding' or hasattr(provider, 'socket_path')
+
+
+def _is_http_provider_env():
+    prov = os.environ.get('MNEMOSYNE_EMBEDDING_PROVIDER', '').strip().lower()
+    if prov == 'http':
+        return True
+    if prov in {'local', 'local_unix', 'unix-local-embedding'}:
+        return False
+    if os.environ.get('MNEMOSYNE_EMBEDDING_SOCKET', '').strip():
+        return False
+    return bool(os.environ.get('MNEMOSYNE_EMBEDDING_URL', '').strip())
+
+
 SOCKET = STATE / 'recall.sock'
-# The query-embedding provider (OpenRouter/SiliconFlow) typically answers in ~0.8–1.2 s
-# with occasional 2–3 s tail latency. With local recall work now ~0.2 s, a 4.0 s budget
-# avoids premature fallback to local-only mode while staying well under the 6.5–8 s hook
-# deadlines. Hedging at 1.4 s avoids duplicate requests on normal responses while still
-# rescuing stalled upstream connections.
-EMBED_TIMEOUT = float(os.environ.get('MNEMOSYNE_RECALL_EMBED_TIMEOUT', '4.0'))
-EMBED_HEDGE_AFTER = float(os.environ.get('MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER', '1.4'))
+# Local Apple Silicon Unix-socket embeddings typically complete in ~10–15 ms (~0.78 s
+# cold warmup), so a 1.5 s deadline gives >100x steady-state margin while failing fast
+# inside hook deadlines. Remote HTTP/OpenRouter providers keep 4.0 s / 1.4 s hedging.
+_DEFAULT_EMBED_TIMEOUT = '4.0' if _is_http_provider_env() else '1.5'
+_DEFAULT_EMBED_HEDGE_AFTER = '1.4' if _is_http_provider_env() else '0.5'
+EMBED_TIMEOUT = float(os.environ.get('MNEMOSYNE_RECALL_EMBED_TIMEOUT', _DEFAULT_EMBED_TIMEOUT))
+EMBED_HEDGE_AFTER = float(os.environ.get('MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER', _DEFAULT_EMBED_HEDGE_AFTER))
 READ_TOOLS = {'prepare_context', 'search', 'deep_search'}
 CODEX_PROMPT_TOOL = 'codex_user_prompt'
-HOST_AGENTS = {'claude', 'codex'}
+_DEFAULT_HOST_AGENTS = {'claude', 'codex', 'antigravity'}
+_EXTRA_HOST_AGENTS = {
+    item.strip()
+    for item in os.environ.get('MNEMOSYNE_HOST_AGENTS', '').split(',')
+    if item.strip()
+}
+HOST_AGENTS = _DEFAULT_HOST_AGENTS | _EXTRA_HOST_AGENTS
 MAX_EMBED_DEADLINE = 8.0
-WATCHED = [ROOT / 'codex/runtime.py', ROOT / 'codex/active-release.json', Path(__file__).resolve()]
+WATCHED = [
+    ROOT / 'codex/runtime.py',
+    ROOT / 'codex/retrieval_config.py',
+    ROOT / 'codex/active-release.json',
+    Path(__file__).resolve(),
+]
 MAX_REQUEST = 1 << 20
 
 
@@ -72,6 +100,8 @@ class HedgedEmbedder:
     """The query-embedding provider, with a hedged second request and an overall deadline."""
 
     def __init__(self, base, hedge_after, deadline):
+        if _is_unix_socket_provider(base) and not os.environ.get('MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER'):
+            hedge_after = None
         self.base, self.hedge_after = base, hedge_after
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='embed')
         self._local = threading.local()
@@ -112,17 +142,22 @@ class HedgedEmbedder:
         inner, deadline = self._current()
         call = getattr(inner, method)
         start = time.monotonic()
-        end, hedge_at = start + deadline, start + self.hedge_after
+        end = start + deadline
+        hedge_at = end if self.hedge_after is None else start + self.hedge_after
         pending, attempts, error = {self.pool.submit(call, text)}, 1, None
         while pending and time.monotonic() < end:
             now = time.monotonic()
-            timeout = end - now if attempts > 1 else max(0.0, min(end, hedge_at) - now)
+            if self.hedge_after is None or attempts > 1:
+                timeout = max(0.0, end - now)
+            else:
+                timeout = max(0.0, min(end, hedge_at) - now)
             done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
             for future in done:
                 if future.exception() is None:
                     return future.result()
                 error = future.exception()
-            if attempts < 3 and (done or (attempts == 1 and time.monotonic() >= hedge_at)):
+            should_hedge = self.hedge_after is not None and attempts == 1 and time.monotonic() >= hedge_at
+            if attempts < 3 and (done or should_hedge):
                 pending.add(self.pool.submit(call, text))
                 attempts += 1
         raise error or TimeoutError('query embedding exceeded its deadline')
@@ -272,12 +307,24 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         server = self.server
         try:
-            request = json.loads(self.rfile.readline(MAX_REQUEST))
+            frame = self.rfile.readline(MAX_REQUEST + 1)
+            if len(frame) > MAX_REQUEST:
+                # Allow a client finishing its write to receive the error. Bound
+                # both the discard and the wait on a client that never finishes.
+                self.connection.settimeout(0.25)
+                if not frame.endswith(b'\n'):
+                    try:
+                        self.rfile.readline(64 * 1024)
+                    except TimeoutError:
+                        pass
+                raise ValueError('request exceeds frame limit')
+            request = json.loads(frame)
             tool = request.get('tool')
             agent = request.get('agent_id') or AGENT
             if agent not in HOST_AGENTS:
                 raise PermissionError('unknown host agent')
-            deadline = min(max(float(request.get('embed_deadline') or EMBED_TIMEOUT), 0.5), MAX_EMBED_DEADLINE)
+            default_deadline = getattr(server, 'default_embed_timeout', EMBED_TIMEOUT)
+            deadline = min(max(float(request.get('embed_deadline') or default_deadline), 0.5), MAX_EMBED_DEADLINE)
             if tool == CODEX_PROMPT_TOOL:
                 if agent != 'codex':
                     raise PermissionError('codex_user_prompt requires codex host agent')
@@ -313,6 +360,7 @@ def exit_on_redeploy(server):
 
 class Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
+    request_queue_size = 128
 
 
 def main():
@@ -322,8 +370,19 @@ def main():
     SOCKET.unlink(missing_ok=True)
     started_with = fingerprint()
     with open_facade() as facade:
-        scoped = facade.engine.adapters.embedding  # ScopedQueryEmbeddingProvider around the HTTP provider
-        embedder = scoped.provider = HedgedEmbedder(scoped.provider, EMBED_HEDGE_AFTER, EMBED_TIMEOUT)
+        scoped = facade.engine.adapters.embedding  # ScopedQueryEmbeddingProvider around the active provider
+        timeout_override = os.environ.get('MNEMOSYNE_RECALL_EMBED_TIMEOUT')
+        hedge_override = os.environ.get('MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER')
+        embed_timeout = float(timeout_override) if timeout_override else (
+            1.5 if _is_unix_socket_provider(scoped.provider) else 4.0
+        )
+        if hedge_override:
+            embed_hedge = float(hedge_override)
+        elif _is_unix_socket_provider(scoped.provider):
+            embed_hedge = None
+        else:
+            embed_hedge = 1.4
+        embedder = scoped.provider = HedgedEmbedder(scoped.provider, embed_hedge, embed_timeout)
         facade.engine.adapters = replace(facade.engine.adapters,
                                          reranker=RetryingReranker(facade.engine.adapters.reranker))
         # Warm the fast retrieval, learning, and knowledge-page caches before accepting
@@ -352,6 +411,7 @@ def main():
             os.umask(old_umask)
         server.facade, server.lock, server.started_with = facade, threading.Lock(), started_with
         server.embedder = embedder
+        server.default_embed_timeout = embed_timeout
         server.scoped_embedder = scoped
         server.stopping = threading.Event()
 

@@ -2054,7 +2054,7 @@ def test_consolidation_worker_distills_lessons_procedures_and_summary(tmp_path) 
     )
     summary_job = worker.run_once(CONSOLIDATE_EVIDENCE_JOB)
     pass_results["summarizer"] = next(item for item in summary_job.result["pass_results"] if item["name"] == "summarizer")
-    assert pass_results["resolver"]["details"]["strategy"] == "deterministic_entity_key"
+    assert pass_results["resolver"]["details"]["strategy"] == "contextual_entity_resolver"
     assert pass_results["resolver"]["details"]["resolved_entities"][0]["key"] == "deployment-target"
     assert pass_results["summarizer"]["status"] == "complete"
     assert pass_results["summarizer"]["details"]["source_cids"] == [result.cid]

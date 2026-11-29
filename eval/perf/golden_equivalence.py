@@ -156,9 +156,10 @@ def deterministic_runtime() -> Any:
 
         def authenticated_seal(state: Any, event: Any) -> Any:
             sealed = original_seal(state, event)
+            opened = LearningStore._open_event(state, sealed)
             # Authenticate the returned envelopes with their actual referenced key,
             # while it is live: source erasure intentionally destroys it later.
-            for change in sealed["changes"]:
+            for change, plaintext in zip(sealed["changes"], opened["changes"], strict=True):
                 for side in ("before", "after"):
                     envelope = change[side]
                     if not isinstance(envelope, dict) or "sealed" not in envelope:
@@ -169,13 +170,22 @@ def deterministic_runtime() -> Any:
                     token = envelope["sealed"].encode()
                     clock.sealed_payloads[envelope["sealed"]] = {
                         "key_id": key_id,
-                        "authenticated_payload": json.loads(cipher.decrypt(token)),
+                        "authenticated_payload": plaintext[side],
                         "encrypted_at": cipher.extract_timestamp(token),
                     }
             return sealed
 
         patched.append((LearningStore, "_seal_event", LearningStore.__dict__["_seal_event"]))
         LearningStore._seal_event = staticmethod(authenticated_seal)
+
+        # These fixtures were recorded on a Pacific calendar. Resolve their
+        # implicit query zone consistently even when replayed by a UTC runner.
+        from mnemosyne import retrieval
+        original_zone = retrieval.resolve_query_timezone
+        patched.append((retrieval, "resolve_query_timezone", original_zone))
+        def fixture_zone(value):
+            return original_zone("America/Los_Angeles" if value is None else value)
+        retrieval.resolve_query_timezone = fixture_zone
         for name, module in list(sys.modules.items()):
             if module is None or not any(name == p or name.startswith(p + ".") for p in ("mnemosyne", "eval")):
                 continue

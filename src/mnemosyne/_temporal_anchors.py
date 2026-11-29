@@ -1,0 +1,555 @@
+"""Cycle-free pure-stdlib temporal expression resolution and write-time anchor helpers."""
+
+from __future__ import annotations
+
+import calendar
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+_NUMBER_WORDS: dict[str, int] = {
+    "a": 1,
+    "an": 1,
+    "one": 1,
+    "two": 2,
+    "couple": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+    "thirty": 30,
+}
+
+_WEEKDAY_MAP: dict[str, int] = {
+    "monday": 0,
+    "mon": 0,
+    "tuesday": 1,
+    "tue": 1,
+    "tues": 1,
+    "wednesday": 2,
+    "wed": 2,
+    "thursday": 3,
+    "thu": 3,
+    "thur": 3,
+    "thurs": 3,
+    "friday": 4,
+    "fri": 4,
+    "saturday": 5,
+    "sat": 5,
+    "sunday": 6,
+    "sun": 6,
+}
+
+_MONTH_MAP: dict[str, int] = {
+    "january": 1,
+    "jan": 1,
+    "february": 2,
+    "feb": 2,
+    "march": 3,
+    "mar": 3,
+    "april": 4,
+    "apr": 4,
+    "may": 5,
+    "june": 6,
+    "jun": 6,
+    "july": 7,
+    "jul": 7,
+    "august": 8,
+    "aug": 8,
+    "september": 9,
+    "sep": 9,
+    "sept": 9,
+    "october": 10,
+    "oct": 10,
+    "november": 11,
+    "nov": 11,
+    "december": 12,
+    "dec": 12,
+}
+
+_WEEKDAY_ABBR = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+_REL_AGO_RE = re.compile(
+    r"\b(?P<num>\d{1,3}|a\s+couple(?:\s+of)?|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|a|an)"
+    r"\s+(?P<unit>days?|weeks?|months?|years?)\s+(?P<dir>ago|earlier|before\s+that|prior)\b",
+    re.IGNORECASE,
+)
+_REL_AHEAD_RE = re.compile(
+    r"\b(?:in\s+(?P<in_num>\d{1,3}|a\s+couple(?:\s+of)?|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|fourteen|fifteen|twenty|thirty|a|an)\s+(?P<in_unit>days?|weeks?|months?|years?)"
+    r"|(?P<lat_num>\d{1,3}|a\s+couple(?:\s+of)?|one|two|three|four|five|six|seven|eight|nine|ten)"
+    r"\s+(?P<lat_unit>days?|weeks?|months?)\s+(?:later|afterwards?|after(?:\s+that)?))\b",
+    re.IGNORECASE,
+)
+_YESTERDAY_TOMORROW_RE = re.compile(
+    r"\b(?P<kw>(?:the\s+)?day\s+before\s+yesterday|(?:the\s+)?day\s+after\s+tomorrow|yesterday|tomorrow)\b",
+    re.IGNORECASE,
+)
+_LAST_NEXT_WEEKDAY_RE = re.compile(
+    r"\b(?P<mod>this\s+past|last|this\s+coming|next)\s+"
+    r"(?P<wd>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b",
+    re.IGNORECASE,
+)
+_LAST_WEEK_MONTH_RE = re.compile(
+    r"\b(?P<mod>last|this\s+past)\s+(?P<unit>week|weekend|month|year)\b",
+    re.IGNORECASE,
+)
+_ON_WEEKDAY_RE = re.compile(
+    r"\bon\s+(?P<wd>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b",
+    re.IGNORECASE,
+)
+_MONTH_NAME_DATE_RE = re.compile(
+    r"(?:\b(?P<full_month>January|February|March|April|May|June|July|August|September|October|November|December)\s+"
+    r"(?P<f_day>\d{1,2})(?:st|nd|rd|th)?(?:(?:,\s*|\s+(?!(?:19|20)\d{2}\s+(?-i:[a-z])))(?P<f_year>(?:19|20)\d{2}))?\b"
+    r"|\b(?:(?P<ab_prep>on|since|from|until|by|before|after|around)\s+)?(?P<ab_month>Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+"
+    r"(?P<ab_day>\d{1,2})(?P<ab_ord>st|nd|rd|th)?(?:(?:,\s*|\s+(?!(?:19|20)\d{2}\s+(?-i:[a-z])))(?P<ab_year>(?:19|20)\d{2}))?\b)",
+    re.IGNORECASE,
+)
+_ISO_OR_SLASH_DATE_RE = re.compile(
+    r"(?:(?<![\w/-])(?P<iso_y>\d{4})-(?P<iso_m>0[1-9]|1[0-2])-(?P<iso_d>0[1-9]|[12]\d|3[01])\b(?![/-]\d)"
+    r"|\b(?P<sl_pre>on\s+|since\s+|from\s+|around\s+|by\s+)(?P<sl_m>0?[1-9]|1[0-2])/(?P<sl_d>0?[1-9]|[12]\d|3[01])(?:/(?P<sl_y>\d{4}|\d{2}))?\b(?![\d/]))",
+    re.IGNORECASE,
+)
+
+_TEMPORAL_FAST_PRECHECK_RE = re.compile(
+    r"(?:ago|earlier|before|prior|later|after|yesterday|tomorrow|"
+    r"days?|weeks?|months?|years?|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d-\d|\d/\d)",
+    re.IGNORECASE,
+)
+_ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_TOKEN_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_SPEAKER_TAG_LINE_RE = re.compile(
+    r"^\s*(?:(?:\*{1,2}|\[)\s*(?:user|human|assistant|agent|ai|system)\s*:?\s*(?:\*{1,2}|\])\s*:?|"
+    r"(?:user|human|assistant|agent|ai|system)\s*[:\-])",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedTemporalAnchor:
+    """A resolved inline temporal expression inside a conversational turn."""
+
+    session_index: int
+    turn_index: int
+    speaker: str
+    expression: str
+    resolved_date: date
+    days_to_query_date: int
+    note: str
+    snippet: str
+    source_start: int = 0
+    source_end: int = 0
+    is_ambiguous: bool = False
+
+
+def _parse_num_word(raw: str) -> int | None:
+    cleaned = " ".join(raw.lower().split())
+    if cleaned.isdigit():
+        return int(cleaned)
+    if cleaned.startswith("a couple"):
+        return 2
+    return _NUMBER_WORDS.get(cleaned)
+
+
+def _shift_months(base: date, months_delta: int) -> date:
+    total_m = (base.year * 12 + (base.month - 1)) + months_delta
+    y, m0 = divmod(total_m, 12)
+    m = m0 + 1
+    max_d = calendar.monthrange(y, m)[1]
+    return date(y, m, min(base.day, max_d))
+
+
+def _format_date_with_wd(d: date) -> str:
+    return f"{d.isoformat()} ({_WEEKDAY_ABBR[d.weekday()]})"
+
+
+def _snippet_around(text: str, start: int, end: int, radius: int = 75) -> str:
+    lo = max(0, start - radius)
+    hi = min(len(text), end + radius)
+    s = " ".join(text[lo:hi].split())
+    if lo > 0:
+        s = "..." + s
+    if hi < len(text):
+        s = s + "..."
+    return s
+
+
+def resolve_inline_temporal_expressions(
+    text: str,
+    *,
+    session_index: int,
+    turn_index: int,
+    speaker: str,
+    anchor_date: date,
+    query_date: date,
+) -> list[ResolvedTemporalAnchor]:
+    """Resolve dates with source spans; ambiguous numeric candidates are not facts.
+
+    For compatibility, month/day numeric candidates remain inspectable with
+    ``is_ambiguous=True``. They must not be used as event dates or antecedents.
+    """
+    if not text:
+        return []
+    if len(text) > 12000:
+        text = text[:12000]
+    found: list[ResolvedTemporalAnchor] = []
+    seen_keys: set[tuple[int, int, date]] = set()
+    event_relative: list[tuple[re.Match[str], int, str]] = []
+
+    def _add(expr: str, res_d: date, note: str, span: tuple[int, int], *, ambiguous: bool = False) -> None:
+        # A mentioned date in a negated clause is not an asserted event date.
+        boundary = r"[.!?;,]|\b(?:but|and)\b"
+        prefix = re.split(boundary, text[: span[0]], flags=re.IGNORECASE)[-1]
+        suffix = re.split(boundary, text[span[1] :], flags=re.IGNORECASE)[0]
+        if re.search(
+            r"\b(?:not|never|no longer|didn't|wasn't|weren't|haven't|hasn't|hadn't)\b",
+            prefix + " " + suffix,
+            re.IGNORECASE,
+        ):
+            return
+        key = (*span, res_d)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        found.append(
+            ResolvedTemporalAnchor(
+                session_index=session_index,
+                turn_index=turn_index,
+                speaker=speaker,
+                expression=expr.strip(),
+                resolved_date=res_d,
+                days_to_query_date=(query_date - res_d).days,
+                note=note,
+                snippet=_snippet_around(text, span[0], span[1]),
+                source_start=span[0],
+                source_end=span[1],
+                is_ambiguous=ambiguous,
+            )
+        )
+
+    for m in _YESTERDAY_TOMORROW_RE.finditer(text):
+        kw = " ".join(m.group("kw").lower().split())
+        if kw == "yesterday":
+            d = anchor_date - timedelta(days=1)
+        elif kw in {"the day before yesterday", "day before yesterday"}:
+            d = anchor_date - timedelta(days=2)
+        elif kw == "tomorrow":
+            d = anchor_date + timedelta(days=1)
+        else:
+            d = anchor_date + timedelta(days=2)
+        _add(m.group(0), d, f"relative to {_format_date_with_wd(anchor_date)}", m.span())
+
+    for m in _REL_AGO_RE.finditer(text):
+        n = _parse_num_word(m.group("num"))
+        if n is None or n <= 0 or n > 3650:
+            continue
+        unit = m.group("unit").lower()
+        if m.group("dir").lower() != "ago":
+            event_relative.append((m, -n, unit))
+            continue
+        if unit.startswith("day"):
+            d = anchor_date - timedelta(days=n)
+        elif unit.startswith("week"):
+            d = anchor_date - timedelta(days=7 * n)
+        elif unit.startswith("month"):
+            d = _shift_months(anchor_date, -n)
+        else:
+            d = _shift_months(anchor_date, -12 * n)
+        _add(m.group(0), d, f"{n} {unit} before {_format_date_with_wd(anchor_date)}", m.span())
+
+    for m in _REL_AHEAD_RE.finditer(text):
+        raw_n = m.group("in_num") or m.group("lat_num") or ""
+        unit = (m.group("in_unit") or m.group("lat_unit") or "").lower()
+        n = _parse_num_word(raw_n)
+        if n is None or n <= 0 or n > 3650 or not unit:
+            continue
+        if m.group("lat_num"):
+            event_relative.append((m, n, unit))
+            continue
+        if unit.startswith("day"):
+            d = anchor_date + timedelta(days=n)
+        elif unit.startswith("week"):
+            d = anchor_date + timedelta(days=7 * n)
+        elif unit.startswith("month"):
+            d = _shift_months(anchor_date, n)
+        else:
+            d = _shift_months(anchor_date, 12 * n)
+        _add(m.group(0), d, f"{n} {unit} after {_format_date_with_wd(anchor_date)}", m.span())
+
+    for m in _LAST_NEXT_WEEKDAY_RE.finditer(text):
+        mod = " ".join(m.group("mod").lower().split())
+        wd_name = m.group("wd")
+        target_wd = _WEEKDAY_MAP[wd_name.lower()]
+        if mod in {"last", "this past"}:
+            days_back = (anchor_date.weekday() - target_wd) % 7
+            if days_back == 0:
+                days_back = 7
+            d = anchor_date - timedelta(days=days_back)
+            _add(
+                m.group(0),
+                d,
+                f"preceding {wd_name} before {_format_date_with_wd(anchor_date)}",
+                m.span(),
+            )
+        else:
+            days_fwd = (target_wd - anchor_date.weekday()) % 7
+            if days_fwd == 0:
+                days_fwd = 7
+            d = anchor_date + timedelta(days=days_fwd)
+            _add(
+                m.group(0),
+                d,
+                f"upcoming {wd_name} after {_format_date_with_wd(anchor_date)}",
+                m.span(),
+            )
+
+    for m in _ON_WEEKDAY_RE.finditer(text):
+        if speaker != "user":
+            continue
+        wd_name = m.group("wd")
+        target_wd = _WEEKDAY_MAP[wd_name.lower()]
+        ctx_before = text[max(0, m.start() - 50) : m.start()].lower()
+        is_future = bool(
+            re.search(r"\b(?:will|going\s+to|plan(?:ning)?\s+to|scheduled\s+for|this\s+coming)\b", ctx_before)
+        )
+        if is_future:
+            days_fwd = (target_wd - anchor_date.weekday()) % 7
+            d = anchor_date + timedelta(days=days_fwd)
+            _add(m.group(0), d, f"upcoming {wd_name} from {_format_date_with_wd(anchor_date)}", m.span())
+        else:
+            days_back = (anchor_date.weekday() - target_wd) % 7
+            if days_back > 0:
+                d = anchor_date - timedelta(days=days_back)
+                _add(m.group(0), d, f"preceding {wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
+
+    for m in _MONTH_NAME_DATE_RE.finditer(text):
+        if m.group("full_month"):
+            mon_name = m.group("full_month")
+            day_num = int(m.group("f_day"))
+            yr_raw = m.group("f_year")
+        else:
+            # Abbreviated month requires a preposition, ordinal suffix, or explicit 4-digit year
+            # so OCR chart axis ticks ("Jul 22 Aug 22 Sep 22") are never misparsed as day-of-month.
+            if not (m.group("ab_prep") or m.group("ab_ord") or m.group("ab_year")):
+                continue
+            mon_name = m.group("ab_month")
+            day_num = int(m.group("ab_day"))
+            yr_raw = m.group("ab_year")
+        mon = _MONTH_MAP.get(mon_name.lower().rstrip("."))
+        if mon is None or not (1 <= day_num <= 31):
+            continue
+        if yr_raw:
+            yr = int(yr_raw)
+        else:
+            yr = anchor_date.year
+            try:
+                try_curr = date(yr, mon, day_num)
+                if (try_curr - anchor_date).days > 120:
+                    yr -= 1
+            except ValueError:
+                pass
+        try:
+            d = date(yr, mon, day_num)
+        except ValueError:
+            continue
+        _add(m.group(0).strip(), d, "explicit calendar date", m.span())
+
+    for m in _ISO_OR_SLASH_DATE_RE.finditer(text):
+        ambiguous = False
+        if m.group("iso_y"):
+            yr, mon, day_num = int(m.group("iso_y")), int(m.group("iso_m")), int(m.group("iso_d"))
+            expr = m.group(0)
+        else:
+            mon, day_num = int(m.group("sl_m")), int(m.group("sl_d"))
+            ambiguous = mon != day_num and day_num <= 12
+            raw_y = m.group("sl_y")
+            yr = (int(raw_y) + (2000 if len(raw_y) == 2 else 0)) if raw_y else anchor_date.year
+            expr = m.group(0).strip()
+        try:
+            d = date(yr, mon, day_num)
+        except ValueError:
+            continue
+        note = "ambiguous numeric date; month/day candidate, not established" if ambiguous else "explicit date"
+        _add(expr, d, note, m.span(), ambiguous=ambiguous)
+
+    # Event-relative language is not deictic: "later" refers to a preceding
+    # event, never implicitly to the session date. Limit antecedents to the
+    # same or immediately previous sentence and require a single date.
+    for m, amount, unit in sorted(event_relative, key=lambda item: item[0].start()):
+        if m.group(0).lower().endswith("after") or re.match(r"\s+(?:to|than)\b", text[m.end() :], re.IGNORECASE):
+            continue  # a named reference is not the preceding dated event
+        if re.search(r"\bthat$", m.group(0), re.IGNORECASE) and not re.match(
+            r"\s*(?:$|[,.;:!?])|\s+(?:I|you|he|she|it|we|they)\b",
+            text[m.end() :],
+            re.IGNORECASE,
+        ):
+            # Only a bare demonstrative may inherit the local date. A noun
+            # phrase such as "that inspection" needs event-identity grounding,
+            # which a nearby date alone cannot supply. Require a clause/end
+            # boundary rather than enumerating possible event names.
+            continue
+        boundaries = [b.end() for b in re.finditer(r"[.!?]\s+", text[: m.start()])]
+        current_start = boundaries[-1] if boundaries else 0
+        previous_start = boundaries[-2] if len(boundaries) >= 2 else 0
+        candidates = [a for a in found if current_start <= a.source_start and a.source_end <= m.start()]
+        if not candidates:
+            candidates = [a for a in found if previous_start <= a.source_start and a.source_end <= m.start()]
+        if any(a.is_ambiguous for a in candidates):
+            continue
+        dates = {a.resolved_date for a in candidates}
+        if len(dates) != 1:
+            continue
+        base = next(iter(dates))
+        if unit.startswith("day"):
+            d = base + timedelta(days=amount)
+        elif unit.startswith("week"):
+            d = base + timedelta(days=7 * amount)
+        else:
+            d = _shift_months(base, amount * (12 if unit.startswith("year") else 1))
+        _add(m.group(0), d, f"event-relative to {_format_date_with_wd(base)}", m.span())
+
+    return sorted(found, key=lambda a: (a.source_start, a.source_end))
+
+
+def coerce_utc_date(created_at: datetime | date | str | None) -> date | None:
+    """Coerce ``created_at`` to a UTC calendar ``date`` (or ``None`` if invalid)."""
+    if created_at is None:
+        return None
+    if isinstance(created_at, datetime):
+        return (created_at.astimezone(UTC) if created_at.tzinfo is not None else created_at).date()
+    if isinstance(created_at, date):
+        return created_at
+    if isinstance(created_at, str):
+        raw = created_at.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return (dt.astimezone(UTC) if dt.tzinfo is not None else dt).date()
+        except ValueError:
+            try:
+                return date.fromisoformat(raw[:10])
+            except ValueError:
+                return None
+    return None
+
+
+def normalize_temporal_anchors(raw: Any) -> list[str]:
+    """Validate and deduplicate ISO ``YYYY-MM-DD`` anchor strings."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cand = item.strip()
+        if not _ISO_DATE_EXACT_RE.match(cand):
+            continue
+        try:
+            iso = date.fromisoformat(cand).isoformat()
+        except ValueError:
+            continue
+        if iso not in seen:
+            seen.add(iso)
+            out.append(iso)
+    return out
+
+
+def extract_iso_dates_from_text(raw: str) -> list[str]:
+    """Extract unique validated ISO ``YYYY-MM-DD`` tokens from formatted anchor text."""
+    if not raw or not isinstance(raw, str):
+        return []
+    return normalize_temporal_anchors(_ISO_DATE_TOKEN_RE.findall(raw))
+
+
+def extract_write_time_temporal_anchors(
+    content: str,
+    *,
+    created_at: datetime | date | str | None,
+    actor: str = "user",
+) -> list[str]:
+    """Extract deduplicated ordered ISO ``YYYY-MM-DD`` anchors relative to ``created_at``."""
+    if not content or not isinstance(content, str):
+        return []
+    if not _TEMPORAL_FAST_PRECHECK_RE.search(content):
+        return []
+    anchor_d = coerce_utc_date(created_at)
+    if anchor_d is None:
+        return []
+    speaker = (actor or "user").strip().lower() or "user"
+    resolved = resolve_inline_temporal_expressions(
+        content,
+        session_index=0,
+        turn_index=0,
+        speaker=speaker,
+        anchor_date=anchor_d,
+        query_date=anchor_d,
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for anchor in resolved:
+        if anchor.is_ambiguous:
+            continue
+        iso = anchor.resolved_date.isoformat()
+        if iso not in seen:
+            seen.add(iso)
+            out.append(iso)
+    return out
+
+
+def format_temporal_anchor_index_text(anchors: Sequence[str]) -> str:
+    """Format validated ISO dates for cross-backend BM25/FTS5/PG tsvector parity."""
+    valid = normalize_temporal_anchors(anchors)
+    if not valid:
+        return ""
+    parts: list[str] = []
+    for iso in valid:
+        d = date.fromisoformat(iso)
+        parts.append(
+            f"{iso} {d.year:04d} {d.month:02d} {d.day:02d} {calendar.month_name[d.month]} {d.year:04d}"
+        )
+    return " ".join(parts)
+
+
+def append_temporal_anchor_index_text(text: str, anchors: Sequence[str]) -> str:
+    """Append formatted anchor tokens to ``text`` for lexical indexing without mutating callers."""
+    anchor_text = format_temporal_anchor_index_text(anchors)
+    if not anchor_text:
+        return text
+    if not text:
+        return anchor_text
+    if any(_SPEAKER_TAG_LINE_RE.match(line) is not None for line in text.splitlines()):
+        return f"{text} {anchor_text}"
+    return f"{text}\n{anchor_text}"
+
+
+def lexical_index_text_for_hit(hit: Any) -> str:
+    """Return lexical indexing text for ``hit`` (verbatim ``hit.text`` plus formatted anchors)."""
+    text = getattr(hit, "text", "") or ""
+    meta = getattr(hit, "metadata", None)
+    if not isinstance(meta, dict):
+        return text
+    anchors = normalize_temporal_anchors(meta.get("temporal_anchors"))
+    if not anchors:
+        return text
+    return append_temporal_anchor_index_text(text, anchors)

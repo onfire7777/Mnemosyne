@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import io
 import ipaddress
@@ -65,6 +66,12 @@ class ValidatedFetchUrl:
     # Discovery's local-only policy must survive into the request opener.
     loopback_only: bool = False
 
+    @property
+    def connection_addresses(self) -> tuple[str, ...]:
+        # Only a local service can move between the already validated loopback
+        # interfaces. Other endpoints retain their original single-address pin.
+        return self.resolved_addresses if self.loopback_only else (self.pinned_address,)
+
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Reject redirects so a validated URL cannot pivot to a new origin."""
@@ -81,17 +88,27 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _connect_pinned(addresses, port, timeout, source_address):
+    for index, address in enumerate(addresses):
+        try:
+            return socket.create_connection((address, port), timeout, source_address)
+        except OSError as exc:
+            # An IPv4-only listener can share its name with an IPv6 loopback.
+            # Retry only before any request or TLS exchange has taken place.
+            if index == len(addresses) - 1 or exc.errno not in {
+                errno.ECONNREFUSED, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.ENETUNREACH, errno.EHOSTUNREACH,
+            }:
+                raise
+    raise ValueError("validated endpoint has no connection addresses")
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, *args: Any, pinned_address: str, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, pinned_addresses: tuple[str, ...], **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._pinned_address = pinned_address
+        self._pinned_addresses = pinned_addresses
 
     def connect(self) -> None:
-        self.sock = socket.create_connection(
-            (self._pinned_address, self.port),
-            self.timeout,
-            self.source_address,
-        )
+        self.sock = _connect_pinned(self._pinned_addresses, self.port, self.timeout, self.source_address)
         try:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
@@ -101,16 +118,12 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, *args: Any, pinned_address: str, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, pinned_addresses: tuple[str, ...], **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._pinned_address = pinned_address
+        self._pinned_addresses = pinned_addresses
 
     def connect(self) -> None:
-        sock = socket.create_connection(
-            (self._pinned_address, self.port),
-            self.timeout,
-            self.source_address,
-        )
+        sock = _connect_pinned(self._pinned_addresses, self.port, self.timeout, self.source_address)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
@@ -222,7 +235,7 @@ class _PooledStreamResponse:
         self.close()
 
 
-_PoolKey = tuple[str, str, int, str, int, bool]
+_PoolKey = tuple[str, str, int, tuple[str, ...], int, bool]
 
 
 class _PinnedConnectionPool:
@@ -255,7 +268,7 @@ class _PinnedConnectionPool:
             validated.scheme,
             validated.host,
             validated.port,
-            validated.pinned_address,
+            validated.connection_addresses,
             id(ctx) if ctx is not None else 0,
             validated.loopback_only,
         )
@@ -311,13 +324,13 @@ class _PinnedConnectionPool:
                 port=validated.port,
                 timeout=timeout,
                 context=https_context,
-                pinned_address=validated.pinned_address,
+                pinned_addresses=validated.connection_addresses,
             )
         return _PinnedHTTPConnection(
             validated.host,
             port=validated.port,
             timeout=timeout,
-            pinned_address=validated.pinned_address,
+            pinned_addresses=validated.connection_addresses,
         )
 
     def release(
@@ -390,7 +403,7 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
             return _PinnedHTTPConnection(
                 host,
                 timeout=timeout,
-                pinned_address=self._validated.pinned_address,
+                pinned_addresses=self._validated.connection_addresses,
                 **kwargs,
             )
 
@@ -415,7 +428,7 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
                 host,
                 timeout=timeout,
                 context=context,
-                pinned_address=self._validated.pinned_address,
+                pinned_addresses=self._validated.connection_addresses,
                 **kwargs,
             )
 

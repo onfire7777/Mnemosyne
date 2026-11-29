@@ -115,6 +115,19 @@ def test_similar_query_terms_stemming_and_rejection() -> None:
     assert similar_query_terms("korea", "korean") is False
     assert similar_query_terms("butter", "butterfly") is False
 
+    # Dotted alphabetic file extensions match stem while version/numeric suffixes reject
+    assert similar_query_terms("guide", "guide.md") is True
+    assert similar_query_terms("go", "go.mod") is True
+    assert similar_query_terms("archive", "archive.tar.gz") is True
+    assert similar_query_terms("v1.2", "v1.2.3") is False
+    assert similar_query_terms("2020", "2020.5") is False
+
+    skill_hit = _make_hit(id="sk1", score=1.0, text="[release-guide.md]\nRead the release checklist.")
+    for q in ("[release-guide.md]\nRead the release checklist.", "release-guide"):
+        supp_skill = query_support(q, [skill_hit])
+        assert supp_skill["anchor_grounding"]["satisfied"] is True
+        assert "release-guide" not in supp_skill["anchor_grounding"]["missing_compounds"]
+
 
 def test_query_support_stopwords_and_matching() -> None:
     # Question stopwords are ignored

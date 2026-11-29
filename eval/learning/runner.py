@@ -403,7 +403,9 @@ def build_report(
     }
 
 
-def _make_engine(path, *, backend, postgres_dsn=None, in_memory=False):
+def _make_engine(
+    path, *, backend, postgres_dsn=None, in_memory=False, require_safe_role=True
+):
     if backend == "local":
         from mnemosyne.engine import LocalMemoryEngine
 
@@ -414,7 +416,7 @@ def _make_engine(path, *, backend, postgres_dsn=None, in_memory=False):
         return SqliteEngine(path / "store")
     from mnemosyne.postgres_engine import PostgresEngine
 
-    return PostgresEngine(postgres_dsn)
+    return PostgresEngine(postgres_dsn, require_safe_role=require_safe_role)
 
 
 def _make_model_agent(seed, *, argv, model, temperature):

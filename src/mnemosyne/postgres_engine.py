@@ -20,6 +20,7 @@ from mnemosyne.assertion_semantics import (
     assertion_predicate_key, assertion_replacement_id, assertions_same_value, assertions_conflict,
 )
 from mnemosyne.access_policy import (
+    ROLE_RANK,
     AccessDecision,
     apply_relation_redactions,
     apply_record_redactions,
@@ -30,45 +31,74 @@ from mnemosyne.access_policy import (
     may_read_item,
     may_use_stored_embedding,
     merge_access_policies,
+    role_for_context,
     validate_access_policy,
     vector_partition_for_item,
 )
 from mnemosyne.algorithms import (
     mmr_select,
     ppr_power_iteration,
-    rrf_fuse,
 )
 from mnemosyne.calibration import (
     CalibrationSet,
+    IsotonicCalibrator,
     copy_confidence_metadata,
-    fuse_calibrated_confidence_from_hit,
 )
-from mnemosyne.engine import (
+from mnemosyne._temporal_anchors import (
+    append_temporal_anchor_index_text,
+    extract_write_time_temporal_anchors,
+    format_temporal_anchor_index_text,
+)
+from mnemosyne.engine import _candidate_time_metadata, trimmed_calibration
+from mnemosyne._engine_common import (
+    _EngineCommonMixin,
+    _to_utc_opt,
+    graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
+    graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
+)
+from mnemosyne._engine_custody import (
+    _EngineCustodyMixin,
+    derived_evidence_forget_plan_bytes,
+    filter_knowledge_pages,
+    merge_relation_overlap_component as _merge_relation_overlap_component,
+    metadata_source_cids as _shared_metadata_source_cids,
+    normalise_privacy_tags as _normalise_privacy_tags,
+    normalize_knowledge_page_arg,
+    normalize_observation_arg,
+    observation_lost_custody,
+    prepare_observation_for_upsert,
+    prepare_privacy_backfill_plan,
+    resolve_knowledge_page_lookup,
+    retract_observation_for_custody,
+    trim_metadata_source_cids as _shared_trim_metadata_source_cids,
+)
+from mnemosyne._engine_prospective import (
     Intention,
-    LocalMemoryEngine,
     ProspectiveOperatingPoint,
     TriggerEvaluationContext,
-    WorkingMemoryItem,
-    _candidate_time_metadata,
-    _to_utc_opt,
-    _evaluate_trigger,
-    _merge_relation_overlap_component,
-    _normalise_privacy_tags,
-    _privacy_backfill_access_policy,
-    _privacy_backfill_controls,
-    _privacy_backfill_metadata,
-    _advance_intention_after_fire,
-    prepare_intention_cancel,
-    _is_replayed_evaluation,
-    prepare_intention_update,
+    build_cancel_audit_diff,
+    build_update_audit_diff,
     canonicalize_intention,
+    evaluate_due_intentions_core,
     intention_audit_context,
     intention_audit_diff,
-    validate_intention_retry,
-    intention_fire_receipt_id,
+    prepare_intention_cancel,
+    prepare_intention_update,
     validate_intention_evaluation_inputs,
     validate_intention_provenance_claim,
-    trimmed_calibration,
+    validate_intention_retry,
+)
+from mnemosyne._engine_working_memory import (
+    _WORKING_FIELDS as _WORKING_FIELDS,
+    _WORKING_MEMORY_KINDS as _WORKING_MEMORY_KINDS,
+    WorkingMemoryItem as WorkingMemoryItem,
+    normalize_working_json as _normalize_working_json,  # noqa: F401
+    working_audit_diff,
+    working_datetime as _working_datetime,
+    working_event_id as _working_event_id,
+    working_from_values as _working_from_values,
+    working_payload as _working_payload,
+    working_snapshot as _working_snapshot,  # noqa: F401
 )
 from mnemosyne.erasure_ids import (
     build_erasure_placeholder_map,
@@ -102,7 +132,6 @@ from mnemosyne.models import (
     MergeReport,
     Preference,
     Relation,
-    RetrievalResult,
     dt_to_json,
     iso_utc,
     parse_dt,
@@ -112,20 +141,15 @@ from mnemosyne.observations import (
     ContradictionSnapshot,
     Observation,
     ProofQuote,
-    compute_dynamic_standing,
-    compute_independent_source_count,
     reconcile_observation,
-    verify_observation_proof_quotes,
 )
 from mnemosyne.knowledge_pages import (
     CustodyNotFoundError,
     KnowledgePage,
     KnowledgePageConflict,
-    render_knowledge_page_markdown,
     validate_knowledge_page_path,
     verify_knowledge_page_acyclic_custody,
 )
-from mnemosyne.pipeline import run_retrieval_pipeline
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.postgres_security import (
     assert_postgres_safe_role,
@@ -135,9 +159,7 @@ from mnemosyne.postgres_security import (
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
     derived_evidence_readable,
-    derived_source_cids,
     projection_sources_readable,
-    trim_derived_source_cids,
     filter_derived_adapter_hits,
     read_evidence_for_context,
     HashingEmbeddingProvider,
@@ -154,7 +176,6 @@ from mnemosyne.security import (
     trust_weight,
 )
 from mnemosyne.standing import (
-    SELF_GENERATED_CEILING,
     standing_erasure_cascade_report,
 )
 from mnemosyne.text import cosine, hashing_embedding, lexical_score, tokenize
@@ -168,286 +189,17 @@ class PostgresUnavailableError(RuntimeError):
 _DB_USER_ID_UNSET = object()
 
 
-_WORKING_MEMORY_KINDS = {
-    "active_goal",
-    "current_plan",
-    "active_constraint",
-    "constraint",
-    "unresolved_question",
-    "tool_result",
-    "recent_tool_result",
-    "intermediate_conclusion",
-    "conversation_turn",
-}
-
-
-def _normalize_working_json(value: Any, *, path: str) -> Any:
-    """Accept only plain, finite JSON data at the SQL boundary."""
-
-    if value is None or type(value) in {bool, int, str}:
-        return value
-    if type(value) is float:
-        if not math.isfinite(value):
-            raise ValueError(f"{path} must contain finite JSON numbers")
-        return value
-    if type(value) is list:
-        return [
-            _normalize_working_json(item, path=f"{path}[{index}]")
-            for index, item in enumerate(value)
-        ]
-    if type(value) is dict:
-        normalized: dict[str, Any] = {}
-        for key, item in value.items():
-            if type(key) is not str:
-                raise ValueError(f"{path} keys must be strings")
-            normalized[key] = _normalize_working_json(item, path=f"{path}.{key}")
-        return normalized
-    raise ValueError(f"{path} must contain JSON data only")
-
-
-_WORKING_FIELDS = (
-    "item_id",
-    "tenant_id",
-    "session_id",
-    "user_id",
-    "agent_id",
-    "kind",
-    "task_id",
-    "content",
-    "created_at",
-    "expires_at",
-    "evidence_ids",
-    "trust_tier",
-    "access_policy",
-    "metadata",
-    "capability_tags",
-    "sensitivity",
-    "salience",
-    "access_count",
-    "last_accessed_at",
-    "status",
-    "expired_at",
-    "superseded_by",
-)
-
-
-def _working_datetime(value: Any, field_name: str) -> datetime:
-    if not isinstance(value, datetime) or value.tzinfo is None:
-        raise ValueError(f"working-memory {field_name} must be timezone-aware")
-    return value.astimezone(UTC)
-
-
-def _working_payload(item: Any) -> dict[str, Any]:
-    values = {name: getattr(item, name, None) for name in _WORKING_FIELDS}
-    for name in (
-        "item_id",
-        "tenant_id",
-        "session_id",
-        "user_id",
-        "agent_id",
-        "kind",
-        "task_id",
-        "content",
-    ):
-        if type(values[name]) is not str or not values[name].strip():
-            raise ValueError(f"working-memory {name} must be a non-empty string")
-    if values["kind"] not in _WORKING_MEMORY_KINDS:
-        raise ValueError(f"unsupported working-memory kind: {values['kind']!r}")
-    created_at = _working_datetime(values["created_at"], "created_at")
-    expires_at = _working_datetime(values["expires_at"], "expires_at")
-    if expires_at <= created_at:
-        raise ValueError("working-memory expires_at must be after created_at")
-    if expires_at - created_at > timedelta(hours=24):
-        raise ValueError("working-memory TTL cannot exceed 24 hours")
-    status = values["status"]
-    if status not in {"active", "expired"}:
-        raise ValueError(f"unsupported working-memory status: {status!r}")
-    expired_at = values["expired_at"]
-    if expired_at is not None:
-        expired_at = _working_datetime(expired_at, "expired_at")
-    if status == "active" and expired_at is not None:
-        raise ValueError("active working-memory items cannot have expired_at")
-    if status == "expired" and expired_at is None:
-        raise ValueError("expired working-memory items require expired_at")
-    evidence_ids = values["evidence_ids"]
-    if type(evidence_ids) is not list or not evidence_ids:
-        raise ValueError(
-            "working-memory evidence_ids must contain originating evidence"
-        )
-    if any(type(cid) is not str or not cid.strip() for cid in evidence_ids):
-        raise ValueError("working-memory evidence_ids must contain non-empty strings")
-    if len(set(evidence_ids)) != len(evidence_ids):
-        raise ValueError("working-memory evidence_ids must not contain duplicates")
-    trust_tier = values["trust_tier"]
-    if type(trust_tier) is not int or isinstance(trust_tier, bool):
-        raise ValueError("working-memory trust_tier must be an integer")
-    if (
-        not int(TrustTier.DIRECT_USER)
-        <= trust_tier
-        <= int(TrustTier.UNTRUSTED_EXTERNAL)
-    ):
-        raise ValueError("working-memory trust_tier is out of range")
-    capability_tags = values["capability_tags"] or []
-    if type(capability_tags) is not list or any(
-        type(tag) is not str or not tag.strip() for tag in capability_tags
-    ):
-        raise ValueError(
-            "working-memory capability_tags must be a list of non-empty strings"
-        )
-    if len(set(capability_tags)) != len(capability_tags):
-        raise ValueError("working-memory capability_tags must not contain duplicates")
-    sensitivity = values["sensitivity"]
-    if type(sensitivity) is not int or isinstance(sensitivity, bool) or sensitivity < 0:
-        raise ValueError("working-memory sensitivity must be a non-negative integer")
-
-    salience = values.get("salience", 0.5)
-    if (
-        type(salience) not in {int, float}
-        or isinstance(salience, bool)
-        or not math.isfinite(float(salience))
-    ):
-        raise ValueError("working-memory salience must be a finite float")
-    if not (0.0 <= float(salience) <= 1.0):
-        raise ValueError("working-memory salience must be between 0.0 and 1.0")
-    salience = float(salience)
-
-    access_count = values.get("access_count", 0)
-    if (
-        type(access_count) is not int
-        or isinstance(access_count, bool)
-        or access_count < 0
-    ):
-        raise ValueError("working-memory access_count must be a non-negative integer")
-
-    last_accessed_at = values.get("last_accessed_at")
-    if last_accessed_at is not None:
-        last_accessed_at = _working_datetime(last_accessed_at, "last_accessed_at")
-        if last_accessed_at < created_at:
-            raise ValueError(
-                "working-memory last_accessed_at cannot precede created_at"
-            )
-        if last_accessed_at > expires_at:
-            raise ValueError("working-memory last_accessed_at cannot exceed expires_at")
-
-    superseded_by = values.get("superseded_by")
-    if superseded_by is not None:
-        if type(superseded_by) is not str or not superseded_by.strip():
-            raise ValueError("working-memory superseded_by must be a non-empty string")
-    if status == "active" and superseded_by is not None:
-        raise ValueError("active working-memory items cannot have superseded_by")
-
-    access_policy = validate_access_policy(
-        values["access_policy"],
-        tenant_id=values["tenant_id"],
-        location="working_memory.access_policy",
-    )
-    metadata = _normalize_working_json(
-        values["metadata"], path="working_memory.metadata"
-    )
-    if type(metadata) is not dict:
-        raise ValueError("working-memory metadata must be a JSON object")
-    return {
-        **values,
-        "created_at": created_at,
-        "expires_at": expires_at,
-        "expired_at": expired_at,
-        "evidence_ids": _normalize_working_json(
-            evidence_ids, path="working_memory.evidence_ids"
-        ),
-        "trust_tier": trust_tier,
-        "access_policy": _normalize_working_json(
-            access_policy, path="working_memory.access_policy"
-        ),
-        "metadata": metadata,
-        "capability_tags": list(capability_tags),
-        "sensitivity": sensitivity,
-        "salience": salience,
-        "access_count": access_count,
-        "last_accessed_at": last_accessed_at,
-        "superseded_by": superseded_by,
-    }
-
-
-def _working_snapshot(values: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "item_id": values["item_id"],
-        "tenant_id": values["tenant_id"],
-        "session_id": values["session_id"],
-        "user_id": values["user_id"],
-        "agent_id": values["agent_id"],
-        "kind": values["kind"],
-        "task_id": values["task_id"],
-        "content": values["content"],
-        "created_at": values["created_at"].isoformat(),
-        "expires_at": values["expires_at"].isoformat(),
-        "evidence_ids": copy.deepcopy(values["evidence_ids"]),
-        "trust_tier": values["trust_tier"],
-        "access_policy": copy.deepcopy(values["access_policy"]),
-        "metadata": copy.deepcopy(values["metadata"]),
-        "capability_tags": list(values["capability_tags"]),
-        "sensitivity": values["sensitivity"],
-        "salience": float(values.get("salience", 0.5)),
-        "access_count": int(values.get("access_count", 0)),
-        "last_accessed_at": values["last_accessed_at"].isoformat()
-        if values.get("last_accessed_at")
-        else None,
-    }
-
-
 def _working_audit_diff(
     values: dict[str, Any], *, status: str, sweep: datetime | None = None
 ) -> dict[str, Any]:
-    diff: dict[str, Any] = {
-        "working_item_digest": content_cid("working_memory", _working_snapshot(values)),
-        "evidence_ref_digest": content_cid(
-            "working_memory_evidence_refs",
-            {
-                "tenant_id": values["tenant_id"],
-                "session_id": values["session_id"],
-                "item_id": values["item_id"],
-                "evidence_ids": list(values["evidence_ids"]),
-            },
-        ),
-        "evidence_count": len(values["evidence_ids"]),
-        "tenant_id": values["tenant_id"],
-        "session_id": values["session_id"],
-        "item_id": values["item_id"],
-        "task_id": values["task_id"],
-        "kind": values["kind"],
-        "created_at": values["created_at"].isoformat(),
-        "expires_at": values["expires_at"].isoformat(),
-        "deadline": values["expires_at"].isoformat(),
-        "status": status,
-    }
-    if sweep is not None:
-        diff["sweep"] = sweep.isoformat()
-    return diff
-
-
-def _working_event_id(values: dict[str, Any], op: str) -> str:
-    return content_cid(
-        "working_memory_audit",
-        {
-            "tenant_id": values["tenant_id"],
-            "session_id": values["session_id"],
-            "item_id": values["item_id"],
-            "op": op,
-        },
+    return working_audit_diff(
+        values,
+        status=status,
+        sweep=sweep,
+        digest_key="working_item_digest",
+        redact_evidence_ids=True,
+        include_item_metadata=True,
     )
-
-
-def _working_from_values(values: dict[str, Any]) -> WorkingMemoryItem:
-    payload = _working_snapshot(values)
-    payload.update(
-        {
-            "created_at": dt_to_json(values["created_at"]),
-            "expires_at": dt_to_json(values["expires_at"]),
-            "status": values["status"],
-            "expired_at": dt_to_json(values["expired_at"]),
-            "superseded_by": values.get("superseded_by"),
-        }
-    )
-    return WorkingMemoryItem.from_dict(payload)
 
 
 class _ExistingCursorConnection:
@@ -652,7 +404,7 @@ class _PostgresConnectionPool:
             self.discard(conn)
 
 
-class PostgresEngine:
+class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
     """Production storage adapter for the canonical PostgreSQL schema.
 
     This adapter implements the core MemoryEngine operations against
@@ -661,6 +413,8 @@ class PostgresEngine:
     pgvector, and graph contracts that production model providers can later
     replace.
     """
+
+    _rrf_annotate_channel_scores: bool = True
 
     def __init__(
         self,
@@ -702,6 +456,8 @@ class PostgresEngine:
         self._pool_lock = threading.Lock()
         self._calibration_cache: dict[tuple[str, str], CalibrationSet] = {}
         self._calibration_cache_lock = threading.Lock()
+        self._isotonic_cache: dict[tuple[str, str], IsotonicCalibrator] = {}
+        self._isotonic_cache_lock = threading.Lock()
         self._mental_model_guard_context = threading.local()
         self._source_transaction_context = threading.local()
 
@@ -757,6 +513,10 @@ class PostgresEngine:
         """Close idle pooled connections; the pool refills lazily on demand."""
         if self._pool is not None:
             self._pool.close_all()
+
+    def close(self) -> None:
+        """Close idle pooled connections (engine protocol lifecycle hook)."""
+        self.close_connections()
 
     @staticmethod
     def _set_tenant(cur: Any, db_tenant_id: str) -> None:
@@ -1690,6 +1450,21 @@ class PostgresEngine:
             )
 
     @classmethod
+    def _ensure_evidence_temporal_lexeme_schema(cls, cur: Any) -> None:
+        cls._ensure_required_column(
+            cur,
+            table="evidence",
+            column="temporal_lexeme",
+            ddl="ALTER TABLE evidence ADD COLUMN IF NOT EXISTS temporal_lexeme TSVECTOR",
+        )
+        if not cls._index_exists(cur, "evidence_temporal_lexeme_gin"):
+            cls._apply_optional_ddl(
+                cur,
+                "CREATE INDEX IF NOT EXISTS evidence_temporal_lexeme_gin ON evidence USING gin (temporal_lexeme)",
+                description="index evidence_temporal_lexeme_gin (write-time temporal anchor acceleration)",
+            )
+
+    @classmethod
     def _ensure_preference_access_policy_schema(cls, cur: Any) -> None:
         if cls._column_exists(cur, "preferences", "access_policy"):
             return
@@ -1744,6 +1519,60 @@ class PostgresEngine:
             CREATE POLICY graph_ppr_cache_tenant_isolation ON graph_ppr_cache
               USING (tenant_id = mnemosyne_current_tenant())
               WITH CHECK (tenant_id = mnemosyne_current_tenant())
+            """
+        )
+
+    @classmethod
+    def _ensure_isotonic_calibrators_schema(cls, cur: Any) -> None:
+        if cls._table_exists(cur, "isotonic_calibrators"):
+            return
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS isotonic_calibrators (
+              tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+              memory_type TEXT NOT NULL,
+              knots_x DOUBLE PRECISION[] NOT NULL,
+              knots_y DOUBLE PRECISION[] NOT NULL,
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+              PRIMARY KEY (tenant_id, memory_type)
+            )
+            """
+        )
+        cur.execute("ALTER TABLE isotonic_calibrators ENABLE ROW LEVEL SECURITY")
+        cur.execute("ALTER TABLE isotonic_calibrators FORCE ROW LEVEL SECURITY")
+        cur.execute(
+            "DROP POLICY IF EXISTS isotonic_calibrators_tenant_isolation ON isotonic_calibrators"
+        )
+        cur.execute(
+            """
+            CREATE POLICY isotonic_calibrators_tenant_isolation ON isotonic_calibrators
+              USING (tenant_id = mnemosyne_current_tenant())
+              WITH CHECK (tenant_id = mnemosyne_current_tenant())
+            """
+        )
+        cur.execute(
+            """
+            DO $$
+            BEGIN
+              IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_app') THEN
+                BEGIN
+                  GRANT SELECT, INSERT, UPDATE, DELETE ON isotonic_calibrators TO mnemosyne_app;
+                EXCEPTION WHEN insufficient_privilege THEN NULL;
+                END;
+              END IF;
+              IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_consolidator') THEN
+                BEGIN
+                  GRANT SELECT, INSERT, UPDATE, DELETE ON isotonic_calibrators TO mnemosyne_consolidator;
+                EXCEPTION WHEN insufficient_privilege THEN NULL;
+                END;
+              END IF;
+              IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_readonly') THEN
+                BEGIN
+                  GRANT SELECT ON isotonic_calibrators TO mnemosyne_readonly;
+                EXCEPTION WHEN insufficient_privilege THEN NULL;
+                END;
+              END IF;
+            END $$;
             """
         )
 
@@ -3100,6 +2929,7 @@ class PostgresEngine:
                 self._set_tenant(cur, db_tenant_id)
                 self._ensure_evidence_vector_schema(cur)
                 self._ensure_evidence_document_schema(cur)
+                self._ensure_evidence_temporal_lexeme_schema(cur)
                 replay_cid = self._erased_replay_cid(
                     cur,
                     external_tenant_id=ev.tenant_id,
@@ -3207,16 +3037,31 @@ class PostgresEngine:
                     )
                 else:
                     embedding = None
+                temporal_anchor_text: str | None = None
+                if (
+                    ev.source_type != "learning_tool_result"
+                    and not ev.erased
+                    and ev.content
+                ):
+                    temporal_anchors = extract_write_time_temporal_anchors(
+                        ev.content,
+                        created_at=ev.created_at,
+                        actor=ev.actor,
+                    )
+                    temporal_anchor_text = (
+                        format_temporal_anchor_index_text(temporal_anchors) or None
+                    )
                 cur.execute(
                     """
                     INSERT INTO evidence (
                       cid, branch, tenant_id, user_id, session_id, actor, source_type,
                       source_identity, document_segment_id, content, content_pointer, modality, metadata,
                       trust_tier, capability_tags, sensitivity, signed_provenance,
-                      access_policy, embedding, embedding_partition, erased, created_at
+                      access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at
                     )
                     VALUES (
-                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, false, %s
+                      %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s,
+                      to_tsvector('english', NULLIF(%s, '')), false, %s
                     )
                     ON CONFLICT (tenant_id, branch, cid) DO NOTHING
                     """,
@@ -3243,6 +3088,7 @@ class PostgresEngine:
                         self._jsonb(access_policy),
                         embedding,
                         embedding_partition,
+                        temporal_anchor_text,
                         ev.created_at,
                     ),
                 )
@@ -3461,8 +3307,38 @@ class PostgresEngine:
                     key = _cid_to_bytes(item_id) if collection == "evidence" else item_id
                     branch_filter = "" if collection == "preferences" else " AND s.branch = %s"
                     params = (db_tenant, key) if collection == "preferences" else (db_tenant, key, branch)
+                    if collection == "assertions":
+                        select_cols = (
+                            "s.*, t.name AS tenant_name, "
+                            "COALESCE("
+                            "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                            "WHERE ev.tenant_id = s.tenant_id AND ev.branch = s.branch "
+                            "AND ev.cid = ANY(s.source_evidence_cids) AND ev.metadata ? '_external_user_id' "
+                            "ORDER BY ev.created_at, ev.cid LIMIT 1), "
+                            "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                            "WHERE ev.tenant_id = s.tenant_id AND ev.user_id = s.user_id "
+                            "AND ev.metadata ? '_external_user_id' "
+                            "ORDER BY ev.created_at, ev.cid LIMIT 1)"
+                            ") AS external_user_id"
+                        )
+                    elif collection == "preferences":
+                        select_cols = (
+                            "s.*, t.name AS tenant_name, "
+                            "COALESCE("
+                            "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                            "WHERE ev.tenant_id = s.tenant_id "
+                            "AND ev.cid = ANY(s.source_evidence_cids) AND ev.metadata ? '_external_user_id' "
+                            "ORDER BY ev.created_at, ev.cid LIMIT 1), "
+                            "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                            "WHERE ev.tenant_id = s.tenant_id AND ev.user_id = s.user_id "
+                            "AND ev.metadata ? '_external_user_id' "
+                            "ORDER BY ev.created_at, ev.cid LIMIT 1)"
+                            ") AS external_user_id"
+                        )
+                    else:
+                        select_cols = "s.*, t.name AS tenant_name"
                     cur.execute(
-                        f"SELECT s.*, t.name AS tenant_name FROM {collection} s JOIN tenants t ON t.id = s.tenant_id "
+                        f"SELECT {select_cols} FROM {collection} s JOIN tenants t ON t.id = s.tenant_id "
                         f"WHERE s.tenant_id = %s AND s.{column} = %s{branch_filter}", params,
                     )
                     row = cur.fetchone()
@@ -3493,11 +3369,14 @@ class PostgresEngine:
     def mental_model_guard(self, tenant_id: str):
         """Atomically validate sources and publish a saved model.
 
-        SHARE table locks cover inserts as well as corrections, policy changes
-        and deletions, including writes by other processes. They briefly block
-        writers across tenants: keep generation and other source mutations out
-        of this guard. Source locks and the pinned connection live until the
-        outer lease commits or rolls back; nested reads must not end that lease.
+        Acquires a tenant-scoped shared advisory lock
+        (``mnemosyne.source_guard:<db_tenant_id>``) plus a row-level
+        ``SELECT id FROM tenants WHERE id = %s FOR SHARE`` fence. This blocks
+        concurrent source writes, corrections, policy changes, and deletions
+        for the guarded tenant (including writes by other processes) without
+        taking whole-table ``SHARE`` locks across other tenants. Source locks
+        and the pinned connection live until the outer lease commits or rolls
+        back; nested reads must not end that lease.
         """
         source_state = self._source_transaction_state()
         if source_state is not None:
@@ -3697,17 +3576,37 @@ class PostgresEngine:
         with self._source_connection(tenant_id, branch, read=True) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
-                cur.execute(
-                    f"""
-                    SELECT e.*, t.name AS tenant_name
-                    FROM evidence e
-                    JOIN tenants t ON t.id = e.tenant_id
-                    WHERE e.tenant_id = %s AND e.branch = %s AND e.cid = %s AND e.erased = false
-                    {"FOR SHARE OF e" if self._source_transaction_state() is not None else ""}
-                    """,
-                    (db_tenant_id, branch, cid_bytes),
+                return self._get_evidence_with_cursor(
+                    cur, tenant_id, cid, branch, db_tenant_id=db_tenant_id, cid_bytes=cid_bytes
                 )
-                row = cur.fetchone()
+
+    def _get_evidence_with_cursor(
+        self,
+        cur: Any,
+        tenant_id: str,
+        cid: str,
+        branch: str = "main",
+        *,
+        db_tenant_id: UUID | None = None,
+        cid_bytes: bytes | None = None,
+    ) -> Evidence | None:
+        if cid_bytes is None:
+            cid_bytes = _cid_bytes_or_none(cid)
+            if cid_bytes is None:
+                return None
+        if db_tenant_id is None:
+            db_tenant_id = _stable_uuid("tenant", tenant_id)
+        cur.execute(
+            f"""
+            SELECT e.*, t.name AS tenant_name
+            FROM evidence e
+            JOIN tenants t ON t.id = e.tenant_id
+            WHERE e.tenant_id = %s AND e.branch = %s AND e.cid = %s AND e.erased = false
+            {"FOR SHARE OF e" if self._source_transaction_state() is not None else ""}
+            """,
+            (db_tenant_id, branch, cid_bytes),
+        )
+        row = cur.fetchone()
         return _row_to_evidence(row, cid) if row else None
 
     def evidence_created_at(
@@ -4746,31 +4645,20 @@ class PostgresEngine:
                 row = cur.fetchone()
                 if row is None:
                     return False
-                before = _privacy_backfill_controls(
-                    int(row["sensitivity"]),
-                    dict(row["access_policy"] or {}),
-                    dict(row["metadata"] or {}),
-                )
-                target_sensitivity = max(
-                    int(row["sensitivity"]),
-                    int(pii_sensitivity) if tags else int(row["sensitivity"]),
-                )
-                access_policy = _privacy_backfill_access_policy(
-                    dict(row["access_policy"] or {}),
+                plan = prepare_privacy_backfill_plan(
                     tenant_id=tenant_id,
-                    pii_tags=tags,
-                    target_sensitivity=target_sensitivity,
+                    branch=branch,
+                    source_type=row["source_type"],
+                    current_sensitivity=int(row["sensitivity"]),
+                    current_access_policy=dict(row["access_policy"] or {}),
+                    current_metadata=dict(row["metadata"] or {}),
+                    tags=tags,
+                    pii_sensitivity=int(pii_sensitivity),
                 )
-                embedding_partition = vector_partition_for_item(
-                    sensitivity=target_sensitivity,
-                    access_policy=access_policy,
-                )
-                metadata = _privacy_backfill_metadata(
-                    dict(row["metadata"] or {}),
-                    access_policy=access_policy,
-                    pii_tags=tags,
-                    embedding_partition=embedding_partition,
-                )
+                target_sensitivity = plan.target_sensitivity
+                access_policy = plan.access_policy
+                embedding_partition = plan.embedding_partition
+                metadata = plan.metadata
                 cur.execute(
                     """
                     UPDATE evidence
@@ -4799,15 +4687,7 @@ class PostgresEngine:
                     actor,
                     "backfill_evidence_privacy",
                     cid,
-                    {
-                        "branch": branch,
-                        "pii_tags": tags,
-                        "before": before,
-                        "after": _privacy_backfill_controls(
-                            target_sensitivity, access_policy, metadata
-                        ),
-                        "source_type": row["source_type"],
-                    },
+                    plan.audit_diff,
                     source=source,
                     trust_tier=row["trust_tier"],
                     capability_tags=list(row["capability_tags"] or []),
@@ -4965,27 +4845,6 @@ class PostgresEngine:
             "missing_source_count": classes.get("unknown", 0),
             "mixed": bool(grounded_count and risky_count),
         }
-
-    # Backend-independent logic shared with LocalMemoryEngine (same code, one
-    # copy); __dict__ keeps each staticmethod/classmethod kind.
-    _projection_reality_monitoring_from_calibration = LocalMemoryEngine.__dict__["_projection_reality_monitoring_from_calibration"]
-    _normalise_reality_class = LocalMemoryEngine.__dict__["_normalise_reality_class"]
-    _classify_evidence_reality = LocalMemoryEngine.__dict__["_classify_evidence_reality"]
-    _has_self_generated_ancestor = LocalMemoryEngine.__dict__["_has_self_generated_ancestor"]
-    _apply_standing_scores = LocalMemoryEngine.__dict__["_apply_standing_scores"]
-    _aggregate_reality_classes = LocalMemoryEngine.__dict__["_aggregate_reality_classes"]
-    _reality_monitoring_report = LocalMemoryEngine.__dict__["_reality_monitoring_report"]
-    _shadow_reality_monitor_tag = LocalMemoryEngine.__dict__["_shadow_reality_monitor_tag"]
-    _merge_schema_fast_path_reports = LocalMemoryEngine.__dict__["_merge_schema_fast_path_reports"]
-    deep_search = LocalMemoryEngine.__dict__["deep_search"]
-    correct = LocalMemoryEngine.__dict__["correct"]
-    export_tenant_filtered = LocalMemoryEngine.__dict__["export_tenant_filtered"]
-    to_json = LocalMemoryEngine.__dict__["to_json"]
-    _mark_retrieved_text_as_data = LocalMemoryEngine.__dict__["_mark_retrieved_text_as_data"]
-    _u_curve_order = LocalMemoryEngine.__dict__["_u_curve_order"]
-    _fit_budget = LocalMemoryEngine.__dict__["_fit_budget"]
-    _confidence = LocalMemoryEngine.__dict__["_confidence"]
-    _prediction_set_size = LocalMemoryEngine.__dict__["_prediction_set_size"]
 
     def upsert_assertion(
         self,
@@ -5722,6 +5581,8 @@ class PostgresEngine:
                             "occurred_end",
                             "_candidate_created_at",
                             "_candidate_event_calendar",
+                            "temporal_anchors",
+                            "_temporal_anchors",
                         }
                     },
                     "source_type": row.get("source_type"),
@@ -5730,6 +5591,9 @@ class PostgresEngine:
                         row.get("created_at"),
                         row.get("metadata") or {},
                         redacted=bool((row.get("privacy") or {}).get("redacted")),
+                        text=row.get("content") or "",
+                        actor=str(row.get("actor") or "user"),
+                        source_type=str(row.get("source_type") or ""),
                     ),
                 },
             )
@@ -5760,7 +5624,18 @@ class PostgresEngine:
                 self._set_tenant(cur, db_tenant_id)
                 if kind == "assertion":
                     cur.execute(
-                        "SELECT * FROM assertions WHERE tenant_id = %s AND branch = %s AND id = %s",
+                        "SELECT s.*, "
+                        "COALESCE("
+                        "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                        "WHERE ev.tenant_id = s.tenant_id AND ev.branch = s.branch "
+                        "AND ev.cid = ANY(s.source_evidence_cids) AND ev.metadata ? '_external_user_id' "
+                        "ORDER BY ev.created_at, ev.cid LIMIT 1), "
+                        "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                        "WHERE ev.tenant_id = s.tenant_id AND ev.user_id = s.user_id "
+                        "AND ev.metadata ? '_external_user_id' "
+                        "ORDER BY ev.created_at, ev.cid LIMIT 1)"
+                        ") AS external_user_id "
+                        "FROM assertions s WHERE s.tenant_id = %s AND s.branch = %s AND s.id = %s",
                         (db_tenant_id, branch, item_id),
                     )
                     row = cur.fetchone()
@@ -5770,7 +5645,18 @@ class PostgresEngine:
                         else None
                     )
                 cur.execute(
-                    "SELECT * FROM preferences WHERE tenant_id = %s AND id = %s",
+                    "SELECT s.*, "
+                    "COALESCE("
+                    "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                    "WHERE ev.tenant_id = s.tenant_id "
+                    "AND ev.cid = ANY(s.source_evidence_cids) AND ev.metadata ? '_external_user_id' "
+                    "ORDER BY ev.created_at, ev.cid LIMIT 1), "
+                    "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                    "WHERE ev.tenant_id = s.tenant_id AND ev.user_id = s.user_id "
+                    "AND ev.metadata ? '_external_user_id' "
+                    "ORDER BY ev.created_at, ev.cid LIMIT 1)"
+                    ") AS external_user_id "
+                    "FROM preferences s WHERE s.tenant_id = %s AND s.id = %s",
                     (db_tenant_id, item_id),
                 )
                 row = cur.fetchone()
@@ -5818,21 +5704,27 @@ class PostgresEngine:
             filt.get("max_trust_tier", filt.get("min_trust_tier", default_max_trust))
         )
         max_sensitivity = effective_max_sensitivity(filt, self.policy.max_sensitivity)
-        hits: list[Hit] = []
-        with self.connect() as conn:
-            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
-                self._set_tenant(cur, db_tenant_id)
-                self._ensure_evidence_lexeme_schema(cur)
-                # ANY query term matches (as on SQLite and Local): plainto_tsquery
-                # alone ANDs the terms and drops rows that miss one word.
-                self._execute_hot_query(
-                    cur,
-                    """
+        caller_role = role_for_context(filt)
+        if caller_role not in ROLE_RANK:
+            return []
+        if k <= 0:
+            return []
+        redaction_mode = False
+        higher_roles = [
+            role_name
+            for role_name, rank in ROLE_RANK.items()
+            if rank > ROLE_RANK[caller_role]
+        ]
+        ev_first_sql = """
                     WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query)
                     SELECT e.cid, e.branch, e.content, e.metadata, e.trust_tier, e.sensitivity, e.access_policy,
-                      e.actor, e.source_type, e.document_segment_id, e.retired_at,
+                      e.actor, e.source_type, e.document_segment_id, e.retired_at, e.created_at,
                       e.metadata->>'_external_user_id' AS user_id,
-                      ts_rank_cd(coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, ''))), q.query) AS score
+                      ts_rank_cd(
+                        coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, '')))
+                        || coalesce(e.temporal_lexeme, ''::tsvector),
+                        q.query
+                      )::float8 AS score
                     FROM evidence e, q
                     WHERE e.tenant_id = %s AND e.branch = %s AND e.erased = false AND e.retired_at IS NULL
                       AND e.trust_tier <= %s AND e.sensitivity <= %s
@@ -5845,161 +5737,373 @@ class PostgresEngine:
                           OR COALESCE((e.metadata->'summary') ? 'superseded_by', false)
                         )
                       )
-                      AND coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, ''))) @@ q.query
-                    ORDER BY score DESC
+                      AND (
+                        coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, ''))) @@ q.query
+                        OR (e.temporal_lexeme IS NOT NULL AND e.temporal_lexeme @@ q.query)
+                      )
+                    ORDER BY score DESC, e.cid DESC
                     LIMIT %s
-                    """,
-                    (
-                        query,
-                        db_tenant_id,
-                        branch,
-                        max_trust,
-                        max_sensitivity,
-                        include_quarantined,
-                        k,
-                    ),
-                )
-                for row in cur.fetchall():
-                    cid = _bytes_to_cid(row["cid"])
-                    metadata = dict(row["metadata"] or {})
-                    if is_retired_summary_metadata(metadata):
-                        continue
-                    if not derived_evidence_readable(
-                        self,
-                        {
-                            **dict(row),
-                            "cid": cid,
-                            "tenant_id": tenant_id,
-                            "branch": branch,
-                        },
-                        tenant_id=tenant_id,
-                        branch=branch,
-                        filt=filt,
-                        policy=self.policy,
-                    ):
-                        continue
-                    decision = may_read_item(
-                        item_tenant_id=tenant_id,
-                        sensitivity=int(row["sensitivity"]),
-                        access_policy=dict(row["access_policy"] or {}),
-                        context=filt,
-                        policy_max_sensitivity=self.policy.max_sensitivity,
-                    )
-                    if not decision.allowed:
-                        continue
-                    text, privacy_metadata = apply_text_redactions(
-                        row["content"] or "", dict(row["access_policy"] or {}), decision
-                    )
-                    hit_metadata = {
-                        "source_type": row["source_type"],
-                        "actor": row["actor"],
-                        "backend": self.adapters.lexical_backend,
-                        "reality_class": self._classify_evidence_row_reality(
-                            row, metadata
-                        ),
-                        "privacy": privacy_metadata,
-                    }
-                    if isinstance(metadata.get("summary"), dict):
-                        hit_metadata["summary"] = metadata["summary"]
-                    if isinstance(metadata.get("lifecycle"), dict):
-                        hit_metadata["lifecycle"] = metadata["lifecycle"]
-                    copy_confidence_metadata(metadata, hit_metadata)
-                    if isinstance(metadata.get("earned_autonomy"), dict):
-                        hit_metadata["earned_autonomy"] = metadata["earned_autonomy"]
-                    if "birth_groundedness" in metadata:
-                        hit_metadata["birth_groundedness"] = metadata[
-                            "birth_groundedness"
-                        ]
-                    hits.append(
-                        Hit(
-                            id=cid,
-                            kind="evidence",
-                            tenant_id=tenant_id,
-                            branch=row["branch"],
-                            text=text,
-                            score=float(row["score"] or 0.0),
-                            channel="postgres_fts",
-                            provenance=[cid],
-                            trust_tier=row["trust_tier"],
-                            sensitivity=row["sensitivity"],
-                            metadata=hit_metadata,
+                    """
+        ev_next_sql = """
+                    WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query),
+                    ranked AS (
+                      SELECT e.cid, e.branch, e.content, e.metadata, e.trust_tier, e.sensitivity, e.access_policy,
+                        e.actor, e.source_type, e.document_segment_id, e.retired_at, e.created_at,
+                        e.metadata->>'_external_user_id' AS user_id,
+                        ts_rank_cd(
+                          coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, '')))
+                          || coalesce(e.temporal_lexeme, ''::tsvector),
+                          q.query
+                        )::float8 AS score
+                      FROM evidence e, q
+                      WHERE e.tenant_id = %s AND e.branch = %s AND e.erased = false AND e.retired_at IS NULL
+                        AND e.trust_tier <= %s AND e.sensitivity <= %s
+                        AND (%s OR NOT (e.metadata ? 'quarantine_reason'))
+                        AND NOT (
+                          e.metadata ? 'summary'
+                          AND (
+                            lower(coalesce(e.metadata->'summary'->>'status', '')) IN ('retired', 'superseded', 'stale')
+                            OR COALESCE((e.metadata->'summary') ? 'retired_at', false)
+                            OR COALESCE((e.metadata->'summary') ? 'superseded_by', false)
+                          )
+                        )
+                        AND (
+                          coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, ''))) @@ q.query
+                          OR (e.temporal_lexeme IS NOT NULL AND e.temporal_lexeme @@ q.query)
                         )
                     )
-                self._execute_hot_query(
-                    cur,
+                    SELECT * FROM ranked
+                    WHERE (score, cid) < (%s::float8, %s::bytea)
+                    ORDER BY score DESC, cid DESC
+                    LIMIT %s
                     """
+        as_first_sql = """
                     WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query)
                     SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.status,
                       a.source_evidence_cids, a.trust_tier, a.sensitivity, a.access_policy, a.last_accessed, a.access_count,
                       a.transaction_time,
-                      ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query) AS score
+                      ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query)::float8 AS score,
+                      (
+                        ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query)::float8
+                        * a.confidence::float8
+                      ) AS weighted_score
                     FROM assertions a, q
                     WHERE a.tenant_id = %s AND a.branch = %s AND a.status IN ('active', 'contested')
                       AND a.trust_tier <= %s AND a.sensitivity <= %s
                       AND coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))) @@ q.query
-                    ORDER BY score DESC, a.confidence DESC
+                    ORDER BY weighted_score DESC, a.id DESC
                     LIMIT %s
-                    """,
-                    (query, db_tenant_id, branch, max_trust, max_sensitivity, k),
-                )
-                for row in cur.fetchall():
-                    decision = may_read_item(
-                        item_tenant_id=tenant_id,
-                        sensitivity=int(row["sensitivity"]),
-                        access_policy=dict(row["access_policy"] or {}),
-                        context=filt,
-                        policy_max_sensitivity=self.policy.max_sensitivity,
-                        status=str(row["status"]),
+                    """
+        as_next_sql = """
+                    WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query),
+                    ranked AS (
+                      SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.status,
+                        a.source_evidence_cids, a.trust_tier, a.sensitivity, a.access_policy, a.last_accessed, a.access_count,
+                        a.transaction_time,
+                        ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query)::float8 AS score,
+                        (
+                          ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query)::float8
+                          * a.confidence::float8
+                        ) AS weighted_score
+                      FROM assertions a, q
+                      WHERE a.tenant_id = %s AND a.branch = %s AND a.status IN ('active', 'contested')
+                        AND a.trust_tier <= %s AND a.sensitivity <= %s
+                        AND coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))) @@ q.query
                     )
-                    if not decision.allowed:
-                        continue
-                    if not projection_sources_readable(
-                        self,
-                        _bytes_list_to_cids(row["source_evidence_cids"]),
-                        tenant_id=tenant_id,
-                        branch=branch,
-                        filt=filt,
-                        policy=self.policy,
-                    ):
-                        continue
-                    text, privacy_metadata = apply_statement_redactions(
-                        subject=str(row["subject"]),
-                        predicate=str(row["predicate"]),
-                        object_value=str(row["object"]),
-                        access_policy=dict(row["access_policy"] or {}),
-                        decision=decision,
+                    SELECT * FROM ranked
+                    WHERE (weighted_score, id) < (%s::float8, %s::uuid)
+                    ORDER BY weighted_score DESC, id DESC
+                    LIMIT %s
+                    """
+        hits: list[Hit] = []
+        with self.connect() as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                self._ensure_evidence_lexeme_schema(cur)
+                self._ensure_evidence_temporal_lexeme_schema(cur)
+                if higher_roles:
+                    cur.execute(
+                        """
+                        SELECT
+                          EXISTS(
+                            SELECT 1 FROM evidence
+                            WHERE tenant_id = %s AND branch = %s AND erased = false AND retired_at IS NULL
+                              AND access_policy ? 'redact_fields'
+                              AND lower(btrim(coalesce(access_policy->>'min_role_for_raw', ''))) = ANY(%s)
+                          ) AS has_ev_redact,
+                          EXISTS(
+                            SELECT 1 FROM assertions
+                            WHERE tenant_id = %s AND branch = %s AND status IN ('active', 'contested')
+                              AND access_policy ? 'redact_fields'
+                              AND lower(btrim(coalesce(access_policy->>'min_role_for_raw', ''))) = ANY(%s)
+                          ) AS has_as_redact
+                        """,
+                        (
+                            db_tenant_id,
+                            branch,
+                            higher_roles,
+                            db_tenant_id,
+                            branch,
+                            higher_roles,
+                        ),
                     )
-                    reality_monitoring = (
-                        self._projection_reality_monitoring_from_calibration(
-                            dict(row["calibration"] or {})
+                    redact_flags = cur.fetchone() or {}
+                    redaction_mode = bool(
+                        redact_flags.get("has_ev_redact")
+                        or redact_flags.get("has_as_redact")
+                    )
+                # ANY query term matches (as on SQLite and Local): plainto_tsquery
+                # alone ANDs the terms and drops rows that miss one word.
+                ev_hits: list[Hit] = []
+                ev_batch_limit = 2048 if redaction_mode else k
+                ev_cursor: tuple[float, bytes] | None = None
+                while True:
+                    if ev_cursor is None:
+                        self._execute_hot_query(
+                            cur,
+                            ev_first_sql,
+                            (
+                                query,
+                                db_tenant_id,
+                                branch,
+                                max_trust,
+                                max_sensitivity,
+                                include_quarantined,
+                                ev_batch_limit,
+                            ),
                         )
-                    )
-                    hits.append(
-                        Hit(
-                            id=str(row["id"]),
-                            kind="assertion",
-                            tenant_id=tenant_id,
-                            branch=row["branch"],
-                            text=text,
-                            score=float(row["score"] or 0.0) * float(row["confidence"]),
-                            channel="postgres_fts",
-                            provenance=_bytes_list_to_cids(row["source_evidence_cids"]),
-                            trust_tier=row["trust_tier"],
-                            sensitivity=row["sensitivity"],
-                            metadata={
-                                "confidence": float(row["confidence"]),
-                                "reality_class": reality_monitoring["reality_class"],
-                                "reality_monitoring": reality_monitoring,
-                                "created_at": iso_utc(row.get("transaction_time")),
-                                "backend": self.adapters.lexical_backend,
-                                "last_accessed": row["last_accessed"].isoformat()
-                                if row["last_accessed"]
-                                else None,
-                                "access_count": row["access_count"],
-                                "privacy": privacy_metadata,
+                    else:
+                        self._execute_hot_query(
+                            cur,
+                            ev_next_sql,
+                            (
+                                query,
+                                db_tenant_id,
+                                branch,
+                                max_trust,
+                                max_sensitivity,
+                                include_quarantined,
+                                ev_cursor[0],
+                                ev_cursor[1],
+                                ev_batch_limit,
+                            ),
+                        )
+                    ev_rows = cur.fetchall()
+                    for row in ev_rows:
+                        cid = _bytes_to_cid(row["cid"])
+                        metadata = dict(row["metadata"] or {})
+                        if is_retired_summary_metadata(metadata):
+                            continue
+                        if not derived_evidence_readable(
+                            self,
+                            {
+                                **dict(row),
+                                "cid": cid,
+                                "tenant_id": tenant_id,
+                                "branch": branch,
                             },
+                            tenant_id=tenant_id,
+                            branch=branch,
+                            filt=filt,
+                            policy=self.policy,
+                        ):
+                            continue
+                        decision = may_read_item(
+                            item_tenant_id=tenant_id,
+                            sensitivity=int(row["sensitivity"]),
+                            access_policy=dict(row["access_policy"] or {}),
+                            context=filt,
+                            policy_max_sensitivity=self.policy.max_sensitivity,
                         )
+                        if not decision.allowed:
+                            continue
+                        text, privacy_metadata = apply_text_redactions(
+                            row["content"] or "", dict(row["access_policy"] or {}), decision
+                        )
+                        time_meta = _candidate_time_metadata(
+                            row.get("created_at"),
+                            metadata,
+                            redacted=decision.redacted,
+                            text=text,
+                            actor=str(row["actor"] or "user"),
+                            source_type=str(row["source_type"] or ""),
+                        )
+                        post_redact_score = lexical_score(
+                            query,
+                            append_temporal_anchor_index_text(
+                                text, time_meta.get("temporal_anchors") or ()
+                            ),
+                        )
+                        if decision.redacted and post_redact_score <= 0:
+                            continue
+                        hit_score = (
+                            post_redact_score
+                            if decision.redacted or (redaction_mode and post_redact_score > 0)
+                            else float(row["score"] or 0.0)
+                        )
+                        hit_metadata = {
+                            "source_type": row["source_type"],
+                            "actor": row["actor"],
+                            "backend": self.adapters.lexical_backend,
+                            "reality_class": self._classify_evidence_row_reality(
+                                row, metadata
+                            ),
+                            "privacy": privacy_metadata,
+                            **time_meta,
+                        }
+                        if isinstance(metadata.get("summary"), dict):
+                            hit_metadata["summary"] = metadata["summary"]
+                        if isinstance(metadata.get("lifecycle"), dict):
+                            hit_metadata["lifecycle"] = metadata["lifecycle"]
+                        copy_confidence_metadata(metadata, hit_metadata)
+                        if isinstance(metadata.get("earned_autonomy"), dict):
+                            hit_metadata["earned_autonomy"] = metadata["earned_autonomy"]
+                        if "birth_groundedness" in metadata:
+                            hit_metadata["birth_groundedness"] = metadata[
+                                "birth_groundedness"
+                            ]
+                        ev_hits.append(
+                            Hit(
+                                id=cid,
+                                kind="evidence",
+                                tenant_id=tenant_id,
+                                branch=row["branch"],
+                                text=text,
+                                score=hit_score,
+                                channel="postgres_fts",
+                                provenance=[cid],
+                                trust_tier=row["trust_tier"],
+                                sensitivity=row["sensitivity"],
+                                metadata=hit_metadata,
+                            )
+                        )
+                    if len(ev_rows) < ev_batch_limit:
+                        break
+                    if not redaction_mode and len(ev_hits) >= k:
+                        break
+                    last_row = ev_rows[-1]
+                    last_cid = (
+                        last_row["cid"].tobytes()
+                        if isinstance(last_row["cid"], memoryview)
+                        else bytes(last_row["cid"])
                     )
+                    ev_cursor = (float(last_row["score"] or 0.0), last_cid)
+                    if not redaction_mode:
+                        ev_batch_limit = min(max(ev_batch_limit * 4, 32), 2048)
+                hits.extend(ev_hits)
+
+                as_hits: list[Hit] = []
+                as_batch_limit = 2048 if redaction_mode else k
+                as_cursor: tuple[float, str] | None = None
+                while True:
+                    if as_cursor is None:
+                        self._execute_hot_query(
+                            cur,
+                            as_first_sql,
+                            (
+                                query,
+                                db_tenant_id,
+                                branch,
+                                max_trust,
+                                max_sensitivity,
+                                as_batch_limit,
+                            ),
+                        )
+                    else:
+                        self._execute_hot_query(
+                            cur,
+                            as_next_sql,
+                            (
+                                query,
+                                db_tenant_id,
+                                branch,
+                                max_trust,
+                                max_sensitivity,
+                                as_cursor[0],
+                                as_cursor[1],
+                                as_batch_limit,
+                            ),
+                        )
+                    as_rows = cur.fetchall()
+                    for row in as_rows:
+                        decision = may_read_item(
+                            item_tenant_id=tenant_id,
+                            sensitivity=int(row["sensitivity"]),
+                            access_policy=dict(row["access_policy"] or {}),
+                            context=filt,
+                            policy_max_sensitivity=self.policy.max_sensitivity,
+                            status=str(row["status"]),
+                        )
+                        if not decision.allowed:
+                            continue
+                        if not projection_sources_readable(
+                            self,
+                            _bytes_list_to_cids(row["source_evidence_cids"]),
+                            tenant_id=tenant_id,
+                            branch=branch,
+                            filt=filt,
+                            policy=self.policy,
+                        ):
+                            continue
+                        text, privacy_metadata = apply_statement_redactions(
+                            subject=str(row["subject"]),
+                            predicate=str(row["predicate"]),
+                            object_value=str(row["object"]),
+                            access_policy=dict(row["access_policy"] or {}),
+                            decision=decision,
+                        )
+                        post_redact_score = lexical_score(query, text)
+                        if decision.redacted and post_redact_score <= 0:
+                            continue
+                        hit_score = (
+                            post_redact_score * float(row["confidence"])
+                            if decision.redacted or (redaction_mode and post_redact_score > 0)
+                            else float(row["weighted_score"] or 0.0)
+                        )
+                        reality_monitoring = (
+                            self._projection_reality_monitoring_from_calibration(
+                                dict(row["calibration"] or {})
+                            )
+                        )
+                        as_hits.append(
+                            Hit(
+                                id=str(row["id"]),
+                                kind="assertion",
+                                tenant_id=tenant_id,
+                                branch=row["branch"],
+                                text=text,
+                                score=hit_score,
+                                channel="postgres_fts",
+                                provenance=_bytes_list_to_cids(row["source_evidence_cids"]),
+                                trust_tier=row["trust_tier"],
+                                sensitivity=row["sensitivity"],
+                                metadata={
+                                    "confidence": float(row["confidence"]),
+                                    "reality_class": reality_monitoring["reality_class"],
+                                    "reality_monitoring": reality_monitoring,
+                                    "created_at": iso_utc(row.get("transaction_time")),
+                                    "backend": self.adapters.lexical_backend,
+                                    "last_accessed": row["last_accessed"].isoformat()
+                                    if row["last_accessed"]
+                                    else None,
+                                    "access_count": row["access_count"],
+                                    "privacy": privacy_metadata,
+                                },
+                            )
+                        )
+                    if len(as_rows) < as_batch_limit:
+                        break
+                    if not redaction_mode and len(as_hits) >= k:
+                        break
+                    last_row = as_rows[-1]
+                    as_cursor = (
+                        float(last_row["weighted_score"] or 0.0),
+                        str(last_row["id"]),
+                    )
+                    if not redaction_mode:
+                        as_batch_limit = min(max(as_batch_limit * 4, 32), 2048)
+                hits.extend(as_hits)
+
                 if bool(filt.get("include_synthesized", False)):
                     hits.extend(
                         self._synthesized_lexical_hits(
@@ -6016,9 +6120,11 @@ class PostgresEngine:
                     )
         if not hits:
             return self._local_rank(query, k, filt, channel="postgres_lexical_fallback")
-        return self._mark_retrieved_text_as_data(
-            sorted(hits, key=lambda item: item.score, reverse=True)[:k]
-        )
+        if redaction_mode:
+            ranked = sorted(hits, key=lambda item: (-item.score, item.id))
+        else:
+            ranked = sorted(hits, key=lambda item: item.score, reverse=True)
+        return self._mark_retrieved_text_as_data(ranked[: max(0, k)])
 
     def vector_search(self, query: str, k: int, filt: dict[str, Any]) -> list[Hit]:
         tenant_id = str(filt.get("tenant_id") or "")
@@ -6141,7 +6247,7 @@ class PostgresEngine:
                     """
                     SELECT cid, branch, content, content_pointer, modality, metadata,
                       trust_tier, sensitivity, access_policy, actor, source_type,
-                      document_segment_id, retired_at, metadata->>'_external_user_id' AS user_id,
+                      document_segment_id, retired_at, created_at, metadata->>'_external_user_id' AS user_id,
                       embedding_partition, 1.0 - (embedding <=> %s::vector) AS score
                     FROM evidence
                     WHERE tenant_id = %s AND branch = %s AND erased = false AND retired_at IS NULL
@@ -6235,6 +6341,14 @@ class PostgresEngine:
                             row, metadata
                         ),
                         "privacy": privacy_metadata,
+                        **_candidate_time_metadata(
+                            row.get("created_at"),
+                            metadata,
+                            redacted=decision.redacted,
+                            text=text,
+                            actor=str(row["actor"] or "user"),
+                            source_type=str(row["source_type"] or ""),
+                        ),
                     }
                     if isinstance(media_embedding, dict):
                         hit_metadata["media_embedding"] = media_embedding
@@ -6277,7 +6391,7 @@ class PostgresEngine:
                     """
                     SELECT cid, branch, content, content_pointer, modality, metadata,
                       trust_tier, sensitivity, access_policy, actor, source_type, embedding_partition,
-                      document_segment_id, retired_at, metadata->>'_external_user_id' AS user_id
+                      document_segment_id, retired_at, created_at, metadata->>'_external_user_id' AS user_id
                     FROM evidence
                     WHERE tenant_id = %s AND branch = %s AND erased = false AND retired_at IS NULL
                       AND trust_tier <= %s AND sensitivity <= %s
@@ -6392,6 +6506,14 @@ class PostgresEngine:
                             row, metadata
                         ),
                         "privacy": privacy_metadata,
+                        **_candidate_time_metadata(
+                            row.get("created_at"),
+                            metadata,
+                            redacted=decision.redacted,
+                            text=text,
+                            actor=str(row["actor"] or "user"),
+                            source_type=str(row["source_type"] or ""),
+                        ),
                     }
                     if isinstance(metadata.get("summary"), dict):
                         hit_metadata["summary"] = metadata["summary"]
@@ -7449,26 +7571,57 @@ class PostgresEngine:
         "postgres_graph_ppr",
     )
 
-    def retrieve(
-        self,
-        query: str,
-        tenant_id: str,
-        branch: str = "main",
-        deep: bool = False,
-        filt: dict[str, Any] | None = None,
-        *,
-        record_access: bool = True,
-    ) -> RetrievalResult:
-        return run_retrieval_pipeline(
-            self,
-            query=query,
-            tenant_id=tenant_id,
-            branch=branch,
-            deep=deep,
-            filt=filt,
-            policy=self.policy,
-            record_access=record_access,
-        )
+    def stored_embedding_dims(self) -> int | None:
+        widths: dict[int, int] = {}
+        with self.connect() as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                cur.execute("SELECT id FROM tenants ORDER BY name")
+                tenant_rows = list(cur.fetchall())
+                for tenant_row in tenant_rows:
+                    self._set_tenant(cur, tenant_row["id"])
+                    cur.execute(
+                        """
+                        SELECT vector_dims(embedding) AS dims, COUNT(*) AS cnt
+                        FROM (
+                            SELECT embedding
+                            FROM evidence
+                            WHERE tenant_id = %s
+                              AND embedding IS NOT NULL
+                              AND COALESCE(metadata->>'media_embedding', '') IN ('', 'false', 'null')
+                            ORDER BY created_at DESC
+                            LIMIT 256
+                        ) AS recent
+                        GROUP BY 1
+                        """,
+                        (tenant_row["id"],),
+                    )
+                    for row in cur.fetchall():
+                        if row["dims"] is not None:
+                            d = int(row["dims"])
+                            widths[d] = widths.get(d, 0) + int(row["cnt"])
+        if not widths:
+            return None
+        return max(widths.items(), key=lambda item: item[1])[0]
+
+    def main_evidence(self, tenant_id: str) -> list[Evidence]:
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._mental_model_connection(tenant_id) as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    """
+                    SELECT e.*, t.name AS tenant_name
+                    FROM evidence e
+                    JOIN tenants t ON t.id = e.tenant_id
+                    WHERE e.tenant_id = %s AND e.branch = 'main' AND e.erased = false AND e.retired_at IS NULL
+                    ORDER BY e.created_at, e.cid
+                    """,
+                    (db_tenant_id,),
+                )
+                return [
+                    _row_to_evidence(row, _bytes_to_cid(row["cid"]))
+                    for row in cur.fetchall()
+                ]
 
     def set_calibration(self, calibration: CalibrationSet) -> None:
         db_tenant_id = _stable_uuid("tenant", calibration.tenant_id)
@@ -7654,25 +7807,88 @@ class PostgresEngine:
             self._calibration_cache[cache_key] = copy.deepcopy(calibration)
         return calibration
 
-    @staticmethod
-    def _calibration_explain(
-        calibration: CalibrationSet | None, threshold: float
-    ) -> dict[str, Any]:
-        if calibration is None:
-            return {
-                "source": "policy",
-                "memory_type": "fact",
-                "threshold": threshold,
-                "nonconformity": "per_example",
-            }
-        return {
-            "source": "conformal",
-            "memory_type": calibration.memory_type,
-            "threshold": threshold,
-            "target_coverage": calibration.target_coverage,
-            "scores": len(calibration.scores),
-            "nonconformity": "per_example",
-        }
+    def set_isotonic_calibrator(
+        self,
+        tenant_id: str,
+        calibrator: IsotonicCalibrator,
+        *,
+        memory_type: str = "fact",
+    ) -> None:
+        if not isinstance(calibrator, IsotonicCalibrator):
+            raise TypeError("calibrator must be an IsotonicCalibrator")
+        tid = str(tenant_id)
+        mt = str(memory_type or "fact")
+        db_tenant_id = _stable_uuid("tenant", tid)
+        self.ensure_tenant_and_branch(tid, "main")
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                self._ensure_isotonic_calibrators_schema(cur)
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    """
+                    INSERT INTO isotonic_calibrators(tenant_id, memory_type, knots_x, knots_y, updated_at)
+                    VALUES (%s, %s, %s, %s, now())
+                    ON CONFLICT (tenant_id, memory_type)
+                    DO UPDATE SET knots_x = EXCLUDED.knots_x,
+                                  knots_y = EXCLUDED.knots_y,
+                                  updated_at = now()
+                    """,
+                    (
+                        db_tenant_id,
+                        mt,
+                        list(calibrator.knots_x),
+                        list(calibrator.knots_y),
+                    ),
+                )
+                self._audit(
+                    cur,
+                    db_tenant_id,
+                    "engine",
+                    "set_isotonic_calibrator",
+                    None,
+                    {
+                        "memory_type": mt,
+                        "knots": len(calibrator.knots_x),
+                    },
+                )
+        with self._isotonic_cache_lock:
+            self._isotonic_cache[(tid, mt)] = copy.deepcopy(calibrator)
+
+    def _isotonic_for(
+        self, tenant_id: str, memory_type: str = "fact"
+    ) -> IsotonicCalibrator | None:
+        tid = str(tenant_id)
+        mt = str(memory_type or "fact")
+        cache_key = (tid, mt)
+        with self._isotonic_cache_lock:
+            cached = self._isotonic_cache.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
+        db_tenant_id = _stable_uuid("tenant", tid)
+        with self.connect() as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                if not self._table_exists(cur, "isotonic_calibrators"):
+                    return None
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    """
+                    SELECT knots_x, knots_y
+                    FROM isotonic_calibrators
+                    WHERE tenant_id = %s AND memory_type = %s
+                    """,
+                    (db_tenant_id, mt),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        calibrator = IsotonicCalibrator(
+            knots_x=tuple(float(x) for x in row["knots_x"]),
+            knots_y=tuple(float(y) for y in row["knots_y"]),
+        )
+        with self._isotonic_cache_lock:
+            self._isotonic_cache[cache_key] = copy.deepcopy(calibrator)
+        return calibrator
 
     def _record_retrieval_access(self, hits: list[Hit]) -> dict[str, int]:
         ids_by_scope: dict[tuple[str, str], list[UUID]] = defaultdict(list)
@@ -7948,86 +8164,35 @@ class PostgresEngine:
             ],
         }
 
-    def _standing_signals_for_hit(self, hit: Hit, reality_class: str) -> dict[str, Any]:
-        activation = (
-            hit.metadata.get("activation") if isinstance(hit.metadata, dict) else {}
-        )
-        lifecycle = (
-            hit.metadata.get("lifecycle") if isinstance(hit.metadata, dict) else {}
-        )
-        lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
-        earned_autonomy = (
-            hit.metadata.get("earned_autonomy")
-            if isinstance(hit.metadata, dict)
-            else {}
-        )
-        earned_autonomy = earned_autonomy if isinstance(earned_autonomy, dict) else {}
-        source_cids = self._hit_source_evidence_cids(hit)
-        if hit.kind == "evidence" and hit.id:
-            source_cids = sorted(set(source_cids + [hit.id]))
+    def _corroboration_for_hit_sources(
+        self,
+        *,
+        tenant_id: str,
+        branch: str,
+        source_evidence_cids: Sequence[str],
+    ) -> dict[str, Any]:
         # Always compute server-side corroboration for standing/fuse — never trust
         # client/adapter-supplied independent_corroboration as authoritative.
         try:
             with self.connect() as conn:
                 with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
-                    db_tenant_id = _stable_uuid("tenant", hit.tenant_id)
+                    db_tenant_id = _stable_uuid("tenant", tenant_id)
                     self._set_tenant(cur, db_tenant_id)
-                    corroboration = self._independent_corroboration_report(
+                    return self._independent_corroboration_report(
                         cur,
-                        tenant_id=hit.tenant_id,
-                        branch=hit.branch,
+                        tenant_id=tenant_id,
+                        branch=branch,
                         db_tenant_id=db_tenant_id,
-                        source_evidence_cids=source_cids,
+                        source_evidence_cids=list(source_evidence_cids),
                     )
         except Exception:
             # Fail closed: DB/RLS failure must not synthesize plausible provenance.
-            corroboration = {
+            return {
                 "independent_corroboration_count": 0,
                 "independent_corroboration_weight": 0.0,
                 "self_generated_corroboration_count": 0,
                 "rejected_corroboration_count": 0,
             }
-        meta = dict(hit.metadata) if isinstance(hit.metadata, dict) else {}
-        # Unconditionally overwrite — adapter-supplied IC must not drive fuse.
-        meta["independent_corroboration"] = corroboration
-        return {
-            "reality_class": reality_class,
-            "trust_tier": hit.trust_tier,
-            "calibrated_confidence": fuse_calibrated_confidence_from_hit(
-                metadata=meta,
-                reality_class=reality_class,
-                trust_tier=int(hit.trust_tier) if hit.trust_tier is not None else 5,
-            ),
-            "corroboration_count": len(source_cids),
-            "independent_corroboration_count": corroboration[
-                "independent_corroboration_count"
-            ],
-            "independent_corroboration_weight": corroboration[
-                "independent_corroboration_weight"
-            ],
-            "self_generated_corroboration_count": corroboration[
-                "self_generated_corroboration_count"
-            ],
-            "rejected_corroboration_count": corroboration[
-                "rejected_corroboration_count"
-            ],
-            "contradiction_pressure": 1.0
-            if hit.metadata.get("status") == "contested"
-            else 0.0,
-            "groundedness_decay": lifecycle.get(
-                "decay", lifecycle.get("groundedness_decay", 0.0)
-            ),
-            "activation": activation.get("score")
-            if isinstance(activation, dict)
-            else 0.0,
-            "lifecycle_salience": lifecycle.get("salience", 0.0),
-            "birth_groundedness": earned_autonomy.get(
-                "birth_groundedness",
-                hit.metadata.get("birth_groundedness")
-                if isinstance(hit.metadata, dict)
-                else None,
-            ),
-        }
 
     def _independent_corroboration_report(
         self,
@@ -8210,8 +8375,8 @@ class PostgresEngine:
         with self._source_connection(tenant_id, branch) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
-                self._acquire_tenant_source_write_lock(cur, db_tenant_id)
                 self._lock_working_tenant(cur, tenant_id)
+                self._acquire_tenant_source_write_lock(cur, db_tenant_id)
                 cur.execute(
                     """
                     SELECT cid, source_type, trust_tier, capability_tags, metadata, user_id
@@ -8378,10 +8543,11 @@ class PostgresEngine:
                         (db_tenant_id, branch, affected_cid_bytes),
                     )
                 else:
+                    self._ensure_evidence_temporal_lexeme_schema(cur)
                     cur.execute(
                         """
                         UPDATE evidence
-                        SET content = '', erased = true, embedding = NULL
+                        SET content = '', erased = true, embedding = NULL, temporal_lexeme = NULL
                         WHERE tenant_id = %s AND branch = %s AND cid = ANY(%s)
                         RETURNING cid
                         """,
@@ -9069,6 +9235,7 @@ class PostgresEngine:
                 self._set_tenant(cur, db_tenant_id)
                 self._ensure_evidence_vector_schema(cur)
                 self._ensure_evidence_document_schema(cur)
+                self._ensure_evidence_temporal_lexeme_schema(cur)
                 for db_tenant_id in [db_tenant_id]:
                     cur.execute(
                         """
@@ -9087,12 +9254,12 @@ class PostgresEngine:
                           cid, branch, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
                         )
                         SELECT cid, %s, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
                         FROM evidence
                         WHERE tenant_id = %s AND branch = %s
                         ON CONFLICT (tenant_id, branch, cid) DO NOTHING
@@ -9143,6 +9310,7 @@ class PostgresEngine:
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._lock_working_tenant(cur, tenant_id)
+                self._acquire_tenant_source_write_lock(cur, db_tenant_id)
                 self._set_tenant(cur, db_tenant_id)
                 self._check_document_merge(cur, db_tenant_id, frm, into)
                 # Run the schema-ensure DDL once for the whole merge so the
@@ -9151,6 +9319,7 @@ class PostgresEngine:
                 self._ensure_entity_registry_schema(cur)
                 self._ensure_evidence_vector_schema(cur)
                 self._ensure_evidence_document_schema(cur)
+                self._ensure_evidence_temporal_lexeme_schema(cur)
                 for db_tenant_id in [db_tenant_id]:
                     cur.execute(
                         """
@@ -9166,12 +9335,12 @@ class PostgresEngine:
                           cid, branch, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
                         )
                         SELECT cid, %s, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
                         FROM evidence
                         WHERE tenant_id = %s AND branch = %s
                         ON CONFLICT (tenant_id, branch, cid) DO NOTHING
@@ -9331,6 +9500,7 @@ class PostgresEngine:
         with self.connect() as conn:
             with conn.cursor() as cur:
                 self._lock_working_tenant(cur, tenant_id)
+                self._acquire_tenant_source_write_lock(cur, db_tenant_id)
                 self._set_tenant(cur, db_tenant_id)
                 cur.execute(
                     "DELETE FROM documents WHERE tenant_id = %s AND branch = %s",
@@ -9418,7 +9588,7 @@ class PostgresEngine:
                 cur.execute(
                     """
                     SELECT cid, tenant_id, branch, content, metadata, trust_tier, sensitivity, access_policy, actor, source_type,
-                          document_segment_id, retired_at, metadata->>'_external_user_id' AS user_id
+                          document_segment_id, retired_at, created_at, metadata->>'_external_user_id' AS user_id
                     FROM evidence
                     WHERE tenant_id = %s AND branch = %s AND erased = false AND retired_at IS NULL
                       AND trust_tier <= %s AND sensitivity <= %s
@@ -9441,39 +9611,49 @@ class PostgresEngine:
                     ),
                 )
                 for row in cur.fetchall():
-                    text = row["content"] or ""
-                    score = lexical_score(query, text)
+                    cid = _bytes_to_cid(row["cid"])
+                    metadata = dict(row["metadata"] or {})
+                    if is_retired_summary_metadata(metadata):
+                        continue
+                    if not derived_evidence_readable(
+                        self,
+                        {
+                            **dict(row),
+                            "cid": cid,
+                            "tenant_id": tenant_id,
+                            "branch": branch,
+                        },
+                        tenant_id=tenant_id,
+                        branch=branch,
+                        filt=filt,
+                        policy=self.policy,
+                    ):
+                        continue
+                    decision = may_read_item(
+                        item_tenant_id=tenant_id,
+                        sensitivity=int(row["sensitivity"]),
+                        access_policy=dict(row["access_policy"] or {}),
+                        context=filt,
+                        policy_max_sensitivity=self.policy.max_sensitivity,
+                    )
+                    if not decision.allowed:
+                        continue
+                    text, privacy_metadata = apply_text_redactions(
+                        row["content"] or "", dict(row["access_policy"] or {}), decision
+                    )
+                    time_meta = _candidate_time_metadata(
+                        row.get("created_at"),
+                        metadata,
+                        redacted=decision.redacted,
+                        text=text,
+                        actor=str(row["actor"] or "user"),
+                        source_type=str(row["source_type"] or ""),
+                    )
+                    index_text = append_temporal_anchor_index_text(
+                        text, time_meta.get("temporal_anchors") or ()
+                    )
+                    score = lexical_score(query, index_text)
                     if score > 0:
-                        cid = _bytes_to_cid(row["cid"])
-                        metadata = dict(row["metadata"] or {})
-                        if is_retired_summary_metadata(metadata):
-                            continue
-                        if not derived_evidence_readable(
-                            self,
-                            {
-                                **dict(row),
-                                "cid": cid,
-                                "tenant_id": tenant_id,
-                                "branch": branch,
-                            },
-                            tenant_id=tenant_id,
-                            branch=branch,
-                            filt=filt,
-                            policy=self.policy,
-                        ):
-                            continue
-                        decision = may_read_item(
-                            item_tenant_id=tenant_id,
-                            sensitivity=int(row["sensitivity"]),
-                            access_policy=dict(row["access_policy"] or {}),
-                            context=filt,
-                            policy_max_sensitivity=self.policy.max_sensitivity,
-                        )
-                        if not decision.allowed:
-                            continue
-                        text, privacy_metadata = apply_text_redactions(
-                            text, dict(row["access_policy"] or {}), decision
-                        )
                         hit_metadata = {
                             "source_type": row["source_type"],
                             "actor": row["actor"],
@@ -9481,6 +9661,7 @@ class PostgresEngine:
                                 row, metadata
                             ),
                             "privacy": privacy_metadata,
+                            **time_meta,
                         }
                         if isinstance(metadata.get("summary"), dict):
                             hit_metadata["summary"] = metadata["summary"]
@@ -9522,35 +9703,37 @@ class PostgresEngine:
                     (db_tenant_id, branch, max_trust, max_sensitivity),
                 )
                 for row in cur.fetchall():
-                    raw_text = f"{row['subject']} {row['predicate']} {row['object']}"
-                    score = lexical_score(query, raw_text) * float(row["confidence"])
-                    if score > 0:
-                        decision = may_read_item(
-                            item_tenant_id=tenant_id,
-                            sensitivity=int(row["sensitivity"]),
-                            access_policy=dict(row["access_policy"] or {}),
-                            context=filt,
-                            policy_max_sensitivity=self.policy.max_sensitivity,
-                            status=str(row["status"]),
-                        )
-                        if not decision.allowed:
-                            continue
-                        if not projection_sources_readable(
-                            self,
-                            _bytes_list_to_cids(row["source_evidence_cids"]),
-                            tenant_id=tenant_id,
-                            branch=branch,
-                            filt=filt,
-                            policy=self.policy,
-                        ):
-                            continue
-                        text, privacy_metadata = apply_statement_redactions(
-                            subject=str(row["subject"]),
-                            predicate=str(row["predicate"]),
-                            object_value=str(row["object"]),
-                            access_policy=dict(row["access_policy"] or {}),
-                            decision=decision,
-                        )
+                    decision = may_read_item(
+                        item_tenant_id=tenant_id,
+                        sensitivity=int(row["sensitivity"]),
+                        access_policy=dict(row["access_policy"] or {}),
+                        context=filt,
+                        policy_max_sensitivity=self.policy.max_sensitivity,
+                        status=str(row["status"]),
+                    )
+                    if not decision.allowed:
+                        continue
+                    if not projection_sources_readable(
+                        self,
+                        _bytes_list_to_cids(row["source_evidence_cids"]),
+                        tenant_id=tenant_id,
+                        branch=branch,
+                        filt=filt,
+                        policy=self.policy,
+                    ):
+                        continue
+                    text, privacy_metadata = apply_statement_redactions(
+                        subject=str(row["subject"]),
+                        predicate=str(row["predicate"]),
+                        object_value=str(row["object"]),
+                        access_policy=dict(row["access_policy"] or {}),
+                        decision=decision,
+                    )
+                    post_redact_score = lexical_score(query, text)
+                    if decision.redacted and post_redact_score <= 0.0:
+                        continue
+                    score = post_redact_score * float(row["confidence"])
+                    if score > 0.0:
                         reality_monitoring = (
                             self._projection_reality_monitoring_from_calibration(
                                 dict(row["calibration"] or {})
@@ -9599,9 +9782,11 @@ class PostgresEngine:
                             channel=channel,
                         )
                     )
-        return self._mark_retrieved_text_as_data(
-            sorted(candidates, key=lambda item: item.score, reverse=True)[:k]
-        )
+        if any((item.metadata.get("privacy") or {}).get("redacted") for item in candidates):
+            ranked = sorted(candidates, key=lambda item: (-item.score, item.id))
+        else:
+            ranked = sorted(candidates, key=lambda item: item.score, reverse=True)
+        return self._mark_retrieved_text_as_data(ranked[: max(0, k)])
 
     def _audit(
         self,
@@ -10075,14 +10260,7 @@ class PostgresEngine:
                         cancelled_by,
                         "cancel_intention",
                         intention_id,
-                        {
-                            **intention_audit_diff(intention, status="cancelled"),
-                            **(
-                                {"cancel_request": receipt}
-                                if receipt is not None
-                                else {}
-                            ),
-                        },
+                        build_cancel_audit_diff(intention, receipt),
                         source="prospective_memory",
                         trust_tier=trust_tier,
                         capability_tags=capability_tags,
@@ -10224,10 +10402,7 @@ class PostgresEngine:
                     user_id,
                     "update_intention",
                     intention_id,
-                    {
-                        **intention_audit_diff(updated, status="scheduled"),
-                        **({"update_request": receipt} if receipt is not None else {}),
-                    },
+                    build_update_audit_diff(updated, receipt),
                     source="prospective_memory",
                     trust_tier=trust_tier,
                     capability_tags=capability_tags,
@@ -10242,13 +10417,7 @@ class PostgresEngine:
         trigger_context: TriggerEvaluationContext,
         operating_point: ProspectiveOperatingPoint,
     ) -> list[Intention]:
-        """Fire due intentions once, ordered by (due_at UTC, intention_id).
-
-        Full Phase 2 contract: all five trigger types, infrastructure gate,
-        pre-validation of all firing candidates' provenance before any transition,
-        atomic receipt + status change + fire audit per intention, and
-        clock-independent idempotency enforced by a durable firing receipt.
-        """
+        """Fire due intentions once, ordered by (due_at UTC, intention_id)."""
 
         evaluated_at_utc = validate_intention_evaluation_inputs(
             tenant_id,
@@ -10261,10 +10430,6 @@ class PostgresEngine:
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
-                # Select ALL scheduled intentions, not only due ones: the
-                # replay/backwards-clock guard must see every scheduled
-                # intention exactly as Local and SQLite do, and trigger
-                # evaluation itself decides due-ness.
                 cur.execute(
                     """
                     SELECT intention_id, user_id, external_user_id, agent_id, trigger_type,
@@ -10311,58 +10476,16 @@ class PostgresEngine:
                         tenant_intentions[(tenant_id, dependency.intention_id)] = (
                             dependency
                         )
-                # Evaluate against the frozen tenant snapshot first, matching
-                # the canonical Local contract. Only candidates that would
-                # fire require provenance validation.
-                candidate_results: list[tuple[Intention, dict[str, Any]]] = []
-                for intention in candidates:
-                    if _is_replayed_evaluation(intention, evaluated_at_utc):
-                        continue
-                    fires, matched_signal = _evaluate_trigger(
-                        intention,
-                        evaluated_at=evaluated_at_utc,
-                        context=trigger_context,
-                        operating_point=operating_point,
-                        tenant_intentions=tenant_intentions,
-                    )
-                    if fires:
-                        candidate_results.append((intention, matched_signal))
-                audit_contexts = [
-                    intention_audit_context(
-                        self._intention_provenance_rows(
-                            cur,
-                            db_tenant_id=db_tenant_id,
-                            intention=intention,
-                        )
-                    )
-                    for intention, _matched_signal in candidate_results
-                ]
-                fired: list[Intention] = []
-                for (intention, matched_signal), (trust_tier, capability_tags) in zip(
-                    candidate_results, audit_contexts, strict=True
-                ):
-                    occurrence = intention.recurrence_state["occurrence"]
-                    fired_occurrence, stored = _advance_intention_after_fire(
-                        intention,
-                        evaluated_at=evaluated_at_utc,
-                        matched_signal=matched_signal,
-                    )
-                    fire_audit_diff = {
-                        **intention_audit_diff(fired_occurrence, status="fired"),
-                        "evaluated_at": evaluated_at_utc.isoformat(),
-                        "operating_point": operating_point.to_dict(),
-                        "occurrence": occurrence,
-                    }
-                    if matched_signal.get("event_id"):
-                        fire_audit_diff["matched_event_id"] = matched_signal["event_id"]
-                    if matched_signal.get("condition_id"):
-                        fire_audit_diff["matched_condition_id"] = matched_signal[
-                            "condition_id"
-                        ]
-                    canonical_event_id = intention_fire_receipt_id(
-                        tenant_id, intention.intention_id, occurrence
-                    )
-                    fire_audit_diff["canonical_event_id"] = canonical_event_id
+
+                def _apply_fire(
+                    fired_occurrence: Intention,
+                    stored: Intention,
+                    occurrence: int,
+                    fire_audit_diff: dict[str, Any],
+                    canonical_event_id: str,
+                    trust_tier: int | None,
+                    capability_tags: list[str],
+                ) -> bool:
                     cur.execute(
                         """
                         INSERT INTO intention_firing_receipts_v2(
@@ -10374,15 +10497,13 @@ class PostgresEngine:
                         """,
                         (
                             db_tenant_id,
-                            intention.intention_id,
+                            fired_occurrence.intention_id,
                             occurrence,
                             canonical_event_id,
                         ),
                     )
                     if cur.fetchone() is None:
-                        # A concurrent or replayed operation already owns the
-                        # durable receipt. This is the only expected loser path.
-                        continue
+                        return False
                     cur.execute(
                         """
                         UPDATE intentions
@@ -10399,7 +10520,7 @@ class PostgresEngine:
                             self._jsonb(stored.reschedule_history),
                             self._jsonb(stored.recurrence_state),
                             db_tenant_id,
-                            intention.intention_id,
+                            fired_occurrence.intention_id,
                         ),
                     )
                     if cur.fetchone() is None:
@@ -10409,9 +10530,9 @@ class PostgresEngine:
                     self._audit(
                         cur,
                         db_tenant_id,
-                        intention.agent_id,
+                        fired_occurrence.agent_id,
                         "fire_intention",
-                        intention.intention_id,
+                        fired_occurrence.intention_id,
                         fire_audit_diff,
                         source="prospective_memory",
                         trust_tier=trust_tier,
@@ -10419,13 +10540,21 @@ class PostgresEngine:
                         event_id=canonical_event_id,
                         occurred_at=evaluated_at_utc,
                     )
-                    fired.append(fired_occurrence)
-        return fired
+                    return True
 
-    def _rrf(self, ranked_lists: list[list[Hit]], k: int, *, channel_weights=None) -> list[Hit]:
-        return rrf_fuse(
-            ranked_lists, k, rrf_k=self.policy.rrf_k, annotate_channel_scores=True, channel_weights=channel_weights
-        )
+                return evaluate_due_intentions_core(
+                    tenant_id,
+                    evaluated_at_utc=evaluated_at_utc,
+                    trigger_context=trigger_context,
+                    operating_point=operating_point,
+                    candidates=candidates,
+                    tenant_intentions=tenant_intentions,
+                    load_provenance=lambda intention: self._intention_provenance_rows(
+                        cur, db_tenant_id=db_tenant_id, intention=intention
+                    ),
+                    apply_fire=_apply_fire,
+                    canonical_event_id_in_diff=True,
+                )
 
     def _mmr(
         self,
@@ -10692,50 +10821,158 @@ class PostgresEngine:
 
         cur.execute("ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS maintenance JSONB NOT NULL DEFAULT '{}'::jsonb")
 
+    def _observation_upsert_with_cursor(
+        self,
+        cur: Any,
+        tenant_id: str,
+        obs: Observation,
+        branch: str = "main",
+        *,
+        db_tenant_id: UUID | None = None,
+    ) -> str:
+        if db_tenant_id is None:
+            db_tenant_id = _stable_uuid("tenant", tenant_id)
+        prepare_observation_for_upsert(
+            obs,
+            get_evidence=lambda cid: self._get_evidence_with_cursor(
+                cur, tenant_id, cid, branch, db_tenant_id=db_tenant_id
+            ),
+        )
+        cur.execute(
+            "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
+            (db_tenant_id, branch, obs.observation_id),
+        )
+        row = cur.fetchone()
+        if row is not None:
+            version = row["version"] + 1
+            cur.execute(
+                """
+                UPDATE observations SET
+                    user_id = %s, subject = %s, topic = %s, content = %s,
+                    proof_quotes = %s, source_evidence_cids = %s, independent_source_count = %s,
+                    corroboration_velocity = %s, contradiction_history = %s, freshness_watermark = %s,
+                    standing = %s, salience = %s, access_velocity = %s, access_count = %s,
+                    last_accessed_at = %s, status = %s, superseded_by = %s, version = %s,
+                    trust_tier = %s, sensitivity = %s, access_policy = %s, updated_at = now()
+                WHERE tenant_id = %s AND branch = %s AND observation_id = %s
+                RETURNING *
+                """,
+                (
+                    obs.user_id,
+                    obs.subject,
+                    obs.topic,
+                    obs.content,
+                    self._jsonb([q.to_dict() for q in obs.proof_quotes]),
+                    list(obs.source_evidence_cids),
+                    obs.independent_source_count,
+                    obs.corroboration_velocity,
+                    self._jsonb([c.to_dict() for c in obs.contradiction_history]),
+                    parse_dt(obs.freshness_watermark)
+                    if obs.freshness_watermark
+                    else None,
+                    obs.standing,
+                    obs.salience,
+                    obs.access_velocity,
+                    obs.access_count,
+                    parse_dt(obs.last_accessed_at) if obs.last_accessed_at else None,
+                    obs.status,
+                    obs.superseded_by,
+                    version,
+                    obs.trust_tier,
+                    obs.sensitivity,
+                    self._jsonb(obs.access_policy),
+                    db_tenant_id,
+                    branch,
+                    obs.observation_id,
+                ),
+            )
+            saved_row = cur.fetchone()
+            self._audit(
+                cur,
+                db_tenant_id,
+                obs.user_id,
+                "upsert_observation",
+                obs.observation_id,
+                {
+                    "op": "update",
+                    "version": version,
+                    "subject": obs.subject,
+                    "topic": obs.topic,
+                },
+                source=obs.user_id,
+                trust_tier=obs.trust_tier,
+            )
+        else:
+            version = obs.version or 1
+            cur.execute(
+                """
+                INSERT INTO observations (
+                    tenant_id, branch, observation_id, user_id, subject, topic, content,
+                    proof_quotes, source_evidence_cids, independent_source_count,
+                    corroboration_velocity, contradiction_history, freshness_watermark,
+                    standing, salience, access_velocity, access_count, last_accessed_at,
+                    status, superseded_by, version, trust_tier, sensitivity, access_policy
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                (
+                    db_tenant_id,
+                    branch,
+                    obs.observation_id,
+                    obs.user_id,
+                    obs.subject,
+                    obs.topic,
+                    obs.content,
+                    self._jsonb([q.to_dict() for q in obs.proof_quotes]),
+                    list(obs.source_evidence_cids),
+                    obs.independent_source_count,
+                    obs.corroboration_velocity,
+                    self._jsonb([c.to_dict() for c in obs.contradiction_history]),
+                    parse_dt(obs.freshness_watermark)
+                    if obs.freshness_watermark
+                    else None,
+                    obs.standing,
+                    obs.salience,
+                    obs.access_velocity,
+                    obs.access_count,
+                    parse_dt(obs.last_accessed_at) if obs.last_accessed_at else None,
+                    obs.status,
+                    obs.superseded_by,
+                    version,
+                    obs.trust_tier,
+                    obs.sensitivity,
+                    self._jsonb(obs.access_policy),
+                ),
+            )
+            saved_row = cur.fetchone()
+            self._audit(
+                cur,
+                db_tenant_id,
+                obs.user_id,
+                "upsert_observation",
+                obs.observation_id,
+                {
+                    "op": "create",
+                    "version": version,
+                    "subject": obs.subject,
+                    "topic": obs.topic,
+                },
+                source=obs.user_id,
+                trust_tier=obs.trust_tier,
+            )
+        saved_obs = _row_to_observation(saved_row, tenant_id)
+        return saved_obs.observation_id
+
     def observation_upsert(
         self,
         observation_or_tenant: Observation | dict[str, Any] | str,
         observation: Observation | dict[str, Any] | None = None,
         branch: str = "main",
     ) -> str:
-        if isinstance(observation_or_tenant, str) and observation is not None:
-            tenant_id = observation_or_tenant
-            obs = (
-                Observation.from_dict(observation)
-                if isinstance(observation, dict)
-                else observation
-            )
-        else:
-            obs = (
-                Observation.from_dict(observation_or_tenant)
-                if isinstance(observation_or_tenant, dict)
-                else observation_or_tenant
-            )
-            tenant_id = obs.tenant_id
-        if branch == "main" and getattr(obs, "branch", None):
-            branch = obs.branch
-        else:
-            obs.branch = branch
-
+        tenant_id, obs, branch = normalize_observation_arg(
+            observation_or_tenant, observation, branch=branch
+        )
         db_tenant_id = _stable_uuid("tenant", tenant_id)
-        verify_observation_proof_quotes(
-            obs,
-            lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
-        )
-        ev_rows = [
-            self.get_evidence(tenant_id, cid, branch=branch)
-            for cid in obs.source_evidence_cids
-        ]
-        obs.independent_source_count = compute_independent_source_count(
-            r for r in ev_rows if r is not None
-        )
-        obs.standing = compute_dynamic_standing(
-            independent_source_count=obs.independent_source_count,
-            corroboration_velocity=obs.corroboration_velocity,
-            contradiction_count=len(obs.contradiction_history),
-            access_velocity=obs.access_velocity,
-        )
-
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
@@ -10743,138 +10980,9 @@ class PostgresEngine:
                     cur, tenant_id, branch, "protected"
                 )
                 self._ensure_observations_schema(cur)
-                cur.execute(
-                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
-                    (db_tenant_id, branch, obs.observation_id),
+                return self._observation_upsert_with_cursor(
+                    cur, tenant_id, obs, branch, db_tenant_id=db_tenant_id
                 )
-                row = cur.fetchone()
-                if row is not None:
-                    version = row["version"] + 1
-                    cur.execute(
-                        """
-                        UPDATE observations SET
-                            user_id = %s, subject = %s, topic = %s, content = %s,
-                            proof_quotes = %s, source_evidence_cids = %s, independent_source_count = %s,
-                            corroboration_velocity = %s, contradiction_history = %s, freshness_watermark = %s,
-                            standing = %s, salience = %s, access_velocity = %s, access_count = %s,
-                            last_accessed_at = %s, status = %s, superseded_by = %s, version = %s,
-                            trust_tier = %s, sensitivity = %s, access_policy = %s, updated_at = now()
-                        WHERE tenant_id = %s AND branch = %s AND observation_id = %s
-                        RETURNING *
-                        """,
-                        (
-                            obs.user_id,
-                            obs.subject,
-                            obs.topic,
-                            obs.content,
-                            self._jsonb([q.to_dict() for q in obs.proof_quotes]),
-                            list(obs.source_evidence_cids),
-                            obs.independent_source_count,
-                            obs.corroboration_velocity,
-                            self._jsonb(
-                                [c.to_dict() for c in obs.contradiction_history]
-                            ),
-                            parse_dt(obs.freshness_watermark)
-                            if obs.freshness_watermark
-                            else None,
-                            obs.standing,
-                            obs.salience,
-                            obs.access_velocity,
-                            obs.access_count,
-                            parse_dt(obs.last_accessed_at)
-                            if obs.last_accessed_at
-                            else None,
-                            obs.status,
-                            obs.superseded_by,
-                            version,
-                            obs.trust_tier,
-                            obs.sensitivity,
-                            self._jsonb(obs.access_policy),
-                            db_tenant_id,
-                            branch,
-                            obs.observation_id,
-                        ),
-                    )
-                    saved_row = cur.fetchone()
-                    self._audit(
-                        cur,
-                        db_tenant_id,
-                        obs.user_id,
-                        "upsert_observation",
-                        obs.observation_id,
-                        {
-                            "op": "update",
-                            "version": version,
-                            "subject": obs.subject,
-                            "topic": obs.topic,
-                        },
-                        source=obs.user_id,
-                        trust_tier=obs.trust_tier,
-                    )
-                else:
-                    version = obs.version or 1
-                    cur.execute(
-                        """
-                        INSERT INTO observations (
-                            tenant_id, branch, observation_id, user_id, subject, topic, content,
-                            proof_quotes, source_evidence_cids, independent_source_count,
-                            corroboration_velocity, contradiction_history, freshness_watermark,
-                            standing, salience, access_velocity, access_count, last_accessed_at,
-                            status, superseded_by, version, trust_tier, sensitivity, access_policy
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        RETURNING *
-                        """,
-                        (
-                            db_tenant_id,
-                            branch,
-                            obs.observation_id,
-                            obs.user_id,
-                            obs.subject,
-                            obs.topic,
-                            obs.content,
-                            self._jsonb([q.to_dict() for q in obs.proof_quotes]),
-                            list(obs.source_evidence_cids),
-                            obs.independent_source_count,
-                            obs.corroboration_velocity,
-                            self._jsonb(
-                                [c.to_dict() for c in obs.contradiction_history]
-                            ),
-                            parse_dt(obs.freshness_watermark)
-                            if obs.freshness_watermark
-                            else None,
-                            obs.standing,
-                            obs.salience,
-                            obs.access_velocity,
-                            obs.access_count,
-                            parse_dt(obs.last_accessed_at)
-                            if obs.last_accessed_at
-                            else None,
-                            obs.status,
-                            obs.superseded_by,
-                            version,
-                            obs.trust_tier,
-                            obs.sensitivity,
-                            self._jsonb(obs.access_policy),
-                        ),
-                    )
-                    saved_row = cur.fetchone()
-                    self._audit(
-                        cur,
-                        db_tenant_id,
-                        obs.user_id,
-                        "upsert_observation",
-                        obs.observation_id,
-                        {
-                            "op": "create",
-                            "version": version,
-                            "subject": obs.subject,
-                            "topic": obs.topic,
-                        },
-                        source=obs.user_id,
-                        trust_tier=obs.trust_tier,
-                    )
-                saved_obs = _row_to_observation(saved_row, tenant_id)
-                return saved_obs.observation_id
 
     def observation_get(
         self,
@@ -10885,10 +10993,17 @@ class PostgresEngine:
         validate_custody: bool = True,
     ) -> Observation | None:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
-        with self.connect() as conn:
+        inside_guard = self._active_mental_model_connection(tenant_id) is not None
+        conn_ctx = (
+            self._mental_model_connection(tenant_id)
+            if not validate_custody
+            else self.connect()
+        )
+        with conn_ctx as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
-                self._ensure_observations_schema(cur)
+                if not inside_guard:
+                    self._ensure_observations_schema(cur)
                 cur.execute(
                     "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
                     (db_tenant_id, branch, observation_id),
@@ -10897,39 +11012,32 @@ class PostgresEngine:
                 if row is None:
                     return None
                 obs = _row_to_observation(row, tenant_id)
-                if validate_custody and obs.status == "active":
-                    erased_any = False
-                    for cid in obs.source_evidence_cids:
-                        ev = self.get_evidence(tenant_id, cid, branch=branch)
-                        if (
-                            ev is None
-                            or getattr(ev, "erased", False)
-                            or getattr(ev, "retired_at", None) is not None
-                        ):
-                            erased_any = True
-                            break
-                    if erased_any:
-                        obs.status = "retracted"
-                        obs.standing = min(SELF_GENERATED_CEILING, 0.20)
-                        obs.updated_at = dt_to_json(utc_now())
-                        cur.execute(
-                            "UPDATE observations SET status = 'retracted', standing = %s, updated_at = now() "
-                            "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
-                            (obs.standing, db_tenant_id, branch, observation_id),
-                        )
-                        self._audit(
-                            cur,
-                            db_tenant_id,
-                            "system",
-                            "retract_observation",
-                            observation_id,
-                            {
-                                "reason": "transitive_custody_erasure",
-                                "status": "retracted",
-                                "standing": obs.standing,
-                            },
-                            source="transitive_custody",
-                        )
+                if validate_custody and obs.status == "active" and observation_lost_custody(
+                    obs,
+                    get_evidence=lambda cid: self._get_evidence_with_cursor(
+                        cur, tenant_id, cid, branch, db_tenant_id=db_tenant_id
+                    ),
+                ):
+                    retract_observation_for_custody(obs)
+                    obs.updated_at = dt_to_json(utc_now())
+                    cur.execute(
+                        "UPDATE observations SET status = 'retracted', standing = %s, updated_at = now() "
+                        "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
+                        (obs.standing, db_tenant_id, branch, observation_id),
+                    )
+                    self._audit(
+                        cur,
+                        db_tenant_id,
+                        "system",
+                        "retract_observation",
+                        observation_id,
+                        {
+                            "reason": "transitive_custody_erasure",
+                            "status": "retracted",
+                            "standing": obs.standing,
+                        },
+                        source="transitive_custody",
+                    )
                 return obs
 
     def observation_list(
@@ -10981,6 +11089,10 @@ class PostgresEngine:
             if isinstance(observation, dict)
             else observation
         )
+        if branch == "main" and getattr(obs, "branch", None):
+            branch = obs.branch
+        else:
+            obs.branch = branch
         db_tenant_id = _stable_uuid("tenant", tenant_id)
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
@@ -10990,23 +11102,32 @@ class PostgresEngine:
                 )
                 self._ensure_observations_schema(cur)
                 cur.execute(
-                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND subject = %s AND topic = %s AND status = 'active'",
+                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND subject = %s AND topic = %s AND status = 'active' FOR UPDATE",
                     (db_tenant_id, branch, obs.subject, obs.topic),
                 )
                 row = cur.fetchone()
                 if row is not None:
                     existing_obs = _row_to_observation(row, tenant_id)
                     reconciled, is_contradiction = reconcile_observation(
-                        existing_obs, obs,
-                        evidence_getter=lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
+                        existing_obs,
+                        obs,
+                        evidence_getter=lambda cid: self._get_evidence_with_cursor(
+                            cur, tenant_id, cid, branch, db_tenant_id=db_tenant_id
+                        ),
                     )
                     if is_contradiction:
                         existing_obs.status = "superseded"
                         existing_obs.superseded_by = reconciled.observation_id
-                        self.observation_upsert(existing_obs, branch=branch)
-                        self.observation_upsert(reconciled, branch=branch)
+                        self._observation_upsert_with_cursor(
+                            cur, tenant_id, existing_obs, branch, db_tenant_id=db_tenant_id
+                        )
+                        self._observation_upsert_with_cursor(
+                            cur, tenant_id, reconciled, branch, db_tenant_id=db_tenant_id
+                        )
                     else:
-                        self.observation_upsert(reconciled, branch=branch)
+                        self._observation_upsert_with_cursor(
+                            cur, tenant_id, reconciled, branch, db_tenant_id=db_tenant_id
+                        )
                     self._audit(
                         cur,
                         db_tenant_id,
@@ -11021,7 +11142,9 @@ class PostgresEngine:
                     )
                     return reconciled, is_contradiction
                 else:
-                    self.observation_upsert(obs, branch=branch)
+                    self._observation_upsert_with_cursor(
+                        cur, tenant_id, obs, branch, db_tenant_id=db_tenant_id
+                    )
                     return obs, False
 
     def observation_retract(
@@ -11064,57 +11187,6 @@ class PostgresEngine:
                 )
                 return True
 
-    def get_observation_record(
-        self, tenant_id: str, observation_id: str, branch: str = "main"
-    ) -> dict[str, Any] | None:
-        obs = self.observation_get(tenant_id, observation_id, branch=branch)
-        return obs.to_dict() if obs is not None else None
-
-    def list_observation_records(
-        self,
-        tenant_id: str,
-        branch: str = "main",
-        *,
-        subject: str | None = None,
-        topic: str | None = None,
-        status: str | None = None,
-    ) -> list[dict[str, Any]]:
-        return [
-            obs.to_dict()
-            for obs in self.observation_list(
-                tenant_id,
-                branch=branch,
-                subject=subject,
-                topic=topic,
-                status=status or "all",
-            )
-        ]
-
-    def save_observation_record(
-        self,
-        tenant_id: str,
-        observation_id: str,
-        record: dict[str, Any],
-        *,
-        branch: str = "main",
-        expected_version: int | None = None,
-    ) -> dict[str, Any]:
-        existing = self.observation_get(tenant_id, observation_id, branch=branch)
-        if expected_version is not None:
-            current_ver = existing.version if existing is not None else 0
-            if current_ver != expected_version:
-                raise ValueError(
-                    f"Version conflict: expected {expected_version}, got {current_ver}"
-                )
-        data = dict(record)
-        data["tenant_id"] = tenant_id
-        data["branch"] = branch
-        data["observation_id"] = observation_id
-        obs = Observation.from_dict(data)
-        self.observation_upsert(obs, branch=branch)
-        saved = self.observation_get(tenant_id, observation_id, branch=branch)
-        return saved.to_dict() if saved is not None else record
-
     def _scrub_automatic_knowledge(self, cur: Any, db_tenant_id: Any, branch: str,
                                    affected_cids: set[str] | None = None) -> None:
         from mnemosyne.knowledge_pages import scrub_automatic_pages
@@ -11145,10 +11217,25 @@ class PostgresEngine:
             where = f" AND {key} = ANY(%s)"
             args.append(ids)
         args.append(limit)
+        select_cols = "s.*, t.name AS tenant_name"
+        if collection == "assertions":
+            select_cols = (
+                "s.*, t.name AS tenant_name, "
+                "COALESCE("
+                "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                "WHERE ev.tenant_id = s.tenant_id AND ev.branch = s.branch "
+                "AND ev.cid = ANY(s.source_evidence_cids) AND ev.metadata ? '_external_user_id' "
+                "ORDER BY ev.created_at, ev.cid LIMIT 1), "
+                "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                "WHERE ev.tenant_id = s.tenant_id AND ev.user_id = s.user_id "
+                "AND ev.metadata ? '_external_user_id' "
+                "ORDER BY ev.created_at, ev.cid LIMIT 1)"
+                ") AS external_user_id"
+            )
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, _stable_uuid("tenant", tenant_id))
-                cur.execute(f"SELECT s.*, t.name AS tenant_name FROM {collection} s "
+                cur.execute(f"SELECT {select_cols} FROM {collection} s "
                             f"JOIN tenants t ON t.id = s.tenant_id WHERE s.tenant_id = %s "
                             f"AND s.branch = %s AND {key} > %s{where} ORDER BY {key} LIMIT %s", args)
                 rows = cur.fetchall()
@@ -11161,23 +11248,14 @@ class PostgresEngine:
         page: KnowledgePage | dict[str, Any] | None = None,
         branch: str = "main",
     ) -> str:
-        if isinstance(page_or_tenant, str) and page is not None:
-            tenant_id = page_or_tenant
-            kp = KnowledgePage.from_dict(page) if isinstance(page, dict) else page
-        else:
-            kp = (
-                KnowledgePage.from_dict(page_or_tenant)
-                if isinstance(page_or_tenant, dict)
-                else page_or_tenant
-            )
-            tenant_id = kp.tenant_id
-        if branch == "main" and getattr(kp, "branch", None):
-            branch = kp.branch
-        else:
-            kp.branch = branch
-
+        tenant_id, kp, branch = normalize_knowledge_page_arg(
+            page_or_tenant, page, branch=branch
+        )
         validate_knowledge_page_path(kp.path)
         db_tenant_id = _stable_uuid("tenant", tenant_id)
+        inside_guard = self._active_mental_model_connection(tenant_id) is not None
+        if not inside_guard:
+            self.ensure_tenant_and_branch(tenant_id, branch, "protected")
         verify_knowledge_page_acyclic_custody(
             kp,
             get_observation=lambda oid: self.observation_get(
@@ -11188,10 +11266,8 @@ class PostgresEngine:
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
-                self._ensure_tenant_and_branch_cursor(
-                    cur, tenant_id, branch, "protected"
-                )
-                self._ensure_knowledge_pages_schema(cur)
+                if not inside_guard:
+                    self._ensure_knowledge_pages_schema(cur)
                 cur.execute(
                     "SELECT page_id FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND path = %s "
                     "AND status NOT IN ('retired', 'archived')",
@@ -11257,23 +11333,14 @@ class PostgresEngine:
         *,
         expected_version: int | None = None,
     ) -> KnowledgePage:
-        if isinstance(page_or_tenant, str) and page is not None:
-            tenant_id = page_or_tenant
-            kp = KnowledgePage.from_dict(page) if isinstance(page, dict) else page
-        else:
-            kp = (
-                KnowledgePage.from_dict(page_or_tenant)
-                if isinstance(page_or_tenant, dict)
-                else page_or_tenant
-            )
-            tenant_id = kp.tenant_id
-        if branch == "main" and getattr(kp, "branch", None):
-            branch = kp.branch
-        else:
-            kp.branch = branch
-
+        tenant_id, kp, branch = normalize_knowledge_page_arg(
+            page_or_tenant, page, branch=branch
+        )
         validate_knowledge_page_path(kp.path)
         db_tenant_id = _stable_uuid("tenant", tenant_id)
+        inside_guard = self._active_mental_model_connection(tenant_id) is not None
+        if not inside_guard:
+            self.ensure_tenant_and_branch(tenant_id, branch, "protected")
         verify_knowledge_page_acyclic_custody(
             kp,
             get_observation=lambda oid: self.observation_get(
@@ -11284,10 +11351,8 @@ class PostgresEngine:
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
-                self._ensure_tenant_and_branch_cursor(
-                    cur, tenant_id, branch, "protected"
-                )
-                self._ensure_knowledge_pages_schema(cur)
+                if not inside_guard:
+                    self._ensure_knowledge_pages_schema(cur)
                 cur.execute(
                     "SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND page_id = %s FOR UPDATE",
                     (db_tenant_id, branch, kp.page_id),
@@ -11366,24 +11431,20 @@ class PostgresEngine:
         path: str | None = None,
         validate_custody: bool = True,
     ) -> KnowledgePage | None:
-        actual_branch = branch
-        actual_page_id = page_id
-        actual_path = path
-
-        if page_id_or_path_or_branch is not None:
-            if page_id is not None or path is not None:
-                actual_branch = page_id_or_path_or_branch
-            else:
-                if "/" in page_id_or_path_or_branch:
-                    actual_path = page_id_or_path_or_branch
-                else:
-                    actual_page_id = page_id_or_path_or_branch
+        actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
+            page_id_or_path_or_branch,
+            branch=branch,
+            page_id=page_id,
+            path=path,
+        )
 
         db_tenant_id = _stable_uuid("tenant", tenant_id)
+        inside_guard = self._active_mental_model_connection(tenant_id) is not None
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
-                self._ensure_knowledge_pages_schema(cur)
+                if not inside_guard:
+                    self._ensure_knowledge_pages_schema(cur)
                 row = None
                 if actual_page_id is not None:
                     cur.execute(
@@ -11441,10 +11502,12 @@ class PostgresEngine:
         limit: int = 100,
     ) -> list[KnowledgePage]:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
+        inside_guard = self._active_mental_model_connection(tenant_id) is not None
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
-                self._ensure_knowledge_pages_schema(cur)
+                if not inside_guard:
+                    self._ensure_knowledge_pages_schema(cur)
                 query = (
                     "SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s"
                 )
@@ -11456,54 +11519,14 @@ class PostgresEngine:
                 params.append(limit)
                 cur.execute(query, tuple(params))
                 pages = [_row_to_knowledge_page(r, tenant_id) for r in cur.fetchall()]
-                prefix = folder or path_prefix
-                if prefix is not None:
-                    norm_prefix = prefix.strip().lower().rstrip("/") + "/"
-                    pages = [
-                        p
-                        for p in pages
-                        if p.path.startswith(norm_prefix)
-                        or p.path == prefix.strip().lower()
-                    ]
-                if tags:
-                    tag_set = set(tags)
-                    pages = [p for p in pages if tag_set.issubset(set(p.tags))]
-                if status == "active":
-                    from mnemosyne.knowledge_maintenance import automatic_page_current
-                    pages = [p for p in pages if automatic_page_current(self, p)]
-                return pages
-
-    def knowledge_page_render_markdown(
-        self,
-        tenant_id: str,
-        page_id_or_path_or_branch: str | None = None,
-        branch: str = "main",
-        *,
-        page_id: str | None = None,
-        path: str | None = None,
-        include_frontmatter: bool = True,
-        include_citations_ledger: bool = True,
-    ) -> str:
-        page = self.knowledge_page_get(
-            tenant_id,
-            page_id_or_path_or_branch,
-            branch=branch,
-            page_id=page_id,
-            path=path,
-            validate_custody=False,
-        )
-        if page is None:
-            ident = page_id or path or page_id_or_path_or_branch
-            raise CustodyNotFoundError(f"KnowledgePage '{ident}' not found")
-        return render_knowledge_page_markdown(
-            page,
-            get_observation=lambda oid: self.observation_get(
-                tenant_id, oid, branch=branch, validate_custody=False
-            ),
-            get_evidence=lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
-            include_frontmatter=include_frontmatter,
-            include_citations_ledger=include_citations_ledger,
-        )
+                return filter_knowledge_pages(
+                    pages,
+                    engine=self,
+                    path_prefix=path_prefix,
+                    folder=folder,
+                    tags=tags,
+                    status=status,
+                )
 
     def knowledge_page_archive(
         self,
@@ -11547,69 +11570,6 @@ class PostgresEngine:
                     source=actor,
                 )
                 return True
-
-    def knowledge_page_refresh(
-        self,
-        tenant_id: str,
-        page_id_or_path_or_branch: str | None = None,
-        branch: str = "main",
-        *,
-        page_id: str | None = None,
-        path: str | None = None,
-    ) -> KnowledgePage | None:
-        return self.knowledge_page_get(
-            tenant_id,
-            page_id_or_path_or_branch,
-            branch=branch,
-            page_id=page_id,
-            path=path,
-            validate_custody=True,
-        )
-
-    def get_knowledge_page_record(
-        self, tenant_id: str, page_id_or_path: str, branch: str = "main"
-    ) -> dict[str, Any] | None:
-        page = self.knowledge_page_get(
-            tenant_id, page_id_or_path, branch=branch, validate_custody=False
-        )
-        return page.to_dict() if page is not None else None
-
-    def list_knowledge_page_records(
-        self, tenant_id: str, branch: str = "main"
-    ) -> list[dict[str, Any]]:
-        return [
-            p.to_dict()
-            for p in self.knowledge_page_list(tenant_id, branch=branch, status="all")
-        ]
-
-    def save_knowledge_page_record(
-        self,
-        tenant_id: str,
-        page_id: str,
-        record: dict[str, Any],
-        *,
-        branch: str = "main",
-        expected_version: int | None = None,
-    ) -> dict[str, Any]:
-        existing = self.knowledge_page_get(
-            tenant_id, page_id, branch=branch, validate_custody=False
-        )
-        data = dict(record)
-        data["tenant_id"] = tenant_id
-        data["branch"] = branch
-        data["page_id"] = page_id
-        page = KnowledgePage.from_dict(data)
-        if existing is None:
-            self.knowledge_page_create(page, branch=branch)
-            saved = self.knowledge_page_get(
-                tenant_id, page_id, branch=branch, validate_custody=False
-            )
-            return saved.to_dict() if saved is not None else record
-        else:
-            saved = self.knowledge_page_update(
-                page, branch=branch, expected_version=expected_version
-            )
-            return saved.to_dict()
 
 
 def _cid_to_bytes(cid: str) -> bytes:
@@ -11678,6 +11638,28 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _erased_audit_source(data: Mapping[str, Any]) -> str:
+    op = str(data.get("op") or "")
+    if op in {"upsert_assertion", "upsert_assertion.reinforce"}:
+        return "assertion"
+    if op == "add_preference":
+        return "preference"
+    if op == "add_relation":
+        return "relation"
+    if op.endswith("_working") or op == "expire_working":
+        return "working_memory"
+    if op == "save_document":
+        return "document"
+    if op == "add_justification":
+        return "justification"
+    if op == "add_contradiction":
+        return "contradiction"
+    if op.endswith("_intention"):
+        return "prospective"
+    actor = data.get("actor")
+    return str(actor) if actor else "erased"
+
+
 def _row_to_audit_log(row: Any) -> dict[str, Any]:
     data = _json_safe(dict(row))
     firing_intention_id = data.pop("firing_intention_id", None)
@@ -11698,6 +11680,8 @@ def _row_to_audit_log(row: Any) -> dict[str, Any]:
         data["diff"] = {key: value for key, value in diff.items() if key != "target_id"}
         if "source" in diff:
             data.setdefault("source", diff["source"])
+        elif diff.get("source_payload_erased") is True:
+            data.setdefault("source", _erased_audit_source(data))
     return data
 
 
@@ -11717,21 +11701,17 @@ def _bytes_list_to_cids(values: list[bytes] | None) -> list[str]:
 
 
 def _graph_ppr_seed_hash(seed_set: set[str]) -> str:
-    payload = json.dumps(
-        sorted(seed_set), sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    return sha256(payload).hexdigest()
+    return _shared_graph_ppr_seed_hash(seed_set)
 
 
 def _graph_ppr_as_of_key(as_of: datetime | None, moment: datetime) -> str:
-    if as_of is None:
-        return "current"
-    return moment.isoformat()
+    return _shared_graph_ppr_as_of_key(
+        as_of, moment, none_key="current", fixed_width=False
+    )
 
 
 def _metadata_source_cids(metadata: dict[str, Any]) -> set[str]:
-    sources, _ = derived_source_cids({"metadata": metadata})
-    return set(sources)
+    return _shared_metadata_source_cids(metadata)
 
 
 def _derived_evidence_forget_plan(
@@ -11741,34 +11721,13 @@ def _derived_evidence_forget_plan(
     legal_blind: bool = False,
     source_types: Mapping[str, str] | None = None,
 ) -> tuple[list[bytes], list[str], dict[bytes, dict[str, Any]]]:
-    affected = {cid}
-    erased_bytes: list[bytes] = []
-    erased_cids: list[str] = []
-    retained: dict[bytes, dict[str, Any]] = {}
-    changed = True
-    while changed:
-        changed = False
-        for candidate_bytes, metadata in candidates:
-            candidate_cid = _bytes_to_cid(candidate_bytes)
-            if candidate_cid in affected:
-                continue
-            sources = _metadata_source_cids(metadata)
-            if not affected.intersection(sources):
-                continue
-            surviving_sources = sources - affected
-            if surviving_sources and not legal_blind:
-                retained[candidate_bytes] = _trim_metadata_source_cids(
-                    metadata,
-                    affected,
-                    source_type=(source_types or {}).get(candidate_cid, ""),
-                )
-                continue
-            affected.add(candidate_cid)
-            retained.pop(candidate_bytes, None)
-            erased_bytes.append(candidate_bytes)
-            erased_cids.append(candidate_cid)
-            changed = True
-    return erased_bytes, erased_cids, retained
+    return derived_evidence_forget_plan_bytes(
+        cid,
+        candidates,
+        legal_blind=legal_blind,
+        source_types=source_types,
+        bytes_to_cid=_bytes_to_cid,
+    )
 
 
 def _trim_metadata_source_cids(
@@ -11777,7 +11736,9 @@ def _trim_metadata_source_cids(
     *,
     source_type: str = "",
 ) -> dict[str, Any]:
-    return trim_derived_source_cids(metadata, affected_cids, source_type=source_type)
+    return _shared_trim_metadata_source_cids(
+        metadata, affected_cids, source_type=source_type
+    )
 
 
 def _uuid_or_none(value: str | None) -> str | None:
@@ -11837,6 +11798,7 @@ _INTERNAL_EVIDENCE_METADATA_KEYS = {
     "_external_user_id",
     "_external_session_id",
     "_mnemosyne_embedding_explicit",
+    "_temporal_anchors",
 }
 
 

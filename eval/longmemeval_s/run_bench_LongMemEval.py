@@ -59,6 +59,7 @@ from mnemosyne.compiler_context import MemoryContextCompiler, sanitize_sessions 
 from mnemosyne.engine import LocalMemoryEngine  # noqa: E402
 from mnemosyne.models import Evidence  # noqa: E402
 from mnemosyne.policy import OperatingPolicy  # noqa: E402
+from mnemosyne.quantized_vectors import discover_local_reranker  # noqa: E402
 from mnemosyne.retrieval import RetrievalAdapters  # noqa: E402
 
 # --mode dense: the embedding provider (cloud or local, vectors cached on disk) Mnemosyne ranks with.
@@ -199,22 +200,28 @@ def _filter(mode: str, row: dict) -> dict:
 
 
 def retrieve(row: dict, top_k: int, mode: str) -> list[int]:
-    """Positions of the top_k haystack sessions Mnemosyne ranks for the question.
-
-    default and passages go through Mnemosyne's search pipeline; dense asks its dense channel
-    alone (engine.vector_search), with a real embedding model in place of the built-in hash.
-    """
+    """Return original session positions ranked by the production retrieval pipeline."""
     tenant = f"longmemeval:{_opaque(row['question_id'])}"
-    adapters = (
-        {"adapters": RetrievalAdapters(embedding=EMBEDDER)} if mode == "dense" else {}
-    )
+    adapters = None
+    if mode == "dense":
+        if EMBEDDER is None:
+            raise ValueError("dense retrieval requires an embedding provider")
+        adapters = RetrievalAdapters(
+            embedding=EMBEDDER,
+            reranker=discover_local_reranker(fallback_embedding=EMBEDDER),
+        )
     engine = LocalMemoryEngine(
-        policy=OperatingPolicy(top_k=24, token_budget=262_144), **adapters
+        policy=OperatingPolicy(top_k=max(24, top_k), token_budget=262_144),
+        adapters=adapters,
     )
+    evaluated_at = benchmark_timestamp(row["question_date"], "question_date")
     position_of: dict[str, int] = {}
     for index, (session_id, session) in enumerate(
         zip(row["haystack_session_ids"], row["haystack_sessions"])
     ):
+        created_at = benchmark_timestamp(row["haystack_dates"][index], f"haystack_dates[{index}]")
+        if created_at > evaluated_at or not any(str(turn.get("content") or "").strip() for turn in session):
+            continue
         text = "\n".join(f"{turn['role']}: {turn['content']}" for turn in session)
         if not text:
             continue
@@ -227,38 +234,16 @@ def retrieve(row: dict, top_k: int, mode: str) -> list[int]:
                 source_identity=_opaque(session_id),
                 content=text,
                 access_policy={"tenant": tenant},
-                created_at=benchmark_timestamp(
-                    row["haystack_dates"][index], f"haystack_dates[{index}]"
-                ),
+                created_at=created_at,
             )
         )
         position_of.setdefault(cid, index)
-    if mode == "dense":
-        filt = {"tenant_id": tenant, "branch": "main", **_filter("passages", row)}
-        d_hits = engine.vector_search(row["question"], max(top_k * 5, 50), filt)
-        l_hits = engine.lexical_search(row["question"], max(top_k * 5, 50), filt)
-        rrf: dict[str, float] = {}
-        for rank, h in enumerate(d_hits, 1):
-            rrf[h.id] = (
-                rrf.get(h.id, 0.0) + 0.70 * (1.0 / (20 + rank)) + 0.035 * h.score
-            )
-        for rank, h in enumerate(l_hits, 1):
-            rrf[h.id] = rrf.get(h.id, 0.0) + 0.30 * (1.0 / (20 + rank))
-        ordered_cids = sorted(rrf, key=lambda cid_key: -rrf[cid_key])
-        return list(
-            dict.fromkeys(
-                position_of[cid_key]
-                for cid_key in ordered_cids
-                if cid_key in position_of
-            )
-        )[:top_k]
-    else:
-        hits = engine.retrieve(
-            row["question"],
-            tenant_id=tenant,
-            filt=_filter(mode, row),
-            record_access=False,
-        ).hits
+    hits = engine.retrieve(
+        row["question"],
+        tenant_id=tenant,
+        filt=_filter(mode, row),
+        record_access=False,
+    ).hits
     return list(
         dict.fromkeys(position_of[hit.id] for hit in hits if hit.id in position_of)
     )[:top_k]
@@ -361,7 +346,7 @@ def reader_template(cot: bool) -> str:
     return template
 
 
-def compiled_memory_plan(row: dict, top_k: int, mode: str):
+def compiled_memory_plan(row: dict, top_k: int, mode: str, *, token_budget: int = 4000):
     """Build a multi-granularity compiled memory plan using only system-visible session turns & dates."""
     q_dt = benchmark_timestamp(row["question_date"], "question_date")
     s_dts = [
@@ -385,6 +370,10 @@ def compiled_memory_plan(row: dict, top_k: int, mode: str):
         row["question_date"],
         q_dt,
         clean_sessions,
+        **({
+            "retrieved_indices": retrieve(row, top_k, mode),
+            "round_token_budget": token_budget,
+        } if mode == "dense" else {}),
     )
 
 
@@ -492,8 +481,8 @@ def run_one(row: dict, split: str, args: argparse.Namespace, key: str) -> dict:
     }
     evidence = row["_evidence_turns"]
     history_override: str | None = None
-    if args.context == "compiled":
-        plan = compiled_memory_plan(row, args.top_k, args.mode)
+    if args.context == "compiled" or args.mode == "dense":
+        plan = compiled_memory_plan(row, args.top_k, args.mode, token_budget=args.budgets[0])
         chunks = plan.chunks
         history_override = plan.compiled_history_text
         ordered_picked = [
@@ -696,9 +685,9 @@ def summarize(rows: list[dict], args: argparse.Namespace) -> dict:
         "embedding": f"{args.embed}:{args.embed_model}"
         if args.mode in {"dense", "compiler"}
         else None,
-        "context": args.context,
+        "context": "compiled" if args.mode == "dense" else args.context,
         "top_k": args.top_k if args.context in {"sessions", "compiled"} else None,
-        "budget": args.budgets[0] if args.context == "rounds" else None,
+        "budget": args.budgets[0] if args.mode == "dense" or args.context == "rounds" else None,
         "cot": not args.no_cot,
     } | provenance(args)
 
@@ -733,7 +722,7 @@ def _codex_manifest(
             "reasoning_effort": args.codex_reasoning_effort,
             "timeout_seconds": 180,
             "mode": args.mode,
-            "context": args.context,
+            "context": "compiled" if args.mode == "dense" else args.context,
             "top_k": args.top_k,
             "budgets": args.budgets,
             "cot": not args.no_cot,
@@ -901,7 +890,7 @@ def main() -> None:
     ap.add_argument(
         "--budget",
         default="4000",
-        help="reader context in tokens for --context rounds (a comma list with --dry-run)",
+        help="round packing budget for dense mode or --context rounds (a comma list with --dry-run)",
     )
     ap.add_argument(
         "--no-cot",
@@ -938,6 +927,8 @@ def main() -> None:
         help="retrieve and build prompts only, call no model (default/passages modes only)",
     )
     args = ap.parse_args()
+    if args.mode == "dense" and args.context == "sessions":
+        args.context = "compiled"
     if args.reader_rules:
         global READER_RULES
         READER_RULES = args.reader_rules.read_text(encoding="utf-8").strip()
@@ -954,9 +945,10 @@ def main() -> None:
         )
     if args.limit < 0 or args.top_k < 1 or args.workers < 1:
         ap.error("--limit must be non-negative; --top-k and --workers must be positive")
-    args.budgets = [
-        int(value) for value in str(args.budget).split(",") if value.strip()
-    ]
+    try:
+        args.budgets = [int(value) for value in str(args.budget).split(",") if value.strip()]
+    except ValueError:
+        ap.error("--budget must contain integer token counts")
     if not args.budgets or min(args.budgets) < 1:
         raise SystemExit("--budget must be positive token counts")
     if len(args.budgets) > 1 and not args.dry_run:
@@ -1046,6 +1038,8 @@ def main() -> None:
         if args.context == "compiled"
         else (f"top{args.top_k}" if args.context == "sessions" else f"rounds{args.budgets[0]}")
     )
+    if args.mode == "dense":
+        shape = f"compiled{args.top_k}-budget{args.budgets[0]}"
     model_name = (
         (args.codex_model or "codex-default")
         if args.inference_provider == "codex"
@@ -1213,7 +1207,7 @@ def main() -> None:
             }
         report = {
             "questions": len(new),
-            "context": args.context,
+            "context": "compiled" if args.mode == "dense" else args.context,
             "mode": args.mode,
             "seconds": round(time.perf_counter() - started, 1),
             "coverage": report,

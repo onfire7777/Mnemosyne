@@ -8,6 +8,7 @@ never a successful user task, and do not bypass promotion or privacy gates.
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import partial
 import json
 import hashlib
 import os
@@ -87,11 +88,15 @@ def valid_alternative(environment, alternative):
                     for name in files))
 
 
-def _limits():
+_PROCESS_LIMIT = 16
+
+
+def _limits(*, namespace_launcher=False):
     resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
     resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
-    resource.setrlimit(resource.RLIMIT_NPROC, (16, 16))
+    if not namespace_launcher:
+        resource.setrlimit(resource.RLIMIT_NPROC, (_PROCESS_LIMIT, _PROCESS_LIMIT))
     if sys.platform != "darwin":
         resource.setrlimit(resource.RLIMIT_AS, (536870912, 536870912))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -164,14 +169,14 @@ def _sandbox_command(command, directory):
     return None
 
 
-def _process(command, cwd, *, stdin=None, capture_root=None):
+def _process(command, cwd, *, stdin=None, capture_root=None, namespace_launcher=False):
     with TemporaryDirectory(prefix="mnemosyne-check-output-", dir=capture_root) as output_root:
         output_path = Path(output_root) / "result"
         with output_path.open("wb") as output:
             process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                 stdout=output, stderr=subprocess.STDOUT, env={"PATH": os.defpath, "PYTHONHASHSEED": "0",
                     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONDONTWRITEBYTECODE": "1", "TERM": "dumb"},
-                start_new_session=True, preexec_fn=_limits)
+                start_new_session=True, preexec_fn=partial(_limits, namespace_launcher=namespace_launcher))
             try:
                 process.communicate(stdin.encode() if stdin is not None else None, timeout=8)
             except subprocess.TimeoutExpired:
@@ -196,10 +201,18 @@ def _python_variant(environment, replacement):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
         runner = root / "mnemosyne_isolated_runner.py"
+        # Linux counts all processes for the host UID while bwrap creates the
+        # namespace. Install the same hard limit inside the trusted isolated
+        # interpreter before it imports or executes any captured code.
+        linux_namespace = sys.platform.startswith("linux")
+        preamble = (
+            f"import resource\nresource.setrlimit(resource.RLIMIT_NPROC, ({_PROCESS_LIMIT}, {_PROCESS_LIMIT}))\n"
+            if linux_namespace else ""
+        )
         # The observed test corpus is immutable between baseline and candidate.
         if environment.get("runner") == "pytest":
             dependency_paths = list({sysconfig.get_path("purelib"), sysconfig.get_path("platlib")})
-            runner.write_text("import contextlib,json,os,sys\n"
+            runner.write_text(preamble + "import contextlib,json,os,sys\n"
                 "sys.path.extend(" + repr(dependency_paths) + ")\n"
                 "with open(os.devnull,'w') as sink,contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):\n import pytest\n"
                 "sys.path[:0]=[sys.argv[1],os.path.join(sys.argv[1],'src')]\n"
@@ -216,7 +229,7 @@ def _python_variant(environment, replacement):
                 "print(json.dumps({'passed':r.passed,'failed':r.failed,'total':r.passed+r.failed,'failed_tests':r.ids,'exit_code':int(code)}))\n")
             selector = json.dumps(environment["tests"])
         else:
-            runner.write_text("import contextlib,json,os,sys,unittest\n"
+            runner.write_text(preamble + "import contextlib,json,os,sys,unittest\n"
                           "sys.path[:0]=[sys.argv[1],os.path.join(sys.argv[1],'src')]\n"
                           "with open(os.devnull,'w') as sink,contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):\n"
                           " selection=json.loads(sys.argv[2])\n"
@@ -231,7 +244,7 @@ def _python_variant(environment, replacement):
         command = _sandbox_command([str(Path(sys.executable).resolve()), "-I", "-S", str(runner), str(root), selector], root)
         if command is None:
             return {"status": "inconclusive", "reason": "os_sandbox_unavailable"}
-        result = _process(command, directory, capture_root=directory)
+        result = _process(command, directory, capture_root=directory, namespace_launcher=linux_namespace)
         if result.get("total") == 0:
             return {"status": "inconclusive", "reason": "no_tests_executed"}
         return result

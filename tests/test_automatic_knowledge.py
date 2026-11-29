@@ -207,3 +207,141 @@ def test_separate_sqlite_connections_publish_atomically(tmp_path, context):
         list(pool.map(lambda worker: worker.run_once(), workers))
     assert len(read_knowledge_context(first, context, 'Atlas')) == 1
     assert len(first.knowledge_page_list('tenant', tags=['automatic-knowledge'])) == 1
+
+
+def test_raw_repo_paths_without_durable_decisions_or_failure_modes_do_not_create_pages(engine, context):
+    for path in ('src/mnemosyne/context_composer.py', 'tests/foo.py', './bar/baz.py', 'schema.sql'):
+        fact(engine, f'{path} handles requests in mnemosyne.', 'handles', 'requests in mnemosyne', entity=path)
+        fact(engine, f'{path} requires pytest.', 'requires', 'pytest', entity=path)
+        fact(engine, f'{path} configuration port.', 'configuration.port', '8080', entity=path,
+             epistemic_class='observed_tool', projection_kind='project_observation', observation_kind='configuration')
+    for q in ('What does src/mnemosyne/context_composer.py do?', 'How is src/mnemosyne/context_composer.py tested?'):
+        engine.append_evidence(Evidence('tenant', 'alice', 'user', 'chat', q, trust_tier=1))
+    report = KnowledgeMaintenanceWorker(engine, context).run_once()
+    assert report['created'] == 0
+    assert engine.knowledge_page_list('tenant', tags=['automatic-knowledge']) == []
+
+
+def test_raw_repo_paths_with_durable_decisions_or_failure_modes_create_and_invalidate_pages(engine, context):
+    fact(engine, 'src/mnemosyne/context_composer.py decided to use compact handles.', 'decided',
+         'to use compact handles', entity='src/mnemosyne/context_composer.py')
+    pitfall_cid, _ = fact(engine, 'tests/foo.py pitfalls include shared cache.', 'pitfalls',
+                          'shared cache', entity='tests/foo.py')
+    fact(engine, 'tests/foo.py runs in CI.', 'runs', 'in CI', entity='tests/foo.py')
+    # Noise path topics should not starve real entity pages even with max_batch=3
+    fact(engine, 'src/mnemosyne/noisy.py uses helper.', 'uses', 'helper', entity='src/mnemosyne/noisy.py')
+    fact(engine, 'src/mnemosyne/noisy.py calls util.', 'calls', 'util', entity='src/mnemosyne/noisy.py')
+    seed(engine)
+
+    worker = KnowledgeMaintenanceWorker(engine, context, max_batch=3)
+    report = worker.run_once()
+    assert report['created'] == 3
+    pages = {p.title: p for p in engine.knowledge_page_list('tenant', tags=['automatic-knowledge'], status='active')}
+    assert set(pages) == {'src/mnemosyne/context_composer.py', 'tests/foo.py', 'Atlas'}
+    assert '## Decisions' in pages['src/mnemosyne/context_composer.py'].content_markdown
+    assert '## Known failure modes' in pages['tests/foo.py'].content_markdown
+
+    # Retracting the durable failure mode invalidates the raw-path page even if a non-durable fact remains.
+    engine.forget('tenant', pitfall_cid)
+    worker.run_once()
+    foo_page = engine.knowledge_page_get('tenant', pages['tests/foo.py'].page_id)
+    assert foo_page.status == 'stale'
+    assert read_knowledge_context(engine, context, 'tests foo') == []
+
+
+def test_read_knowledge_context_idf_and_title_coverage_rejects_mnemosyne_path_pollution(engine, context):
+    seed(engine)
+    for path in (
+        'src/mnemosyne/context_composer.py',
+        'src/mnemosyne/retrieval.py',
+        'src/mnemosyne/pipeline.py',
+        'mnemosyne/foo',
+    ):
+        fact(engine, f'{path} decided on streaming in mnemosyne.', 'decided',
+             'on streaming in mnemosyne', entity=path)
+    # Also seed another user's mnemosyne pages to ensure IDF is user-scoped.
+    for idx in range(5):
+        fact(engine, f'src/mnemosyne/bob_{idx}.py decided on bob.', 'decided', 'on bob',
+             user='bob', entity=f'src/mnemosyne/bob_{idx}.py')
+
+    assert KnowledgeMaintenanceWorker(engine, context).run_once()['created'] == 5
+    bob_ctx = replace(context, user_id='bob')
+    assert KnowledgeMaintenanceWorker(engine, bob_ctx).run_once()['created'] == 5
+
+    assert read_knowledge_context(engine, context, 'Fix recall bug in mnemosyne') == []
+    assert read_knowledge_context(engine, context, 'mnemosyne recall') == []
+    assert read_knowledge_context(engine, context, 'mnemosyne') == []
+
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'Atlas')] == ['Atlas']
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'What do we know about Atlas?')] == ['Atlas']
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'context composer')] == ['src/mnemosyne/context_composer.py']
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'mnemosyne foo')] == ['mnemosyne/foo']
+
+
+def test_read_knowledge_context_single_path_page_and_hashing_vs_real_semantic_gating(engine, context):
+    from mnemosyne.hosts.query_embedding import ScopedQueryEmbeddingProvider
+    from mnemosyne.retrieval import HashingEmbeddingProvider
+
+    fact(engine, 'mnemosyne/foo decided on compact format.', 'decided', 'on compact format', entity='mnemosyne/foo')
+    assert KnowledgeMaintenanceWorker(engine, context).run_once()['created'] == 1
+
+    # Single-page corpus still rejects partial generic token match on raw repo path.
+    assert read_knowledge_context(engine, context, 'mnemosyne') == []
+    assert read_knowledge_context(engine, context, 'Fix recall bug in mnemosyne') == []
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'mnemosyne foo')] == ['mnemosyne/foo']
+
+    # Wrapped HashingEmbeddingProvider must not enable semantic-only rescue.
+    engine.adapters = replace(engine.adapters, embedding=ScopedQueryEmbeddingProvider(HashingEmbeddingProvider(dims=256)))
+    fact(engine, 'Atlas uses NATS.', 'uses', 'NATS')
+    fact(engine, 'Atlas runs Debian.', 'runs', 'Debian')
+    assert KnowledgeMaintenanceWorker(engine, context).run_once()['created'] == 1
+    assert read_knowledge_context(engine, context, 'Fix recall bug in mnemosyne') == []
+
+    # Non-hashing semantic provider rescues >= 0.45 cosine and rejects < 0.45.
+    class SemanticProvider:
+        name, dims = 'test-semantic', 3
+
+        def embed_sensitive(self, text):
+            if 'NATS' in text or 'messaging' in text:
+                return [1.0, 0.0, 0.0]
+            if 'low' in text:
+                return [0.2, 0.2, 0.96]
+            return [0.0, 1.0, 0.0]
+
+    engine.adapters = replace(engine.adapters, embedding=SemanticProvider())
+    KnowledgeMaintenanceWorker(engine, context).run_once()
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'What powers messaging?')] == ['Atlas']
+    assert read_knowledge_context(engine, context, 'unrelated low similarity query') == []
+
+
+def test_short_segment_raw_paths_and_body_overlap_gating_and_slash_entities(engine, context):
+    # Legitimate slash/brand entities still create Knowledge Pages when non-raw.
+    for entity in ('CI/CD', 'TCP/IP', 'macOS/Linux', 'React/Next.js', 'TypeScript/Node.js', 'Angular.js'):
+        fact(engine, f'{entity} runs reliably.', 'runs', 'reliably', entity=entity)
+        fact(engine, f'{entity} uses standard tooling.', 'uses', 'standard tooling', entity=entity)
+    assert KnowledgeMaintenanceWorker(engine, context).run_once()['created'] == 6
+    for entity in ('CI/CD', 'TCP/IP', 'macOS/Linux', 'React/Next.js', 'TypeScript/Node.js', 'Angular.js'):
+        assert [p['title'] for p in read_knowledge_context(engine, context, entity)] == [entity]
+
+    # Short-segment raw paths (mnemosyne/a, ./c/d.py) with durable decisions still require multi-term match.
+    fact(engine, 'mnemosyne/a decided on compact output.', 'decided', 'on compact output', entity='mnemosyne/a')
+    fact(engine, './c/d.py decided on strict parsing.', 'decided', 'on strict parsing', entity='./c/d.py')
+    fact(engine, 'src/mnemosyne/a.py decided to fix timeouts in mnemosyne.', 'decided',
+         'to fix timeouts in mnemosyne', entity='src/mnemosyne/a.py')
+    fact(engine, 'src/mnemosyne/context_composer.py decided on streaming in mnemosyne.', 'decided',
+         'on streaming in mnemosyne', entity='src/mnemosyne/context_composer.py')
+    fact(engine, 'src/mnemosyne/retrieval.py decided on dense scores in mnemosyne.', 'decided',
+         'on dense scores in mnemosyne', entity='src/mnemosyne/retrieval.py')
+
+    assert KnowledgeMaintenanceWorker(engine, context, max_batch=12).run_once()['created'] == 5
+    titles = {p.title for p in engine.knowledge_page_list('tenant', tags=['automatic-knowledge'], status='active')}
+    assert './c/d.py' in titles
+
+    # Single-token / generic-verb overlap must NOT admit short-segment or body-overlap raw paths.
+    assert read_knowledge_context(engine, context, 'mnemosyne') == []
+    assert read_knowledge_context(engine, context, 'py') == []
+    assert read_knowledge_context(engine, context, 'Fix recall bug in mnemosyne') == []
+
+    # Specific queries targeting context_composer.py still succeed.
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'context composer')] == ['src/mnemosyne/context_composer.py']
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'context composer mnemosyne')] == ['src/mnemosyne/context_composer.py']

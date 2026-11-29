@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from numbers import Real
 from typing import Any
@@ -780,3 +780,187 @@ def calibrate_retrieval_decision_confidence(
     return max(0.0, min(0.91, eq * multiplier))
 
 
+def _is_neural_rerank_metadata(metadata: Mapping[str, Any] | None) -> bool:
+    """Return True when hit metadata carries neural cross-encoder/reranker provenance."""
+    if not isinstance(metadata, Mapping):
+        return False
+    if "rerank_is_neural" in metadata:
+        return metadata.get("rerank_is_neural") is True
+    return metadata.get("reranker") == "http-reranker"
+
+
+def _derive_neural_logit(val: float) -> float:
+    """Convert a [0, 1] neural probability/similarity score into a clamped logit."""
+    if val < 0.0 or val > 1.0:
+        return val
+    if val <= 1e-17:
+        return -40.0
+    if val >= 1.0 - 1e-16:
+        return 40.0
+    return max(-40.0, min(40.0, math.log(val / (1.0 - val))))
+
+
+def resolve_neural_rerank_logit(
+    metadata: Mapping[str, Any] | None, *, hit_score: Any = None
+) -> float | None:
+    """Resolve a finite neural cross-encoder logit from hit metadata or score."""
+    if not _is_neural_rerank_metadata(metadata):
+        return None
+    assert metadata is not None
+    score_kind = str(metadata.get("rerank_score_kind") or "similarity").strip().lower()
+    if score_kind != "logit":
+        return None
+    raw_present = "rerank_raw_score" in metadata and metadata["rerank_raw_score"] is not None
+    if raw_present:
+        raw_val = metadata["rerank_raw_score"]
+        return float(raw_val) if _is_finite_number(raw_val) else None
+    sim_present = "rerank_score" in metadata and metadata["rerank_score"] is not None
+    if sim_present:
+        sim_val = metadata["rerank_score"]
+        return _derive_neural_logit(float(sim_val)) if _is_finite_number(sim_val) else None
+    if hit_score is not None and _is_finite_number(hit_score):
+        return _derive_neural_logit(float(hit_score))
+    return None
+
+
+def neural_rerank_margin_signal(hits: Sequence[Any]) -> dict[str, Any]:
+    """Extract finite/non-finite neural reranker logit & similarity margin signals from top hits."""
+    has_neural = False
+    has_nonfinite = False
+    logits: list[float] = []
+    sims: list[float] = []
+    raws: list[float] = []
+    observed_kinds: list[str] = []
+
+    for hit in hits[:5]:
+        meta = getattr(hit, "metadata", None)
+        if not isinstance(meta, Mapping) or not _is_neural_rerank_metadata(meta):
+            continue
+        has_neural = True
+        score_kind = str(meta.get("rerank_score_kind") or "similarity").strip().lower()
+        observed_kinds.append(score_kind)
+
+        raw_present = "rerank_raw_score" in meta and meta["rerank_raw_score"] is not None
+        if raw_present:
+            raw_val = meta["rerank_raw_score"]
+            if not _is_finite_number(raw_val):
+                has_nonfinite = True
+            else:
+                if score_kind == "logit":
+                    logits.append(float(raw_val))
+                else:
+                    raws.append(float(raw_val))
+
+        sim_present = "rerank_score" in meta and meta["rerank_score"] is not None
+        if sim_present:
+            sim_val = meta["rerank_score"]
+            if not _is_finite_number(sim_val):
+                has_nonfinite = True
+            elif score_kind != "logit":
+                sims.append(float(sim_val))
+            elif not raw_present:
+                logits.append(_derive_neural_logit(float(sim_val)))
+
+        hit_score = getattr(hit, "score", None)
+        if hit_score is not None and not _is_finite_number(hit_score):
+            has_nonfinite = True
+        elif (
+            not raw_present
+            and not sim_present
+            and hit_score is not None
+            and _is_finite_number(hit_score)
+        ):
+            if score_kind == "logit":
+                logits.append(_derive_neural_logit(float(hit_score)))
+            else:
+                sims.append(float(hit_score))
+
+    resolved_kind = (
+        "logit"
+        if logits or ("logit" in observed_kinds and not sims)
+        else ("similarity" if observed_kinds else None)
+    )
+    top_logit = max(logits[:3]) if logits else None
+    p_ce = (
+        1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, top_logit))))
+        if top_logit is not None
+        else None
+    )
+    sorted_logits = sorted(logits, reverse=True)
+    margin = (
+        (sorted_logits[0] - sorted_logits[1])
+        if len(sorted_logits) >= 2
+        else (sorted_logits[0] if sorted_logits else None)
+    )
+    top_sim = max(sims[:3]) if sims else None
+    top_raw = max(raws[:3]) if raws else None
+
+    return {
+        "has_neural": has_neural,
+        "has_nonfinite": has_nonfinite,
+        "score_kind": resolved_kind,
+        "top_logit": top_logit,
+        "p_ce": p_ce,
+        "margin": margin,
+        "top_sim": top_sim,
+        "top_raw": top_raw,
+    }
+
+
+def calibrate_neural_margin_confidence(
+    hits: Sequence[Any],
+    *,
+    base_confidence: float,
+    isotonic_calibrator: IsotonicCalibrator | None = None,
+) -> tuple[float, dict[str, Any]]:
+    """Fail closed on non-finite neural scores and cap negative-margin neural hits without inflating positives."""
+    base = _bounded_unit(base_confidence, default=0.0)
+    signal = neural_rerank_margin_signal(hits)
+    if signal["has_nonfinite"]:
+        return 0.0, {**signal, "calibrated_applied": True, "reason": "nonfinite_neural_score"}
+    if not signal["has_neural"]:
+        return base, {**signal, "calibrated_applied": False}
+
+    if signal["score_kind"] == "logit" and signal["top_logit"] is not None:
+        top_logit = float(signal["top_logit"])
+        if top_logit < 0.0:
+            p_ce = float(signal["p_ce"])
+            p_cal = isotonic_calibrator.predict(p_ce) if isotonic_calibrator is not None else p_ce
+            capped = min(base, max(0.0, min(1.0, 0.85 * p_cal)))
+            return capped, {
+                **signal,
+                "p_cal": p_cal,
+                "calibrated_applied": True,
+                "reason": "negative_logit",
+            }
+    elif signal["score_kind"] != "logit" and signal["top_sim"] is not None:
+        top_sim = float(signal["top_sim"])
+        top_raw = signal["top_raw"]
+        if top_sim < 0.35 or (top_raw is not None and float(top_raw) < 0.0):
+            p_raw = max(0.0, min(1.0, top_sim))
+            p_cal = isotonic_calibrator.predict(p_raw) if isotonic_calibrator is not None else p_raw
+            capped = min(base, max(0.0, min(1.0, 0.85 * p_cal)))
+            return capped, {
+                **signal,
+                "p_cal": p_cal,
+                "calibrated_applied": True,
+                "reason": "negative_similarity_margin",
+            }
+
+    return base, {**signal, "calibrated_applied": False}
+
+
+def fit_isotonic_calibrator_from_examples(
+    examples: Sequence[CalibrationExample | Mapping[str, Any]],
+) -> IsotonicCalibrator:
+    """Fit an IsotonicCalibrator from validated CalibrationExample rows or mappings."""
+    parsed = [
+        ex if isinstance(ex, CalibrationExample) else CalibrationExample.from_mapping(dict(ex))
+        for ex in examples
+    ]
+    if not parsed:
+        raise ValueError("isotonic fitting requires at least one calibration example")
+    return IsotonicCalibrator.fit(
+        [ex.confidence for ex in parsed],
+        [ex.correct for ex in parsed],
+    )

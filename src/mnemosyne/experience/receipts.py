@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 
 ROUTE_OF_CHANNEL = {
@@ -33,6 +34,28 @@ def digest(value: object) -> str:
             value, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def reporting_references(items):
+    """Give each served item its reporting field and an unambiguous receipt-local ID."""
+    fields = {"item": "used_items", "lesson": "used_lessons", "skill": "used_skills",
+              "procedure": "used_skills", "chunk": "used_skills"}
+    occupied = {row["item_id"] for row in items}
+    references = {}
+    next_handle = 1
+    for row in items:
+        identifier = row["item_id"]
+        field = fields.get(row["kind"])
+        if not field or identifier in references:
+            continue
+        reference = identifier
+        if re.fullmatch(r"[0-9a-fA-F]{64}", identifier):
+            while f"[M{next_handle}]" in occupied:
+                next_handle += 1
+            reference = f"[M{next_handle}]"
+            next_handle += 1
+        references[identifier] = (field, reference)
+    return references
 
 
 def source_segment_id(tenant: str, user: str, session: str, actor: str) -> str:

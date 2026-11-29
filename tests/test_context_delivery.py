@@ -158,3 +158,145 @@ def test_completed_authenticated_turn_feeds_working_memory_once():
     assert rows[0].content == args['user_text']
     engine.forget('t', rows[0].evidence_ids[0])
     assert tools.observe_turn(**args)['working_item_ids'] == []
+
+
+def test_codex_adapter_prefers_compiled_context_with_budget_and_fallback(tmp_path):
+    responses = iter(
+        [
+            {
+                "receipt_id": "r-compiled",
+                "compiled_context": {
+                    "text": "### Compiled Memory Context (Reference Date: 2026-05-10 (Sun))\n- [USER] Line one (sources: [S1])\n- [USER] Line two " + ("x" * 200) + " (sources: [S2])",
+                },
+                "context_delivery": {"delivery_byte_budget": 120},
+                "_context_text": "fallback raw json",
+            },
+            {
+                "receipt_id": "r-cap",
+                "compiled_context": {"text": "### Compiled Memory Context\n- [USER] Refreshed compact [S1]"},
+                "_context_text": "fallback cap json",
+            },
+        ]
+    )
+
+    def invoke(facade, name, arguments, session_id):
+        return next(responses)
+
+    adapter = CodexAdapter(
+        state_dir=tmp_path / "state",
+        tenant_id="t",
+        user_id="u",
+        open_facade=lambda: nullcontext(SimpleNamespace()),
+        locked=nullcontext,
+        invoke=invoke,
+        transcript_root=tmp_path / "transcripts",
+        report_command=["python", "report.py"],
+    )
+    first = adapter.handle(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s1",
+            "turn_id": "t1",
+            "prompt": "Check Atlas",
+            "available_tools": ["read"],
+        }
+    )
+    additional = first["hookSpecificOutput"]["additionalContext"]
+    assert "Line one (sources: [S1])" in additional
+    assert "Line two" not in additional
+    assert token_bound(additional) <= 120
+    assert additional.count("[") == additional.count("]")
+
+    caps_context = next(responses)
+    assert (
+        CodexAdapter._context_text(caps_context)
+        == "### Compiled Memory Context\n- [USER] Refreshed compact [S1]"
+    )
+    assert (
+        CodexAdapter._context_text(
+            {
+                "compiled_context": {"text": "### Compiled Memory Context\n- [USER] Entry [S1]"},
+                "context_delivery": {"delivery_byte_budget": 0},
+                "_context_text": "fallback",
+            }
+        )
+        == ""
+    )
+    assert (
+        CodexAdapter._context_text(
+            {
+                "compiled_context": {"text": "### Compiled Memory Context\n- [USER] Entry [S1]"},
+                "context_delivery": {"delivery_byte_budget": False},
+            }
+        )
+        == "### Compiled Memory Context\n- [USER] Entry [S1]"
+    )
+
+
+def test_compiled_host_context_preserves_admitted_profile_and_verification_at_both_budgets():
+    from mnemosyne.compiler_context import compile_host_sections
+
+    first, second = "a" * 64, "b" * 64
+    profile = {"authoritative": [{"id": "u1", "source_evidence_cids": [first], "kind": "hard_instruction", "statement": "Keep the café source."}],
+               "inferred": [], "support_strategies": []}
+    request = {"id": "v1", "kind": "goal_comparison", "content": "Verify the receipt.", "receipt_id": "r1", "source_cids": [first, second]}
+    packet = {"user_model": profile, "verification_requests": [request], "receipt_id": "r1",
+              "hits": [{"id": "h", "kind": "evidence", "text": "The café source lists beans.", "metadata": {}}]}
+    composed = compose_context("café beans", packet, 2000)
+    assert composed["packet"]["user_model"] and composed["packet"]["verification_requests"]
+    digest = "### Compiled Memory Context\n- [USER] The café source lists beans. [S1]"
+    context = {**packet, "verification_requests": [request, {"kind": "policy_variant", "id": "hidden"}],
+               "compiled_context": {"text": digest}, "_context_text": composed["text"],
+               "context_delivery": {"delivery_byte_budget": 2000}}
+    sections, handles = compile_host_sections(context, {"[S1]": first})
+    assert handles == {"[S1]": first, "[S2]": second}
+    assert sections["verification_requests"][0]["source_cids"] == ["[S1]", "[S2]"]
+    delivered = CodexAdapter._context_text(context)
+    assert first not in delivered and second not in delivered
+    assert context["verification_requests"][0]["source_cids"] == [first, second]
+    assert all(s in delivered for s in (digest, "Keep the café source.", "Verify the receipt.", "r1"))
+    assert "hidden" not in delivered
+    context["compiled_context"]["text"] = digest + " detail" * 300
+    context["context_delivery"]["delivery_byte_budget"] = token_bound(composed["text"])
+    assert CodexAdapter._context_text(context) == composed["text"]
+
+
+@pytest.mark.parametrize(("kind", "query"), [
+    ("lesson", "Format the build summary"),
+    ("item", "What is the deployment date for the build summary?"),
+])
+def test_compiled_host_reports_the_memory_identified_in_delivered_text(tmp_path, kind, query):
+    import re
+    from tests.test_codex_lifecycle import LocalHost
+
+    host = LocalHost(tmp_path)
+    host.adapter.report_command = ["python", "/local/report.py", "--report-use"]
+    tools = MemoryTools(host.engine)
+    host.adapter.invoke = lambda facade, name, args, session: getattr(tools, name)(
+        "t", "u", **args, session_identity=_identity(session))
+    host.engine.policy.learning_exploration_rate = 1
+    old = host.runtime.observe_turn("t", "u", "earlier", "Format the build summary", "Draft")
+    host.runtime.record_signal("t", episode_id=old["episode_id"], kind="correction", value=-1,
+                               evidence="Use JSON for build summaries.", final=True)
+    host.runtime.consolidate("t")
+    output = host.event("UserPromptSubmit", turn_id="turn", prompt=query)
+    text = output["hookSpecificOutput"]["additionalContext"]
+    assert "### Compiled Memory Context" in text
+    controls = json.loads(text.splitlines()[1])
+    receipt = controls["receipt_id"]
+    reporting = controls["memory_use_reporting"]
+    assert reporting["command"] == host.adapter.report_command
+    assert (reporting["session_id"], reporting["turn_id"]) == ("session", "turn")
+    field = "used_lessons" if kind == "lesson" else "used_items"
+    line = next(line for line in text.splitlines()
+                if f"({field}:" in line and "Use JSON for build summaries." in line)
+    handle = re.search(r"\[M\d+\]", line).group()
+    rows = host.runtime.writer.read("t")["receipts"][receipt]["items"]
+    expected, = [row["item_id"] for row in rows if row["kind"] == kind]
+    assert expected not in line
+    report = host.event("MemoryUse", receipt_id=receipt, **{field: [handle]},
+                        verifications=[{f"{kind}_id": handle, "call_id": "check", "check_id": "date"}])
+    assert report[field] == [expected]
+    assert not report["verified"]
+    with pytest.raises(ValueError, match="served by this receipt"):
+        host.event("MemoryUse", receipt_id=receipt, used_items=["[M99999]"])

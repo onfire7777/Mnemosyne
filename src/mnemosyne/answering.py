@@ -1196,6 +1196,18 @@ class GroundedAnswerOrchestrator:
             filt=retrieve_filter,
             record_access=False,
         )
+        floor = result.explain.get("answer_grounding_floor", {})
+        if (
+            result.abstained and floor.get("active") and floor.get("grounded_support_count", 0)
+            and any(hit.kind in {"observation", "knowledge_page", "assertion"} for hit in result.hits)
+        ):
+            # A fact can appear alongside several derived copies after consolidation.
+            # Re-evaluate the authorized source passages under the same grounding gates.
+            result = self.engine.retrieve(
+                query, tenant_id=context.tenant_id, branch=context.branch, deep=True,
+                filt={**context.to_filter(), "query_mode": "passages", "include_synthesized": False},
+                record_access=False,
+            )
         if result.abstained:
             # Incomplete first-hop coverage is exactly why a decomposer needs
             # another hop. Keep hard grounding gates, but defer answerability
@@ -1252,7 +1264,10 @@ class GroundedAnswerOrchestrator:
                 continue
             if hit.kind not in {"assertion", "relation", "preference"}:
                 raise ValueError("retrieval returned an unknown hit kind")
-            source_cids = _strict_source_cids(hit.metadata.get("source_evidence_cids"))
+            raw_source_cids = hit.metadata.get("source_evidence_cids")
+            source_cids = _strict_source_cids(
+                raw_source_cids if raw_source_cids is not None else hit.provenance
+            )
             if set(str(cid) for cid in hit.provenance) != set(source_cids):
                 raise ValueError("projection hit provenance is inconsistent")
             referenced.update(source_cids)

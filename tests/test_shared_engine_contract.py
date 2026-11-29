@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 from collections.abc import Iterator
@@ -5597,3 +5598,222 @@ def _discard(engine: Any, name: str, tenant: str) -> None:
         engine.discard(name, tenant_id=tenant)
     except TypeError:
         engine.discard(name)
+
+
+def _signature_shape(fn: Any) -> tuple[list[tuple[str, Any, bool]], dict[str, tuple[Any, bool]]]:
+    sig = inspect.signature(fn)
+    positional: list[tuple[str, Any, bool]] = []
+    kwonly: dict[str, tuple[Any, bool]] = {}
+    for param in sig.parameters.values():
+        has_default = param.default is not inspect.Parameter.empty
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        ):
+            positional.append((param.name, param.kind, has_default))
+        elif param.kind is inspect.Parameter.KEYWORD_ONLY:
+            kwonly[param.name] = (param.kind, has_default)
+        elif param.kind is inspect.Parameter.VAR_KEYWORD:
+            kwonly[f"**{param.name}"] = (param.kind, True)
+    return positional, kwonly
+
+
+def test_memory_engine_protocol_conformance(
+    engine_bundle: tuple[Any, str, str],
+) -> None:
+    from mnemosyne.engine import MemoryEngine
+
+    engine, tenant, user = engine_bundle
+    assert isinstance(engine, MemoryEngine)
+    proto_methods = [
+        name
+        for name, value in MemoryEngine.__dict__.items()
+        if not name.startswith("_") and callable(value)
+    ]
+    missing = [name for name in proto_methods if not callable(getattr(engine, name, None))]
+    assert missing == []
+
+    mismatches: list[str] = []
+    for name in proto_methods:
+        proto_pos, proto_kw = _signature_shape(getattr(MemoryEngine, name))
+        impl_pos, impl_kw = _signature_shape(getattr(type(engine), name))
+        if proto_pos != impl_pos:
+            mismatches.append(f"{name} positional: {proto_pos} != {impl_pos}")
+            continue
+        public_impl_kw = {
+            k: v
+            for k, v in impl_kw.items()
+            if not (k.startswith("_") and v[1] is True)
+        }
+        if proto_kw != public_impl_kw:
+            mismatches.append(f"{name} kwonly: {proto_kw} != {public_impl_kw}")
+    assert mismatches == []
+
+    _append_evidence(engine, tenant, user, "protocol verification baseline evidence")
+    dims = engine.stored_embedding_dims()
+    assert dims is None or isinstance(dims, int)
+    evidence_rows = engine.main_evidence(tenant)
+    assert len(evidence_rows) >= 1
+
+    # Retired evidence must be excluded from main_evidence across all backends,
+    # and save_document_record must accept default expected_revision=None.
+    created_at = datetime(2024, 1, 1, tzinfo=UTC)
+    with engine.source_transaction(tenant, "main"):
+        active_cid = engine.append_evidence(
+            Evidence(
+                tenant_id=tenant,
+                user_id=user,
+                actor="user",
+                source_type="document",
+                content="active document segment",
+                document_segment_id="doc/active",
+                created_at=created_at,
+            ),
+            branch="main",
+        )
+        retired_cid = engine.append_evidence(
+            Evidence(
+                tenant_id=tenant,
+                user_id=user,
+                actor="user",
+                source_type="document",
+                content="retired document segment",
+                document_segment_id="doc/retired",
+                created_at=created_at,
+            ),
+            branch="main",
+        )
+        doc_v1 = {
+            "schema_version": 1,
+            "tenant_id": tenant,
+            "branch": "main",
+            "owner_id": user,
+            "document_id": "protocol-doc",
+            "revision": 1,
+            "created_at": created_at.isoformat(),
+            "updated_at": "2024-01-01T00:00:00+00:00",
+            "deleted": False,
+            "settings": {},
+            "segments": [
+                {"segment_id": "doc/active", "cid": active_cid},
+                {"segment_id": "doc/retired", "cid": retired_cid},
+            ],
+            "retired_segments": [],
+            "receipts": [
+                {
+                    "operation_id": "op-1",
+                    "action": "create",
+                    "revision": 1,
+                    "request_hash": "1" * 64,
+                }
+            ],
+        }
+        saved_v1 = engine.save_document_record(tenant, user, "protocol-doc", doc_v1)
+        doc_v2 = {
+            **saved_v1,
+            "revision": 2,
+            "updated_at": "2024-01-02T00:00:00+00:00",
+            "segments": [{"segment_id": "doc/active", "cid": active_cid}],
+            "retired_segments": [{"segment_id": "doc/retired", "cid": retired_cid}],
+            "receipts": [
+                *saved_v1["receipts"],
+                {
+                    "operation_id": "op-2",
+                    "action": "replace",
+                    "revision": 2,
+                    "request_hash": "2" * 64,
+                },
+            ],
+        }
+        engine.save_document_record(
+            tenant,
+            user,
+            "protocol-doc",
+            doc_v2,
+            expected_revision=saved_v1["revision"],
+        )
+
+    main_cids = {ev.cid for ev in engine.main_evidence(tenant)}
+    assert active_cid in main_cids
+    assert retired_cid not in main_cids
+
+    routed = engine.retrieve_with_route("protocol verification", tenant_id=tenant)
+    assert "route" in routed.explain
+    rendered = engine.assemble_system_prompt(
+        tenant_id=tenant, hits=routed.hits, sink="data_context"
+    )
+    assert isinstance(rendered, str)
+    assert engine.assemble_system_prompt(tenant_id=tenant, hits=[]) == ""
+
+    for bad_status in ([], {}):
+        with pytest.raises(ValueError, match="status must be active or expired"):
+            WorkingMemoryItem(
+                item_id="wm-bad-status",
+                tenant_id=tenant,
+                session_id="sess-1",
+                user_id=user,
+                agent_id="agent-1",
+                kind="active_goal",
+                task_id="task-1",
+                content="Check status validation",
+                created_at=created_at,
+                expires_at=created_at + timedelta(hours=1),
+                evidence_ids=[active_cid],
+                status=bad_status,  # type: ignore[arg-type]
+            )
+    engine.close()
+
+
+def test_shared_knowledge_source_batch_returns_external_user_id(
+    engine_bundle: tuple[Any, str, str],
+) -> None:
+    engine, tenant, _ = engine_bundle
+    external_user = "user-1"
+    ev_cid = _append_evidence(engine, tenant, external_user, "Alice prefers dark roast coffee.")
+    cited_assertion = Assertion(
+        tenant_id=tenant,
+        user_id=external_user,
+        branch="main",
+        subject="Alice",
+        predicate="coffee_preference",
+        object="dark roast",
+        confidence=0.95,
+        source_evidence_cids=[ev_cid],
+        status="active",
+        access_policy={"tenant": tenant},
+    )
+    uncited_assertion = Assertion(
+        tenant_id=tenant,
+        user_id=external_user,
+        branch="main",
+        subject="Alice",
+        predicate="tea_preference",
+        object="matcha",
+        confidence=0.9,
+        source_evidence_cids=[],
+        status="active",
+        access_policy={"tenant": tenant},
+    )
+    cited_id = engine.upsert_assertion(cited_assertion)
+    uncited_id = engine.upsert_assertion(uncited_assertion)
+
+    ev_rows = engine.knowledge_source_batch(tenant, "main", collection="evidence")
+    assert len(ev_rows) == 1
+    assert ev_rows[0]["cid"] == ev_cid
+    assert ev_rows[0]["user_id"] == external_user
+
+    assertion_rows = engine.knowledge_source_batch(tenant, "main", collection="assertions")
+    by_id = {row["id"]: row for row in assertion_rows}
+    assert cited_id in by_id
+    assert uncited_id in by_id
+    assert by_id[cited_id]["user_id"] == external_user
+    assert by_id[uncited_id]["user_id"] == external_user
+
+    if "live_db" in engine_capabilities(engine):
+        mm_rows = engine.mental_model_source_rows(
+            tenant,
+            [("assertions", "main", cited_id), ("assertions", "main", uncited_id)],
+        )
+        assert [row["record"]["user_id"] for row in mm_rows] == [external_user, external_user]
+    engine.close()

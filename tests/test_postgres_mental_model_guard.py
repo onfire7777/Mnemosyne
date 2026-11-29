@@ -280,3 +280,208 @@ def test_source_write_lock_uses_tenant_scoped_advisory_key_not_table_lock(backen
     assert params_a != params_b
     assert not any(s.startswith("LOCK TABLE") for s, _ in conn_a.statements + conn_b.statements)
 
+
+def test_knowledge_page_create_and_update_inside_mental_model_guard_avoid_exclusive_lock_and_ddl(
+    backend, monkeypatch
+):
+    from mnemosyne.knowledge_pages import KnowledgePage
+    from mnemosyne.models import utc_now
+
+    engine, connections = backend
+    pages: dict[str, dict[str, Any]] = {}
+    original = Cursor.execute
+
+    def kp_execute(cursor, sql, params=None):
+        norm = " ".join(sql.split())
+        if "FROM knowledge_pages" in norm and "path =" in norm and "page_id !=" not in norm:
+            cursor.conn.statements.append((norm, params))
+            path = params[2]
+            cursor.rows = [
+                row for row in pages.values()
+                if row["path"] == path and row["status"] not in {"retired", "archived"}
+            ]
+            return
+        if "FROM knowledge_pages" in norm and "page_id !=" in norm:
+            cursor.conn.statements.append((norm, params))
+            path, page_id = params[2], params[3]
+            cursor.rows = [
+                row for row in pages.values()
+                if row["path"] == path and row["page_id"] != page_id
+                and row["status"] not in {"retired", "archived"}
+            ]
+            return
+        if "FROM knowledge_pages" in norm and "page_id = %s" in norm:
+            cursor.conn.statements.append((norm, params))
+            page_id = params[2]
+            cursor.rows = [copy.deepcopy(pages[page_id])] if page_id in pages else []
+            return
+        if norm.startswith("INSERT INTO knowledge_pages"):
+            cursor.conn.statements.append((norm, params))
+            now = utc_now()
+            pages[params[2]] = {
+                "page_id": params[2],
+                "tenant_id": params[0],
+                "branch": params[1],
+                "user_id": params[3],
+                "path": params[4],
+                "title": params[5],
+                "content_markdown": params[6],
+                "source_observation_ids": list(params[7]),
+                "source_assertion_ids": list(params[8]),
+                "source_evidence_cids": list(params[9]),
+                "tags": [],
+                "version": int(params[11]),
+                "status": params[12],
+                "trust_tier": int(params[13]),
+                "sensitivity": int(params[14]),
+                "access_policy": {"tenant": "t"},
+                "maintenance": {},
+                "created_at": now,
+                "updated_at": now,
+            }
+            cursor.rows = []
+            return
+        if norm.startswith("UPDATE knowledge_pages SET"):
+            cursor.conn.statements.append((norm, params))
+            page_id = params[-1]
+            row = copy.deepcopy(pages[page_id])
+            row.update({
+                "user_id": params[0],
+                "path": params[1],
+                "title": params[2],
+                "content_markdown": params[3],
+                "version": int(params[8]),
+                "status": params[9],
+                "updated_at": utc_now(),
+            })
+            pages[page_id] = row
+            cursor.rows = [copy.deepcopy(row)]
+            return
+        return original(cursor, sql, params)
+
+    class OpCursor(Cursor):
+        rowcount = 1
+
+        def execute(self, sql, params=None):
+            norm = " ".join(sql.split())
+            self.conn.statements.append((norm, params))
+            self.rows = []
+            if "FROM information_schema.columns" in norm or "FROM pg_indexes" in norm:
+                self.rows = [{"1": 1}]
+
+    monkeypatch.setattr(Cursor, "rowcount", 1, raising=False)
+    monkeypatch.setattr(Cursor, "execute", kp_execute)
+    with engine.mental_model_guard("t"):
+        page = KnowledgePage(
+            page_id="kp-guard-1",
+            tenant_id="t",
+            user_id="u",
+            path="docs/launch",
+            title="Launch",
+            content_markdown="# Launch",
+            access_policy={"tenant": "t"},
+        )
+        assert engine.knowledge_page_create(page) == "kp-guard-1"
+        updated = KnowledgePage(
+            page_id="kp-guard-1",
+            tenant_id="t",
+            user_id="u",
+            path="docs/launch",
+            title="Launch v2",
+            content_markdown="# Launch v2",
+            access_policy={"tenant": "t"},
+        )
+        saved = engine.knowledge_page_update(updated, expected_version=1)
+        assert saved.version == 2
+
+    all_sql = [sql for conn in connections for sql, _ in conn.statements]
+    assert not any(
+        "pg_advisory_xact_lock(" in sql and "pg_advisory_xact_lock_shared(" not in sql
+        for sql in all_sql
+    )
+    assert not any(sql.startswith(("INSERT INTO tenants", "INSERT INTO branches")) for sql in all_sql)
+    assert not any(sql.startswith(("CREATE ", "ALTER TABLE")) for sql in all_sql)
+
+
+def test_merge_and_discard_acquire_source_write_lock_after_working_lock(backend, monkeypatch):
+    engine, _ = backend
+    recorded: list[Connection] = []
+    original_new = engine._new_connection
+
+    class OpCursor(Cursor):
+        rowcount = 0
+
+        def execute(self, sql, params=None):
+            norm = " ".join(sql.split())
+            self.conn.statements.append((norm, params))
+            self.rows = []
+            if "FROM information_schema.columns" in norm or "FROM pg_indexes" in norm:
+                self.rows = [{"1": 1}]
+
+    class OpConn(Connection):
+        def cursor(self, **kwargs):
+            return OpCursor(self)
+
+    def make_conn():
+        conn = OpConn()
+        recorded.append(conn)
+        return conn
+
+    monkeypatch.setattr(engine, "_new_connection", make_conn)
+    monkeypatch.setattr(engine, "ensure_tenant_and_branch", lambda *args, **kwargs: None)
+    del original_new
+
+    report = engine.merge("feat", "main", tenant_id="t")
+    assert report.assertions_added == 0
+    merge_locks = [
+        sql for sql, _ in recorded[-1].statements if "pg_advisory_xact_lock(" in sql
+    ]
+    assert merge_locks == [
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        "SELECT pg_advisory_xact_lock(hashtextextended('mnemosyne.source_guard:' || %s::text, 0))",
+    ]
+
+    for conn in recorded:
+        conn.statements.clear()
+    engine.discard("feat", tenant_id="t")
+    discard_locks = [
+        sql for sql, _ in recorded[-1].statements if "pg_advisory_xact_lock(" in sql
+    ]
+    assert discard_locks == [
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        "SELECT pg_advisory_xact_lock(hashtextextended('mnemosyne.source_guard:' || %s::text, 0))",
+    ]
+
+
+def test_forget_outside_source_transaction_acquires_working_lock_before_source_guard(
+    backend, monkeypatch
+):
+    engine, _ = backend
+    recorded: list[Connection] = []
+
+    class ForgetCursor(Cursor):
+        def execute(self, sql, params=None):
+            norm = " ".join(sql.split())
+            self.conn.statements.append((norm, params))
+            self.rows = []
+
+    class ForgetConn(Connection):
+        def cursor(self, **kwargs):
+            return ForgetCursor(self)
+
+    def make_conn():
+        conn = ForgetConn()
+        recorded.append(conn)
+        return conn
+
+    monkeypatch.setattr(engine, "_new_connection", make_conn)
+    result = engine._forget("t", "cidv1:deadbeef", "main", "user", "tombstone_recompute")
+    assert result["reason"] == "evidence_not_found"
+    forget_locks = [
+        sql for sql, _ in recorded[-1].statements if "pg_advisory_xact_lock(" in sql
+    ]
+    assert forget_locks == [
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        "SELECT pg_advisory_xact_lock(hashtextextended('mnemosyne.source_guard:' || %s::text, 0))",
+    ]
+

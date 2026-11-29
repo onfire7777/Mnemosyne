@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from mnemosyne import text as text_kernels
+from mnemosyne._temporal_anchors import lexical_index_text_for_hit
 from mnemosyne.models import Hit, parse_dt
 from mnemosyne.text import TAXONOMIC_EXPANSIONS, damerau_levenshtein_at_most_one, tokenize
 
@@ -1255,6 +1256,15 @@ class PassageIndex:
             query_counts = {t: float(c) for t, c in raw_query_counts.items()}
 
         expanded_counts = dict(query_counts)
+        named_kinship = re.search(
+            r"\b(?:my|our|your|his|her|their)\s+(relatives\b|relative(?=\s+(?:who|that|was|is|had|has)\b|\s*[?.!,;:]|$))",
+            query, re.I,
+        )
+        if named_kinship:
+            weight = query_counts.get(named_kinship[1].lower(), 1.0) * 0.80
+            for member in ("cousin", "sibling", "sister", "brother", "aunt", "uncle", "niece", "nephew",
+                           "grandmother", "grandfather", "parent", "mother", "father", "daughter", "son"):
+                expanded_counts.setdefault(member, weight)
         for term, query_count in list(content_counts.items()):
             for lookup_term in (term, _stem_passage_token(term)):
                 syns = TAXONOMIC_EXPANSIONS.get(lookup_term)
@@ -1647,7 +1657,7 @@ def rank_passages(
     passages = [hit for hit in candidates if is_passage(hit)]
     if not passages:
         return []
-    texts = [hit.text for hit in passages]
+    texts = [lexical_index_text_for_hit(hit) for hit in passages]
     session_ids = [hit.id for hit in passages]
     index = getattr(owner, "_passage_bm25_index", None)
 
