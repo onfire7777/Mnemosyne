@@ -5,13 +5,18 @@ from __future__ import annotations
 import json
 import os
 import sys
+from graphlib import CycleError, TopologicalSorter
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.security import SessionIdentity, TrustTier
 from mnemosyne.storage import _atomic_write_bytes
+
+if TYPE_CHECKING:
+    import sqlite3
 
 
 def default_profile_path() -> Path:
@@ -64,6 +69,72 @@ class SharedProfile:
                                session_id=f"{agent}-{uuid4().hex}")
 
 
+def bound_proposal_owner(engine: object, tenant_id: str, branch: str) -> str:
+    """Provider proposals on a claimed SQLite namespace inherit its owner, keeping their system actor."""
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    if isinstance(engine, SqliteEngine):
+        with engine._source_operation(tenant_id, branch, writable=False):
+            row = engine._connect(tenant_id).execute(
+                "SELECT value FROM meta WHERE key = 'shared_profile_owner'"
+            ).fetchone()
+            if row:
+                return row[0]
+    return "system"
+
+
+def _validate_existing_evidence_owners(conn: sqlite3.Connection, tenant: str, owner: str) -> None:
+    """Prove the custody of old system-authored proposal chains without rewriting their evidence."""
+    from mnemosyne.consolidation import PROVIDER_PROPOSAL_SOURCE_TYPE
+    from mnemosyne.retrieval import derived_source_cids
+
+    conflict = "Existing records in this tenant belong to another owner or have unverifiable ownership."
+    foreign = conn.execute(
+        "SELECT branch, cid, user_id, actor, source_type, source_identity, content, metadata, trust_tier, capability_tags "
+        "FROM evidence WHERE tenant_id = ? AND user_id <> ? AND user_id <> ''",
+        (tenant, owner),
+    )
+    dependencies = {}
+    for row in foreign:
+        if (row["user_id"] != "system" or row["actor"] != "system" or row["source_type"] != PROVIDER_PROPOSAL_SOURCE_TYPE
+                or row["trust_tier"] != int(TrustTier.UNTRUSTED_EXTERNAL)):
+            raise ValueError(conflict)
+        try:
+            tags = json.loads(row["capability_tags"])
+            metadata = json.loads(row["metadata"])
+            body = json.loads(row["content"]) if row["content"] else None
+        except (TypeError, ValueError) as exc:
+            raise ValueError(conflict) from exc
+        proposal = metadata.get("provider_proposal") if isinstance(metadata, dict) else None
+        sources, valid = derived_source_cids({"metadata": metadata})
+        custody_tags = ("provider-proposal", "derived-proposal", "data-only", "no-write-authority")
+        if not isinstance(tags, list) or any(tag not in tags for tag in custody_tags):
+            raise ValueError(conflict)
+        if not isinstance(proposal, dict) or not isinstance(body, dict) or not valid or not sources:
+            raise ValueError(conflict)
+        shared_fields = ("version", "role", "strategy", "response", "request", "source_identity", "input_cids")
+        if (body.get("kind") != "provider_proposal" or body.get("version") != 1
+                or not str(row["source_identity"]).startswith("provider-proposal:")
+                or row["source_identity"] != body.get("source_identity")
+                or any(key not in body or body[key] != proposal.get(key) for key in shared_fields)
+                or body["input_cids"] != sources or metadata.get("source_evidence_cids") != sources):
+            raise ValueError(conflict)
+        dependencies[(row["branch"], row["cid"])] = [(row["branch"], cid) for cid in sources]
+
+    # Each edge resolves in the same tenant and branch. A cycle has no attributable root.
+    try:
+        ordered = TopologicalSorter(dependencies).static_order()
+        for branch, cid in ordered:
+            if (branch, cid) in dependencies:
+                continue
+            parent = conn.execute("SELECT user_id FROM evidence WHERE tenant_id=? AND branch=? AND cid=?",
+                                  (tenant, branch, cid)).fetchone()
+            if not parent or parent[0] != owner:
+                raise ValueError(conflict)
+    except CycleError as exc:
+        raise ValueError(conflict) from exc
+
+
 def bind_sqlite_owner(store: Path, tenant_id: str, user_id: str) -> None:
     """Reserve a personal tenant for one owner, across processes and OAuth reconfiguration."""
     from mnemosyne.sqlite_engine import SqliteEngine
@@ -86,7 +157,9 @@ def bind_sqlite_owner(store: Path, tenant_id: str, user_id: str) -> None:
                                       ("knowledge_pages", "user_id"), ("documents", "owner_id"),
                                       ("preferences", "record")):
                     current = "json_extract(record, '$.user_id')" if column == "record" else column
-                    if conn.execute(f"SELECT 1 FROM {table} WHERE {current} <> ? AND {current} <> '' LIMIT 1",
+                    if table == "evidence":
+                        _validate_existing_evidence_owners(conn, tenant_id, user_id)
+                    elif conn.execute(f"SELECT 1 FROM {table} WHERE {current} <> ? AND {current} <> '' LIMIT 1",
                                     (user_id,)).fetchone():
                         raise ValueError("Existing records in this tenant belong to another owner. "
                                          "Use its original owner ID or choose a dedicated tenant.")

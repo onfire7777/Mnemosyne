@@ -1,6 +1,6 @@
 # Connect hosted AI accounts to one memory
 
-Run one Mnemosyne server on the machine holding your shared profile. ChatGPT, Claude and Gemini connect to its HTTPS endpoint. During each account's OAuth consent flow, sign in as the same memory owner. Every subscription can then recall the same records, and providers that permit write actions can save new memories. Connecting the tool grants access when the assistant invokes it. It does not import account history or synchronize the vendors' built-in memory settings.
+Run one Mnemosyne server on the machine holding your shared profile. ChatGPT, Claude and Gemini connect to its HTTPS endpoint. During each account's OAuth consent flow, sign in as the same memory owner. Eligible subscriptions can then recall the same records, and accounts with write permission can save new memories. The assistant accesses your Mnemosyne store when it invokes a connected tool. Bringing in earlier conversations requires a separate import.
 
 ## Configure the identity provider
 
@@ -11,7 +11,7 @@ Configure the resource audience to the complete public MCP URL, including the pa
 Create the server configuration from the selected profile, using your identity provider's issuer, signing-key URL, registration IDs and verified subject. Repeat `--subject` to link another login. For a named profile, add `--profile "PATH_TO_PROFILE_JSON"`. These example addresses and identifiers are placeholders.
 
 ```text
-uv run --locked mneme profile host-config --resource https://memory.example.com/mcp --issuer https://identity.example.com/realms/memory --jwks-url https://identity.example.com/realms/memory/protocol/openid-connect/certs --subject verified-subject-from-your-issuer --client chatgpt-client-id=chatgpt --client claude-client-id=claude --client gemini-client-id=gemini --out hosted.json
+uv run --locked --extra mcp mneme profile host-config --resource https://memory.example.com/mcp --issuer https://identity.example.com/realms/memory --jwks-url https://identity.example.com/realms/memory/protocol/openid-connect/certs --subject verified-subject-from-your-issuer --client chatgpt-client-id=chatgpt --client claude-client-id=claude --client gemini-client-id=gemini --out hosted.json
 ```
 
 The command writes the following structure using the profile's tenant and user.
@@ -32,7 +32,13 @@ The command writes the following structure using the profile's tenant and user.
 }
 ```
 
-A second AI subscription using the same identity-provider login shares this owner automatically. If your identity provider issues a different subject to the second registration, add that verified subject to `owners` with the same pair. For another person, assign a separate tenant and user. Startup checks the durable owner binding for each tenant. To use a local copy of the signing keys, replace `jwks_url` with `jwks_file`; relative key paths resolve next to `hosted.json`.
+A second AI subscription using the same identity-provider login shares this owner automatically. If your identity provider issues a different subject to the second registration, add that verified subject to `owners` with the same pair. For another person, assign a separate tenant and user. Startup checks the durable owner binding for each tenant. To use a local copy of the signing keys, replace `jwks_url` with `jwks_file`. Relative key paths resolve next to `hosted.json`.
+
+### Authorize automatically registered clients
+
+For a pre-registered OAuth app, configure the same issuer-assigned client ID in the AI client and in `hosted.json`. A client using **Dynamic Client Registration (DCR)** can receive a new ID for each connection or installation. Start with a pre-registered client or a known client metadata URL in the server configuration. Begin the new client's sign-in, then find that registration in your issuer's administration console using the authorization event and verified redirect URI. Add its exact ID to the existing `clients` map with a writer label, restart `mneme profile host` with the updated configuration, and reconnect. [OpenCode OAuth registration](https://opencode.ai/docs/mcp-servers/#client-registration)
+
+For a **Client ID Metadata Document (CIMD)**, the registration ID is the full document URL. Allowlist the exact URL your issuer places in the access token's `client_id` or `azp`. ChatGPT's MCP management page shows the document URL and redirect URI for that connection. Some use a callback-specific URL. Antigravity publishes its own document URL. [OpenAI OAuth registration](https://developers.openai.com/plugins/build/auth) · [Antigravity OAuth setup](https://antigravity.google/docs/mcp)
 
 ## Start the endpoint
 
@@ -40,10 +46,10 @@ From the repository checkout, install the locked MCP extra. Start the existing p
 
 ```text
 uv sync --locked --extra mcp
-uv run --locked mneme profile host --oauth-config hosted.json
+uv run --locked --extra mcp mneme profile host --oauth-config hosted.json
 ```
 
-If you created a named profile, add `--profile "PATH_TO_PROFILE_JSON"`. The command verifies that all configured OAuth subjects map to this profile's owner. A deployment serving several owners can use `uv run --locked mneme-mcp --sdk-streamable-http --backend sqlite --store "ABSOLUTE_STORE_DIRECTORY" --hosted-oauth hosted.json` with a separate tenant per owner.
+If you created a named profile, add `--profile "PATH_TO_PROFILE_JSON"`. The command verifies that all configured OAuth subjects map to this profile's owner. A deployment serving several owners can use `uv run --locked --extra mcp mneme-mcp --sdk-streamable-http --backend sqlite --store "ABSOLUTE_STORE_DIRECTORY" --hosted-oauth hosted.json` with a separate tenant per owner.
 
 Mnemosyne listens on `127.0.0.1:8765`. Route the public HTTPS hostname through a TLS reverse proxy on that machine. For example, with DNS pointing to your server and Caddy installed, run the following in a second terminal. Keep the HTTP service and proxy running while the hosted clients need access. [Caddy reverse proxy](https://caddyserver.com/docs/quick-starts/reverse-proxy)
 

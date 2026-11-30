@@ -78,6 +78,7 @@ class MnemosyneMcpServer:
         queue_backend: str | None = None,
         queue_tenant: str | None = None,
         production_profile: bool | None = None,
+        fresh_local_embeddings: bool = False,
     ):
         if backend not in {"local", "postgres", "sqlite"}:
             raise ValueError(f"Unsupported MCP backend: {backend}")
@@ -137,6 +138,7 @@ class MnemosyneMcpServer:
             else _env_flag("MNEMOSYNE_REQUIRE_RUNTIME_RESIDENCY", default=False)
         )
         self.stateless = stateless
+        self.fresh_local_embeddings = fresh_local_embeddings
         # MNEMOSYNE_PASSAGE_* turn on the local passage graph for search, and live indexing:
         # a long-running server indexes each new memory in the background.
         from mnemosyne.passages import passage_graph_from_env
@@ -322,24 +324,11 @@ class MnemosyneMcpServer:
                 engine = LocalMemoryEngine(store_path=self.store_path)
                 runtime_state = RuntimeState.from_store_path(self.store_path)
             if getattr(engine, "adapters", None) is not None:
-                from dataclasses import replace as _replace
+                from mnemosyne.retrieval import configure_runtime_retrieval
 
-                from mnemosyne.retrieval import adopt_stored_embedding_dims, retrieval_adapters_from_env
-
-                # The retrieval providers the CLI uses; each engine keeps its own backend labels.
-                env = retrieval_adapters_from_env()
-                engine.adapters = _replace(
-                    engine.adapters,
-                    embedding=env.embedding,
-                    reranker=env.reranker,
-                    lexical_retriever=env.lexical_retriever,
-                    graph_retriever=env.graph_retriever,
-                    passage_graph=self.passage_graph
-                    if self.passage_graph is not None
-                    else engine.adapters.passage_graph,
+                configure_runtime_retrieval(
+                    engine, fresh_local_embeddings=self.fresh_local_embeddings, passage_graph=self.passage_graph
                 )
-                if not os.environ.get("MNEMOSYNE_EMBEDDING_DIMS"):
-                    adopt_stored_embedding_dims(engine)
             if self.queue_backend == "postgres":
                 dsn = self.postgres_dsn or os.environ.get("MNEMOSYNE_POSTGRES_DSN")
                 if not dsn:

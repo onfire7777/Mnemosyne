@@ -136,3 +136,61 @@ def test_hermes_lifecycle_links_explicitly_to_the_shared_owner(tmp_path):
         assert adapter.sync_turn("wrong owner", "ignored") is None
     finally:
         adapter.shutdown()
+
+
+def test_profile_adopts_attributable_provider_proposals_without_rewriting_provenance(tmp_path):
+    from mnemosyne.consolidation import ProviderProposalLedger
+
+    def proposal(ledger, source, strategy):
+        return ledger.load_or_run(tenant_id="personal", branch="main", role="extractor", strategy=strategy,
+                                  request={"evidence": [{"cid": source, "access_policy": {"tenant": "personal"}}]},
+                                  run=lambda: {"result": "accepted"})["_proposal_record"]
+
+    path = tmp_path / "profile.json"
+    store = tmp_path / "existing"
+    with closing(SqliteEngine(store)) as engine:
+        cid = engine.append_evidence(Evidence(tenant_id="personal", user_id="lee", actor="user",
+                                              source_type="chat", content="The fern club meets on Tuesday."))
+        ledger = ProviderProposalLedger(engine)
+        old = proposal(ledger, cid, "first")
+        chained = proposal(ledger, old["cid"], "second")
+        assert engine.get_evidence("personal", old["cid"]).user_id == "system"
+        initialize_profile(path, store=store, user="lee")
+        for item in (old, chained):
+            record = engine.get_evidence("personal", item["cid"])
+            assert record.user_id == record.actor == "system"
+            assert record.source_identity == item["source_identity"]
+        assert proposal(ledger, cid, "first")["replayed"]
+        fresh = proposal(ledger, chained["cid"], "third")
+        record = engine.get_evidence("personal", fresh["cid"])
+        assert (record.user_id, record.actor, record.trust_tier) == ("lee", "system", 5)
+        assert record.metadata["source_evidence_cids"] == [chained["cid"]]
+        assert initialize_profile(path, store=store, user="lee") == SharedProfile.load(path)
+        with pytest.raises(sqlite3.IntegrityError, match="owner mismatch"):
+            engine.append_evidence(Evidence(tenant_id="personal", user_id="system", actor="system",
+                                            source_type="chat", content="unattributed system note"))
+
+
+def test_profile_refuses_unattributable_legacy_provider_proposal(tmp_path):
+    from mnemosyne.consolidation import ProviderProposalLedger
+
+    store = tmp_path / "existing"
+    descriptor = tmp_path / "profile.json"
+    with closing(SqliteEngine(store)) as engine:
+        ProviderProposalLedger(engine).load_or_run(tenant_id="personal", branch="main", role="extractor",
+                                                   strategy="input-free", request={}, run=lambda: {"result": "test"})
+        with pytest.raises(ValueError, match="unverifiable ownership"):
+            initialize_profile(descriptor, store=store, user="lee")
+        assert not descriptor.exists()
+
+
+def test_claim_requires_verified_source_lineage_for_preexisting_system_data(tmp_path):
+    store = tmp_path / "existing"
+    with closing(SqliteEngine(store)) as engine:
+        cid = engine.append_evidence(Evidence(tenant_id="personal", user_id="lee", actor="user",
+                                              source_type="chat", content="The train leaves after supper."))
+        engine.append_evidence(Evidence(tenant_id="personal", user_id="system", actor="system",
+                                        source_type="provider-proposal", trust_tier=5, content="Imported note",
+                                        metadata={"source_evidence_cids": [cid]}))
+    with pytest.raises(ValueError, match="unverifiable ownership"):
+        initialize_profile(tmp_path / "profile.json", store=store, user="lee")

@@ -51,6 +51,9 @@ dev = [
 mneme = "mnemosyne.cli:main"
 mneme-mcp = "mnemosyne.mcp_server:main"
 
+[project.entry-points."hermes_agent.memory_providers"]
+mnemosyne = "mnemosyne.hosts.hermes_plugin:register"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

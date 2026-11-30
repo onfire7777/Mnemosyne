@@ -29,6 +29,8 @@ mneme profile show
 
 Initializing reserves the selected tenant for that owner. Setup checks existing owner-bearing records and rejects a conflicting owner. Legacy writers to that tenant must use the same owner. Give each person and each separate data space a dedicated tenant or store. For another profile, pass `--profile "/absolute/path/work.json"` to init and to its subsequent commands.
 
+Shared-profile retrieval computes its text similarities locally so clients can search a store populated by an earlier embedding model. Existing vectors stay on disk for the hosts that created them. A host running provider-backed consolidation on a claimed tenant should use this version of Mnemosyne so its new system-generated records carry the tenant owner's ID. Existing proposals with verifiable owner sources keep their original IDs and authorship.
+
 | OS | Default profile file |
 | --- | --- |
 | macOS | `~/Library/Application Support/mnemosyne/profile.json` |
@@ -64,7 +66,7 @@ The hosted app commands print the steps to complete in that account. The CLI com
 
 ## Hermes lifecycle integration
 
-`mneme profile connect hermes` gives Hermes the same on-demand memory tools as other clients. For automatic recall and completed-turn capture, use the repository's Hermes memory-provider plugin with Mnemosyne installed in Hermes's Python environment. In `hermes memory setup`, select Mnemosyne and enter the absolute profile path shown by `mneme profile show`. Leaving the field empty keeps Hermes's profile-local database. A hosted Hermes session using this option must supply the matching owner ID. [Hermes plugin entry point](../integrations/hermes) · [Learning lifecycle](learning-host-integration.md)
+`mneme profile connect hermes` gives Hermes the same on-demand memory tools as other clients. For automatic recall and completed-turn capture, install this checkout or its wheel in Hermes's Python environment. Hermes discovers Mnemosyne through the package's `hermes_agent.memory_providers` entry point. In `hermes memory setup`, select Mnemosyne and enter the absolute profile path shown by `mneme profile show`. Leaving the field empty keeps Hermes's profile-local database. A hosted Hermes session using this option must supply the matching owner ID. [Hermes provider](../src/mnemosyne/hosts/hermes_plugin) · [Learning lifecycle](learning-host-integration.md)
 
 ## Other agents and custom integrations
 

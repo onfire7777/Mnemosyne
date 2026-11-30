@@ -37,3 +37,40 @@ def test_profile_scopes_are_separate_and_missing_scope_rejected(tmp_path):
     assert adapter.tenant_id != other.tenant_id
     adapter.shutdown()
     other.shutdown()
+
+
+def test_retry_after_committed_turn_keeps_one_episode_and_its_receipt(monkeypatch):
+    import pytest
+    from mnemosyne.hosts import hermes
+
+    runtime = LearningRuntime(LocalMemoryEngine())
+    adapter = HermesAdapter(runtime, tenant_id="t", user_id="u")
+    adapter.initialize("s")
+    receipt = json.loads(adapter.prefetch("test retry"))["context"]["receipt_id"]
+    observe = hermes.observe_completed_turn
+
+    def fail_after_commit(*args, **kwargs):
+        observe(*args, **kwargs)
+        raise TimeoutError("connection closed after commit")
+
+    monkeypatch.setattr(hermes, "observe_completed_turn", fail_after_commit)
+    with pytest.raises(TimeoutError):
+        adapter.sync_turn("test retry", "done")
+    monkeypatch.setattr(hermes, "observe_completed_turn", observe)
+    retried = adapter.sync_turn("test retry", "done")
+    assert retried["already_observed"]
+    assert runtime.episode("t", retried["episode_id"])["receipt_ids"] == [receipt]
+    adapter.shutdown()
+
+
+def test_nonprimary_session_end_skips_consolidation(monkeypatch):
+    from unittest.mock import Mock
+    from mnemosyne.hosts import hermes
+
+    adapter = HermesAdapter(LearningRuntime(LocalMemoryEngine()), tenant_id="t", user_id="u")
+    adapter.initialize("s", agent_context="subagent")
+    end_session = Mock()
+    monkeypatch.setattr(hermes, "end_learning_session", end_session)
+    assert adapter.on_session_end([]) is None
+    end_session.assert_not_called()
+    adapter.shutdown()

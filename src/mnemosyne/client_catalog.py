@@ -59,6 +59,7 @@ CLIENTS = {
 }
 
 _CLAUDE_CONNECTORS = "https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp"
+_OAUTH_GUIDE = "docs/hosted-clients.md#authorize-automatically-registered-clients"
 _CLAUDE_SETUP = ("Open Customize → Connectors, select + and add a custom connector. "
                  "Enter the HTTPS URL and authorize it with the memory owner's account. "
                  "If the issuer pre-registered Claude, choose Use your own OAuth client. Enable the connector in chat.")
@@ -220,7 +221,8 @@ def remote_client_recipe(client: str, url: str, *, name: str = "mnemosyne", plat
     _ = parts.port  # urlsplit validates the port on access
     if client in _HOSTED:
         return {"client": client, "name": name, "method": "interactive", "path": None, "url": url,
-                "source_url": REMOTE_CLIENTS[client].source_url, "instructions": _HOSTED[client][2]}
+                "source_url": REMOTE_CLIENTS[client].source_url, "oauth_registration_guide": _OAUTH_GUIDE,
+                "instructions": _HOSTED[client][2]}
     field = {"gemini-cli": "httpUrl", "antigravity": "serverUrl"}.get(client, "url")
     entry = {field: url}
     agent = CLIENTS[client].agent_id
@@ -251,7 +253,8 @@ def remote_client_recipe(client: str, url: str, *, name: str = "mnemosyne", plat
                      "set oauth.identity to per-requester for authenticated senders before sign-in."),
         "cline": "Open MCP Servers in Cline and select Authorize OAuth. For the IDE, use its Configure MCP Servers file.",
     }
-    recipe.update(url=url, instructions=sign_in.get(client, "Select the server in your client's MCP settings and sign in.")
+    recipe.update(url=url, oauth_registration_guide=_OAUTH_GUIDE,
+                  instructions=sign_in.get(client, "Select the server in your client's MCP settings and sign in.")
                   + " Use the OAuth identity mapped to this memory owner.")
     return recipe
 
@@ -384,7 +387,8 @@ def install_remote_client(client: str, url: str, *, name: str = "mnemosyne", pat
     recipe = remote_client_recipe(client, url, name=name)
     if recipe["method"] == "interactive":
         raise ValueError(recipe["instructions"])
-    return {**_install_recipe(recipe, name, path), "url": url, "instructions": recipe["instructions"]}
+    return {**_install_recipe(recipe, name, path), "url": url, "instructions": recipe["instructions"],
+            "oauth_registration_guide": recipe["oauth_registration_guide"]}
 
 
 def _install_recipe(recipe: dict, name: str, path: Path | None) -> dict:

@@ -1,12 +1,5 @@
-"""Copy this plugin directory into a Hermes profile's plugins/memory directory."""
+"""Directory-based discovery for Hermes installations using the legacy plugin layout."""
 
-from agent.memory_provider import MemoryProvider
-from mnemosyne.hosts.hermes import HermesAdapter
+from mnemosyne.hosts.hermes_plugin import MnemosyneMemoryProvider, register
 
-
-class MnemosyneMemoryProvider(HermesAdapter, MemoryProvider):
-    pass
-
-
-def register(ctx):
-    ctx.register_memory_provider(MnemosyneMemoryProvider())
+__all__ = ["MnemosyneMemoryProvider", "register"]

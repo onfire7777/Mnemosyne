@@ -5289,6 +5289,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         packed buffer is cached on the oracle so repeated queries allocate zero
         bytes). Guard: heterogeneous BLOB widths fall back to list
         ``dense_scan`` (still byte-parity). Channels: dense_hash / dense_media."""
+        if not self.adapters.reuse_stored_embeddings:
+            # The sparse text scorer uses the same authorized candidate set as
+            # the packed scanner and needs no unpacking of legacy vector blobs.
+            return self._scan_oracle(filt).vector_search(query, k, filt)
         query_vec = embed_query(self.adapters.embedding, query)
         dims = len(query_vec)
         oracle, raw_blobs = self._scan_oracle(filt, with_blobs=True)
@@ -7478,7 +7482,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         wanted_prefs: dict[str, set[str]] = {}
         wanted_obs: dict[str, dict[str, set[str]]] = {}
         wanted_kps: dict[str, dict[str, set[str]]] = {}
-        for hit in hits:
+        stored_candidates = hits if self.adapters.reuse_stored_embeddings else ()
+        for hit in stored_candidates:
             if not hit.tenant_id or not hit.id:
                 continue
             if hit.kind == "evidence":

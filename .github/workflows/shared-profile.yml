@@ -33,5 +33,5 @@ jobs:
       - name: Verify client setup, shared recall, hosted access, and concurrent storage
         run: >-
           uv run --locked --extra mcp python -m pytest
-          tests/test_client_catalog.py tests/test_shared_profile.py
-          tests/test_hosted_clients.py tests/test_shared_store_platforms.py
+          tests/test_client_catalog.py tests/test_shared_profile.py tests/test_shared_profile_embeddings.py
+          tests/test_hosted_clients.py tests/test_shared_store_platforms.py tests/test_hermes_learning_adapter.py

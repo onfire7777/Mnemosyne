@@ -5734,10 +5734,12 @@ class ProviderProposalLedger:
             "reality_class": "externally_suggested",
             "source_evidence_cids": input_cids,
         }
+        from mnemosyne.shared_profile import bound_proposal_owner
+
         cid = append_evidence(
             Evidence(
                 tenant_id=tenant_id,
-                user_id="system",
+                user_id=bound_proposal_owner(self.engine, tenant_id, branch),
                 actor="system",
                 source_type=PROVIDER_PROPOSAL_SOURCE_TYPE,
                 source_identity=source_identity,

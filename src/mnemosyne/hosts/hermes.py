@@ -23,6 +23,7 @@ class HermesAdapter:
         self.session_id = ""
         self._shared_profile = None
         self._shared_authorized = False
+        self._owns_runtime = runtime is None
         self._writable = True
         self._pending = {}
         self._used_skills = {}
@@ -76,7 +77,11 @@ class HermesAdapter:
                 if self.runtime is None:
                     bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
                     self.tenant_id, self.user_id = profile.tenant_id, profile.user_id
-                    self.runtime = build_learning_runtime(SqliteEngine(profile.store))
+                    from mnemosyne.retrieval import configure_runtime_retrieval
+
+                    engine = SqliteEngine(profile.store)
+                    configure_runtime_retrieval(engine, fresh_local_embeddings=True)
+                    self.runtime = build_learning_runtime(engine)
                 self._shared_authorized = True
             elif self.runtime is None:
                 self.tenant_id = "hermes-" + digest(str(root))[:24]
@@ -113,6 +118,8 @@ class HermesAdapter:
     def on_skill_lifecycle(self, skill_id, *, session_id="", revision=None, **kwargs):
         session = session_id or self.session_id
         with self._lock:
+            if not self._writable or (self._shared_profile is not None and not self._shared_authorized):
+                return
             self._used_skills.setdefault(session, []).append(skill_id)
 
     def sync_turn(
@@ -156,8 +163,10 @@ class HermesAdapter:
                     )
         events.reverse()
         with self._lock:
-            receipt = self._pending.pop(session, None)
-            return observe_completed_turn(
+            if not self._writable or (self._shared_profile is not None and not self._shared_authorized):
+                return None
+            receipt = self._pending.get(session)
+            observed = observe_completed_turn(
                 self.runtime,
                 self.tenant_id,
                 self.user_id,
@@ -166,15 +175,19 @@ class HermesAdapter:
                 assistant_content,
                 tool_events=events,
                 receipt_ids=[receipt] if receipt else [],
-                used_skills=self._used_skills.pop(session, []),
+                used_skills=self._used_skills.get(session, []),
+                observation_id=f"hermes:{receipt}" if receipt else None,
             )
+            self._pending.pop(session, None)
+            self._used_skills.pop(session, None)
+            return observed
 
     def on_session_switch(self, new_session_id, **kwargs):
         self.session_id = new_session_id
 
     def on_session_end(self, messages):
         with self._lock:
-            if self._shared_profile is not None and not self._shared_authorized:
+            if not self._writable or (self._shared_profile is not None and not self._shared_authorized):
                 return None
             result = end_learning_session(self.runtime, self.tenant_id,
                                           self.user_id, self.session_id)
@@ -182,7 +195,14 @@ class HermesAdapter:
             return result
 
     def shutdown(self):
-        if self.runtime is not None:
-            close = getattr(self.runtime.engine, "close", None)
-            if close:
-                close()
+        with self._lock:
+            if self.runtime is not None:
+                close = getattr(self.runtime.engine, "close", None)
+                if close:
+                    close()
+            if self._owns_runtime:
+                self.runtime = None
+                self._shared_profile = None
+            self._shared_authorized = self._writable = False
+            self._pending.clear()
+            self._used_skills.clear()

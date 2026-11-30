@@ -8589,6 +8589,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self, hit: Hit, filt: dict[str, Any] | None = None
     ) -> list[float] | None:
         """``_stored_embedding_for_hit`` without writing ``stored_embedding_used`` into the hit."""
+        if not self.adapters.reuse_stored_embeddings:
+            return None
         embedder = self.adapters.embedding
         if hit.kind == "evidence":
             ev = self._evidence_row(hit.tenant_id, hit.branch, hit.id)

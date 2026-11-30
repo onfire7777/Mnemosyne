@@ -48968,9 +48968,12 @@ class RetrievalAdapters:
     # Interactive hosts may only score already-indexed documents. Missing
     # vectors are repaired by maintenance, never by N remote calls per read.
     embed_missing_on_read: bool = True
+    # Shared profiles can contain vectors from several unknown model spaces.
+    # Their dense channel computes both sides from readable text on this host.
+    reuse_stored_embeddings: bool = True
 
 
-def retrieval_adapters_from_env(prefix: str = "MNEMOSYNE") -> RetrievalAdapters:
+def retrieval_adapters_from_env(prefix: str = "MNEMOSYNE", *, fresh_local_embeddings: bool = False) -> RetrievalAdapters:
     """Build retrieval adapters from environment variables.
 
     Supported provider values:
@@ -48980,11 +48983,11 @@ def retrieval_adapters_from_env(prefix: str = "MNEMOSYNE") -> RetrievalAdapters:
     - `{prefix}_GRAPH_PROVIDER=postgres|command`
     """
 
-    embedding_provider = os.environ.get(f"{prefix}_EMBEDDING_PROVIDER", "local").lower()
+    embedding_provider = "local" if fresh_local_embeddings else os.environ.get(f"{prefix}_EMBEDDING_PROVIDER", "local").lower()
     reranker_provider = os.environ.get(f"{prefix}_RERANKER_PROVIDER", "local").lower()
     lexical_provider = os.environ.get(f"{prefix}_LEXICAL_PROVIDER", "postgres").lower()
     graph_provider = os.environ.get(f"{prefix}_GRAPH_PROVIDER", "postgres").lower()
-    dims = int(os.environ.get(f"{prefix}_EMBEDDING_DIMS", "1024"))
+    dims = 1024 if fresh_local_embeddings else int(os.environ.get(f"{prefix}_EMBEDDING_DIMS", "1024"))
     embedding_cache_size = int(os.environ.get(f"{prefix}_EMBEDDING_CACHE_SIZE", "8192"))
     embedding_cache_ttl_seconds = float(
         os.environ.get(f"{prefix}_EMBEDDING_CACHE_TTL_SECONDS", "86400")
@@ -49061,7 +49064,24 @@ def retrieval_adapters_from_env(prefix: str = "MNEMOSYNE") -> RetrievalAdapters:
         graph_backend=graph_backend,
         lexical_retriever=lexical_retriever,
         graph_retriever=graph_retriever,
+        reuse_stored_embeddings=not fresh_local_embeddings,
     )
+
+
+def configure_runtime_retrieval(engine: Any, *, fresh_local_embeddings: bool = False, passage_graph: Any = None) -> None:
+    """Apply configured providers while retaining the engine's native channel names."""
+    providers = retrieval_adapters_from_env(fresh_local_embeddings=fresh_local_embeddings)
+    engine.adapters = replace(
+        engine.adapters,
+        embedding=providers.embedding,
+        reranker=providers.reranker,
+        lexical_retriever=providers.lexical_retriever,
+        graph_retriever=providers.graph_retriever,
+        passage_graph=passage_graph if passage_graph is not None else engine.adapters.passage_graph,
+        reuse_stored_embeddings=providers.reuse_stored_embeddings,
+    )
+    if not fresh_local_embeddings and not os.environ.get("MNEMOSYNE_EMBEDDING_DIMS"):
+        adopt_stored_embedding_dims(engine)
 
 
 def adopt_stored_embedding_dims(engine: Any) -> None:
