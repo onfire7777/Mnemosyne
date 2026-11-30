@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import sys
@@ -16,6 +17,7 @@ from mnemosyne.storage import _atomic_write_bytes
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.set_defaults(func=run)
     sub = parser.add_subparsers(dest="profile_command", required=True)
     init = sub.add_parser("init", help="Create or reuse a personal SQLite profile")
     init.add_argument("--tenant", help="Memory tenant ID (default: personal)")
@@ -48,7 +50,6 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     config.add_argument("--out", type=Path, help="Write a new configuration file (default: print JSON)")
     for child in (init, show, clients, connect, serve, call, doctor, host, config):
         child.add_argument("--profile", type=Path, help="Path to the shared profile file")
-        child.set_defaults(func=run)
 
 
 def launcher(path: Path, agent: str) -> tuple[str, list[str]]:
@@ -117,6 +118,9 @@ def _run(args: argparse.Namespace) -> dict | None:
             recipe["path"] = str(config)
         if args.preview:
             return recipe
+        if importlib.util.find_spec("mcp") is None:
+            raise ValueError("Install the MCP transport before connecting a local client: "
+                             "uv sync --locked --extra mcp")
         installed = install_client(args.client, executable, argv, name=args.name, path=args.config)
         return {**installed, "profile": str(path), "agent": agent}
     if command == "doctor":
@@ -160,7 +164,7 @@ def _run(args: argparse.Namespace) -> dict | None:
             return None
         from mcp_types import CallToolRequestParams
 
-        arguments = json.load(sys.stdin)
+        arguments = json.load(sys.stdin.buffer)
         if not isinstance(arguments, dict):
             raise ValueError("Tool input must be a JSON object")
         params = CallToolRequestParams(name=args.tool, arguments=arguments)

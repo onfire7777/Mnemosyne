@@ -279,10 +279,26 @@ def test_profile_stdio_and_network_host_share_in_both_directions(
         and "Every authorized subject must map to this profile" in refused.stderr
     )
     generated = subprocess.run(
-        [*cli, "host-config", "--profile", str(descriptor), "--resource", RESOURCE,
-         "--issuer", ISSUER, "--jwks-url", ISSUER + "/keys",
-         "--subject", "person-a", "--client", "claude-registration=claude"],
-        check=True, capture_output=True, text=True, timeout=30,
+        [
+            *cli,
+            "host-config",
+            "--profile",
+            str(descriptor),
+            "--resource",
+            RESOURCE,
+            "--issuer",
+            ISSUER,
+            "--jwks-url",
+            ISSUER + "/keys",
+            "--subject",
+            "person-a",
+            "--client",
+            "claude-registration=claude",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     data = json.loads(generated.stdout)
     assert data.pop("jwks_url") == ISSUER + "/keys"

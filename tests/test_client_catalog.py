@@ -24,6 +24,9 @@ STANDARD = {"command": COMMAND, "args": ARGS}
     ("antigravity", ("mcpServers",), STANDARD),
     ("hermes", ("mcp_servers",), STANDARD),
     ("cursor", ("mcpServers",), STANDARD),
+    ("openclaw", ("mcp", "servers"), {**STANDARD, "transport": "stdio"}),
+    ("cline", ("mcpServers",), {**STANDARD, "type": "stdio"}),
+    ("continue", ("mcpServers",), {**STANDARD, "type": "stdio"}),
     ("kiro", ("mcpServers",), STANDARD),
     ("devin", ("mcpServers",), STANDARD),
     ("windsurf", ("mcpServers",), STANDARD),
@@ -31,6 +34,7 @@ STANDARD = {"command": COMMAND, "args": ARGS}
     ("vscode", ("mcpServers",), {**STANDARD, "type": "local", "tools": ["*"]}),
     ("vscode-local", ("servers",), {**STANDARD, "type": "stdio"}),
     ("opencode", ("mcp", "servers"), {"command": [COMMAND, *ARGS], "type": "local"}),
+    ("opencode-v1", ("mcp",), {"command": [COMMAND, *ARGS], "type": "local"}),
     ("zed", ("context_servers",), STANDARD),
     ("generic", ("mcpServers",), STANDARD),
 ])
@@ -67,6 +71,8 @@ def test_paths_follow_client_profile_and_platform(tmp_path, monkeypatch):
     for client, env, filename in [
         ("codex", "CODEX_HOME", "config.toml"), ("hermes", "HERMES_HOME", "config.yaml"),
         ("claude-code", "CLAUDE_CONFIG_DIR", ".claude.json"), ("vscode", "COPILOT_HOME", "mcp-config.json"),
+        ("gemini-cli", "GEMINI_CLI_HOME", ".gemini/settings.json"),
+        ("continue", "CONTINUE_GLOBAL_DIR", "mcpServers/mnemosyne.json"),
     ]:
         monkeypatch.setenv(env, str(tmp_path))
         assert Path(client_recipe(client, COMMAND, [])["path"]) == tmp_path / filename
@@ -179,6 +185,9 @@ def test_unknown_clients_relative_launchers_and_generic_path(tmp_path):
     ("vscode", {"type": "http", "tools": ["*"], "url": "URL"}),
     ("copilot-cli", {"type": "http", "tools": ["*"], "url": "URL"}),
     ("cursor", {"url": "URL"}), ("generic", {"type": "http", "url": "URL"}),
+    ("cline", {"type": "streamableHttp", "url": "URL"}), ("continue", {"type": "http", "url": "URL"}),
+    ("openclaw", {"transport": "streamable-http", "url": "URL", "auth": "oauth"}),
+    ("opencode-v1", {"type": "remote", "url": "URL"}),
 ])
 def test_remote_uses_native_transport_and_protects_existing_local_binding(tmp_path, client, expected):
     from mnemosyne.client_catalog import install_remote_client
@@ -226,3 +235,45 @@ def test_remote_endpoint_validation(tmp_path, url):
     with pytest.raises(ValueError):
         install_remote_client("codex", url, path=tmp_path / "config")
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("client", CLIENTS)
+def test_all_catalog_entries_have_a_discoverable_local_recipe(client):
+    recipe = client_recipe(client, COMMAND, ARGS)
+    assert recipe["client"] == client
+    assert recipe["path"] or client == "generic"
+    assert recipe["snippet"] and recipe["source_url"] and recipe["instructions"]
+
+
+def test_remote_catalog_is_fully_discoverable():
+    from mnemosyne.client_catalog import REMOTE_CLIENTS, remote_client_recipe
+
+    for client in REMOTE_CLIENTS:
+        recipe = remote_client_recipe(client, "https://memory.example.test/mcp")
+        assert recipe["client"] == client and recipe["source_url"] and recipe["instructions"]
+        assert recipe["path"] or recipe["method"] == "interactive" or client == "generic"
+
+
+@pytest.mark.parametrize("first,second", [("opencode-v1", "opencode"), ("opencode", "opencode-v1")])
+def test_open_code_refuses_to_mix_releases(tmp_path, first, second):
+    cfg = tmp_path / "settings"
+    install_client(first, COMMAND, ARGS, path=cfg)
+    before = cfg.read_bytes()
+    with pytest.raises(ValueError, match="OpenCode v"):
+        install_client(second, COMMAND, ARGS, name="another", path=cfg)
+    assert cfg.read_bytes() == before
+
+
+def test_matching_copilot_transport_preserves_narrower_tool_policy(tmp_path):
+    cfg = tmp_path / "mcp.json"
+    data = {"mcpServers": {"mnemosyne": {"type": "local", "command": COMMAND, "args": ARGS, "tools": ["search"]}}}
+    cfg.write_text(json.dumps(data))
+    assert install_client("vscode", COMMAND, ARGS, path=cfg)["status"] == "already-configured"
+    assert json.loads(cfg.read_text()) == data
+
+
+def test_ambiguous_transport_is_not_accepted_as_already_configured(tmp_path):
+    cfg = tmp_path / "settings"
+    cfg.write_text(json.dumps({"mcpServers": {"mnemosyne": {**STANDARD, "url": "https://other.test/mcp"}}}))
+    with pytest.raises(ValueError, match="different configuration"):
+        install_client("cursor", COMMAND, ARGS, path=cfg)

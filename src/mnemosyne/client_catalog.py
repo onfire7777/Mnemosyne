@@ -39,14 +39,20 @@ CLIENTS = {
     "hermes": Client("Hermes Agent", "https://hermes-agent.nousresearch.com/docs/reference/mcp-config-reference",
                      "hermes", ("mcp_servers",), "yaml"),
     "cursor": Client("Cursor", "https://prod.cursor.com/help/customization/mcp", "cursor"),
+    "cline": Client("Cline CLI and IDE settings", "https://github.com/cline/cline/blob/main/docs/mcp/mcp-overview.mdx",
+                    "cline"),
+    "continue": Client("Continue Agent", "https://docs.continue.dev/customize/deep-dives/mcp", "continue"),
+    "openclaw": Client("OpenClaw Gateway", "https://docs.openclaw.ai/tools/mcp", "openclaw", ("mcp", "servers")),
     "kiro": Client("Kiro CLI and IDE", "https://kiro.dev/docs/mcp/configuration/", "kiro"),
     "devin": Client("Devin CLI and Devin Local", "https://docs.devin.ai/cli/extensibility/mcp/configuration",
                     "devin"),
-    "windsurf": Client("Windsurf (Cascade)", _VSCODE, "windsurf"),
+    "windsurf": Client("Windsurf (legacy Cascade)", _VSCODE, "windsurf"),
     "copilot-cli": Client("GitHub Copilot CLI", _COPILOT, "copilot-cli"),
     "vscode": Client("VS Code with the Copilot harness", _VSCODE, "copilot-cli"),
     "vscode-local": Client("VS Code with the Local harness", _VSCODE, "vscode-local", ("servers",)),
     "opencode": Client("OpenCode v2", "https://opencode.ai/docs/mcp-servers/", "opencode", ("mcp", "servers")),
+    "opencode-v1": Client("OpenCode v1", "https://github.com/anomalyco/opencode/blob/v1.2.0/packages/web/src/content/docs/mcp-servers.mdx",
+                          "opencode", ("mcp",)),
     "zed": Client("Zed Agent", "https://zed.dev/docs/ai/mcp", "zed", ("context_servers",)),
     "generic": Client("Other MCP stdio client", "https://modelcontextprotocol.io/docs/develop/connect-local-servers",
                       "generic"),
@@ -82,6 +88,7 @@ _HOSTED = {
 # Cascade's remote authentication contract is not used by this installer. Devin Local has a documented one.
 REMOTE_CLIENTS = {k: v for k, v in CLIENTS.items() if k != "windsurf"}
 REMOTE_CLIENTS.update({k: Client(label, url, k) for k, (label, url, _) in _HOSTED.items()})
+REMOTE_CLIENTS["generic"] = Client("Other Streamable HTTP MCP client", CLIENTS["generic"].source_url, "generic")
 
 
 def _platform(value: str | None) -> str:
@@ -112,6 +119,11 @@ def _config_path(client: str, platform: str) -> PurePath | None:
         "antigravity": home / ".gemini" / "config" / "mcp_config.json",
         "hermes": path(os.environ.get("HERMES_HOME") or home / ".hermes") / "config.yaml",
         "cursor": home / ".cursor" / "mcp.json",
+        "cline": path(os.environ.get("CLINE_MCP_SETTINGS_PATH") or
+                      path(os.environ.get("CLINE_DIR") or home / ".cline") / "data/settings/cline_mcp_settings.json"),
+        "continue": path(os.environ.get("CONTINUE_GLOBAL_DIR") or home / ".continue") / "mcpServers/mnemosyne.json",
+        "openclaw": path(os.environ.get("OPENCLAW_CONFIG_PATH") or
+                         path(os.environ.get("OPENCLAW_STATE_DIR") or home / ".openclaw") / "openclaw.json"),
         "kiro": home / ".kiro" / "settings" / "mcp.json",
         "devin": (appdata if platform == "win32" else xdg) / "devin" / "mcp_config.json",
         "windsurf": home / ".codeium" / "windsurf" / "mcp_config.json",
@@ -122,10 +134,10 @@ def _config_path(client: str, platform: str) -> PurePath | None:
     }
     if client == "zed" and platform == "darwin":
         return home / ".config" / "zed" / "settings.json"
-    if client == "opencode" and sys.platform == platform:
+    if CLIENTS[client].agent_id == "opencode" and sys.platform == platform:
         if custom := os.environ.get("OPENCODE_CONFIG"):
             return path(custom)
-        jsonc = paths[client].with_suffix(".jsonc")
+        jsonc = paths["opencode"].with_suffix(".jsonc")
         if Path(jsonc).exists():
             return jsonc
     return paths.get(CLIENTS[client].agent_id)
@@ -161,11 +173,21 @@ def client_recipe(client: str, command: str, args: list[str], *, name: str = "mn
     entry = {"command": command, "args": list(args)}
     if descriptor.agent_id == "copilot-cli":
         entry.update(type="local", tools=["*"])
-    elif client in {"claude-code", "vscode-local"}:
+    elif client in {"claude-code", "vscode-local", "cline", "continue"}:
         entry["type"] = "stdio"
-    elif client == "opencode":
+    elif descriptor.agent_id == "opencode":
         entry = {"type": "local", "command": [command, *args]}
-    return _recipe(client, entry, name, platform)
+    elif client == "openclaw":
+        entry["transport"] = "stdio"
+    recipe = _recipe(client, entry, name, platform)
+    if client == "cline":
+        recipe["instructions"] = ("The default path is for Cline CLI. For an IDE, open Cline → MCP Servers → "
+                                  "Configure → Configure MCP Servers, then pass that file to --config.")
+    elif client == "openclaw":
+        recipe["instructions"] = ("Use a personal gateway whose agents may access this owner's memory, "
+                                  "its settings file, and an executable reachable on its host. "
+                                  "Run openclaw mcp doctor " + name + " --probe to check it.")
+    return recipe
 
 
 def _recipe(client: str, entry: dict, name: str, platform: str) -> dict:
@@ -204,14 +226,18 @@ def remote_client_recipe(client: str, url: str, *, name: str = "mnemosyne", plat
     agent = CLIENTS[client].agent_id
     if agent == "copilot-cli":
         entry.update(type="http", tools=["*"])
-    elif client in {"claude-code", "vscode-local", "generic"}:
+    elif client in {"claude-code", "vscode-local", "continue", "generic"}:
         entry["type"] = "http"
+    elif client == "cline":
+        entry["type"] = "streamableHttp"
     elif client == "hermes":
         entry["auth"] = "oauth"
-    elif client == "opencode":
+    elif agent == "opencode":
         entry["type"] = "remote"
     elif client == "devin":
         entry["transport"] = "http"
+    elif client == "openclaw":
+        entry.update(transport="streamable-http", auth="oauth")
     recipe = _recipe(client, entry, name, _platform(platform))
     sign_in = {
         "codex": f"Run codex mcp login {name} --scopes memory:read,memory:write.",
@@ -220,6 +246,10 @@ def remote_client_recipe(client: str, url: str, *, name: str = "mnemosyne", plat
         "devin": f"Run devin mcp login {name}.",
         "hermes": f"Run hermes mcp login {name}.",
         "opencode": f"Run opencode mcp auth {name}.",
+        "opencode-v1": f"Run opencode mcp auth {name}.",
+        "openclaw": (f"On your personal gateway run openclaw mcp login {name}. On a multi-user gateway "
+                     "set oauth.identity to per-requester for authenticated senders before sign-in."),
+        "cline": "Open MCP Servers in Cline and select Authorize OAuth. For the IDE, use its Configure MCP Servers file.",
     }
     recipe.update(url=url, instructions=sign_in.get(client, "Select the server in your client's MCP settings and sign in.")
                   + " Use the OAuth identity mapped to this memory owner.")
@@ -254,17 +284,32 @@ def _check_entry(entries: dict, name: str, desired: dict) -> bool:
     if name not in entries:
         return False
     actual = entries[name]
-    if isinstance(actual, dict) and all(actual.get(k) == v for k, v in desired.items()):
+    transport_fields = {"command", "url", "httpUrl", "serverUrl"}
+    if (isinstance(actual, dict) and transport_fields.intersection(actual) == transport_fields.intersection(desired)
+            and all(actual.get(k) == v for k, v in desired.items() if k != "tools")):
         return True
     raise ValueError(f"An MCP server named {name!r} already has a different configuration. "
                      "Keep it and choose another server name, or update it in the client.")
 
 
-def _json_insert(source: str, keys: tuple[str, ...], name: str, desired: dict, jsonc: bool) -> str:
+def _json_insert(source: str, client: str, name: str, desired: dict) -> str:
     """Insert one member without reserializing existing settings, comments, or credentials."""
+    descriptor = CLIENTS[client]
+    keys = descriptor.keys
+    jsonc = client in {"vscode-local", "opencode", "opencode-v1", "openclaw", "continue",
+                       "zed", "gemini-cli", "cursor"}
     clean = _clean_jsonc(source) if jsonc else source
+    if not clean.strip():
+        return source + "\n" + json.dumps(_nested((*keys, name), desired), indent=2, ensure_ascii=False) + "\n"
     decoder = json.JSONDecoder(object_pairs_hook=_distinct_keys)
     current = decoder.decode(clean)
+    if descriptor.agent_id == "opencode" and isinstance(current, dict) and isinstance(current.get("mcp"), dict):
+        section = current["mcp"]
+        legacy = any(isinstance(item, dict) and item.get("type") in ("local", "remote") for item in section.values())
+        if client == "opencode" and legacy:
+            raise ValueError("This file defines OpenCode v1 servers. Connect with the opencode-v1 client.")
+        if client == "opencode-v1" and "servers" in section and not legacy:
+            raise ValueError("This file defines OpenCode v2 servers. Connect with the opencode client.")
     offset = _SPACE.match(clean).end()
     depth = 0
     for key in keys:
@@ -374,9 +419,11 @@ def _install_recipe(recipe: dict, name: str, path: Path | None) -> dict:
             updated = recipe["snippet"]
         else:
             try:
-                updated = _json_insert(source, descriptor.keys, name, desired,
-                                       jsonc=client in {"vscode-local", "opencode", "zed", "gemini-cli", "cursor"})
+                updated = _json_insert(source, client, name, desired)
             except json.JSONDecodeError as exc:
+                if client == "openclaw":
+                    raise ValueError("OpenClaw accepts full JSON5. Use Settings → MCP → Add server in the gateway "
+                                     "with the transport fields from --preview, or use 'openclaw mcp add'.") from exc
                 raise ValueError(f"Invalid {descriptor.format.upper()} configuration in {destination} "
                                  f"at line {exc.lineno}, column {exc.colno}.") from exc
         status = "already-configured"
