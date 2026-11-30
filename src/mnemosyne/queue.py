@@ -15,7 +15,7 @@ from mnemosyne.ids import new_id
 from mnemosyne.journal import safe_tenant_filename
 from mnemosyne.models import dt_to_json
 from mnemosyne.postgres_security import assert_postgres_safe_role, postgres_safe_role_required
-from mnemosyne.sqlite_schema import ENSURE_STATEMENTS, PRAGMA_STATEMENTS
+from mnemosyne.sqlite_schema import ENSURE_STATEMENTS, configure_connection
 
 # shortcut: no heartbeat, a job that really runs >1h is handed out twice; add a heartbeat if jobs get that long
 _LEASE_TIMEOUT = timedelta(hours=1)
@@ -436,12 +436,15 @@ class SqliteQueue:
         existed = self._path.exists()
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        for pragma in PRAGMA_STATEMENTS:
-            self._conn.execute(pragma)
-        self.ensure_schema()
-        if not existed:
-            self._path.chmod(0o600)
+        try:
+            self._conn.row_factory = sqlite3.Row
+            configure_connection(self._conn)
+            self.ensure_schema()
+            if not existed:
+                self._path.chmod(0o600)
+        except BaseException:
+            self._conn.close()
+            raise
         self._leased: dict[str, QueueJob] = {}
 
     def ensure_schema(self) -> None:

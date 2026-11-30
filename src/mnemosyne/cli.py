@@ -21488,6 +21488,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True, parser_class=subparser_factory)
 
+    from mnemosyne.profile_cli import add_arguments as add_profile_arguments
+
+    add_profile_arguments(sub.add_parser("profile", help="Share one memory across clients and subscriptions"))
+
     session_exchange = sub.add_parser("session-exchange")
     session_exchange.add_argument("--idp-token", default=os.environ.get("MNEMOSYNE_IDP_TOKEN"))
     session_exchange.add_argument("--idp-jwks", default=os.environ.get("MNEMOSYNE_IDP_JWKS"))

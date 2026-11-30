@@ -1,0 +1,85 @@
+# Share one memory across AI clients
+
+A personal profile identifies an absolute SQLite directory, a tenant and its owner. Connect each account or application to that profile. Each client connection supplies its own agent label and session ID. The evidence ID stays the same when another client recalls it.
+
+## Start on one computer
+
+Install from this checkout on macOS, Windows or Linux with Python 3.12+ and `uv sync --locked --extra mcp`. In the examples below, run `mneme` from the installed environment or prefix the command with `uv run --locked --extra mcp` in the checkout. All commands below work in PowerShell and POSIX shells.
+
+```sh
+mneme profile init
+mneme profile clients
+mneme profile connect claude-code
+mneme profile connect codex
+mneme profile connect hermes
+mneme profile connect gemini-cli
+mneme profile doctor
+```
+
+Choose the clients you use, then reopen their sessions. The doctor opens a new MCP connection, discovers its tools and performs a read against the selected store. In a connected chat, ask the assistant to use Mnemosyne to remember a fictional detail. From a second chat, ask for the detail and the evidence ID. Opening a session in a different project directory still selects the registered store.
+
+### Existing memories
+
+Use the original tenant and user IDs when attaching an existing **personal SQLite store**. For example, the legacy Codex host on macOS normally stores its databases in `~/.local/share/mnemosyne/codex-memory`. Its configured tenant and user determine which records the new profile can recall. Existing model, lifecycle and provider settings belong to the host that configured them.
+
+```sh
+mneme profile init --store "/path/to/existing/sqlite-directory" --tenant personal --user YOUR_EXISTING_USER_ID
+mneme profile show
+```
+
+Initializing reserves the selected tenant for that owner. Setup checks existing owner-bearing records and rejects a conflicting owner. Legacy writers to that tenant must use the same owner. Give each person and each separate data space a dedicated tenant or store. For another profile, pass `--profile "/absolute/path/work.json"` to init and to its subsequent commands.
+
+| OS | Default profile file |
+| --- | --- |
+| macOS | `~/Library/Application Support/mnemosyne/profile.json` |
+| Windows | `%LOCALAPPDATA%\mnemosyne\profile.json` |
+| Linux | `$XDG_DATA_HOME/mnemosyne/profile.json`, defaulting to `~/.local/share/mnemosyne/profile.json` |
+
+`mneme profile show` prints the actual paths. The registered launcher uses the absolute Python interpreter in your installation. If you move the installation, regenerate the registration in the client settings.
+
+## More than one account
+
+Two subscriptions used by the same person can attach to the same profile. For clients with separate settings files, point each registration at its own file and choose a descriptive writer label.
+
+```sh
+mneme profile connect claude-code --config "/path/to/personal/.claude.json" --agent claude-personal
+mneme profile connect claude-code --config "/path/to/work/.claude.json" --agent claude-work
+```
+
+For clients that share a single settings file across logins, one registration serves those logins. Use separate client settings when you need distinct writer labels. `--preview` prints the target file and exact configuration. Repeating a matching registration succeeds. If an entry named `mnemosyne` already points elsewhere, choose `--name mnemosyne-personal` or remove the old entry using that client's settings.
+
+## Hosted subscriptions and other devices
+
+Run one OAuth-protected HTTPS endpoint on the machine that holds the profile. Sign in to the memory identity provider from each authorized subscription. OAuth client registrations identify the calling app. Authorized subjects map to the same profile owner. A remote CLI can use the same endpoint without a local database.
+
+```sh
+mneme profile host --oauth-config hosted.json
+mneme profile connect chatgpt --url https://memory.example.com/mcp
+mneme profile connect claude-web --url https://memory.example.com/mcp
+mneme profile connect gemini --url https://memory.example.com/mcp
+mneme profile connect codex --url https://memory.example.com/mcp
+```
+
+The hosted app commands print the steps to complete in that account. The CLI command writes its native remote MCP configuration. `mneme profile clients` lists the available local and remote targets. Each remote device connects to the server over HTTPS. Keep the SQLite files on the server's local disk. [Hosted account setup and plan requirements](hosted-clients.md)
+
+## Hermes lifecycle integration
+
+`mneme profile connect hermes` gives Hermes the same on-demand memory tools as other clients. For automatic recall and completed-turn capture, use the repository's Hermes memory-provider plugin with Mnemosyne installed in Hermes's Python environment. In `hermes memory setup`, select Mnemosyne and enter the absolute profile path shown by `mneme profile show`. Leaving the field empty keeps Hermes's profile-local database. A hosted Hermes session using this option must supply the matching owner ID. [Hermes plugin entry point](../integrations/hermes) · [Learning lifecycle](learning-host-integration.md)
+
+## Other agents and custom integrations
+
+For a desktop or command-line app with MCP stdio support, print a generic registration and copy its executable and argument list into the client's MCP settings.
+
+```sh
+mneme profile connect generic --agent my-agent --preview
+```
+
+The local MCP connection provides `capture`, `search`, `deep_search`, `get` and `reflect`. Capture accepts content and an optional actor. The server fills in the owner and writer. Hosted MCP also supports the search-and-fetch citation format. Reflection requires a configured grounded-answer provider. Dedicated native integrations can forward completed turns and tool outcomes through the learning APIs.
+
+An agent that can launch a process can call those same local tools by passing a UTF-8 JSON object on standard input. Standard output contains the JSON result. The process exits nonzero and writes diagnostics to standard error on failure. For example, run `mneme profile call capture --agent my-agent` with the following input.
+
+```json
+{"content":"The fictional workshop is named Cedar Lantern.","actor":"user"}
+```
+
+Run `mneme profile call get --agent another-agent` with `{"id":"<returned cid>"}` to read it back. Use `user` for user-supplied facts, `assistant` for assistant material and `external` for imported material. On-demand tools operate when the host calls them. Automatic turn capture requires a lifecycle integration. Account history import is a separate operation.

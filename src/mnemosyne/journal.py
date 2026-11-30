@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -51,20 +52,26 @@ def _fsync_dir(path: Path) -> None:
 
 
 _SAFE_TENANT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_WINDOWS_DEVICE_NAME = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.IGNORECASE)
+_LONGEST_SIDECAR = {".db": "-journal", ".journal": ".lock"}
 
 
 def safe_tenant_filename(tenant_id: str, suffix: str) -> str:
     """Map a tenant id to a filesystem-safe filename ``<tenant_id><suffix>``.
 
-    Filesystem-safe ids (``^[A-Za-z0-9][A-Za-z0-9._-]*$``, and not ``.`` or
-    ``..``) map verbatim to ``<tenant_id><suffix>``, preserving existing
-    filenames for every sane id. Anything else (path separators, traversal
+    Filesystem-safe ASCII ids whose filename and sidecars fit in a single
+    path component map verbatim to ``<tenant_id><suffix>``. Anything else
+    (device names on Windows, long ids, path separators, traversal
     sequences, leading dots, empty strings, ...) maps to the stable hashed
     name ``t-<sha256(tenant_id)[:32]><suffix>`` so a hostile tenant id can
     never name a file outside the target directory. Shared by the per-tenant
     CID journals (``.journal``) and SqliteEngine tenant databases (``.db``).
     """
-    if tenant_id not in (".", "..") and _SAFE_TENANT_ID.fullmatch(tenant_id):
+    # A device name is reserved even with an extension on Windows. Keep
+    # existing POSIX stores for those ids reachable at their original path.
+    max_id_length = 255 - len(suffix) - len(_LONGEST_SIDECAR.get(suffix, ""))
+    reserved = sys.platform == "win32" and _WINDOWS_DEVICE_NAME.match(tenant_id)
+    if len(tenant_id) <= max_id_length and _SAFE_TENANT_ID.fullmatch(tenant_id) and not reserved:
         return f"{tenant_id}{suffix}"
     return "t-" + hashlib.sha256(tenant_id.encode()).hexdigest()[:32] + suffix
 

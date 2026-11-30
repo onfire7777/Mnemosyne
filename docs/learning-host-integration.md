@@ -59,7 +59,7 @@ The generic benchmark stream is diagnostic and is not a completed benefit evalua
 
 ## Hermes
 
-The profile-scoped adapter is in `mnemosyne.hosts.hermes`. The plugin entry point is in `integrations/hermes`. It forwards prefetch, completed turns, actual tool events, skill-use identifiers and session closure to the same learning runtime. Each profile owns its own SQLite directory. The repository includes the adapter without changing an existing Hermes provider selection.
+The profile-scoped adapter is in `mnemosyne.hosts.hermes`. The plugin entry point is in `integrations/hermes`. It forwards prefetch, completed turns, actual tool events, skill-use identifiers and session closure to the same learning runtime. Each Hermes profile uses its own SQLite directory by default. To share personal memory with other clients, select the Mnemosyne provider in `hermes memory setup` and supply its [shared profile](shared-profiles.md). Hosted sessions must identify the matching profile owner.
 
 The plugin requires Mnemosyne to be installed in the Python environment used by Hermes. Place `integrations/hermes` in the target profile's memory-plugin directory and select the `mnemosyne` provider through Hermes configuration.
 

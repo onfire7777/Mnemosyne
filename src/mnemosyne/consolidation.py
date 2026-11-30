@@ -10,11 +10,6 @@ import sqlite3
 import subprocess
 from collections import OrderedDict, defaultdict
 from contextlib import closing, contextmanager, nullcontext
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX platforms
-    fcntl = None  # type: ignore[assignment]
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -25,6 +20,7 @@ from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from weakref import WeakKeyDictionary
 
+from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.access_policy import expiry_deadline, may_read_item, merge_access_policies, validate_access_policy
 from mnemosyne.cid_lists import CidList, evidence_caching_safe, evidence_epoch, intern_cids
 from mnemosyne.command_line import split_command
@@ -7979,24 +7975,19 @@ def _append_settled_overflow_cids(
 
 @contextmanager
 def _watermark_flock(checkpoint_path: Path | None):
-    if checkpoint_path is None or fcntl is None:
+    if checkpoint_path is None:
         yield
         return
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = checkpoint_path.with_name(f"{checkpoint_path.name}.lock")
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
+    # Create a new checkpoint lock with the same private mode as its state.
+    os.close(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600))
+    with exclusive_file_lock(lock_path):
         try:
             os.chmod(lock_path, 0o600)
         except OSError:
             pass
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+        yield
 
 
 def _default_consolidation_watermark(scope: dict[str, str]) -> dict[str, Any]:

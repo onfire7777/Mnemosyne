@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 # dominate cold-start cost, so they are imported lazily at first use — the
 # same pattern as cli.py. Only annotation-time names live here.
 if TYPE_CHECKING:
+    from mnemosyne.hosted_oauth import HostedOAuth
     from mnemosyne.mcp_tools import MemoryTools
     from mnemosyne.parametric import CommandParametricTrainer
     from mnemosyne.runtime_state import RuntimeState
@@ -1092,6 +1093,7 @@ def build_sdk_streamable_http_app(
     stateless: bool = True,
     transport_stateless: bool | None = None,
     security_settings: Any = None,
+    hosted_oauth: HostedOAuth | None = None,
     **kwargs: Any,
 ) -> Any:
     """Build an official MCP SDK StreamableHTTP ASGI app."""
@@ -1107,8 +1109,26 @@ def build_sdk_streamable_http_app(
     manager_stateless = stateless if transport_stateless is None else transport_stateless
     sdk_kwargs = dict(kwargs)
     sdk_kwargs["stateless"] = stateless
-    sdk_server = build_sdk_server(**sdk_kwargs)
+    if hosted_oauth is None:
+        sdk_server = build_sdk_server(**sdk_kwargs)
+    else:
+        from mnemosyne.owner_mcp import build_owner_sdk_server
+
+        if _normalize_http_path(streamable_http_path) != hosted_oauth.resource_url.path:
+            raise ValueError("The OAuth resource path must match --sdk-streamable-http-path")
+        if sdk_kwargs.get("backend") != "sqlite":
+            raise ValueError("Hosted owner profiles require --backend sqlite and an explicit --store directory")
+        sdk_server = build_owner_sdk_server(
+            hosted_oauth.identity, oauth_metadata_url=str(hosted_oauth.metadata_url),
+            resource_url=str(hosted_oauth.resource_url), **sdk_kwargs,
+        )
     try:
+        if hosted_oauth is not None:
+            from mnemosyne.shared_profile import bind_sqlite_owner
+
+            bindings = {(owner["tenant_id"], owner["user_id"]) for owner in hosted_oauth.owners.values()}
+            for tenant_id, user_id in sorted(bindings):
+                bind_sqlite_owner(Path(sdk_kwargs["store_path"]), tenant_id, user_id)
         session_manager = StreamableHTTPSessionManager(
             app=sdk_server,
             event_store=None,
@@ -1117,6 +1137,10 @@ def build_sdk_streamable_http_app(
             security_settings=security_settings,
         )
         streamable_app = StreamableHTTPASGIApp(session_manager)
+        auth_routes = []
+        if hosted_oauth is not None:
+            streamable_app = hosted_oauth.protected_endpoint(streamable_app)
+            auth_routes = hosted_oauth.routes(sdk_server)
 
         async def health(_request: Any) -> Any:
             from mnemosyne.buildinfo import build_version
@@ -1142,6 +1166,7 @@ def build_sdk_streamable_http_app(
 
         app = Starlette(
             routes=[
+                *auth_routes,
                 Route(_normalize_http_path(streamable_http_path), endpoint=streamable_app),
                 Route(_normalize_http_path(health_path), endpoint=health, methods=["GET"]),
             ],
@@ -1165,6 +1190,7 @@ def serve_sdk_streamable_http(
     health_path: str = "/healthz",
     stateless: bool = True,
     transport_stateless: bool | None = None,
+    hosted_oauth: HostedOAuth | None = None,
     **kwargs: Any,
 ) -> None:
     try:
@@ -1182,12 +1208,19 @@ def serve_sdk_streamable_http(
         security_settings = TransportSecuritySettings(
             allowed_hosts=loopback, allowed_origins=[f"http://{item}" for item in loopback]
         )
+    if hosted_oauth is not None:
+        if not is_loopback_host(host):
+            raise ValueError("Bind hosted OAuth to loopback and forward the public HTTPS endpoint through a TLS proxy")
+        public = urlsplit(str(hosted_oauth.resource_url))
+        security_settings.allowed_hosts.append(public.netloc)
+        security_settings.allowed_origins.append(f"{public.scheme}://{public.netloc}")
     app = build_sdk_streamable_http_app(
         streamable_http_path=streamable_http_path,
         health_path=health_path,
         stateless=stateless,
         transport_stateless=transport_stateless,
         security_settings=security_settings,
+        hosted_oauth=hosted_oauth,
         **kwargs,
     )
     try:
@@ -1995,6 +2028,10 @@ def main(argv: list[str] | None = None) -> None:
         help="Official MCP SDK StreamableHTTP endpoint path",
     )
     parser.add_argument(
+        "--hosted-oauth", metavar="CONFIG.json", default=os.environ.get("MNEMOSYNE_HOSTED_OAUTH"),
+        help="Serve owner-scoped tools with OAuth discovery and JWT authorization on Streamable HTTP",
+    )
+    parser.add_argument(
         "--sdk-streamable-health-path",
         default=os.environ.get("MNEMOSYNE_MCP_SDK_STREAMABLE_HEALTH_PATH", "/healthz"),
         help="Liveness endpoint path for --sdk-streamable-http",
@@ -2118,6 +2155,8 @@ def main(argv: list[str] | None = None) -> None:
         help="Fail closed unless MCP production session and object-key custody controls are active",
     )
     args = parser.parse_args(argv)
+    if args.hosted_oauth and (not args.sdk_streamable_http or args.self_test):
+        parser.error("--hosted-oauth requires serving with --sdk-streamable-http")
     config = {
         "store_path": args.store,
         "auth_token": args.auth_token,
@@ -2158,6 +2197,10 @@ def main(argv: list[str] | None = None) -> None:
     if sum([bool(args.http), bool(args.sdk), bool(args.sdk_streamable_http)]) > 1:
         parser.error("--http, --sdk, and --sdk-streamable-http cannot be combined for serving")
     if args.sdk_streamable_http:
+        if args.hosted_oauth:
+            from mnemosyne.hosted_oauth import HostedOAuth
+
+            config["hosted_oauth"] = HostedOAuth(args.hosted_oauth)
         serve_sdk_streamable_http(
             host=args.http_host,
             port=args.http_port,

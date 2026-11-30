@@ -1,0 +1,412 @@
+"""User-scoped MCP setup for local clients. Generated launchers use argv, never a shell."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
+
+from ._file_lock import exclusive_file_lock
+
+
+@dataclass(frozen=True)
+class Client:
+    name: str
+    source_url: str
+    agent_id: str
+    keys: tuple[str, ...] = ("mcpServers",)
+    format: str = "json"
+
+
+_COPILOT = "https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers"
+_VSCODE = "https://code.visualstudio.com/docs/agents/reference/mcp-configuration"
+
+CLIENTS = {
+    "codex": Client("Codex CLI, app and IDE", "https://developers.openai.com/codex/mcp/",
+                    "codex", ("mcp_servers",), "toml"),
+    "claude-code": Client("Claude Code", "https://code.claude.com/docs/en/mcp", "claude-code"),
+    "claude-desktop": Client("Claude Desktop", "https://modelcontextprotocol.io/docs/develop/connect-local-servers",
+                             "claude-desktop"),
+    "gemini-cli": Client("Gemini CLI", "https://geminicli.com/docs/tools/mcp-server/", "gemini-cli"),
+    "antigravity": Client("Google Antigravity CLI and IDE", "https://antigravity.google/docs/mcp", "antigravity"),
+    "hermes": Client("Hermes Agent", "https://hermes-agent.nousresearch.com/docs/reference/mcp-config-reference",
+                     "hermes", ("mcp_servers",), "yaml"),
+    "cursor": Client("Cursor", "https://prod.cursor.com/help/customization/mcp", "cursor"),
+    "kiro": Client("Kiro CLI and IDE", "https://kiro.dev/docs/mcp/configuration/", "kiro"),
+    "devin": Client("Devin CLI and Devin Local", "https://docs.devin.ai/cli/extensibility/mcp/configuration",
+                    "devin"),
+    "windsurf": Client("Windsurf (Cascade)", _VSCODE, "windsurf"),
+    "copilot-cli": Client("GitHub Copilot CLI", _COPILOT, "copilot-cli"),
+    "vscode": Client("VS Code with the Copilot harness", _VSCODE, "copilot-cli"),
+    "vscode-local": Client("VS Code with the Local harness", _VSCODE, "vscode-local", ("servers",)),
+    "opencode": Client("OpenCode v2", "https://opencode.ai/docs/mcp-servers/", "opencode", ("mcp", "servers")),
+    "zed": Client("Zed Agent", "https://zed.dev/docs/ai/mcp", "zed", ("context_servers",)),
+    "generic": Client("Other MCP stdio client", "https://modelcontextprotocol.io/docs/develop/connect-local-servers",
+                      "generic"),
+}
+
+_CLAUDE_CONNECTORS = "https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp"
+_CLAUDE_SETUP = ("Open Customize → Connectors, select + and add a custom connector. "
+                 "Enter the HTTPS URL and authorize it with the memory owner's account. "
+                 "If the issuer pre-registered Claude, choose Use your own OAuth client. Enable the connector in chat.")
+_HOSTED = {
+    "chatgpt": (
+        "ChatGPT", "https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt",
+        "In Plugins, choose + → Add custom MCP server, enter the HTTPS URL, select OAuth, and install. "
+        "In the older settings UI, use Settings → Apps → Create. Invoke the app by name in chat. "
+        "Pro supports reads. Writing requires an eligible Business, Enterprise or Edu workspace with writes enabled.",
+    ),
+    "claude-web": ("Claude web", _CLAUDE_CONNECTORS, _CLAUDE_SETUP),
+    "claude-desktop": ("Claude Desktop remote connectors", _CLAUDE_CONNECTORS, _CLAUDE_SETUP),
+    "gemini": (
+        "Gemini Apps", "https://support.google.com/gemini/answer/17209137",
+        "On Gemini web, open Settings → Connected Apps (sometimes under Personal Intelligence) → Add a custom app. "
+        "Enter the HTTPS URL, use Advanced features for pre-registered OAuth credentials, and sign in. "
+        "Google lists personal accounts in the US, age 18+, English, and activity history enabled; "
+        "after setup the app works on web and mobile.",
+    ),
+    "gemini-enterprise": (
+        "Gemini Enterprise", "https://docs.cloud.google.com/gemini/enterprise/docs/connectors/custom-mcp-server/set-up-custom-mcp-server",
+        "In Gemini Enterprise create a custom MCP server data store. Enter the HTTPS URL, configure the "
+        "issuer's authorization and token endpoints, registered OAuth client credentials and memory scopes, "
+        "and connect the data store to the app.",
+    ),
+}
+# Cascade's remote authentication contract is not used by this installer. Devin Local has a documented one.
+REMOTE_CLIENTS = {k: v for k, v in CLIENTS.items() if k != "windsurf"}
+REMOTE_CLIENTS.update({k: Client(label, url, k) for k, (label, url, _) in _HOSTED.items()})
+
+
+def _platform(value: str | None) -> str:
+    canonical = {"macos": "darwin", "mac": "darwin", "windows": "win32", "linux": "linux",
+                 "darwin": "darwin", "win32": "win32"}
+    value = (value or sys.platform).lower()
+    if value not in canonical:
+        raise ValueError(f"Unknown platform {value!r}. Choose macOS, Windows, or Linux.")
+    return canonical[value]
+
+
+def _config_path(client: str, platform: str) -> PurePath | None:
+    path = PureWindowsPath if platform == "win32" else PurePosixPath
+    home = path(os.environ.get("USERPROFILE") or Path.home()) if platform == "win32" else path(Path.home())
+    xdg = path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    appdata = path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+    if platform == "darwin":
+        app_config = home / "Library" / "Application Support"
+    elif platform == "win32":
+        app_config = appdata
+    else:
+        app_config = xdg
+    paths = {
+        "codex": path(os.environ.get("CODEX_HOME") or home / ".codex") / "config.toml",
+        "claude-code": path(os.environ.get("CLAUDE_CONFIG_DIR") or home) / ".claude.json",
+        "claude-desktop": app_config / "Claude" / "claude_desktop_config.json",
+        "gemini-cli": path(os.environ.get("GEMINI_CLI_HOME") or home) / ".gemini" / "settings.json",
+        "antigravity": home / ".gemini" / "config" / "mcp_config.json",
+        "hermes": path(os.environ.get("HERMES_HOME") or home / ".hermes") / "config.yaml",
+        "cursor": home / ".cursor" / "mcp.json",
+        "kiro": home / ".kiro" / "settings" / "mcp.json",
+        "devin": (appdata if platform == "win32" else xdg) / "devin" / "mcp_config.json",
+        "windsurf": home / ".codeium" / "windsurf" / "mcp_config.json",
+        "copilot-cli": path(os.environ.get("COPILOT_HOME") or home / ".copilot") / "mcp-config.json",
+        "vscode-local": app_config / "Code" / "User" / "mcp.json",
+        "opencode": xdg / "opencode" / "opencode.json",
+        "zed": (appdata / "Zed" if platform == "win32" else xdg / "zed") / "settings.json",
+    }
+    if client == "zed" and platform == "darwin":
+        return home / ".config" / "zed" / "settings.json"
+    if client == "opencode" and sys.platform == platform:
+        if custom := os.environ.get("OPENCODE_CONFIG"):
+            return path(custom)
+        jsonc = paths[client].with_suffix(".jsonc")
+        if Path(jsonc).exists():
+            return jsonc
+    return paths.get(CLIENTS[client].agent_id)
+
+
+def _nested(keys: tuple[str, ...], value: dict) -> dict:
+    for key in reversed(keys):
+        value = {key: value}
+    return value
+
+
+def _validate_client(catalog: dict, client: str, name: str) -> None:
+    if client not in catalog:
+        raise ValueError(f"Unknown client {client!r}. Choose one of {', '.join(catalog)}.")
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", name):
+        raise ValueError("Use letters, digits, underscores, or hyphens in the MCP server name.")
+
+
+def client_recipe(client: str, command: str, args: list[str], *, name: str = "mnemosyne",
+                  platform: str | None = None) -> dict:
+    """Return the vendor's configuration fragment and the active user's configuration path."""
+    _validate_client(CLIENTS, client, name)
+    platform = _platform(platform)
+    path_type = PureWindowsPath if platform == "win32" else PurePosixPath
+    if not isinstance(command, str) or not path_type(command).is_absolute():
+        raise ValueError("The MCP server executable must have an absolute path on the target platform.")
+    if not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+        raise ValueError("Supply the MCP server arguments as a list of strings.")
+    if any("\0" in arg for arg in [command, *args]):
+        raise ValueError("MCP launch arguments may not contain a NUL byte.")
+
+    descriptor = CLIENTS[client]
+    entry = {"command": command, "args": list(args)}
+    if descriptor.agent_id == "copilot-cli":
+        entry.update(type="local", tools=["*"])
+    elif client in {"claude-code", "vscode-local"}:
+        entry["type"] = "stdio"
+    elif client == "opencode":
+        entry = {"type": "local", "command": [command, *args]}
+    return _recipe(client, entry, name, platform)
+
+
+def _recipe(client: str, entry: dict, name: str, platform: str) -> dict:
+    descriptor = CLIENTS[client]
+    config = _nested((*descriptor.keys, name), entry)
+    values = {key: json.dumps(value, ensure_ascii=False) for key, value in entry.items()}
+    if descriptor.format == "toml":
+        snippet = f"[mcp_servers.{name}]\n" + "".join(f"{k} = {v}\n" for k, v in values.items())
+    elif descriptor.format == "yaml":
+        # JSON flow-style values are also valid YAML; quote names such as "yes".
+        snippet = f"mcp_servers:\n  {json.dumps(name)}:\n" + "".join(f"    {k}: {v}\n" for k, v in values.items())
+    else:
+        snippet = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    dest = _config_path(client, platform)
+    return {
+        "client": client, "source_url": descriptor.source_url, "method": descriptor.format,
+        "path": str(dest) if dest else None, "config": config, "snippet": snippet,
+        "instructions": ("Merge this entry into the client's configuration and reopen the client."
+                         if dest else "Set the MCP stdio executable and argument list in your client's MCP settings."),
+    }
+
+
+def remote_client_recipe(client: str, url: str, *, name: str = "mnemosyne", platform: str | None = None) -> dict:
+    """Onboard a remote OAuth client without creating a local profile or recording tokens."""
+    _validate_client(REMOTE_CLIENTS, client, name)
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.password is not None
+            or any(c in url for c in "?#\\") or any(c.isspace() or not c.isprintable() for c in url)):
+        raise ValueError("Supply the HTTPS MCP endpoint without credentials, query parameters, or a fragment.")
+    _ = parts.port  # urlsplit validates the port on access
+    if client in _HOSTED:
+        return {"client": client, "name": name, "method": "interactive", "path": None, "url": url,
+                "source_url": REMOTE_CLIENTS[client].source_url, "instructions": _HOSTED[client][2]}
+    field = {"gemini-cli": "httpUrl", "antigravity": "serverUrl"}.get(client, "url")
+    entry = {field: url}
+    agent = CLIENTS[client].agent_id
+    if agent == "copilot-cli":
+        entry.update(type="http", tools=["*"])
+    elif client in {"claude-code", "vscode-local", "generic"}:
+        entry["type"] = "http"
+    elif client == "hermes":
+        entry["auth"] = "oauth"
+    elif client == "opencode":
+        entry["type"] = "remote"
+    elif client == "devin":
+        entry["transport"] = "http"
+    recipe = _recipe(client, entry, name, _platform(platform))
+    sign_in = {
+        "codex": f"Run codex mcp login {name} --scopes memory:read,memory:write.",
+        "claude-code": "Run /mcp in Claude Code, select the server, and authenticate.",
+        "copilot-cli": f"Run /mcp auth {name} in Copilot CLI.",
+        "devin": f"Run devin mcp login {name}.",
+        "hermes": f"Run hermes mcp login {name}.",
+        "opencode": f"Run opencode mcp auth {name}.",
+    }
+    recipe.update(url=url, instructions=sign_in.get(client, "Select the server in your client's MCP settings and sign in.")
+                  + " Use the OAuth identity mapped to this memory owner.")
+    return recipe
+
+
+_STRING = r'"(?:[^"\\]|\\.)*"'
+_JSONC_TOKENS = re.compile(_STRING + r"|//[^\r\n]*|/\*[\s\S]*?\*/")
+_TRAILING_COMMAS = re.compile(_STRING + r"|,(?=\s*[}\]])")
+_SPACE = re.compile(r"\s*")
+
+
+def _clean_jsonc(source: str) -> str:
+    # Preserve character offsets and strings (including URLs and comment-like text).
+    masked = _JSONC_TOKENS.sub(lambda m: m[0] if m[0][0] == '"' else " " * len(m[0]), source)
+    return _TRAILING_COMMAS.sub(lambda m: m[0] if m[0][0] == '"' else " ", masked)
+
+
+def _distinct_keys(pairs: list[tuple]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Configuration contains duplicate keys. Resolve them before installing.")
+        result[key] = value
+    return result
+
+
+def _check_entry(entries: dict, name: str, desired: dict) -> bool:
+    """Return True when already present. Additional host policies stay in force."""
+    if not isinstance(entries, dict):
+        raise ValueError("The existing MCP server configuration must be an object.")
+    if name not in entries:
+        return False
+    actual = entries[name]
+    if isinstance(actual, dict) and all(actual.get(k) == v for k, v in desired.items()):
+        return True
+    raise ValueError(f"An MCP server named {name!r} already has a different configuration. "
+                     "Keep it and choose another server name, or update it in the client.")
+
+
+def _json_insert(source: str, keys: tuple[str, ...], name: str, desired: dict, jsonc: bool) -> str:
+    """Insert one member without reserializing existing settings, comments, or credentials."""
+    clean = _clean_jsonc(source) if jsonc else source
+    decoder = json.JSONDecoder(object_pairs_hook=_distinct_keys)
+    current = decoder.decode(clean)
+    offset = _SPACE.match(clean).end()
+    depth = 0
+    for key in keys:
+        if not isinstance(current, dict):
+            raise ValueError("The existing MCP server configuration must be an object.")
+        if key not in current:
+            break
+        # Find this member in the already validated object, skipping entire native JSON values.
+        start = offset + 1
+        while True:
+            start = _SPACE.match(clean, start).end()
+            member, end = decoder.raw_decode(clean, start)
+            offset = _SPACE.match(clean, clean.index(":", end) + 1).end()
+            if member == key:
+                break
+            _, end = decoder.raw_decode(clean, offset)
+            start = clean.index(",", end) + 1
+        current = current[key]
+        depth += 1
+    if depth == len(keys) and _check_entry(current, name, desired):
+        return source
+    addition = _nested((*keys[depth:], name), desired)
+    indent = "  " * depth
+    lines = json.dumps(addition, indent=2, ensure_ascii=False).splitlines()[1:-1]
+    newline = "\r\n" if "\r\n" in source else "\n"
+    fragment = newline + newline.join(indent + line for line in lines)
+    if current:
+        fragment += ","
+    tail = source[offset + 1:]
+    if not tail.startswith(("\r", "\n")):
+        fragment += newline + indent
+    result = source[:offset + 1] + fragment + tail
+    decoder.decode(_clean_jsonc(result) if jsonc else result)
+    return result
+
+
+def _yaml_insert(source: str, name: str, desired: dict, snippet: str) -> str:
+    try:
+        from ruamel.yaml import YAML, YAMLError
+    except ImportError as exc:
+        raise ValueError("Install the Mnemosyne mcp extra to merge Hermes YAML, or add the setup snippet manually.") from exc
+    yaml = YAML(typ="rt")
+    yaml.preserve_quotes = True
+    try:
+        data = yaml.load(source)
+        if data is None and all(not line.strip() or line.lstrip().startswith("#") for line in source.splitlines()):
+            return source + ("\n" if source and not source.endswith("\n") else "") + snippet
+        if not isinstance(data, dict):
+            raise ValueError("The Hermes configuration must contain a YAML mapping.")
+        servers = data.setdefault("mcp_servers", {})
+        if _check_entry(servers, name, desired):
+            return source
+        inherited = "mcp_servers" not in dict(data.non_merged_items())
+        if inherited or getattr(getattr(servers, "anchor", None), "value", None):
+            raise ValueError("The Hermes mcp_servers mapping uses a YAML alias. Add the setup snippet manually.")
+        servers[name] = desired
+        output = io.StringIO()
+        yaml.dump(data, output)
+        return output.getvalue()
+    except YAMLError as exc:
+        raise ValueError("Unable to parse the Hermes YAML configuration. Check its syntax before installing.") from exc
+
+
+def install_client(client: str, command: str, args: list[str], *, name: str = "mnemosyne",
+                   path: Path | None = None) -> dict:
+    """Merge one server into a native configuration. A different existing binding is never replaced."""
+    recipe = client_recipe(client, command, args, name=name)
+    return _install_recipe(recipe, name, path)
+
+
+def install_remote_client(client: str, url: str, *, name: str = "mnemosyne", path: Path | None = None) -> dict:
+    recipe = remote_client_recipe(client, url, name=name)
+    if recipe["method"] == "interactive":
+        raise ValueError(recipe["instructions"])
+    return {**_install_recipe(recipe, name, path), "url": url, "instructions": recipe["instructions"]}
+
+
+def _install_recipe(recipe: dict, name: str, path: Path | None) -> dict:
+    client = recipe["client"]
+    if path is None and recipe["path"] is None:
+        raise ValueError("Specify the client's mcpServers JSON configuration path or use the generic setup recipe.")
+    destination = Path(path or recipe["path"]).expanduser().resolve()
+    descriptor = CLIENTS[client]
+    desired = recipe["config"]
+    for key in (*descriptor.keys, name):
+        desired = desired[key]
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = destination.with_name(destination.name + ".mnemosyne.lock")
+    with exclusive_file_lock(lock_path, timeout=10):
+        try:
+            original = destination.read_bytes()
+            mode = stat.S_IMODE(destination.stat().st_mode)
+        except FileNotFoundError:
+            original, mode = None, 0o600
+        source = (original or b"").decode("utf-8-sig")
+        if descriptor.format == "yaml":
+            updated = _yaml_insert(source, name, desired, recipe["snippet"])
+        elif descriptor.format == "toml":
+            data = tomllib.loads(source)
+            updated = source
+            if not _check_entry(data.get("mcp_servers", {}), name, desired):
+                updated = source + ("\n\n" if source else "") + recipe["snippet"]
+                # Fail safely when inline TOML tables disallow adding a subtable.
+                if tomllib.loads(updated)["mcp_servers"][name] != desired:
+                    raise ValueError("Codex configuration did not accept the new server.")
+        elif original is None or not source.strip():
+            updated = recipe["snippet"]
+        else:
+            try:
+                updated = _json_insert(source, descriptor.keys, name, desired,
+                                       jsonc=client in {"vscode-local", "opencode", "zed", "gemini-cli", "cursor"})
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid {descriptor.format.upper()} configuration in {destination} "
+                                 f"at line {exc.lineno}, column {exc.colno}.") from exc
+        status = "already-configured"
+        if updated != source:
+            data = updated.encode("utf-8")
+            if original and original.startswith(b"\xef\xbb\xbf"):
+                data = b"\xef\xbb\xbf" + data
+            fd, tmp = tempfile.mkstemp(dir=destination.parent)
+            temp_path = Path(tmp)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                temp_path.chmod(mode)
+                # Editors and host applications do not participate in our installer lock.
+                if (destination.read_bytes() if destination.exists() else None) != original:
+                    raise ValueError(f"{destination} changed during installation. Retry with the client closed.")
+                if original is not None and sys.platform == "win32":
+                    # ReplaceFileW carries the destination's ACL to the new file.
+                    import ctypes
+                    from ctypes import wintypes
+
+                    replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+                    replace.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                        wintypes.LPVOID, wintypes.LPVOID)
+                    replace.restype = wintypes.BOOL
+                    if not replace(str(destination), str(temp_path), None, 0, None, None):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                else:
+                    os.replace(temp_path, destination)
+            finally:
+                temp_path.unlink(missing_ok=True)
+            status = "configured"
+    return {"client": client, "path": str(destination), "status": status, "name": name}

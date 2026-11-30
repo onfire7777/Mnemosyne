@@ -88,6 +88,26 @@ see the [distribution identity note](docs/coordination/2026-10-04-distribution-n
 
 Prerequisites: Python 3.12+, Git and [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
+### Shared memory for your AI clients
+
+On Linux, Windows or macOS, create one personal profile and connect the clients you use. Each registration points to the same SQLite store. A memory captured in one client is immediately available to another, with its original source ID and writer.
+
+```sh
+git clone https://github.com/onfire7777/Mnemosyne.git
+cd Mnemosyne
+uv sync --locked --extra mcp
+uv run --locked --extra mcp mneme profile init
+uv run --locked --extra mcp mneme profile connect claude-code
+uv run --locked --extra mcp mneme profile connect codex
+uv run --locked --extra mcp mneme profile doctor
+```
+
+Reopen the connected clients. In Claude Code, ask Mnemosyne to remember a fictional workshop name. In Codex, ask Mnemosyne for the name and its source. To add Hermes or Gemini CLI, run the same connect command with `hermes` or `gemini-cli`. If you already use a Mnemosyne database, initialize the profile with its existing SQLite directory, tenant and owner. [Shared profile guide](docs/shared-profiles.md)
+
+For ChatGPT, Claude or Gemini on the web, or a CLI on another computer, host the profile once behind HTTPS. Each account authorizes the same memory owner. Access to custom tools and permission to write depend on the host and account plan. [Hosted account setup](docs/hosted-clients.md)
+
+### Standalone CLI demo
+
 ```bash
 git clone https://github.com/onfire7777/Mnemosyne.git
 cd Mnemosyne

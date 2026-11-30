@@ -23,7 +23,7 @@ classifiers = [
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2"]
-mcp = ["mcp>=2.3.0,<3"]
+mcp = ["mcp>=2.3.0,<3", "ruamel.yaml>=0.18,<0.20"]
 native = ["mnemosyne-native"]
 # Optional dense candidate-index accelerator for SqliteEngine. The DEFAULT
 # dense path is the packed-BLOB kernel exact scan (dense_scan_packed); sqlite-vec

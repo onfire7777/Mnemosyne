@@ -43,8 +43,10 @@ from __future__ import annotations
 
 import array
 import json
+import sqlite3
 import struct
 import sys
+import time
 from typing import Any
 
 SCHEMA_VERSION = 1
@@ -63,6 +65,25 @@ PRAGMA_STATEMENTS: tuple[str, ...] = (
     "PRAGMA mmap_size=268435456",
     "PRAGMA temp_store=MEMORY",
 )
+
+
+def configure_connection(conn: sqlite3.Connection) -> None:
+    """Enable WAL even when several clients open a new database at once."""
+    # SQLite may return SQLITE_BUSY immediately during a journal-mode lock
+    # upgrade, without invoking its built-in busy handler. Only retry busy
+    # responses, within the same five-second budget as ordinary writes.
+    deadline = time.monotonic() + 5.0
+    for pragma in PRAGMA_STATEMENTS:
+        while True:
+            try:
+                conn.execute(pragma)
+                break
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0)
+                if (code & 0xFF) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+
 
 ENSURE_STATEMENTS: list[str] = [
     # branch registry (PG-shaped: sql/schema.sql branches table, head included

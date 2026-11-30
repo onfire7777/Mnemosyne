@@ -1,0 +1,214 @@
+"""Daily memory tools whose authority comes from the connection to its owner."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import replace
+from typing import Any
+from urllib.parse import quote
+
+from mnemosyne.mcp_server import (
+    MnemosyneMcpServer,
+    _tool_result,
+    _validate_tool_arguments,
+)
+from mnemosyne.security import SessionIdentity
+
+READ_SCOPE = "memory:read"
+WRITE_SCOPE = "memory:write"
+
+_FIELDS = {
+    "capture": ("content", "actor"),
+    "search": ("query", "token_budget", "lean", "query_timezone"),
+    "deep_search": ("query", "token_budget", "lean"),
+    "get": ("id",),
+    "reflect": ("question",),
+}
+_ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
+
+
+def build_owner_sdk_server(
+    identity_provider: Callable[[Any, str], SessionIdentity],
+    *,
+    oauth_metadata_url: str | None = None,
+    resource_url: str | None = None,
+    **facade_kwargs: Any,
+) -> Any:
+    """Use a local profile or a verified HTTP principal to supply all authority fields."""
+    import mcp_types as types
+    from mcp.server.lowlevel import Server
+
+    from mnemosyne.buildinfo import build_version
+
+    facade = MnemosyneMcpServer(**facade_kwargs)
+    try:
+        if facade.auth_token or facade.require_session or facade.production_profile:
+            raise ValueError(
+                "Owner MCP uses connection authentication. Run it separately from signed-session MCP."
+            )
+        tool_specs = []
+        schemas = {}
+        for spec in facade.tool_specs:
+            name = spec["name"]
+            if name not in _FIELDS:
+                continue
+            base = spec["inputSchema"]
+            fields = ("query",) if resource_url and name == "search" else _FIELDS[name]
+            schema = {
+                "type": "object",
+                "properties": {key: base["properties"][key] for key in fields},
+                "required": [key for key in fields if key in base["required"]],
+                "additionalProperties": False,
+            }
+            description = spec["description"]
+            if name == "capture":
+                schema["properties"]["actor"] = {
+                    "type": "string",
+                    "enum": list(_ACTOR_TIERS),
+                    "default": "assistant",
+                    "description": "Use user for a fact the user supplied, assistant for an inference, or external for imported material.",
+                }
+                schema["required"] = ["content"]
+                description = (
+                    "Save one durable memory for the connected owner with provenance."
+                )
+            tool = {
+                "name": name,
+                "description": description,
+                "inputSchema": schema,
+                "annotations": {
+                    "readOnlyHint": name != "capture",
+                    "destructiveHint": False,
+                    "openWorldHint": name == "reflect",
+                },
+            }
+            if oauth_metadata_url:
+                scopes = (
+                    [READ_SCOPE, WRITE_SCOPE] if name == "capture" else [READ_SCOPE]
+                )
+                tool["_meta"] = {
+                    "securitySchemes": [{"type": "oauth2", "scopes": scopes}]
+                }
+            tool_specs.append(types.Tool.model_validate(tool))
+            schemas[name] = schema
+            if resource_url and name == "get":
+                tool_specs.append(
+                    types.Tool.model_validate(
+                        {
+                            **tool,
+                            "name": "fetch",
+                            "description": "Fetch the full text of a cited memory source by ID.",
+                        }
+                    )
+                )
+                schemas["fetch"] = schema
+
+        def fetch_source(identity: SessionIdentity, record_id: str) -> dict[str, str]:
+            args = facade._bind_session_identity("get", {"id": record_id}, identity)
+            value = facade.call_tool("get", args)
+            record = value["record"]
+            if (
+                value["kind"] != "evidence"
+                or record.get("user_id") != identity.user_id
+                or not isinstance(record.get("content"), str)
+                or not record["content"]
+            ):
+                raise KeyError("Text source unavailable.")
+            content = record["content"]
+            return {
+                "id": record_id,
+                "title": " ".join(content.split())[:120],
+                "text": content,
+                "url": f"{resource_url.rstrip('/')}/records/{quote(record_id, safe='')}",
+            }
+
+        async def list_tools(_ctx: Any, _params: Any) -> Any:
+            return types.ListToolsResult(tools=tool_specs)
+
+        async def call_tool(ctx: Any, params: Any) -> Any:
+            name = params.name
+            args = dict(params.arguments or {})
+            try:
+                _validate_tool_arguments(name, args, schemas)
+                identity = identity_provider(ctx, name)
+                if name == "fetch":
+                    return types.CallToolResult.model_validate(
+                        _tool_result(fetch_source(identity, args["id"]))
+                    )
+                if name == "capture":
+                    if identity.role == "reader":
+                        raise PermissionError(
+                            "Saving a memory requires write permission."
+                        )
+                    actor = args.setdefault("actor", "assistant")
+                    identity = replace(
+                        identity,
+                        source_trust_tier=max(
+                            identity.source_trust_tier, _ACTOR_TIERS[actor]
+                        ),
+                    )
+                    args.update(
+                        source_type="chat",
+                        source_identity=identity.agent_id,
+                        session_id=identity.session_id,
+                        metadata={"agent_id": identity.agent_id},
+                    )
+                bound = facade._bind_session_identity(name, args, identity)
+                response = facade.call_tool(name, bound)
+                if name == "search" and resource_url:
+                    # OpenAI's read/fetch contract cites retrievable source documents.
+                    # Recheck each hit's evidence under the same principal before linking it.
+                    results = []
+                    seen = set()
+                    hits = [] if response["abstained"] else response["hits"]
+                    for hit in hits:
+                        for cid in hit.get("provenance", []):
+                            if cid in seen:
+                                continue
+                            seen.add(cid)
+                            try:
+                                source = fetch_source(identity, cid)
+                            except KeyError:
+                                continue
+                            results.append(
+                                {key: source[key] for key in ("id", "title", "url")}
+                            )
+                    response = {"results": results}
+                return types.CallToolResult.model_validate(_tool_result(response))
+            except PermissionError as exc:
+                meta = None
+                if oauth_metadata_url:
+                    scopes = (
+                        f"{READ_SCOPE} {WRITE_SCOPE}"
+                        if name == "capture"
+                        else READ_SCOPE
+                    )
+                    challenge = f'Bearer error="insufficient_scope", resource_metadata="{oauth_metadata_url}", scope="{scopes}"'
+                    meta = {"mcp/www_authenticate": [challenge]}
+                return types.CallToolResult(
+                    is_error=True,
+                    meta=meta,
+                    content=[types.TextContent(type="text", text=str(exc))],
+                )
+            except (ValueError, KeyError) as exc:
+                return types.CallToolResult(
+                    is_error=True,
+                    content=[types.TextContent(type="text", text=str(exc))],
+                )
+
+        server = Server(
+            "mnemosyne-memory",
+            version=build_version(),
+            on_list_tools=list_tools,
+            on_call_tool=call_tool,
+        )
+        server.mnemosyne_mcp_facade = facade
+        server.mnemosyne_call_tool = call_tool
+        if resource_url:
+            server.mnemosyne_fetch_source = fetch_source
+        return server
+    except BaseException:
+        with suppress(Exception):
+            facade.close()
+        raise

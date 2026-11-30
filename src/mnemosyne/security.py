@@ -877,6 +877,12 @@ class OidcJwtVerifier:
 
     def verify(self, token: str, *, now: int | None = None) -> SessionIdentity:
         now_ts = int(time.time()) if now is None else int(now)
+        payload = self.verify_claims(token, now=now_ts)
+        return self._identity_from_claims(payload, now=now_ts)
+
+    def verify_claims(self, token: str, *, now: int | None = None) -> dict[str, Any]:
+        """Return authenticated claims after signature, issuer, audience and time checks."""
+        now_ts = int(time.time()) if now is None else int(now)
         header, payload, signing_input, signature = self._decode_compact_jwt(token)
         self.refresh_jwks(now=now_ts)
         algorithm = str(header.get("alg") or "")
@@ -897,7 +903,7 @@ class OidcJwtVerifier:
             raise SessionAuthError("OIDC JWKS key alg does not match token alg")
         self._verify_signature(algorithm, key, signing_input, signature)
         self._verify_registered_claims(payload, now=now_ts)
-        return self._identity_from_claims(payload, now=now_ts)
+        return payload
 
     @staticmethod
     def _decode_compact_jwt(token: str) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes]:
@@ -992,7 +998,7 @@ class OidcJwtVerifier:
             exp_ts = int(exp)
         except (TypeError, ValueError) as exc:
             raise SessionAuthError("OIDC token exp is invalid") from exc
-        if exp_ts < now_ts - self.leeway_seconds:
+        if exp_ts <= now_ts - self.leeway_seconds:
             raise SessionAuthError("OIDC token is expired")
         nbf = payload.get("nbf")
         if nbf is not None:

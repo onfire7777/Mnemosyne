@@ -11,6 +11,8 @@ from mnemosyne.experience.integration import (
     build_learning_runtime, end_learning_session, observe_completed_turn,
 )
 from mnemosyne.sqlite_engine import SqliteEngine
+from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner
+from mnemosyne.storage import _atomic_write_bytes
 
 
 class HermesAdapter:
@@ -19,6 +21,8 @@ class HermesAdapter:
         self.tenant_id = tenant_id
         self.user_id = user_id
         self.session_id = ""
+        self._shared_profile = None
+        self._shared_authorized = False
         self._writable = True
         self._pending = {}
         self._used_skills = {}
@@ -31,13 +35,50 @@ class HermesAdapter:
     def is_available(self):
         return True
 
+    def get_config_schema(self):
+        return [{"key": "shared_profile", "type": "text", "required": False,
+                 "description": "Absolute Mnemosyne profile.json path to share personal memory (optional)"}]
+
+    def save_config(self, values, hermes_home):
+        home = Path(hermes_home).expanduser().resolve()
+        destination = home / "mnemosyne-profile.json"
+        value = values.get("shared_profile")
+        if not value:
+            destination.unlink(missing_ok=True)
+            return
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("Give Hermes the absolute path from 'mneme profile show'")
+        SharedProfile.load(path)
+        _atomic_write_bytes(destination, json.dumps({"profile": str(path.resolve())}).encode("utf-8"))
+
     def initialize(self, session_id, **kwargs):
         with self._lock:
+            self._shared_authorized = False
             if self.runtime is None:
                 home = kwargs.get("hermes_home")
                 if not home:
                     raise ValueError("Hermes must supply its profile-scoped home")
                 root = Path(home).expanduser().resolve()
+                link = root / "mnemosyne-profile.json"
+                if link.exists():
+                    path = Path(json.loads(link.read_text(encoding="utf-8"))["profile"])
+                    if not path.is_absolute():
+                        raise ValueError("Hermes shared profile path must be absolute")
+                    self._shared_profile = SharedProfile.load(path)
+            if self._shared_profile is not None:
+                profile = self._shared_profile
+                host_user = kwargs.get("user_id")
+                if host_user is None and kwargs.get("platform") != "cli":
+                    raise ValueError("A hosted Hermes session requires a matching owner ID")
+                if host_user is not None and str(host_user) != profile.user_id:
+                    raise ValueError("Hermes user differs from the shared profile owner")
+                if self.runtime is None:
+                    bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+                    self.tenant_id, self.user_id = profile.tenant_id, profile.user_id
+                    self.runtime = build_learning_runtime(SqliteEngine(profile.store))
+                self._shared_authorized = True
+            elif self.runtime is None:
                 self.tenant_id = "hermes-" + digest(str(root))[:24]
                 self.user_id = str(kwargs.get("user_id") or "primary")
                 self.runtime = build_learning_runtime(SqliteEngine(root / "mnemosyne"))
@@ -53,6 +94,8 @@ class HermesAdapter:
     def prefetch(self, query, *, session_id=""):
         session = session_id or self.session_id
         with self._lock:
+            if self._shared_profile is not None and not self._shared_authorized:
+                return ""
             context = self.runtime.prepare_context(
                 self.tenant_id, self.user_id, session, query
             )
@@ -81,7 +124,8 @@ class HermesAdapter:
         messages=None,
         turn_author=None,
     ):
-        if not self._writable or (turn_author and turn_author.get("is_bot")):
+        if (not self._writable or (self._shared_profile is not None and not self._shared_authorized)
+                or (turn_author and turn_author.get("is_bot"))):
             return None
         if (
             turn_author
@@ -130,6 +174,8 @@ class HermesAdapter:
 
     def on_session_end(self, messages):
         with self._lock:
+            if self._shared_profile is not None and not self._shared_authorized:
+                return None
             result = end_learning_session(self.runtime, self.tenant_id,
                                           self.user_id, self.session_id)
             self._pending.pop(self.session_id, None)

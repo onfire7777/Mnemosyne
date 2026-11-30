@@ -230,9 +230,9 @@ from mnemosyne.retrieval import (
 from mnemosyne.security import TrustTier
 from mnemosyne.sqlite_schema import (
     ENSURE_STATEMENTS,
-    PRAGMA_STATEMENTS,
     SCHEMA_VERSION,
     _RELATION_UPDATE_WHEN,
+    configure_connection,
     embedding_blob_to_f64_bytes,
     json_text,
     pack_embedding,
@@ -955,8 +955,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 conn.row_factory = sqlite3.Row
                 try:
                     self._validate_tenant_file_owner(conn, tenant_id)
-                    for pragma in PRAGMA_STATEMENTS:
-                        conn.execute(pragma)
+                    configure_connection(conn)
                     if (
                         os.environ.get("MNEMOSYNE_SQLITE_SYNCHRONOUS", "")
                         .strip()

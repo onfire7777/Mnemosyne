@@ -1,0 +1,135 @@
+"""A provider-independent owner and durable SQLite store for personal MCP clients."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+from mnemosyne._file_lock import exclusive_file_lock
+from mnemosyne.security import SessionIdentity, TrustTier
+from mnemosyne.storage import _atomic_write_bytes
+
+
+def default_profile_path() -> Path:
+    home = Path.home()
+    if sys.platform == "darwin":
+        data = home / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        data = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+    else:
+        xdg = Path(os.environ.get("XDG_DATA_HOME", ""))
+        data = xdg if xdg.is_absolute() else home / ".local" / "share"
+    return data / "mnemosyne" / "profile.json"
+
+
+def _identifier(value: object, label: str) -> str:
+    if (not isinstance(value, str) or not value.strip() or value != value.strip()
+            or not value.isprintable() or len(value) > 256):
+        raise ValueError(f"Provide a nonempty printable {label} of at most 256 characters")
+    return value
+
+
+@dataclass(frozen=True)
+class SharedProfile:
+    tenant_id: str
+    user_id: str
+    store: Path
+
+    @classmethod
+    def load(cls, path: Path) -> SharedProfile:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise ValueError(f"No shared profile at {path}. Run 'mneme profile init' first.") from exc
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+            raise ValueError(f"Unsupported shared profile format at {path}")
+        location = data.get("store")
+        if not isinstance(location, str) or not Path(location).is_absolute():
+            raise ValueError(f"The SQLite store in {path} must be an absolute directory path")
+        return cls(_identifier(data.get("tenant_id"), "tenant ID"),
+                   _identifier(data.get("user_id"), "owner ID"), Path(location))
+
+    def as_dict(self) -> dict:
+        return {"version": 1, "tenant_id": self.tenant_id, "user_id": self.user_id,
+                "store": str(self.store)}
+
+    def session(self, agent: str) -> SessionIdentity:
+        agent = _identifier(agent, "agent ID")
+        return SessionIdentity(tenant_id=self.tenant_id, user_id=self.user_id, agent_id=agent,
+                               role="agent", source_trust_tier=int(TrustTier.VERIFIED),
+                               session_id=f"{agent}-{uuid4().hex}")
+
+
+def bind_sqlite_owner(store: Path, tenant_id: str, user_id: str) -> None:
+    """Reserve a personal tenant for one owner, across processes and OAuth reconfiguration."""
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    tenant_id = _identifier(tenant_id, "tenant ID")
+    user_id = _identifier(user_id, "owner ID")
+    engine = SqliteEngine(store)
+    try:
+        conn = engine._connect(tenant_id)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM meta WHERE key = 'shared_profile_owner'").fetchone()
+            if row and row[0] != user_id:
+                raise ValueError("This SQLite tenant belongs to another profile owner. Use a separate tenant.")
+            if not row:
+                # Pre-profile stores have no binding. Refuse to attach another person's
+                # records before publishing a tenant through an owner connection.
+                for table, column in (("evidence", "user_id"), ("assertions", "user_id"),
+                                      ("working_memory", "user_id"), ("observations", "user_id"),
+                                      ("knowledge_pages", "user_id"), ("documents", "owner_id"),
+                                      ("preferences", "record")):
+                    current = "json_extract(record, '$.user_id')" if column == "record" else column
+                    if conn.execute(f"SELECT 1 FROM {table} WHERE {current} <> ? AND {current} <> '' LIMIT 1",
+                                    (user_id,)).fetchone():
+                        raise ValueError("Existing records in this tenant belong to another owner. "
+                                         "Use its original owner ID or choose a dedicated tenant.")
+                    # These live in this tenant's file, so legacy CLI/maintenance writers
+                    # also respect an explicitly claimed personal namespace.
+                    incoming = "json_extract(NEW.record, '$.user_id')" if column == "record" else f"NEW.{column}"
+                    for op, event in (("insert", "INSERT"), ("update", f"UPDATE OF {column}")):
+                        conn.execute(f"""
+                            CREATE TRIGGER shared_owner_{table}_{op} BEFORE {event} ON {table}
+                            WHEN {incoming} <> '' AND {incoming} <>
+                                 (SELECT value FROM meta WHERE key = 'shared_profile_owner')
+                            BEGIN SELECT RAISE(ABORT, 'shared profile owner mismatch'); END
+                        """)
+                conn.execute("INSERT INTO meta(key, value) VALUES ('shared_profile_owner', ?)", (user_id,))
+    finally:
+        engine.close()
+
+
+def initialize_profile(path: Path, *, tenant: str | None = None, user: str | None = None,
+                       store: Path | None = None) -> SharedProfile:
+    """Create once, and only reuse an existing descriptor if explicit choices agree."""
+    path = path.expanduser().resolve()
+    requested_store = store.expanduser().resolve() if store is not None else None
+    if requested_store == path:
+        raise ValueError("The profile file and SQLite directory need separate paths")
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with exclusive_file_lock(path.with_name(path.name + ".lock"), timeout=10):
+        if path.exists():
+            profile = SharedProfile.load(path)
+            if (tenant is not None and tenant != profile.tenant_id
+                    or user is not None and user != profile.user_id
+                    or requested_store is not None and requested_store != profile.store):
+                raise ValueError(f"The existing profile at {path} has a different owner or store. "
+                                 "Choose a separate --profile file for another memory space.")
+            bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+            return profile
+        profile = SharedProfile(
+            _identifier(tenant if tenant is not None else "personal", "tenant ID"),
+            _identifier(user if user is not None else "owner", "owner ID"),
+            requested_store or path.parent / (path.stem + ".data") / "memory",
+        )
+        if profile.store.exists() and not profile.store.is_dir():
+            raise ValueError(f"SQLite store must be a directory: {profile.store}")
+        bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+        _atomic_write_bytes(path, (json.dumps(profile.as_dict(), indent=2) + "\n").encode("utf-8"))
+        return profile

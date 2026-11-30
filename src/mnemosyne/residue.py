@@ -15,7 +15,7 @@ from typing import Any, Iterable
 
 from mnemosyne.models import Preference
 from mnemosyne.retrieval import is_retired_summary_metadata
-from mnemosyne.sqlite_schema import PRAGMA_STATEMENTS, json_text
+from mnemosyne.sqlite_schema import configure_connection, json_text
 
 CATEGORIES = (
     "erased_rows",  # tombstoned evidence that still holds text or a vector: run through forget() again
@@ -129,8 +129,7 @@ def _sqlite(engine: Any, counts: dict[str, int], files: dict, apply: bool) -> No
         conn = sqlite3.connect(path, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
-            for pragma in PRAGMA_STATEMENTS:
-                conn.execute(pragma)
+            configure_connection(conn)
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence'").fetchone() is None:
                 continue  # not a store file
             _sqlite_file(engine, conn, path, counts, files, apply)

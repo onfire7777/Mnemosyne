@@ -1,0 +1,190 @@
+"""Connect a shared personal memory profile to local and hosted agents."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+
+from mnemosyne.client_catalog import CLIENTS, client_recipe, install_client
+from mnemosyne._file_lock import exclusive_file_lock
+from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner, default_profile_path, initialize_profile
+from mnemosyne.storage import _atomic_write_bytes
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="profile_command", required=True)
+    init = sub.add_parser("init", help="Create or reuse a personal SQLite profile")
+    init.add_argument("--tenant", help="Memory tenant ID (default: personal)")
+    init.add_argument("--user", help="Memory owner ID (default: owner)")
+    init.add_argument("--store", type=Path, dest="profile_store", help="Absolute or relative SQLite directory")
+    show = sub.add_parser("show", help="Show the owner and absolute store location")
+    clients = sub.add_parser("clients", help="List available client integrations")
+    connect = sub.add_parser("connect", help="Register the local MCP server in a client's settings")
+    connect.add_argument("client", help="Client ID from 'mneme profile clients'")
+    connect.add_argument("--url", help="Public HTTPS MCP URL to connect to a hosted profile")
+    connect.add_argument("--preview", action="store_true", help="Print the configuration without writing it")
+    connect.add_argument("--config", type=Path, help="Target settings file for a particular account")
+    connect.add_argument("--name", default="mnemosyne", help="Registration name in this client")
+    connect.add_argument("--agent", help="Provenance label for this specific client/account")
+    serve = sub.add_parser("serve", help="Run the local owner-scoped MCP server on stdio")
+    serve.add_argument("--agent", required=True)
+    call = sub.add_parser("call", help="Call a profile tool with a JSON argument object on stdin")
+    call.add_argument("tool")
+    call.add_argument("--agent", default="cli", help="Provenance label of the calling agent")
+    doctor = sub.add_parser("doctor", help="Start a fresh client connection and verify memory search")
+    host = sub.add_parser("host", help="Serve this profile to OAuth-authenticated remote MCP apps")
+    host.add_argument("--oauth-config", type=Path, required=True)
+    host.add_argument("--port", type=int, default=8765, help="Listen on this loopback port behind HTTPS")
+    config = sub.add_parser("host-config", help="Build an OAuth server configuration using this profile's owner")
+    config.add_argument("--resource", required=True, help="Public HTTPS MCP endpoint")
+    config.add_argument("--issuer", required=True, help="Issuer from your identity provider")
+    config.add_argument("--jwks-url", required=True, help="Provider's HTTPS signing-key endpoint")
+    config.add_argument("--subject", required=True, action="append", help="Authorized OAuth subject, repeatable")
+    config.add_argument("--client", required=True, action="append", help="Registered CLIENT_ID=AGENT, repeatable")
+    config.add_argument("--out", type=Path, help="Write a new configuration file (default: print JSON)")
+    for child in (init, show, clients, connect, serve, call, doctor, host, config):
+        child.add_argument("--profile", type=Path, help="Path to the shared profile file")
+        child.set_defaults(func=run)
+
+
+def launcher(path: Path, agent: str) -> tuple[str, list[str]]:
+    # Resolving a venv's Python symlink would lose its installed packages.
+    return os.path.abspath(sys.executable), ["-m", "mnemosyne.profile_cli", "serve",
+                                             "--profile", str(path.resolve()), "--agent", agent]
+
+
+async def _doctor(path: Path) -> dict:
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    executable, args = launcher(path, "profile-doctor")
+    async with asyncio.timeout(45):
+        async with stdio_client(StdioServerParameters(command=executable, args=args)) as streams:
+            async with ClientSession(*streams) as client:
+                hello = await client.initialize()
+                tools = await client.list_tools()
+                result = await client.call_tool("search", {"query": "Mnemosyne connection check", "lean": True})
+                if result.is_error:
+                    raise ValueError("The MCP server started but its memory search failed")
+                return {"status": "connected", "server": hello.server_info.name,
+                        "transport": "stdio", "tools": [tool.name for tool in tools.tools]}
+
+
+def _run(args: argparse.Namespace) -> dict | None:
+    path = (args.profile or default_profile_path()).expanduser().resolve()
+    command = args.profile_command
+    if command == "clients":
+        from mnemosyne.client_catalog import REMOTE_CLIENTS
+
+        return {"local": {key: item.name for key, item in CLIENTS.items()},
+                "remote": {key: item.name for key, item in REMOTE_CLIENTS.items()}}
+    if command == "connect" and args.url:
+        from mnemosyne.client_catalog import install_remote_client, remote_client_recipe
+
+        if args.profile or args.agent:
+            raise ValueError("The HTTPS endpoint and OAuth sign-in select the remote owner and client.")
+        recipe = remote_client_recipe(args.client, args.url, name=args.name)
+        if recipe["method"] == "interactive":
+            if args.config:
+                raise ValueError("This client connects through its account settings. Omit --config.")
+            return recipe
+        if args.preview:
+            if args.config:
+                recipe["path"] = str(args.config.expanduser().resolve())
+            return recipe
+        return install_remote_client(args.client, args.url, name=args.name, path=args.config)
+    if command == "init":
+        profile = initialize_profile(path, tenant=args.tenant, user=args.user, store=args.profile_store)
+        return {"profile": str(path), **profile.as_dict()}
+    if command == "connect" and args.client not in CLIENTS:
+        raise ValueError("Choose a local client from 'mneme profile clients' or use --url for a remote client")
+    profile = SharedProfile.load(path)
+    if command == "show":
+        return {"profile": str(path), **profile.as_dict()}
+    if command == "connect":
+        agent = args.agent if args.agent is not None else CLIENTS[args.client].agent_id
+        profile.session(agent)  # reject unusable provenance before changing settings
+        executable, argv = launcher(path, agent)
+        recipe = client_recipe(args.client, executable, argv, name=args.name)
+        if args.config:
+            config = args.config.expanduser().resolve()
+            if config == path:
+                raise ValueError("--config must be the client settings file, separate from --profile")
+            recipe["path"] = str(config)
+        if args.preview:
+            return recipe
+        installed = install_client(args.client, executable, argv, name=args.name, path=args.config)
+        return {**installed, "profile": str(path), "agent": agent}
+    if command == "doctor":
+        return {**asyncio.run(_doctor(path)), "profile": str(path)}
+    if command == "host-config":
+        from mnemosyne.hosted_oauth import hosted_configuration
+
+        config = hosted_configuration(profile, resource=args.resource, issuer=args.issuer, jwks_url=args.jwks_url,
+                                      subjects=args.subject, clients=args.client)
+        if args.out is None:
+            return config
+        destination = args.out.expanduser().resolve()
+        destination.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with exclusive_file_lock(destination.with_name(destination.name + ".lock"), timeout=10):
+            if destination.exists():
+                if json.loads(destination.read_text(encoding="utf-8")) != config:
+                    raise ValueError("An existing file differs from this OAuth configuration. Choose another --out path.")
+            else:
+                _atomic_write_bytes(destination, (json.dumps(config, indent=2) + "\n").encode("utf-8"))
+        return {"oauth_config": str(destination), "profile": str(path), "resource": config["resource"]}
+    if command == "host":
+        from mnemosyne.hosted_oauth import HostedOAuth
+        from mnemosyne.mcp_server import serve_sdk_streamable_http
+
+        auth = HostedOAuth(args.oauth_config.expanduser())
+        owner = {"tenant_id": profile.tenant_id, "user_id": profile.user_id}
+        if any(binding != owner for binding in auth.owners.values()):
+            raise ValueError("Every authorized subject must map to this profile's tenant_id and user_id")
+        serve_sdk_streamable_http(hosted_oauth=auth, backend="sqlite", store_path=profile.store,
+                                  streamable_http_path=auth.resource_url.path, port=args.port)
+        return None
+    from mnemosyne.mcp_server import _serve_sdk_stdio
+    from mnemosyne.owner_mcp import build_owner_sdk_server
+
+    identity = profile.session(args.agent)
+    bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+    server = build_owner_sdk_server(lambda _ctx, _name: identity, backend="sqlite", store_path=profile.store)
+    try:
+        if command == "serve":
+            asyncio.run(_serve_sdk_stdio(server))
+            return None
+        from mcp_types import CallToolRequestParams
+
+        arguments = json.load(sys.stdin)
+        if not isinstance(arguments, dict):
+            raise ValueError("Tool input must be a JSON object")
+        params = CallToolRequestParams(name=args.tool, arguments=arguments)
+        result = asyncio.run(server.mnemosyne_call_tool(None, params))
+        if result.is_error:
+            raise ValueError(result.content[0].text)
+        return result.structured_content
+    finally:
+        server.mnemosyne_mcp_facade.close()
+
+
+def run(args: argparse.Namespace) -> None:
+    try:
+        result = _run(args)
+    except ImportError as exc:
+        raise SystemExit("The shared profile requires the repository's MCP extra. "
+                         "Run 'uv sync --locked --extra mcp' in the checkout.") from exc
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if result is not None:
+        print(json.dumps(result, indent=2, ensure_ascii=True))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(prog="mneme profile")
+    add_arguments(parser)
+    run(parser.parse_args())
