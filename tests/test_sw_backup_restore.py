@@ -114,3 +114,51 @@ def test_restore_refuses_a_store_in_use_and_a_tampered_backup(tmp_path):
         handle.write(b"\xff")
     with pytest.raises(ValueError, match="does not match"):
         restore_store("sqlite", store, backup)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_forget_on_a_branch_newer_than_the_backup_keeps_the_backup_sealed(tmp_path, backend):
+    store = _store(tmp_path, backend)
+    server = _server(backend, store)
+    _capture(server.tools, "An old note.")
+    backup = backup_store(backend, store)["backup"]
+    server.tools.branch("scratch", "operator", 0, tenant_id=TENANT)
+    cid = server.tools.capture(TENANT, USER, "user", "chat", "A branch note.", branch="scratch")["cid"]
+    result = server.tools.forget(TENANT, cid, branch="scratch")
+    server.close()
+
+    assert result["erased"] and result["backups"] == {"scrubbed": 1, "failed": 0}
+    verify_backup(backup)
+
+
+def test_a_forget_during_a_backup_still_reaches_that_backup(tmp_path, monkeypatch):
+    import mnemosyne.backup as backup_module
+
+    store = _store(tmp_path, "sqlite")
+    server = _server("sqlite", store)
+    secret = _capture(server.tools, "My locker code is 9921.")
+    copied, go = threading.Event(), threading.Event()
+    original = backup_module.sqlite_online_backup
+
+    def slow_copy(*args, **kwargs):
+        original(*args, **kwargs)  # the copy still holds the secret
+        copied.set()
+        go.wait(10)
+
+    monkeypatch.setattr(backup_module, "sqlite_online_backup", slow_copy)
+    made = {}
+    backup_thread = threading.Thread(target=lambda: made.update(backup_store("sqlite", store)))
+    backup_thread.start()
+    assert copied.wait(10)
+    result = {}
+    forget_thread = threading.Thread(target=lambda: result.update(server.tools.forget(TENANT, secret)))
+    forget_thread.start()
+    forget_thread.join(1)
+    go.set()
+    backup_thread.join()
+    forget_thread.join()
+    server.close()
+
+    assert result["erased"] and result["backups"] == {"scrubbed": 1, "failed": 0}
+    assert secret not in _contents("sqlite", Path(made["backup"], "memory"))
+    verify_backup(made["backup"])

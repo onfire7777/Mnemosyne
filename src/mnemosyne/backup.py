@@ -119,25 +119,31 @@ def backup_store(backend: str, store: Path, destination: Path | None = None, *,
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     target.mkdir(mode=0o700)  # an existing backup is never overwritten
     files: dict[str, str] = {}
-    try:
-        for path in paths:
-            for source in _files(path):
-                relative = source.relative_to(store.parent)
-                copy = target / relative
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    if _is_sqlite(source):
-                        sqlite_online_backup(source, copy)
-                    else:
-                        shutil.copyfile(source, copy)
-                except FileNotFoundError:  # shredded while the backup ran
-                    copy.unlink(missing_ok=True)
-                    continue
-                files[relative.as_posix()] = _sha256(copy)
-        return _seal(target, backend, store, owner, created_at, files)
-    except BaseException:
-        shutil.rmtree(target, ignore_errors=True)
-        raise
+    # Listed (provisional manifest) and locked before the first copy: a forget that lands mid-copy
+    # waits on the lock, then scrubs the sealed backup, so the copy cannot keep what it erased. A failed
+    # copy is removed under the same lock, so no scrub ever sees it half made.
+    with exclusive_file_lock(target / _SCRUB_LOCK):
+        try:
+            _write_manifest(target, {"schema": SCHEMA, "backend": backend, "store": str(store),
+                                     "created_at": created_at.isoformat(), "files": {}})
+            for path in paths:
+                for source in _files(path):
+                    relative = source.relative_to(store.parent)
+                    copy = target / relative
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        if _is_sqlite(source):
+                            sqlite_online_backup(source, copy)
+                        else:
+                            shutil.copyfile(source, copy)
+                    except FileNotFoundError:  # shredded while the backup ran
+                        copy.unlink(missing_ok=True)
+                        continue
+                    files[relative.as_posix()] = _sha256(copy)
+            return _seal(target, backend, store, owner, created_at, files)
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
 
 
 def list_backups(backend: str, store: Path) -> list[Path]:
@@ -393,25 +399,37 @@ def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], er
         try:
             with exclusive_file_lock(backup / _SCRUB_LOCK):
                 manifest = json.loads((backup / MANIFEST).read_text(encoding="utf-8"))
-                if (backup / store.name).exists():
-                    server = _tools(backend, backup / store.name, backup / "objects")
-                    try:
-                        for branch in branches:
-                            outcome = server.tools.forget(tenant_id, cid, branch=branch, requested_by=requested_by,
-                                                          erasure_mode=erasure_mode, all_branches=False)
-                            if not outcome.get("erased") and outcome.get("reason") != "evidence_not_found":
-                                raise ValueError(outcome.get("reason"))
-                    finally:
-                        server.close()
-                files = {relative: _sha256(backup / relative)
-                         for relative in manifest["files"] if (backup / relative).is_file()}
-                # Side files the scrub's engine opened (journals, a queue) are not part of the backup.
-                for path in backup.rglob("*"):
-                    relative = path.relative_to(backup).as_posix()
-                    if path.is_file() and relative not in files and relative not in (MANIFEST, _SCRUB_LOCK):
-                        path.unlink()
-                _write_manifest(backup, {**manifest, "files": files, "scrubbed_at": datetime.now(UTC).isoformat()})
+                try:
+                    if (backup / store.name).exists():
+                        server = _tools(backend, backup / store.name, backup / "objects")
+                        try:
+                            for branch in branches:
+                                try:
+                                    outcome = server.tools.forget(tenant_id, cid, branch=branch,
+                                                                  requested_by=requested_by,
+                                                                  erasure_mode=erasure_mode, all_branches=False)
+                                except ValueError as exc:  # a branch made after this backup holds nothing here
+                                    if not str(exc).startswith("unknown branch"):
+                                        raise
+                                    continue
+                                if not outcome.get("erased") and outcome.get("reason") != "evidence_not_found":
+                                    raise ValueError(outcome.get("reason"))
+                        finally:
+                            server.close()
+                finally:
+                    # Reseal even after a failed scrub: opening the engine may have rewritten files, and an
+                    # unsealed backup would no longer verify or restore.
+                    files = {relative: _sha256(backup / relative)
+                             for relative in manifest["files"] if (backup / relative).is_file()}
+                    # Side files the scrub's engine opened (journals, a queue) are not part of the backup.
+                    for path in backup.rglob("*"):
+                        relative = path.relative_to(backup).as_posix()
+                        if path.is_file() and relative not in files and relative not in (MANIFEST, _SCRUB_LOCK):
+                            path.unlink()
+                    _write_manifest(backup, {**manifest, "files": files,
+                                             "scrubbed_at": datetime.now(UTC).isoformat()})
             report["scrubbed"] += 1
         except Exception:  # noqa: BLE001 - one damaged backup must not hide the others' state
-            report["failed"] += 1
+            if backup.exists():  # a backup whose copy failed and was removed holds nothing
+                report["failed"] += 1
     return report
