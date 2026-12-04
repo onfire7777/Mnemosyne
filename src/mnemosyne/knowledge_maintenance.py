@@ -218,7 +218,7 @@ def _topic(value: Any, owner: str) -> tuple[str, str] | None:
         title = collapsed.strip(" .?!\"'")
     key = _normal(title)
     if (len(key) < 2 or len(title) > 80 or len(title.split()) > 8
-            or key in _PRONOUNS or key == _normal(owner) or "\n" in value):
+            or key in _PRONOUNS or key == _normal(owner) or key == "user" or "\n" in value):
         return None
     return key, title
 
@@ -820,12 +820,23 @@ class KnowledgeMaintenanceWorker:
                 self._offset %= len(ordered)
                 ordered = ordered[self._offset:] + ordered[:self._offset]
             processed = report["merged"]
+            provider = getattr(getattr(self.engine, "adapters", None), "embedding", None)
+            inner_provider = getattr(provider, "provider", provider)
+            # A hashing-only maintainer never rebuilds a page another embedding model owns,
+            # so two maintainers of one store do not republish it on alternate ticks.
+            yields = (provider is None or isinstance(provider, HashingEmbeddingProvider)
+                      or isinstance(inner_provider, HashingEmbeddingProvider)
+                      or getattr(inner_provider, "name", None) == "local-hashing")
+            own_identity = _embedding_identity(self.engine)
             for key in ordered:
                 if processed >= self.max_batch or monotonic() >= deadline or report["tokens"] >= self.max_tokens:
                     break
                 previous = existing.get(key)
                 if previous and previous.status in {"archived", "retired"}:
                     continue  # An explicit deletion is a regeneration tombstone.
+                if yields and previous and previous.maintenance.get("embedding_identity") not in {None, own_identity}:
+                    report["yielded"] = report.get("yielded", 0) + 1
+                    continue
                 revision = self._revision()
                 rows = _source_rows(self.engine, self.context, topics[key][:4096])
                 claims = []

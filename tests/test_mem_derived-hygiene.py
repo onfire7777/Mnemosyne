@@ -278,3 +278,102 @@ def test_dedup_sweep_normalises_values_and_keeps_retired_sources():
     assert keeper["status"] == "active" and set(keeper["source_evidence_cids"]) == set(cids[:3])
     assert {rows[planted[i].id]["superseded_by"] for i in (0, 1)} == {keeper["id"]}
     assert rows[planted[3].id]["status"] == "active"  # a different trust tier is never merged
+
+
+def _owner_facts(engine, texts):
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.memory_formation import project_direct_user_memory
+
+    for minute, text in enumerate(texts):
+        cid = engine.append_evidence(Evidence("t", "owner", "user", "chat", text, trust_tier=1,
+                                              created_at=datetime(2026, 11, 10, 18, tzinfo=UTC) + timedelta(minutes=minute),
+                                              access_policy={}))
+        project_direct_user_memory(engine, "t", cid)
+
+
+def test_profile_tick_builds_pages_without_embedding_rows_or_a_user_catch_all(tmp_path):
+    from mnemosyne.hosts.locking import bounded_lock
+    from mnemosyne.hosts.maintenance import run_profile_tick
+
+    engine = SqliteEngine(tmp_path / "store")
+    _owner_facts(engine, ["My server is Atlas.", "It runs Debian.", "I live in Lisbon.", "I prefer oat milk in coffee."])
+    assert {row["subject"] for row in engine.export_tenant("t")["assertions"]} >= {"user"}
+    before = engine.list_unembedded_targets("t", "main")
+    report = run_profile_tick(engine, "t", "owner", tmp_path / "state")
+    assert report["knowledge"]["created"] >= 1 and report["wal_checkpoint"] == "ok"
+    titles = {page.title.casefold() for page in engine.knowledge_page_list("t", "main", status="all", limit=100)}
+    assert "atlas" in titles and "user" not in titles
+    assert engine.list_unembedded_targets("t", "main") == before
+    with bounded_lock(tmp_path / "store" / "maintenance.lock", timeout=0):
+        assert run_profile_tick(engine, "t", "owner", tmp_path / "state")["busy"] is True
+    engine.close()
+
+
+def test_hashing_maintainer_yields_pages_owned_by_another_embedding_model(tmp_path):
+    from mnemosyne.answering import AnswerReadContext
+    from mnemosyne.knowledge_maintenance import KnowledgeMaintenanceWorker
+    from mnemosyne.knowledge_pages import KnowledgePage
+
+    engine = SqliteEngine(tmp_path / "store")
+    _owner_facts(engine, ["My server is Atlas.", "It runs Debian."])
+    context = AnswerReadContext("t", user_id="owner", role="operator", max_trust_tier=engine.policy.max_trust_tier)
+    assert KnowledgeMaintenanceWorker(engine, context).run_once()["created"] == 1
+    [page] = engine.knowledge_page_list("t", "main", status="all", limit=10)
+    foreign = KnowledgePage.from_dict({**page.to_dict(), "maintenance": {
+        **page.maintenance, "embedding_identity": "another-model", "fingerprint": "published-elsewhere"}})
+    with engine.mental_model_guard("t"):
+        engine.knowledge_page_update(foreign, branch="main", expected_version=page.version)
+    report = KnowledgeMaintenanceWorker(engine, context).run_once()
+    [after] = engine.knowledge_page_list("t", "main", status="all", limit=10)
+    assert report.get("yielded") == 1 and after.maintenance["fingerprint"] == "published-elsewhere"
+    engine.close()
+
+
+def test_owner_capture_triggers_maintenance_and_cli_maintain_runs(tmp_path):
+    import asyncio
+    import json
+    import subprocess
+    import sys
+
+    pytest.importorskip("mcp")
+    from mcp_types import CallToolRequestParams
+
+    from mnemosyne.owner_mcp import build_owner_sdk_server
+    from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner, initialize_profile
+
+    profile_path = tmp_path / "owner.json"
+    initialize_profile(profile_path, store=tmp_path / "store")
+    profile = SharedProfile.load(profile_path)
+    bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+    identity = profile.session("test-agent")
+    calls = []
+    server = build_owner_sdk_server(lambda _ctx, _name: identity, backend="sqlite", store_path=profile.store,
+                                    after_capture=lambda: calls.append(1))
+    try:
+        for name, arguments in [("capture", {"content": "Atlas runs Debian.", "actor": "user"}),
+                                ("search", {"query": "Atlas"})]:
+            result = asyncio.run(server.mnemosyne_call_tool(None, CallToolRequestParams(name=name, arguments=arguments)))
+            assert not result.is_error
+    finally:
+        server.mnemosyne_mcp_facade.close()
+    assert calls == [1]
+    run = subprocess.run([sys.executable, "-m", "mnemosyne", "profile", "maintain", "--profile", str(profile_path)],
+                         capture_output=True, text=True, check=True, timeout=60)
+    report = json.loads(run.stdout)
+    assert "knowledge" in report and report["profile"] == str(profile_path.resolve())
+
+
+def test_maintenance_trigger_runs_at_most_once_per_interval(tmp_path, monkeypatch):
+    import threading
+
+    from mnemosyne import profile_cli
+    from mnemosyne.shared_profile import SharedProfile
+
+    ran = threading.Semaphore(0)
+    monkeypatch.setattr(profile_cli, "_profile_tick", lambda profile: ran.release())
+    trigger = profile_cli._maintenance_trigger(SharedProfile("t", "owner", tmp_path / "store"))
+    trigger()
+    trigger()
+    assert ran.acquire(timeout=5)
+    assert not ran.acquire(timeout=0.2)

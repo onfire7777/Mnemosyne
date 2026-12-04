@@ -31,6 +31,8 @@ Initializing reserves the selected tenant for that owner. Setup checks existing 
 
 Shared-profile retrieval computes its text similarities locally so clients can search a store populated by an earlier embedding model. Existing vectors stay on disk for the hosts that created them. A host running provider-backed consolidation on a claimed tenant should use this version of Mnemosyne so its new system-generated records carry the tenant owner's ID. Existing proposals with verifiable owner sources keep their original IDs and authorship.
 
+`mneme profile serve` and `mneme profile host` run one background maintenance tick after a capture when the last tick is more than ten minutes old. `mneme profile maintain` runs one tick on demand. A tick refreshes knowledge pages and expires working memory under a lock in the store directory, so every maintainer of one store takes turns. It never writes embeddings, and it leaves alone any page that a host with another embedding model published.
+
 | OS | Default profile file |
 | --- | --- |
 | macOS | `~/Library/Application Support/mnemosyne/profile.json` |

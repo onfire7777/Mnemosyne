@@ -33,6 +33,7 @@ def build_owner_sdk_server(
     *,
     oauth_metadata_url: str | None = None,
     resource_url: str | None = None,
+    after_capture: Callable[[], None] | None = None,
     **facade_kwargs: Any,
 ) -> Any:
     """Use a local profile or a verified HTTP principal to supply all authority fields."""
@@ -156,6 +157,9 @@ def build_owner_sdk_server(
                     )
                 bound = facade._bind_session_identity(name, args, identity)
                 response = facade.call_tool(name, bound)
+                if name == "capture" and after_capture is not None:
+                    with suppress(Exception):  # maintenance never fails a saved memory
+                        after_capture()
                 if name == "search" and resource_url:
                     # OpenAI's read/fetch contract cites retrievable source documents.
                     # Recheck each hit's evidence under the same principal before linking it.
