@@ -885,6 +885,14 @@ _SEQUENCE_ORDER_RE = re.compile(
     r"\b(order of (?:the|all)|from earliest to latest|from latest to earliest|earliest to latest|latest to earliest|earliest first|latest first|which .{1,25} first|which .{1,25} second)\b",
     re.IGNORECASE,
 )
+# "My first job", "the last book I read", "where did I work most recently": an order with no span.
+_ORDER_CUE_RE = re.compile(
+    r"\b(?:(?:my|the|our|your|his|her|their)\s+(?:very\s+)?(?P<early>first|earliest|original|oldest)\b"
+    r"(?!\s+(?:name|step|thing)s?\b)"
+    r"|(?:my|the|our|your|his|her|their)\s+(?:latest|newest|most\s+recent|last)\b(?!\s+(?:name|resort|step|thing)s?\b)"
+    r"|most\s+recently|last\s+time|(?:did|have|has|had|was|were)\s+(?:i|we|you|he|she|they)\s+last)\b",
+    re.IGNORECASE,
+)
 
 
 def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
@@ -3864,6 +3872,8 @@ def run_retrieval_pipeline(
             chronological_order = "latest_first"
         else:
             chronological_order = "earliest_first"
+    elif window is None and (order_cue := _ORDER_CUE_RE.search(query)):
+        chronological_order = "earliest_first" if order_cue.group("early") else "latest_first"
     chronological_window = bool(chronological_order)
     rerank_input = (
         fused[: max(k * 2, policy.rerank_width)]
@@ -4150,6 +4160,8 @@ def run_retrieval_pipeline(
                 interval = _event_time_interval(h)
                 if interval is not None:
                     val = interval[0]
+                elif anchor_dates := _hit_temporal_anchor_dates(h):
+                    val = datetime(anchor_dates[0].year, anchor_dates[0].month, anchor_dates[0].day, tzinfo=timezone.utc)
             if val is None:
                 val = times_map.get(h.id) or h.metadata.get("_candidate_created_at") or h.metadata.get("created_at")
             if isinstance(val, datetime):

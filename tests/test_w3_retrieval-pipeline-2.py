@@ -115,3 +115,33 @@ def test_a_record_naming_another_date_still_counts_for_the_day_it_was_made():
     times = {hit.id: day}
     assert _recorded_secondary_bounds(hit, window, times, window.start, window.end, False) == (day, day)
     assert _recorded_secondary_bounds(hit, window, times, window.start, window.end, True) is None
+
+
+def test_first_and_last_cues_order_by_time_without_a_named_span():
+    from mnemosyne.pipeline import _ORDER_CUE_RE
+
+    engine = LocalMemoryEngine()
+    rows = [
+        ("Dentist checkup went fine, no cavities.", datetime(2025, 2, 1, 10, tzinfo=UTC)),
+        ("Dentist appointment: needed a filling on the lower left molar, dentist said to floss more.",
+         datetime(2025, 8, 1, 10, tzinfo=UTC)),
+        ("Went to the dentist for a cleaning.", datetime(2026, 11, 10, 10, tzinfo=UTC)),
+        ("Finished reading Dune, loved the worldbuilding.", datetime(2026, 2, 10, 10, tzinfo=UTC)),
+        ("Read Project Hail Mary on the flight, a great book.", datetime(2026, 6, 15, 10, tzinfo=UTC)),
+        ("Just finished the book Piranesi, short and strange.", datetime(2026, 11, 1, 10, tzinfo=UTC)),
+    ]
+    for text, ts in rows:
+        _append(engine, text, created_at=ts, source_type="conversation")
+    filt = {"evaluated_at": "2026-11-25T12:00:00+00:00", "query_timezone": "UTC"}
+
+    def top(question):
+        return engine.retrieve(question, "t", record_access=False, filt=filt).hits[0].text
+
+    assert top("When was my first dentist visit?") == rows[0][0]
+    assert top("What was the last book I read?") == rows[5][0]
+    assert top("Which book did I read on the flight?") == rows[4][0]
+    for phrase in ("What is my accountant's last name?", "That is the last resort.", "What is the first step?",
+                   "Which book did I read on the flight?"):
+        assert _ORDER_CUE_RE.search(phrase) is None, phrase
+    for phrase in ("where did I work most recently", "when did I last go", "my very first car", "the latest version"):
+        assert _ORDER_CUE_RE.search(phrase), phrase
