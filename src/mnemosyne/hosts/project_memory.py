@@ -15,6 +15,14 @@ _RETRYABLE_REASONS = (
     'provider_failed', 'provider_unavailable', 'reviewer_unavailable',
     'review_failed', 'provider_input_budget',
 )
+# Failures of the shared provider, not of one source: an outage trips the
+# circuit for the tick and its dead letters are revived once it recovers.
+_OUTAGE_PREFIXES = ('provider_failed', 'provider_unavailable', 'review_failed')
+MAX_REVIVALS = 3
+
+
+def _outage(token):
+    return isinstance(token, str) and token.split(':', 1)[0] in _OUTAGE_PREFIXES
 
 
 def maintenance_context(engine, tenant_id, user_id):
@@ -83,7 +91,7 @@ def _next_attempt(previous, timestamp):
 def _dead_record(item, timestamp, error_type=None):
     record = {
         name: item[name]
-        for name in ('episode_id', 'source_cid', 'fingerprint', 'attempts', 'last_attempt')
+        for name in ('episode_id', 'source_cid', 'fingerprint', 'attempts', 'last_attempt', 'revivals')
         if name in item
     }
     record['last_error_type'] = (
@@ -163,7 +171,7 @@ def advance_project_memory(runtime, tenant_id, user_id, checkpoint_path, *, limi
                if completed.get(row['id']) != fingerprint]
     report = {'processed': 0, 'created': 0, 'pending': len(pending), 'errors': [],
               'provider_processed': 0, 'provider_pending': 0, 'provider_deferred': 0,
-              'provider_dead': len(provider_dead), 'provider_error_histogram': {}}
+              'provider_dead': len(provider_dead), 'provider_error_histogram': {}, 'provider_revived': 0}
     eligible = [(row, fingerprint) for row, fingerprint in pending
                 if retries.get(row['id'], {}).get('next_attempt', 0) <= timestamp]
     # Retry failures later without allowing a few old failures to starve all
@@ -209,6 +217,21 @@ def advance_project_memory(runtime, tenant_id, user_id, checkpoint_path, *, limi
     eligible_sources.sort(key=lambda pair: (pair[1].get('last_attempt', 0),
         pair[1].get('enqueued_at', 0), pair[1]['episode_id'], pair[1]['source_cid']))
     report['provider_deferred'] = len(provider_queue) - len(eligible_sources)
+    revivable = [key for key, item in sorted(provider_dead.items(), key=lambda pair: pair[1].get('dead_at', 0))
+                 if _outage(item.get('last_error_type')) and item.get('revivals', 0) < MAX_REVIVALS]
+
+    def revive(key):
+        dead = provider_dead.pop(key)
+        provider_queue[key] = {'episode_id': dead['episode_id'], 'source_cid': dead['source_cid'],
+                               'fingerprint': dead['fingerprint'], 'enqueued_at': dead.get('dead_at', timestamp),
+                               'attempts': 0, 'next_attempt': 0, 'revivals': dead.get('revivals', 0) + 1}
+        report['provider_revived'] += 1
+        return provider_queue[key]
+    if not provider_queue and provider_limit and revivable:
+        # Half-open probe: notice recovery even when every source already died.
+        key = revivable.pop(0)
+        eligible_sources = [(key, revive(key))]
+    provider_ok = False
     for key, item in eligible_sources[:provider_limit]:
         # A killed process leaves this source retryable with backoff. Sources
         # never attempted remain first in line on the next worker run.
@@ -231,6 +254,7 @@ def advance_project_memory(runtime, tenant_id, user_id, checkpoint_path, *, limi
                 item['cursor'] = continuation['provider_cursor']
             failure_type = _retryable_reason(results)
             if failure_type is None:
+                provider_ok = True
                 if continuation is not None:
                     item['attempts'] = 0
                     item['next_attempt'] = 0
@@ -246,6 +270,14 @@ def advance_project_memory(runtime, tenant_id, user_id, checkpoint_path, *, limi
             item['last_error_type'] = failure_type
             if item.get('attempts', 0) >= MAX_ATTEMPTS:
                 provider_dead[key] = _dead_record(provider_queue.pop(key), time.time(), failure_type)
+        _save_checkpoint(path, state)
+        if _outage(failure_type):
+            report['provider_circuit_open'] = failure_type
+            break
+    if provider_ok and revivable:
+        for key in revivable:
+            if key in provider_dead:
+                revive(key)
         _save_checkpoint(path, state)
     report['pending'] -= sum(completed.get(row['id']) == fingerprint for row, fingerprint in pending)
     report['provider_pending'] = len(provider_queue)

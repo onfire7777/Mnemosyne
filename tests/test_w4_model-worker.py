@@ -1,6 +1,8 @@
 """Model-backed write worker: transient failures never lose source coverage."""
 
+import json
 from collections import Counter
+from types import SimpleNamespace
 
 from mnemosyne.experience.integration import configure_learning
 from mnemosyne.experience.runtime import LearningRuntime
@@ -63,3 +65,57 @@ def test_transient_batch_review_failure_rereviews_the_same_window(tmp_path, monk
     assert [offset for kind, offset, _ in log].count(0) == 2
     rows = [row for row in engine.export_tenant('t')['assertions'] if row['predicate'] == 'prefers']
     assert Counter(row['status'] for row in rows)['active'] == 24
+
+
+def _stub_runtime(sources, outcome):
+    episode = {'id': 'episode', 'user_id': 'owner', 'status': 'open', 'source_cids': sources}
+    calls = []
+
+    def project(tenant, row, *, provider_cids, provider_cursors=None):
+        if not provider_cids:
+            return [{'source_cid': cid, 'provider_pending': True} for cid in row['source_cids']]
+        cid = next(iter(provider_cids))
+        calls.append(cid)
+        if outcome(cid):
+            return [{'source_cid': cid, 'created_count': 1}]
+        return [{'source_cid': cid, 'rejected': [{'reason': 'provider_failed', 'error_type': 'HTTPError'}]}]
+    runtime = SimpleNamespace(writer=SimpleNamespace(read=lambda _: {'episodes': {'episode': episode}}),
+                              _project_episode_memory=project)
+    return runtime, calls
+
+
+def _tick(runtime, path, now, monkeypatch):
+    monkeypatch.setattr(project_memory.time, 'time', lambda: now)
+    return project_memory.advance_project_memory(runtime, 'tenant', 'owner', path, provider_limit=8)
+
+
+def test_provider_outage_trips_circuit_and_dead_letters_revive_on_recovery(tmp_path, monkeypatch):
+    up = [False]
+    runtime, calls = _stub_runtime(['a', 'b', 'c'], lambda cid: up[0])
+    path, now = tmp_path / 'pm.json', 1000.0
+    report = _tick(runtime, path, now, monkeypatch)
+    while report['provider_dead'] < 3:
+        before = len(calls)
+        now += 300
+        report = _tick(runtime, path, now, monkeypatch)
+        assert len(calls) - before <= 1
+    assert report['provider_circuit_open'] == 'provider_failed:HTTPError'
+    up[0] = True
+    for _ in range(2):
+        now += 300
+        report = _tick(runtime, path, now, monkeypatch)
+    assert report['provider_dead'] == 0 and report['provider_pending'] == 0
+    assert len(json.loads(path.read_text())['provider_completed']) == 3
+
+
+def test_source_that_always_fails_dies_for_good_after_max_revivals(tmp_path, monkeypatch):
+    runtime, calls = _stub_runtime(['a', 'b', 'c'], lambda cid: cid != 'b')
+    path, now = tmp_path / 'pm.json', 1000.0
+    for _ in range(400):
+        _tick(runtime, path, now, monkeypatch)
+        now += 300
+    state = json.loads(path.read_text())
+    assert len(state['provider_completed']) == 2 and not state['provider_queue']
+    [dead] = state['provider_dead'].values()
+    assert dead['source_cid'] == 'b' and dead['revivals'] == project_memory.MAX_REVIVALS
+    assert calls.count('b') == (project_memory.MAX_REVIVALS + 1) * project_memory.MAX_ATTEMPTS
