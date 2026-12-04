@@ -102,7 +102,10 @@ def test_stale_extractions_withdraw_what_the_regex_extractor_no_longer_reads(eng
     kept = {_claim(engine, "Redis", "is", "the cache", prose, **consolidated),
             # a model extractor's paraphrase, and a literal span the regex patterns never read: not re-judged
             _claim(engine, "Alice", "works_at", "Acme", prose, **consolidated),
-            _claim(engine, "Redis", "requires", "port 6379", prose, **consolidated)}
+            _claim(engine, "Redis", "requires", "port 6379", prose, **consolidated),
+            # a model extractor's spelling of a sentence the regex still reads: case and punctuation are not staleness
+            _claim(engine, "postgres", "is", "the primary store.",
+                   _user_turn(engine, "Postgres is the primary store."), **consolidated)}
     _observation(engine, "obs-request", "make-sure-the-tests", "are", "make sure the tests are green", request)
     _observation(engine, "obs-redis", "redis", "is", "Redis is the cache", prose)
 

@@ -22,7 +22,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne._engine_custody import erased_metadata, observation_lost_custody
 from mnemosyne.consolidation import (
-    _SALIENT_ENTITY, _deterministic_candidates, _entity_key, _entity_label, _observation_candidate_grounded,
+    _SALIENT_ENTITY, _deterministic_candidates, _entity_key, _observation_candidate_grounded,
 )
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
@@ -269,9 +269,12 @@ def _stale_extraction(triple: tuple[str, str, str], cids: list[str], source: Any
 
 
 def _fact_produced(row: dict[str, Any]) -> Any:
-    triple = (row["subject"], row["predicate"], row["object"])
-    return lambda candidate: (_entity_label(candidate["candidate_subject"]), candidate["candidate_predicate"],
-                              candidate["candidate_object"]) == triple
+    """Compared as loosely as _regex_read matched: a model's casing, leading article or punctuation is not staleness."""
+    def key(subject: str, predicate: str, obj: str) -> tuple[str, ...]:
+        return (_entity_key(subject), *(" ".join(re.findall(r"\w+", part.casefold())) for part in (predicate, obj)))
+    triple = key(row["subject"], row["predicate"], row["object"])
+    return lambda candidate: key(candidate["candidate_subject"], candidate["candidate_predicate"],
+                                 candidate["candidate_object"]) == triple
 
 
 def _observation_produced(obs: Any) -> Any:
