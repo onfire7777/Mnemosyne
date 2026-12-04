@@ -87,8 +87,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     restore.add_argument("backup", type=Path, help="Backup directory from 'mneme profile backup'")
     restore.add_argument("--skip-erasure-replay", action="store_true",
                          help="Restore even when the current store is unreadable, so later erasures cannot be re-applied")
+    memory = sub.add_parser("memory", help="Export your facts as editable Markdown, or sync committed edits back")
+    memory.add_argument("action", choices=["export", "sync"])
+    memory.add_argument("--root", type=Path, required=True, help="Directory (in a git repository) for the files")
+    memory.add_argument("--max-sensitivity", type=int, help="export: leave out facts more sensitive than this")
+    memory.add_argument("--apply", action="store_true", help="sync: write the changes (default: dry run)")
+    memory.add_argument("--allow-dirty", action="store_true", help="sync: ignore uncommitted edits instead of refusing")
     for child in (init, show, clients, connect, disconnect, hook, serve, call, doctor, maintain, host, config,
-                  embeddings, backup, restore):
+                  embeddings, backup, restore, memory):
         child.add_argument("--profile", type=Path, help="Path to the shared profile file")
 
 
@@ -347,6 +353,24 @@ def _run(args: argparse.Namespace) -> dict | None:
     if command == "maintain":
         bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
         return {**_profile_tick(profile), "profile": str(path)}
+    if command == "memory":
+        from mnemosyne.mcp_tools import MemoryTools
+        from mnemosyne.sqlite_engine import SqliteEngine
+
+        bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+        engine = SqliteEngine(profile.store)
+        try:
+            tools = MemoryTools(engine)
+            if args.action == "export":
+                report = tools.source_export(profile.tenant_id, profile.user_id, str(args.root),
+                                             max_sensitivity=args.max_sensitivity)
+            else:
+                # The owner at their own terminal: the same operator authority as `mneme source-sync`.
+                report = tools.source_sync(profile.tenant_id, profile.user_id, str(args.root), apply=args.apply,
+                                           role="operator", source_trust_tier=0, allow_dirty=args.allow_dirty)
+        finally:
+            engine.close()
+        return {**report, "profile": str(path)}
     if command == "host-config":
         from mnemosyne.hosted_oauth import hosted_configuration
 

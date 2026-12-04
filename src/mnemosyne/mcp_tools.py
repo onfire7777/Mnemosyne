@@ -50,7 +50,7 @@ from mnemosyne.ingestion import IngestRequest, IngestionPipeline
 from mnemosyne.gate import Candidate, GATING_CASE_ORIGINS, PromotionGate, RegressionCase
 from mnemosyne.learning import LearningSystem, Trajectory, counterfactual_replay_score
 from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, ensure_file_within_limit
-from mnemosyne.models import Assertion, Evidence, Preference, Relation, parse_dt
+from mnemosyne.models import Assertion, Evidence, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.parametric import ParametricTier, protected_suite_is_gating, protected_suite_report
 from mnemosyne.pipeline import lean_retrieval_payload
@@ -58,7 +58,7 @@ from mnemosyne.prefetch import AnticipatoryPrefetcher, PrefetchCandidate
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.security import SecurityPolicy, SessionIdentity, TrustTier, WriteRole
-from mnemosyne.source_truth import apply_markdown_git_source
+from mnemosyne.source_truth import apply_markdown_git_source, export_markdown_memory
 from mnemosyne.text import tokenize
 from mnemosyne.user_model import (
     _INTERNAL_SCOPE_KEYS, UserMemoryKind, UserMistakeEvent, UserModel, UserModelEntry, correction_kind,
@@ -1654,6 +1654,41 @@ class MemoryTools:
         ).to_dict()
         result["security"] = decision
         return result
+
+    def source_export(
+        self,
+        tenant_id: str,
+        user_id: str,
+        root: str,
+        branch: str = "main",
+        role: WriteRole = "reader",
+        max_sensitivity: int | None = None,
+        capability_tags: list[str] | None = None,
+        purpose: str | list[str] | None = None,
+        residency: str | None = None,
+        region: str | None = None,
+        break_glass: bool = False,
+        lawful_basis: str | list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Write the user's current facts as editable Markdown that ``source_sync`` applies back."""
+        _require_text(user_id, field="user_id")
+        context = self._read_context(
+            tenant_id, role=role, user_id=user_id, max_sensitivity=max_sensitivity,
+            capability_tags=capability_tags, purpose=purpose, residency=residency, region=region,
+            break_glass=break_glass, lawful_basis=lawful_basis,
+        )
+        context["branch"] = branch
+        # The read-authorized projection decides what may leave the store; the raw rows add owner and scope.
+        readable = {row["id"] for row in self.engine.export_tenant_filtered(tenant_id, context).get("assertions", [])}
+        now = utc_now()
+        rows = [
+            row for row in (self.engine.export_tenant(tenant_id, readable).get("assertions", []) if readable else [])
+            if row["id"] in readable and row.get("branch", "main") == branch and row.get("user_id") == user_id
+            and row.get("status") in {"active", "contested"} and row.get("expired_at") is None
+            and (row.get("valid_to") is None or parse_dt(row["valid_to"]) > now)
+            and all(str(row.get(key) or "").strip() for key in ("subject", "predicate", "object"))
+        ]
+        return export_markdown_memory(rows, root=root, tenant_id=tenant_id, user_id=user_id, branch=branch)
 
     def relation(
         self,
