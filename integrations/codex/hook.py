@@ -116,6 +116,7 @@ def fast_user_prompt(payload):
         "payload": payload,
         "agent_id": "codex",
         "embed_deadline": WARM_EMBED_DEADLINE,
+        "budget_seconds": WARM_TIMEOUT,
     }
     start = time.monotonic()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -157,7 +158,7 @@ def warm_prepare(arguments, session_id):
     """The server's reply, or None when it is unavailable. A slow reply raises TimeoutError
     so supervise() moves on to its local retry instead of a cold open it cannot finish."""
     request = {"tool": "prepare_context", "arguments": arguments, "session_id": session_id,
-               "agent_id": "codex", "embed_deadline": WARM_EMBED_DEADLINE}
+               "agent_id": "codex", "embed_deadline": WARM_EMBED_DEADLINE, "budget_seconds": WARM_TIMEOUT}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(WARM_TIMEOUT)
         try:

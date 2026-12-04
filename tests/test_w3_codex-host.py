@@ -150,3 +150,36 @@ def test_late_events_with_a_custody_failure_are_retired_after_three_tries(tmp_pa
     path, state = _session_state(tmp_path)
     assert not state["late_tool_events"]
     assert state["retired_late_events"]["by_error"] == {"ValueError": 1}
+
+
+def test_recall_server_spends_only_the_clients_remaining_budget(monkeypatch):
+    import importlib.util
+    import sys
+    import threading
+    import time
+    import types
+    from pathlib import Path
+
+    import pytest
+
+    stub = types.ModuleType("runtime")
+    stub.AGENT, stub.ROOT, stub.STATE = "codex", Path("/nonexistent"), Path("/nonexistent")
+    stub.configure_retrieval = stub.invoke = stub.open_facade = None
+    monkeypatch.setitem(sys.modules, "runtime", stub)
+    source = Path(__file__).resolve().parents[1] / "integrations/codex/recall_server.py"
+    spec = importlib.util.spec_from_file_location("recall_server_w3", source)
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    calls = []
+    monkeypatch.setattr(server, "recall", lambda *args: (calls.append("provider"), "provider"))
+    monkeypatch.setattr(server, "local_invoke", lambda *args: calls.append("local"))
+    warm = types.SimpleNamespace(facade=None, lock=threading.Lock(), scoped_embedder=None)
+    # An older client sends no budget: retrieval runs as before.
+    assert server._execute_recall(warm, "search", {}, "s", "codex", 1.0)[1] == "provider"
+    # Too little budget left for provider retrieval: answer by local recall.
+    expires_at = time.monotonic() + 1.0
+    assert server._execute_recall(warm, "search", {}, "s", "codex", 1.0, expires_at=expires_at)[1] == "local"
+    # The client already gave up: no retrieval at all.
+    with pytest.raises(server._ClientAbandoned):
+        server._execute_recall(warm, "search", {}, "s", "codex", 1.0, expires_at=time.monotonic() - 0.1)
+    assert calls == ["provider", "local"]
