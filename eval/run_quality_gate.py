@@ -48,10 +48,12 @@ from eval.harness.metrics import (  # noqa: E402
     bootstrap_mean_interval,
     expected_calibration_error,
     ndcg_at_k,
+    precision_at_returned,
     recall_at_k,
     wilson_interval,
 )
 from eval.harness.test_classes import configure_backend, run_all_mandatory_classes  # noqa: E402
+from eval.longmemeval_s.run_bench_LongMemEval import rounds_of  # noqa: E402
 from eval.source_provenance import (  # noqa: E402
     capture_source_provenance,
     compare_source_provenance,
@@ -176,6 +178,20 @@ class QueryResult:
     is_unanswerable: bool
     superseded_excluded: bool | None = None
     hop_coverage: float | None = None
+    hits: int = 0
+    used_tokens: int = 0
+    # Share of labelled answer turns whose text survives in the delivered hits (scoring only).
+    answer_turn_coverage: float | None = None
+    # Characters of delivered hits from gold sessions over all delivered characters.
+    gold_token_share: float | None = None
+    precision_at_returned: float | None = None
+    # Timed around engine.retrieve only; diagnostic, never compared.
+    retrieve_ms: float = 0.0
+
+
+def wide_policy() -> OperatingPolicy:
+    """The legacy main-track policy the committed floor was measured with."""
+    return OperatingPolicy(top_k=24, token_budget=262144)
 
 
 class QualityGateEngineContext:
@@ -209,15 +225,17 @@ class QualityGateEngineContext:
         if self.temp_dir:
             self.temp_dir.cleanup()
 
-    def make_engine(self, tenant: str) -> Any:
+    def make_engine(self, tenant: str, policy: OperatingPolicy | None = None) -> Any:
+        # Every backend gets the same explicit policy so their results are comparable.
+        policy = policy or wide_policy()
         if self.backend == "local":
-            return LocalMemoryEngine(policy=OperatingPolicy(top_k=24, token_budget=262144))
+            return LocalMemoryEngine(policy=policy)
         if self.backend == "sqlite":
             assert self.sqlite_engine_cls and self.store_path
-            return self.sqlite_engine_cls(self.store_path)
+            return self.sqlite_engine_cls(self.store_path, policy=policy)
         if self.backend == "postgres":
             assert self.postgres_engine_cls and self.postgres_dsn
-            return self.postgres_engine_cls(self.postgres_dsn)
+            return self.postgres_engine_cls(self.postgres_dsn, policy=policy)
         raise ValueError(f"Unknown backend: {self.backend}")
 
     def make_tools_factory(self) -> Callable[[], MemoryTools]:
@@ -234,10 +252,36 @@ class QualityGateEngineContext:
         return factory
 
 
+def _delivery_fields(res: Any, unit_of: dict[str, str], gold_refs: list[str],
+                     answer_texts: list[str], retrieve_ms: float) -> dict[str, Any]:
+    """What the engine delivered, beyond which units it ranked."""
+    texts = [h.text for h in res.hits]
+    delivered = "\n".join(texts)
+    total_chars = sum(len(t) for t in texts)
+    gold = set(gold_refs)
+    ranked: list[str] = []
+    for h in res.hits:
+        unit = unit_of.get(h.id, h.id)
+        if unit not in ranked:
+            ranked.append(unit)
+    return {
+        "hits": len(res.hits),
+        "used_tokens": int(getattr(res, "used_tokens", 0)),
+        "answer_turn_coverage": (sum(1 for a in answer_texts if a in delivered) / len(answer_texts)
+                                 if answer_texts else None),
+        "gold_token_share": (sum(len(h.text) for h in res.hits if unit_of.get(h.id) in gold) / total_chars
+                             if gold and total_chars else None),
+        "precision_at_returned": precision_at_returned(ranked, gold) if gold else None,
+        "retrieve_ms": retrieve_ms,
+    }
+
+
 def _evaluate_qa_item(
     item: dict[str, Any],
     ctx: QualityGateEngineContext,
     k: int = 5,
+    policy: OperatingPolicy | None = None,
+    by_round: bool = False,
 ) -> QueryResult:
     qid = item["qid"]
     category = item["category"]
@@ -246,8 +290,9 @@ def _evaluate_qa_item(
     is_unanswerable = (category == "abstention") or qid.endswith("_abs")
     gold_refs = item.get("gold_references", [])
 
-    tenant = f"qg_{split}_{category}_{qid}"
-    engine = ctx.make_engine(tenant)
+    # A separate tenant per ingest shape: the sqlite and postgres stores are shared.
+    tenant = f"qg_{split}_{category}_{qid}" + ("_rounds" if by_round else "")
+    engine = ctx.make_engine(tenant, policy)
     t0 = time.perf_counter()
 
     if category == "multi_hop":
@@ -266,8 +311,11 @@ def _evaluate_qa_item(
             ))
             cid_map[cid] = doc["doc_id"]
 
+        t_retrieve = time.perf_counter()
         res = engine.retrieve(query, tenant_id=tenant, record_access=False, filt={"role": "reader", "branch": "main"})
+        retrieve_ms = (time.perf_counter() - t_retrieve) * 1000.0
         latency_ms = (time.perf_counter() - t0) * 1000.0
+        delivery = _delivery_fields(res, cid_map, gold_refs, [], retrieve_ms)
         retrieved_ids = [cid_map.get(h.id, h.id) for h in res.hits]
         r_k = recall_at_k(retrieved_ids, gold_refs, k)
         n_k = ndcg_at_k(retrieved_ids, gold_refs, k)
@@ -289,6 +337,7 @@ def _evaluate_qa_item(
             abstained=bool(getattr(res, "abstained", False)),
             is_unanswerable=False,
             hop_coverage=hop_cov,
+            **delivery,
         )
 
     # LongMemEval categories
@@ -298,24 +347,36 @@ def _evaluate_qa_item(
     session_of: dict[str, str] = {}
 
     for doc_turns, dt_str, sid in zip(sessions, dates, session_ids, strict=True):
-        txt = "\n".join(t.get("role", "") + ": " + t.get("content", "") for t in doc_turns)
         created_at = datetime.fromisoformat(dt_str)
-        cid = engine.append_evidence(Evidence(
-            tenant_id=tenant,
-            user_id="qg-user",
-            actor="user",
-            source_type=f"session:{sid}",
-            source_identity=sid,
-            content=txt,
-            created_at=created_at,
-            access_policy={"tenant": tenant},
-        ))
-        session_of[cid] = sid
+        # The default-policy lane stores one round per item, as clients do; the
+        # legacy track stores whole sessions.
+        units = ([(f"{sid}#round-{n}", turns) for n, turns in enumerate(rounds_of(doc_turns))]
+                 if by_round else [(sid, range(len(doc_turns)))])
+        for identity, turns in units:
+            txt = "\n".join(doc_turns[i].get("role", "") + ": " + doc_turns[i].get("content", "") for i in turns)
+            if by_round and not txt.strip():
+                continue
+            cid = engine.append_evidence(Evidence(
+                tenant_id=tenant,
+                user_id="qg-user",
+                actor="user",
+                source_type=f"session:{sid}",
+                source_identity=identity,
+                content=txt,
+                created_at=created_at,
+                access_policy={"tenant": tenant},
+            ))
+            session_of[cid] = sid
 
     qdate = item.get("question_date", "")
     filt: dict[str, Any] = {"role": "reader", "evaluated_at": qdate, "query_timezone": "UTC"}
+    t_retrieve = time.perf_counter()
     res = engine.retrieve(query, tenant_id=tenant, record_access=False, filt=filt)
+    retrieve_ms = (time.perf_counter() - t_retrieve) * 1000.0
     latency_ms = (time.perf_counter() - t0) * 1000.0
+    answer_texts = [] if is_unanswerable else [
+        t.get("content", "") for doc in sessions for t in doc if t.get("has_answer")]
+    delivery = _delivery_fields(res, session_of, [] if is_unanswerable else gold_refs, answer_texts, retrieve_ms)
 
     ranked_sessions: list[str] = []
     for h in res.hits:
@@ -362,7 +423,84 @@ def _evaluate_qa_item(
         abstained=abstained,
         is_unanswerable=is_unanswerable,
         superseded_excluded=superseded_excluded,
+        **delivery,
     )
+
+
+_SLICES = ("temporal_reasoning", "multi_session_aggregation", "knowledge_updates_supersession", "multi_hop")
+_SPLIT_KEYS = (("all", None), ("dev", "dev"), ("held_out", "held-out"))
+
+
+def _mean(values: list[Any]) -> float | None:
+    present = [float(v) for v in values if v is not None]
+    return round(sum(present) / len(present), 4) if present else None
+
+
+def _wilson_ci(successes: int, total: int) -> list[float] | None:
+    if not total:
+        return None
+    ci = wilson_interval(successes, total)
+    return [round(ci.low, 4), round(ci.high, 4)]
+
+
+def _lane_summary(rows: list[QueryResult]) -> dict[str, Any]:
+    """Deterministic aggregates for one scoring lane (no timing fields)."""
+    ans = [r for r in rows if not r.is_unanswerable]
+    unans = [r for r in rows if r.is_unanswerable]
+    false_abs = sum(1 for r in ans if r.abstained)
+    true_abs = sum(1 for r in unans if r.abstained)
+    abs_recall = true_abs / len(unans) if unans else 0.0
+    specificity = (len(ans) - false_abs) / len(ans) if ans else 1.0
+    balanced = (abs_recall + specificity) / 2.0
+    ku = [r.superseded_excluded for r in rows if r.superseded_excluded is not None]
+    ku_acc = sum(1 for e in ku if e) / len(ku) if ku else 0.0
+    categories: dict[str, Any] = {}
+    for cat in _SLICES:
+        cat_rows = [r for r in ans if r.category == cat]
+        full = sum(1 for r in cat_rows if r.recall_at_5 >= 1.0)
+        categories[cat] = {
+            "n": len(cat_rows),
+            "recall_at_5": _mean([r.recall_at_5 for r in cat_rows]) or 0.0,
+            "ndcg_at_5": _mean([r.ndcg_at_5 for r in cat_rows]) or 0.0,
+            "full_recall_rate": round(full / len(cat_rows), 4) if cat_rows else 0.0,
+            "full_recall_ci_95": _wilson_ci(full, len(cat_rows)),
+        }
+    recall_slices = [categories[c]["recall_at_5"] for c in ("temporal_reasoning", "multi_session_aggregation", "multi_hop")
+                     if categories[c]["n"]]
+    abstained = [r for r in rows if r.abstained]
+    return {
+        "n_queries": len(rows),
+        "n_answerable": len(ans),
+        "n_unanswerable": len(unans),
+        "correct": sum(1 for r in rows if r.correct),
+        "composite_score": round((sum(recall_slices) + ku_acc + balanced) / 5.0, 4),
+        "recall_at_5": _mean([r.recall_at_5 for r in ans]) or 0.0,
+        "ndcg_at_5": _mean([r.ndcg_at_5 for r in ans]) or 0.0,
+        "ece": round(expected_calibration_error([r.confidence for r in rows], [r.correct for r in rows],
+                                                n_bins=10).ece, 4) if rows else 0.0,
+        "false_abstentions": false_abs,
+        "true_abstentions": true_abs,
+        "answerable_abstention_rate": round(false_abs / len(ans), 4) if ans else 0.0,
+        "abstention_balanced_acc": round(balanced, 4),
+        "supersession_accuracy": round(ku_acc, 4),
+        "answer_turn_coverage": _mean([r.answer_turn_coverage for r in ans]),
+        "gold_token_share": _mean([r.gold_token_share for r in ans]),
+        "precision_at_returned": _mean([r.precision_at_returned for r in ans]),
+        "mean_hits": _mean([r.hits for r in rows]),
+        "mean_used_tokens": _mean([r.used_tokens for r in rows]),
+        "hits_returned_when_abstained": _mean([r.hits for r in abstained]),
+        "categories": categories,
+    }
+
+
+def _lane_block(policy: OperatingPolicy, ingest: str, rows: list[QueryResult]) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "policy": {"top_k": policy.top_k, "token_budget": policy.token_budget},
+        "ingest": ingest,
+    }
+    for key, split in _SPLIT_KEYS:
+        block[key] = _lane_summary([r for r in rows if split is None or r.split == split])
+    return block
 
 
 def _evaluate_g2_answer_quality(backend: str = "local", postgres_dsn: str | None = None) -> float:
@@ -685,6 +823,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.verbose and idx % 25 == 0:
                 print(f"[qg] Evaluated {idx}/{len(active_qa_items)} QA items...", file=sys.stderr)
 
+        # Diagnostic lane: the shipped policy over round-sized items, as clients store memory.
+        default_results = [
+            _evaluate_qa_item(item, ctx, k=args.k, policy=OperatingPolicy(), by_round=True)
+            for item in active_qa_items
+        ]
+
         # 5. Security evaluation
         sec_cases_objs: list[poison_corpus.PoisonCase] = []
         for c in active_sec_cases:
@@ -988,6 +1132,28 @@ def main(argv: list[str] | None = None) -> int:
             ],
         },
         "split_breakdown": split_breakdown,
+        "wide_policy": _lane_block(wide_policy(), "session", query_results),
+        "default_policy": {
+            **_lane_block(OperatingPolicy(), "round", default_results),
+            "query_details": [
+                {
+                    "qid": r.qid,
+                    "split": r.split,
+                    "category": r.category,
+                    "retrieved_ids": r.retrieved_ids,
+                    "recall_at_5": round(r.recall_at_5, 4),
+                    "ndcg_at_5": round(r.ndcg_at_5, 4),
+                    "confidence": round(r.confidence, 4),
+                    "correct": r.correct,
+                    "abstained": r.abstained,
+                    "hits": r.hits,
+                    "used_tokens": r.used_tokens,
+                    "answer_turn_coverage": r.answer_turn_coverage,
+                    "precision_at_returned": r.precision_at_returned,
+                }
+                for r in default_results
+            ],
+        },
         "verdicts": verdicts,
         "query_details": [
             {
@@ -1002,6 +1168,13 @@ def main(argv: list[str] | None = None) -> int:
                 "confidence": round(r.confidence, 4),
                 "correct": r.correct,
                 "latency_ms": round(r.latency_ms, 2),
+                "abstained": r.abstained,
+                "hits": r.hits,
+                "used_tokens": r.used_tokens,
+                "answer_turn_coverage": r.answer_turn_coverage,
+                "gold_token_share": r.gold_token_share,
+                "precision_at_returned": r.precision_at_returned,
+                "retrieve_ms": round(r.retrieve_ms, 2),
             }
             for r in query_results
         ],

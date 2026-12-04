@@ -103,6 +103,31 @@ def ndcg_at_k(retrieved_ids: Sequence[str], relevant_ids: Iterable[str], k: int)
     return dcg_at_k(retrieved_ids, relevant, k) / ideal
 
 
+def precision_at_returned(retrieved_ids: Sequence[str], relevant_ids: Iterable[str]) -> float:
+    """Share of what was actually returned that is relevant.
+
+    Same definition as ``mnemosyne.benchmarks`` context precision, but the
+    denominator is every returned item rather than a fixed k, so returning a
+    full page of noise is penalised. Nothing returned scores 0.0.
+    """
+    relevant = set(relevant_ids)
+    returned = list(retrieved_ids)
+    if not returned:
+        return 0.0
+    return sum(1 for rid in returned if rid in relevant) / len(returned)
+
+
+def irrelevant_token_ratio(texts: Sequence[str], relevant: Sequence[bool]) -> float:
+    """Share of delivered whitespace tokens that belong to irrelevant items."""
+    total = irrelevant = 0
+    for text, is_relevant in zip(texts, relevant, strict=True):
+        count = len(text.split())
+        total += count
+        if not is_relevant:
+            irrelevant += count
+    return irrelevant / total if total else 0.0
+
+
 # --------------------------------------------------------------------------- #
 # Latency
 # --------------------------------------------------------------------------- #
