@@ -3737,7 +3737,7 @@ def run_retrieval_pipeline(
 
             def hub_bounded(hits: list[Hit], uncovered: set[str]) -> list[Hit]:
                 # A hub entity (more rows than the caller sees) keeps its rows that carry a
-                # still-uncovered question term plus its best two others: the rest only push
+                # still-uncovered question term, and at least its best two rows: the rest only push
                 # direct matches out. Smaller lists, e.g. a hop-2 entity's own facts, stay whole.
                 if len(hits) <= k:
                     return hits
