@@ -683,6 +683,11 @@ def upsert_assertion_transition(
             tenant_id=winner.tenant_id,
         )
         winner.confidence = max(winner.confidence, incoming.confidence)
+        # A newer, equally trusted restatement keeps the user's latest spelling.
+        if (winner.object != incoming.object and incoming.trust_tier <= winner.trust_tier
+                and (_to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC))
+                >= (_to_utc_opt(winner.valid_from) or datetime.min.replace(tzinfo=UTC))):
+            winner.object = incoming.object
         if union_sources is not None:
             winner.source_evidence_cids = union_sources(
                 winner.source_evidence_cids, incoming.source_evidence_cids

@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 from mnemosyne.access_policy import (
     VECTOR_PARTITION_PUBLIC, may_embed_item, may_read_item, vector_partition_for_item,
 )
+from mnemosyne.assertion_semantics import assertion_object_key, assertion_predicate_key
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, parse_dt
 from mnemosyne.retrieval import (
     HashingEmbeddingProvider, evidence_current_for_context, projection_sources_readable,
@@ -279,10 +280,11 @@ def _deduplicate_active_assertions(
                 or row.get("expired_at")
             ):
                 continue
+            # Same value identity as the write path, so the sweep and upsert agree.
             key = (
                 row.get("subject", ""),
-                row.get("predicate", ""),
-                row.get("object", ""),
+                assertion_predicate_key(str(row.get("predicate", ""))),
+                assertion_object_key(row.get("object", "")),
                 json.dumps(row.get("scope") or {}, sort_keys=True),
                 int(row.get("trust_tier", 0) or 0),
                 int(row.get("sensitivity", 0) or 0),
@@ -304,6 +306,7 @@ def _deduplicate_active_assertions(
         )
         keeper = rows[0]
         keeper_from = parse_dt(keeper.get("valid_from")) or clock
+        retired_sources: list[str] = []
         for dup in rows[1:]:
             if retired_count >= max_retire:
                 break
@@ -318,8 +321,18 @@ def _deduplicate_active_assertions(
             try:
                 upsert_fn(Assertion.from_dict(retired), branch=branch)
                 retired_count += 1
+                retired_sources.extend(dup.get("source_evidence_cids") or [])
             except Exception:
                 continue
+        # Repetition is corroboration: the keeper inherits the retired copies' sources
+        # through the ordinary reinforce path (source union, reality monitoring, audit).
+        keeper_sources = list(keeper.get("source_evidence_cids") or [])
+        if set(retired_sources) - set(keeper_sources):
+            try:
+                upsert_fn(Assertion.from_dict({**keeper, "source_evidence_cids": sorted(
+                    set(keeper_sources) | set(retired_sources))}), branch=branch)
+            except Exception:
+                pass
     return retired_count
 
 

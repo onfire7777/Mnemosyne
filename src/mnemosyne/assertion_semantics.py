@@ -4,6 +4,7 @@ from collections.abc import Mapping, Collection
 from functools import lru_cache
 import re
 from typing import Any
+import unicodedata
 
 
 # These describe members or events rather than a single current attribute.
@@ -65,11 +66,16 @@ def assertions_share_interval(left: Any, right: Any) -> bool:
     return True
 
 
+def assertion_object_key(value: Any) -> str:
+    """Value identity across spelling noise: NFKC, whitespace, trailing punctuation, case."""
+    return " ".join(unicodedata.normalize("NFKC", str(value)).split()).rstrip(".,;:!? ").casefold()
+
+
 def assertions_same_value(left: Any, right: Any) -> bool:
     return (
         assertion_predicate_key(_field(left, "predicate"))
         == assertion_predicate_key(_field(right, "predicate"))
-        and _field(left, "object") == _field(right, "object")
+        and assertion_object_key(_field(left, "object")) == assertion_object_key(_field(right, "object"))
         and assertions_share_interval(left, right)
     )
 
@@ -80,7 +86,7 @@ def assertions_conflict(left: Any, right: Any) -> bool:
     right_key, right_negative = assertion_predicate_key(_field(right, "predicate"))
     if left_key != right_key or not assertions_share_interval(left, right):
         return False
-    same_object = _field(left, "object") == _field(right, "object")
+    same_object = assertion_object_key(_field(left, "object")) == assertion_object_key(_field(right, "object"))
     if left_negative != right_negative:
         return same_object
     return (

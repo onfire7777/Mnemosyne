@@ -217,3 +217,64 @@ def test_compiled_knowledge_page_is_cut_at_a_claim_boundary():
     assert "Claim number 1 " in kept and "Claim number 19" not in kept
     assert "…" not in kept and "..." not in kept
     assert kept.rstrip().split(" (sources:")[0].endswith("]")
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_restated_values_reinforce_across_case_and_punctuation(tmp_path, backend):
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.models import Assertion
+
+    engine = SqliteEngine(tmp_path / "db") if backend == "sqlite" else LocalMemoryEngine()
+    pol = {"tenant": "t", "allow_principals": ["u"]}
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def state(obj, day, predicate="residence"):
+        cid = engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                              content=f"I live in {obj} ({day})", access_policy=pol))
+        engine.upsert_assertion(Assertion("t", "user", predicate, obj, user_id="u", source_evidence_cids=[cid],
+                                          access_policy=pol, valid_from=t0 + timedelta(days=day)))
+
+    def active(predicate="residence"):
+        return [row for row in engine.export_tenant("t")["assertions"]
+                if row["status"] == "active" and row["predicate"] == predicate]
+
+    state("berlin", 1)
+    state("Berlin.", 2)
+    state("Berlin", 3)
+    [row] = active()
+    assert row["object"] == "Berlin" and len(row["source_evidence_cids"]) == 3
+    assert not [r for r in engine.export_tenant("t")["assertions"] if r["status"] in {"superseded", "contested"}]
+    state("BERLIN", 0)  # an older restatement corroborates without rewriting the spelling
+    [row] = active()
+    assert row["object"] == "Berlin" and len(row["source_evidence_cids"]) == 4
+    state("Buster", 1, "has_pet")
+    state("buster", 2, "has_pet")
+    assert len(active("has_pet")) == 1
+    state("Munich", 5)
+    assert [r["object"] for r in active()] == ["Munich"]
+    engine.close()
+
+
+def test_dedup_sweep_normalises_values_and_keeps_retired_sources():
+    from datetime import UTC, datetime
+
+    from mnemosyne.models import Assertion
+    from mnemosyne.retrieval_maintenance import _deduplicate_active_assertions
+
+    engine = LocalMemoryEngine()
+    pol = {"tenant": "t", "allow_principals": ["u"]}
+    cids = [engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                            content=f"fact {i}", access_policy=pol)) for i in range(4)]
+    planted = [Assertion("t", "user", "residence", obj, user_id="u", source_evidence_cids=[cid], access_policy=pol,
+                         valid_from=datetime(2026, 1, day, tzinfo=UTC), trust_tier=tier, status="active")
+               for obj, cid, day, tier in [("Berlin", cids[0], 1, 1), ("berlin.", cids[1], 2, 1),
+                                           ("Berlin", cids[2], 3, 1), ("Berlin", cids[3], 4, 2)]]
+    for item in planted:  # bypass upsert, as legacy imports did
+        engine.assertions[engine._branch_key("t", "main", item.id)] = item
+    assert _deduplicate_active_assertions(engine, "t", "u", clock=datetime(2026, 2, 1, tzinfo=UTC)) == 2
+    rows = {row["id"]: row for row in engine.export_tenant("t")["assertions"]}
+    keeper = rows[planted[2].id]
+    assert keeper["status"] == "active" and set(keeper["source_evidence_cids"]) == set(cids[:3])
+    assert {rows[planted[i].id]["superseded_by"] for i in (0, 1)} == {keeper["id"]}
+    assert rows[planted[3].id]["status"] == "active"  # a different trust tier is never merged

@@ -5025,11 +5025,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     merged_calibration["reality_class"] = merged_monitoring[
                         "reality_class"
                     ]
+                    # A newer, equally trusted restatement keeps the user's latest spelling.
+                    winner_from = _to_utc_opt(winner["valid_from"]) or datetime.min.replace(tzinfo=UTC)
+                    adopted_object = (
+                        incoming.object
+                        if incoming.trust_tier <= int(winner["trust_tier"])
+                        and (_to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC)) >= winner_from
+                        else str(winner["object"])
+                    )
                     cur.execute(
                         """
                         UPDATE assertions
                         SET confidence = %s, calibration = %s, source_evidence_cids = %s, trust_tier = LEAST(trust_tier, %s),
-                            access_policy = %s, last_accessed = now(), access_count = access_count + 1
+                            access_policy = %s, object = %s, last_accessed = now(), access_count = access_count + 1
                         WHERE id = %s
                         """,
                         (
@@ -5038,6 +5046,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             _cid_list_to_bytes(merged_sources),
                             incoming.trust_tier,
                             self._jsonb(merged_access_policy),
+                            adopted_object,
                             winner["id"],
                         ),
                     )
