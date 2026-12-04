@@ -104,7 +104,7 @@ flowchart TB
         con["consolidation.py · ConsolidationWorker (11-pass)"]
         bel["belief.py · ATMS belief revision"]
         gr["graph.py · GraphAdapter · PPR"]
-        pf["prefetch.py · anticipatory cache"]
+        pf["prefetch.py · gated speculative retrieval (no cache)"]
         par["parametric.py · learned promotion tier"]
     end
 

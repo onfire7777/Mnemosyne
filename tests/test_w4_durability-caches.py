@@ -207,3 +207,18 @@ def test_hermes_subagent_gets_memory_without_a_pending_receipt():
     assert json.loads(adapter.prefetch("compute value"))["context"]
     assert adapter._pending == {}
     adapter.shutdown()
+
+
+def test_prefetch_keeps_no_copy_of_forgotten_memory():
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+    from mnemosyne.prefetch import AnticipatoryPrefetcher, PrefetchCandidate
+
+    engine = LocalMemoryEngine()
+    cid = engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                          content="My dentist is Dr. Alvarez.", access_policy={"tenant": "t"}))
+    prefetcher = AnticipatoryPrefetcher(engine)
+    [result] = prefetcher.prefetch("t", [PrefetchCandidate("who is my dentist", 0.9, "likely next query")])
+    assert result.executed and result.retrieval.hits
+    engine.forget("t", cid)
+    assert vars(prefetcher).keys() == {"engine", "gate"}  # nothing retained between calls

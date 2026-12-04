@@ -1205,7 +1205,6 @@ def test_memory_tools_direct_correct_and_prefetch_facades() -> None:
     assert any(hit["id"] == prefetch_cid for hit in prefetch_results[0]["retrieval"]["hits"])
     assert prefetch_results[1]["reason"] == "prefetch cannot perform network side effects"
     assert prefetch_results[2]["reason"] == "candidate below predictability threshold"
-    assert tools.prefetcher.get_warmed(TENANT, "prefetch warms correction context") is not None
 
 
 def test_memory_tools_direct_profile_graph_learning_facade_methods() -> None:
