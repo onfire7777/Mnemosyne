@@ -191,3 +191,56 @@ def test_residue_cleanup_withdraws_unnamed_prose_claims(engine):
     assert rows["Redis"]["status"] == "active"
     relations = {row["source"]: row for row in engine.export_tenant("t")["relations"]}
     assert relations["if the cache"]["valid_to"] and relations["Redis"]["valid_to"] is None
+
+
+def _counting_batch(engine, monkeypatch):
+    rows = []
+    original = engine.knowledge_source_batch
+
+    def counted(*args, **kwargs):
+        result = original(*args, **kwargs)
+        rows.append(len(result))
+        return result
+    monkeypatch.setattr(engine, "knowledge_source_batch", counted)
+    return rows
+
+
+def test_long_capture_reads_grow_linearly_and_commitments_scan_once(engine, monkeypatch):
+    import mnemosyne.commitment_memory as commitment_memory
+
+    def read_rows(count, user):
+        cid = engine.append_evidence(Evidence(
+            tenant_id="t", user_id=user, actor="user", source_type="chat", trust_tier=1,
+            content=" ".join(f"My sister Ana{i} lives in Rome." for i in range(count)),
+            access_policy={"tenant": "t", "allow_principals": [user]}))
+        rows = _counting_batch(engine, monkeypatch)
+        project_direct_user_memory(engine, "t", cid)
+        monkeypatch.undo()
+        return sum(rows)
+
+    small, large = read_rows(20, "u1"), read_rows(80, "u2")
+    assert large <= 4.5 * small + 200
+    scans = []
+    original = commitment_memory._scoped_main_assertions
+    monkeypatch.setattr(commitment_memory, "_scoped_main_assertions",
+                        lambda *args: scans.append(1) or original(*args))
+    cid = source(engine, "I plan to meet Alex on 2026-12-10. I plan to call Bo on 2026-12-11. I plan to visit Cy on 2026-12-12.",
+                 metadata={"timezone": "America/Los_Angeles"})
+    assert len(project_direct_user_memory(engine, "t", cid)["intention_ids"]) == 3
+    assert len(scans) <= 1
+
+
+def test_reschedule_within_one_message_still_supersedes_and_cancels(engine):
+    from datetime import UTC, datetime
+
+    cid = engine.append_evidence(Evidence(
+        tenant_id="t", user_id="alice", actor="user", source_type="chat", trust_tier=1,
+        content="I plan to meet Alex on 2026-11-17. I rescheduled my meeting with Alex to 2026-11-20.",
+        created_at=datetime(2026, 11, 11, 1, tzinfo=UTC), metadata={"timezone": "America/Los_Angeles"},
+        access_policy={"tenant": "t", "allow_principals": ["alice"]}))
+    project_direct_user_memory(engine, "t", cid)
+    states = {row["object"]: row for row in engine.export_tenant("t")["assertions"] if row["predicate"] == "commitment_state"}
+    first, second = states["pending: meet Alex (2026-11-17)"], states["pending: my meeting with Alex (2026-11-20)"]
+    assert second["calibration"]["previous_assertion_id"] == first["id"]
+    assert sorted(item.status for item in engine.list_intentions("t")) == ["cancelled", "scheduled"]
+    assert project_direct_user_memory(engine, "t", cid)["created_count"] == 0

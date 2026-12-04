@@ -528,6 +528,7 @@ def project_direct_user_memory(
         relations = [rel for rel in semantic.relations if rel.source == fact.subject
                      and rel.predicate == fact.predicate and rel.target == fact.object]
         batches.append((fact.calibration["source_quote"], ExtractedFacts([fact], relations)))
+    id_pairs: dict[str, tuple | None] = {}  # assertion id -> (subject, object), None when not known without a read
     for clause, facts in batches:
         for fact in facts.assertions:
             identity = ["direct-user-assertion", tenant_id, source.user_id, branch, cid,
@@ -553,15 +554,21 @@ def project_direct_user_memory(
             if retained is None or retained.get("calibration", {}).get("reprojection_pending") == 3:
                 identifier = engine.upsert_assertion(fact, branch=branch)
                 result["created_count"] += int(identifier == fact.id)
+                pair = (fact.subject, fact.object) if identifier == fact.id else None
             else:
                 identifier = retained["id"]
+                pair = (retained["subject"], retained["object"])
+            id_pairs[identifier] = pair if id_pairs.get(identifier, pair) == pair else None
             if identifier not in result["assertion_ids"]:
                 result["assertion_ids"].append(identifier)
         if facts.relations:
             batch_fn = getattr(engine, "knowledge_source_batch", None)
+            # Read only rows that can support this clause's relations, fresh: a later clause may have superseded them.
+            wanted = {(relation.source, relation.target) for relation in facts.relations} | {None}
             if callable(batch_fn) and result["assertion_ids"]:
                 stored_assertions = batch_fn(
-                    tenant_id, branch, collection="assertions", ids=list(result["assertion_ids"])
+                    tenant_id, branch, collection="assertions",
+                    ids=[i for i in result["assertion_ids"] if id_pairs[i] in wanted], limit=4096,
                 )
             elif result["assertion_ids"]:
                 stored_assertions = engine.export_tenant(tenant_id)["assertions"]
