@@ -4056,6 +4056,43 @@ def _month_day_match(text: str) -> re.Match[str] | None:
     return None
 
 
+_WEEKDAY_TOPIC_PREV = frozenset(
+    {"the", "a", "an", "my", "our", "your", "his", "her", "their", "its", "that", "those",
+     "these", "every", "each", "next", "about", "for", "regarding", "by", "until", "till",
+     "before", "after", "due"}
+)
+
+
+def _adverbial_weekday_match(
+    text: str, query: str, raw_tok_matches: Sequence[re.Match[str]]
+) -> re.Match[str] | None:
+    """A weekday naming when something was said or done. "the Monday standup",
+    "monday.com", "Friday's deadline" and "schedule for Friday" name a topic or target."""
+    toks = text.split()
+    for found in re.finditer(
+        r"\b(?:(last|on|this past) )?(" + "|".join(_WEEKDAYS) + r")\b", text
+    ):
+        if found.group(1):
+            return found
+        i = text[: found.start(2)].count(" ")
+        if toks[i] != found.group(2) or re.match(r"\.\w", query[raw_tok_matches[i].end() :]):
+            continue  # "friday's", "friday-night", "monday.com"
+        if i and toks[i - 1] in _WEEKDAY_TOPIC_PREV:
+            continue
+        if (
+            i + 1 < len(toks)
+            and not query[raw_tok_matches[i].end() : raw_tok_matches[i + 1].start()].strip()
+            and toks[i + 1] not in _DAY_PARTS
+            and toks[i + 1] not in QUERY_SUPPORT_STOPWORDS
+            and toks[i + 1] not in _CLAUSE_PREPOSITIONS
+            and toks[i + 1] not in _CLAUSE_AUXILIARIES
+            and toks[i + 1] not in {"regarding", "concerning", "when", "while", "because", "then"}
+        ):
+            continue  # noun-modifier position: "Monday standup"
+        return found
+    return None
+
+
 _BOUNDARY_SINCE_PREPS = frozenset({"since", "ever since", "starting", "starting from"})
 # "the day before yesterday" / "the week after Monday" name a point, not a range.
 _BOUNDARY_UNIT_BEFORE = frozenset(
@@ -4350,9 +4387,7 @@ def _point_time_window(
         except (ValueError, OverflowError):
             return None
         label = found.group(0).removeprefix("on ")
-    elif found := re.search(
-        r"\b(?:(last|on|this past) )?(" + "|".join(_WEEKDAYS) + r")\b", text
-    ):
+    elif found := _adverbial_weekday_match(text, query, raw_tok_matches):
         offset = (today.weekday() - _WEEKDAYS.index(found.group(2))) % 7
         if offset == 0 and found.group(1) in {"last", "this past"}:
             offset = 7
@@ -4380,7 +4415,11 @@ def _point_time_window(
         return make_window(
             start, end, label, rest_without(found), cased_rest_without(found)
         )
-    elif found := re.search(year_expression, text):
+    elif (found := re.search(year_expression, text)) and not _is_year_count_unit_after(
+        text[found.end() :]
+    ):  # "in 1200 words" is a count, not a year
+        if int(found.group(1)) > local.year and _query_time_axis(text) == "source":
+            return None  # nothing can have been said in a future year
         try:
             start = today.replace(year=int(found.group(1)), month=1, day=1)
             end = start.replace(year=start.year + 1)
@@ -4390,7 +4429,7 @@ def _point_time_window(
             start, end, found.group(1), rest_without(found), cased_rest_without(found)
         )
     elif found := re.search(
-        r"\b(today|this (?:morning|afternoon|evening)|tonight)\b", text
+        r"\b(today|this (?:morning|afternoon|evening)|tonight)\b(?!')", text
     ):
         day, label = today, found.group(1)
     if day is None or found is None:

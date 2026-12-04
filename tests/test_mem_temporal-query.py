@@ -152,3 +152,40 @@ def test_months_ago_outranks_recency() -> None:
         assert "print" in res.hits[0].text
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What did I say about the Monday standup?",
+        "What did I say about monday.com pricing?",
+        "What did I buy in the Black Friday sale?",
+        "What did I say about Friday's deadline?",
+        "What did I say about my Sunday routine?",
+        "What did I schedule for Friday?",
+        "What did I say was due Friday?",
+        "What did I do every Monday?",
+        "What essay did I write in 1200 words?",
+        "What did I say in 2030?",
+        "What did I say about today's standup?",
+        "I finished the report. Can you draft the Monday update email?",
+    ],
+)
+def test_topical_weekdays_years_and_today_get_no_window(query: str) -> None:
+    assert query_time_window(query, NOW, query_timezone="UTC") is None
+
+
+@pytest.mark.parametrize(
+    ("query", "label"),
+    [
+        ("What did I say Monday about the budget?", "monday"),
+        ("What did I do Tuesday morning?", "tuesday morning"),
+        ("Did I tell Sarah Friday?", "friday"),
+        ("What did I say Monday, pricing or hiring?", "monday"),
+        ("What did I say Friday when we talked?", "friday"),
+        ("What happened in 2030?", "2030"),
+    ],
+)
+def test_adverbial_weekdays_and_event_years_keep_their_window(query: str, label: str) -> None:
+    window = query_time_window(query, NOW, query_timezone="UTC")
+    assert window is not None and window.label == label
