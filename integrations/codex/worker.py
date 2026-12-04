@@ -119,13 +119,17 @@ def main():
             report["maintained_answers"] = MentalModelRefreshWorker(
                 service, context, max_batch=1, check_changes=True,
             ).run_once()
-            report["stage"] = "wal_checkpoint"
-            report["wal_checkpoint"] = _checkpoint_wal(facade.engine, TENANT)
         report["stage"] = "complete"
     except Exception as error:
         report["error"] = type(error).__name__
         raise
     finally:
+        # Runs even when a stage raised, so pre-forget WAL frames never outlive a failed tick.
+        try:
+            with open_facade() as facade:
+                report["wal_checkpoint"] = _checkpoint_wal(facade.engine, TENANT)
+        except Exception as error:
+            report["wal_checkpoint"] = {"error": type(error).__name__}
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination = STATE / "worker-status.json"
         tmp_path: str | None = None
