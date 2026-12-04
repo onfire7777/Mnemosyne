@@ -255,3 +255,34 @@ def test_non_ascii_case_variants_share_a_stem_and_ascii_stems_are_unchanged():
     from mnemosyne.context_composer import _words
 
     assert _words("моей сестре") & _words("Моя сестра")
+
+
+def _utc_now():
+    from datetime import datetime, timezone
+
+    return datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("spelled", ["20.11.2026", "2026/11/20", "20/11/2026", "11/20/2026", "2026年11月20日"])
+def test_numeric_date_forms_anchor_on_write_and_window_on_query(spelled):
+    from mnemosyne._temporal_anchors import extract_write_time_temporal_anchors
+    from mnemosyne.retrieval import query_time_window
+
+    anchors = extract_write_time_temporal_anchors(f"Release is on {spelled}.", created_at=_utc_now(), tz="UTC")
+    assert anchors == ["2026-11-20"]
+    window = query_time_window(f"What did I ship on {spelled}?", _utc_now(), query_timezone="UTC")
+    assert window is not None and window.start.date().isoformat() == "2026-11-20"
+
+
+def test_past_iso_day_in_non_english_question_gets_a_window_and_negatives_stay_none():
+    from mnemosyne._temporal_anchors import extract_write_time_temporal_anchors
+    from mnemosyne.retrieval import query_time_window
+
+    window = query_time_window("¿Qué hice el 2026-11-20?", _utc_now(), query_timezone="UTC")
+    assert window is not None and window.start.date().isoformat() == "2026-11-20"
+    for query in ("What did I do on 03/04/2026?", "did I pin certifi 2024.08.30?",
+                  "what happened at https://x.org/2026/11/20/post", "pi is 3.14",
+                  "What is planned for 2026-12-20?"):
+        assert query_time_window(query, _utc_now(), query_timezone="UTC") is None, query
+    for content in ("We met on 03/04/2026.", "Pinned certifi 2024.08.30 for the build.", "See /2026/11/20/ notes."):
+        assert extract_write_time_temporal_anchors(content, created_at=_utc_now(), tz="UTC") == [], content

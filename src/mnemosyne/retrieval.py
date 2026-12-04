@@ -35,6 +35,7 @@ from mnemosyne._temporal_anchors import (
     extract_write_time_temporal_anchors,
     lexical_index_text_for_hit,
     normalize_temporal_anchors,
+    to_iso_numeric_dates,
 )
 
 from mnemosyne.access_policy import (
@@ -3996,6 +3997,18 @@ _BOUNDARY_UNIT_BEFORE = frozenset(
 )
 
 
+def _names_past_calendar_day(text: str, now: datetime, zone: Any) -> bool:
+    """A full calendar date before today can only name the past, in any language."""
+    today = now.astimezone(zone).date()
+    for iso in re.findall(r"(?<![\w-])\d{4}-\d{2}-\d{2}(?![\w-])", text):
+        try:
+            if date.fromisoformat(iso) < today:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _point_time_window(
     query: str,
     now: datetime,
@@ -4021,7 +4034,7 @@ def _point_time_window(
     text = " ".join(tok_texts)
     # Only a question about what was said or done then: "I'm tired today" or "what's the
     # weather tonight" must still search all of memory.
-    has_cue = _has_query_past_cue(tok_texts, text)
+    has_cue = _has_query_past_cue(tok_texts, text) or _names_past_calendar_day(text, now, zone)
     if not has_cue and not _INHERENTLY_PAST.search(text):
         return None
     local = now.astimezone(zone)
@@ -4406,6 +4419,8 @@ def query_time_window(
     """``_point_time_window`` plus open ranges: "since / after <point>" runs to ``now``,
     "before / until <past point>" is everything up to it. A deadline ("by Friday",
     "before Friday") names no past span and gets no window."""
+    # "20.11.2026", "2026/11/20", "20/11/2026", "2026年11月20日" -> ISO, which the parser below knows.
+    query = to_iso_numeric_dates(query)
     raw_toks = list(re.finditer(r"[a-z0-9'-]+", query.replace("\u2019", "'").lower()))
     toks = [m.group(0) for m in raw_toks]
     text = " ".join(toks)
