@@ -1324,6 +1324,12 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 (f"{_SCHEMA_FAST_STAMP}:{schema_ver}",),
             )
 
+    def backfill_temporal_anchors(self, tenant_id: str) -> None:
+        """Re-derive stale anchors now; opening the store already ran this once."""
+        conn = self._connect(tenant_id)
+        with self._lock:
+            self._backfill_temporal_anchors(conn, tenant_id)
+
     @staticmethod
     def _backfill_temporal_anchors(
         conn: sqlite3.Connection, tenant_id: str, budget_s: float = 0.5, batch: int = 500

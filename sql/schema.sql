@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS evidence (
   embedding_partition TEXT NOT NULL DEFAULT 'none' CHECK (embedding_partition IN ('public', 'private', 'none')),
   lexeme TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', left(coalesce(content, ''), 300000))) STORED,
   temporal_lexeme TSVECTOR,
+  anchor_version INTEGER NOT NULL DEFAULT 0,
   erased BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, branch, cid),
@@ -852,6 +853,9 @@ ALTER TABLE evidence ADD COLUMN IF NOT EXISTS lexeme TSVECTOR
 CREATE INDEX IF NOT EXISTS evidence_lexeme_gin ON evidence USING gin (lexeme);
 ALTER TABLE evidence ADD COLUMN IF NOT EXISTS temporal_lexeme TSVECTOR;
 CREATE INDEX IF NOT EXISTS evidence_temporal_lexeme_gin ON evidence USING gin (temporal_lexeme);
+-- Per-row temporal resolver version; rows an older release wrote stay 0 and are re-derived.
+ALTER TABLE evidence ADD COLUMN IF NOT EXISTS anchor_version INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS evidence_anchor_version_idx ON evidence (tenant_id, anchor_version);
 
 -- working_memory: salience, access_count, last_accessed_at, superseded_by
 ALTER TABLE working_memory ADD COLUMN IF NOT EXISTS salience REAL NOT NULL DEFAULT 0.5;
@@ -1102,8 +1106,8 @@ DECLARE
   new_cmp JSONB;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
-    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
+    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'anchor_version', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
+    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'anchor_version', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
     -- evidence access counters live in metadata.lifecycle; a recall is not a source change.
     -- object guard: #- with a text key raises on an array lifecycle
     IF jsonb_typeof(old_cmp #> '{metadata,lifecycle}') = 'object' THEN

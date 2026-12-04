@@ -394,6 +394,13 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         "knowledge_pages_indexed": 0,
         "deduplicated_assertions": 0,
     }
+    backfill_anchors = getattr(engine, "backfill_temporal_anchors", None)
+    if callable(backfill_anchors):
+        # Rows a still-running older release wrote get today's temporal anchors.
+        try:
+            backfill_anchors(tenant_id)
+        except Exception as exc:
+            report["errors"].append({"error": type(exc).__name__, "stage": "temporal_anchors"})
     clock = datetime.now(UTC)
     if not embeddings_writable(engine, engine.adapters.embedding):
         # The store was re-embedded into another space; this provider's vectors would mix with it.

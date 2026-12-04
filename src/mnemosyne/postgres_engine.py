@@ -9,6 +9,7 @@ import math
 import os
 import re
 import threading
+import time
 import weakref
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -47,6 +48,7 @@ from mnemosyne.calibration import (
     copy_confidence_metadata,
 )
 from mnemosyne._temporal_anchors import (
+    TEMPORAL_ANCHOR_VERSION,
     append_temporal_anchor_index_text,
     extract_write_time_temporal_anchors,
     format_temporal_anchor_index_text,
@@ -481,6 +483,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         self._isotonic_cache_lock = threading.Lock()
         self._mental_model_guard_context = threading.local()
         self._source_transaction_context = threading.local()
+        self._anchor_backfilled: set[str] = set()
 
     def connect(self) -> Any:
         state = self._source_transaction_state()
@@ -1483,6 +1486,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 cur,
                 "CREATE INDEX IF NOT EXISTS evidence_temporal_lexeme_gin ON evidence USING gin (temporal_lexeme)",
                 description="index evidence_temporal_lexeme_gin (write-time temporal anchor acceleration)",
+            )
+        # Per-row resolver version: rows an older release wrote stay 0 and are re-derived.
+        cls._ensure_required_column(
+            cur,
+            table="evidence",
+            column="anchor_version",
+            ddl="ALTER TABLE evidence ADD COLUMN IF NOT EXISTS anchor_version INTEGER NOT NULL DEFAULT 0",
+        )
+        if not cls._index_exists(cur, "evidence_anchor_version_idx"):
+            cls._apply_optional_ddl(
+                cur,
+                "CREATE INDEX IF NOT EXISTS evidence_anchor_version_idx ON evidence (tenant_id, anchor_version)",
+                description="index evidence_anchor_version_idx (stale temporal anchor probe)",
             )
 
     @classmethod
@@ -2902,7 +2918,15 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     def append_evidence(self, ev: Evidence, branch: str = "main") -> str:
         with self._source_operation_scope(ev.tenant_id, branch):
-            return self._append_evidence(ev, branch)
+            cid = self._append_evidence(ev, branch)
+        if ev.tenant_id not in self._anchor_backfilled and self._source_transaction_state() is None:
+            # Once per tenant and process, like SQLite's re-derive on open.
+            try:
+                self.backfill_temporal_anchors(ev.tenant_id)
+                self._anchor_backfilled.add(ev.tenant_id)
+            except Exception:  # the write already committed; maintenance retries
+                logger.warning("postgres_engine: temporal anchor backfill failed", exc_info=True)
+        return cid
 
     def _append_evidence(self, ev: Evidence, branch: str) -> str:
         if ev.retired_at is not None:
@@ -3079,11 +3103,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                       cid, branch, tenant_id, user_id, session_id, actor, source_type,
                       source_identity, document_segment_id, content, content_pointer, modality, metadata,
                       trust_tier, capability_tags, sensitivity, signed_provenance,
-                      access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at
+                      access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at
                     )
                     VALUES (
                       %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s,
-                      to_tsvector('english', NULLIF(%s, '')), false, %s
+                      to_tsvector('english', NULLIF(%s, '')), %s, false, %s
                     )
                     ON CONFLICT (tenant_id, branch, cid) DO NOTHING
                     """,
@@ -3111,6 +3135,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         embedding,
                         embedding_partition,
                         temporal_anchor_text,
+                        TEMPORAL_ANCHOR_VERSION,
                         ev.created_at,
                     ),
                 )
@@ -3139,6 +3164,72 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             (tenant_id, branch, cid_bytes),
         )
         return cur.fetchone() is not None
+
+    def backfill_temporal_anchors(
+        self, tenant_id: str, *, budget_s: float = 0.5, batch: int = 500
+    ) -> int:
+        """Re-derive ``temporal_lexeme`` of rows an older resolver wrote; returns rows stamped.
+
+        Freshness is per row (``anchor_version``), as on SQLite: rows a newer
+        release stamped are never touched, each batch commits on its own, and
+        the UPDATE re-checks ``NOT erased`` so a concurrent forget always wins.
+        """
+        if self._source_transaction_state() is not None:
+            return 0
+        version = TEMPORAL_ANCHOR_VERSION
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        deadline = time.monotonic() + budget_s
+        stamped = 0
+        while True:
+            try:
+                with self.connect() as conn:
+                    with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                        self._set_tenant(cur, db_tenant_id)
+                        self._ensure_evidence_temporal_lexeme_schema(cur)
+                        cur.execute(
+                            "SELECT cid, branch, content, created_at, actor, source_type, erased, "
+                            "metadata->>'source_timezone' AS source_timezone FROM evidence "
+                            "WHERE tenant_id = %s AND anchor_version < %s LIMIT %s",
+                            (db_tenant_id, version, batch),
+                        )
+                        rows = cur.fetchall()
+                        updates = [
+                            (
+                                format_temporal_anchor_index_text(
+                                    extract_write_time_temporal_anchors(
+                                        row["content"],
+                                        created_at=row["created_at"],
+                                        actor=row["actor"] or "user",
+                                        tz=row["source_timezone"],
+                                    )
+                                ),
+                                version, db_tenant_id, row["branch"], row["cid"], version,
+                            )
+                            for row in rows
+                            if not row["erased"] and row["content"]
+                            and row["source_type"] not in OPERATIONAL_SOURCE_TYPES
+                        ]
+                        if updates:
+                            cur.executemany(
+                                "UPDATE evidence SET temporal_lexeme = to_tsvector('english', NULLIF(%s, '')), "
+                                "anchor_version = %s WHERE tenant_id = %s AND branch = %s AND cid = %s "
+                                "AND NOT erased AND anchor_version < %s",
+                                updates,
+                            )
+                        # Erased, operational and empty rows only get the stamp.
+                        cur.executemany(
+                            "UPDATE evidence SET anchor_version = %s "
+                            "WHERE tenant_id = %s AND branch = %s AND cid = %s AND anchor_version < %s",
+                            [(version, db_tenant_id, row["branch"], row["cid"], version) for row in rows],
+                        )
+            except Exception as exc:
+                # A read-only role keeps serving; a writer's next maintenance tick resumes.
+                if _is_insufficient_privilege(exc):
+                    return stamped
+                raise
+            stamped += len(rows)
+            if len(rows) < batch or time.monotonic() >= deadline:
+                return stamped
 
     def _erased_replay_cid(
         self,
@@ -9609,12 +9700,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           cid, branch, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at, retired_at
                         )
                         SELECT cid, %s, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at, retired_at
                         FROM evidence
                         WHERE tenant_id = %s AND branch = %s
                         ON CONFLICT (tenant_id, branch, cid) DO NOTHING
@@ -9690,12 +9781,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           cid, branch, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at, retired_at
                         )
                         SELECT cid, %s, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at, retired_at
                         FROM evidence
                         WHERE tenant_id = %s AND branch = %s
                         ON CONFLICT (tenant_id, branch, cid) DO NOTHING
