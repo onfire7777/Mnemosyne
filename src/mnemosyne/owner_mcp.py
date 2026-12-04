@@ -25,7 +25,10 @@ _FIELDS = {
     "deep_search": ("query", "token_budget", "lean", "multi_hop"),
     "get": ("id",),
     "reflect": ("question",),
+    "memory": ("command", "path", "view_range", "file_text", "old_str", "new_str",
+               "insert_line", "insert_text", "old_path", "new_path"),
 }
+_WRITE_TOOLS = frozenset({"capture", "memory"})
 _ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
 
 
@@ -80,14 +83,14 @@ def build_owner_sdk_server(
                 "description": description,
                 "inputSchema": schema,
                 "annotations": {
-                    "readOnlyHint": name != "capture",
+                    "readOnlyHint": name not in _WRITE_TOOLS,
                     "destructiveHint": False,
                     "openWorldHint": name == "reflect",
                 },
             }
             if oauth_metadata_url:
                 scopes = (
-                    [READ_SCOPE, WRITE_SCOPE] if name == "capture" else [READ_SCOPE]
+                    [READ_SCOPE, WRITE_SCOPE] if name in _WRITE_TOOLS else [READ_SCOPE]
                 )
                 tool["_meta"] = {
                     "securitySchemes": [{"type": "oauth2", "scopes": scopes}]
@@ -186,7 +189,7 @@ def build_owner_sdk_server(
                 if oauth_metadata_url:
                     scopes = (
                         f"{READ_SCOPE} {WRITE_SCOPE}"
-                        if name == "capture"
+                        if name in _WRITE_TOOLS
                         else READ_SCOPE
                     )
                     challenge = f'Bearer error="insufficient_scope", resource_metadata="{oauth_metadata_url}", scope="{scopes}"'

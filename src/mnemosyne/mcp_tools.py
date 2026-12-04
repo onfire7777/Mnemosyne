@@ -702,6 +702,13 @@ TOOL_SPEC: list[dict[str, Any]] = [
         "arguments": ["tenant_id", "user_id", "document_id"],
     },
     {
+        "name": "memory",
+        "description": "Claude memory tool (memory_20250818) over private documents: view, create, str_replace, "
+                       "insert, delete or rename files under /memories. View /memories first. Delete retires a "
+                       "file from recall and keeps its history.",
+        "arguments": ["tenant_id", "user_id", "command"],
+    },
+    {
         "name": "observation_upsert",
         "description": "Create or update an evolving observation grounded in source evidence and proof quotes.",
         "arguments": ["tenant_id", "user_id", "subject", "topic", "content", "proof_quotes", "source_evidence_cids"],
@@ -2623,6 +2630,37 @@ class MemoryTools:
             "content": view.content,
             "segment_cids": list(view.segment_cids),
         }
+
+    def memory(
+        self,
+        tenant_id: str,
+        user_id: str,
+        command: Literal["view", "create", "str_replace", "insert", "delete", "rename"],
+        path: str | None = None,
+        view_range: list[int] | None = None,
+        file_text: str | None = None,
+        old_str: str | None = None,
+        new_str: str | None = None,
+        insert_line: int | None = None,
+        insert_text: str | None = None,
+        old_path: str | None = None,
+        new_path: str | None = None,
+        branch: str = "main",
+        role: WriteRole = "agent",
+        source_trust_tier: int | None = None,
+        session_identity: SessionIdentity | None = None,
+    ) -> dict[str, Any]:
+        from mnemosyne.memory_tool import MemoryToolAdapter
+
+        context = self._document_context(
+            tenant_id, user_id, branch, role, source_trust_tier, None, None, None, None,
+            None, None, None, session_identity,
+        )
+        args = {"command": command, "path": path, "view_range": view_range, "file_text": file_text,
+                "old_str": old_str, "new_str": new_str, "insert_line": insert_line,
+                "insert_text": insert_text, "old_path": old_path, "new_path": new_path}
+        adapter = MemoryToolAdapter(self._document_service(), context)
+        return {"result": adapter.execute({k: v for k, v in args.items() if v is not None})}
 
     def document_reconcile_branch(
         self,

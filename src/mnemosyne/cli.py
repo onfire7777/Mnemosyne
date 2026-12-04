@@ -2906,6 +2906,17 @@ def cmd_document_get(args: argparse.Namespace) -> None:
     ))
 
 
+def cmd_memory(args: argparse.Namespace) -> None:
+    tools = load_tools(args)
+    emit(tools.memory(
+        tenant_id=args.tenant, user_id=args.user, command=args.memory_command, path=args.path,
+        view_range=args.view_range, file_text=args.file_text, old_str=args.old_str, new_str=args.new_str,
+        insert_line=args.insert_line, insert_text=args.insert_text, old_path=args.old_path,
+        new_path=args.new_path, branch=args.branch, role=args.role, source_trust_tier=args.source_trust_tier,
+        session_identity=getattr(args, "session_identity", None),
+    ))
+
+
 def cmd_document_reconcile_branch(args: argparse.Namespace) -> None:
     tools = load_tools(args)
     emit(tools.document_reconcile_branch(
@@ -22056,6 +22067,20 @@ def build_parser() -> argparse.ArgumentParser:
         alias = sub.add_parser(f"document-{operation}", help=argparse.SUPPRESS)
         _add_document_args(alias, operation)
         alias.set_defaults(func=handler)
+
+    memory = sub.add_parser("memory", help="Claude memory tool commands over files under /memories")
+    memory.add_argument("memory_command", choices=["view", "create", "str_replace", "insert", "delete", "rename"])
+    memory.add_argument("--tenant", required=True)
+    memory.add_argument("--user", required=True)
+    memory.add_argument("--path")
+    memory.add_argument("--view-range", type=int, nargs=2)
+    for flag in ("--file-text", "--old-str", "--new-str", "--insert-text", "--old-path", "--new-path"):
+        memory.add_argument(flag)
+    memory.add_argument("--insert-line", type=int)
+    memory.add_argument("--branch", default="main")
+    memory.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
+    memory.add_argument("--source-trust-tier", type=int)
+    memory.set_defaults(func=cmd_memory)
 
     observation = sub.add_parser("observation", help="Manage evolving observations")
     observation.set_defaults(func=cmd_observation)
