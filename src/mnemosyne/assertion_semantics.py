@@ -19,6 +19,10 @@ ADDITIVE_PREDICATES = frozenset({
     "has_application", "depends_on", "hosts", "supports", "requires",
     "plan_to", "intend_to", "committed_to", "promised_to", "decided_to",
     "believes", "conclusion",
+    "love", "hate", "avoid", "maintain", "follow", "run", "study", "build",
+    "deploy", "host", "store", "require", "depend_on", "always_use",
+    "prefers_tool", "uses_stack", "owns_repo", "project_goal", "workflow_rule",
+    "decision", "constraint",
 })
 
 
@@ -30,6 +34,10 @@ _PREDICATE_ALIASES = {
     "lives_in": "residence", "reside_in": "residence", "resides_in": "residence",
     "works_at": "work_at", "employed_by": "work_at", "works_for": "work_for",
     "has_allergy": "allergic_to",
+    "loves": "love", "hates": "hate", "avoids": "avoid", "maintains": "maintain",
+    "follows": "follow", "runs": "run", "studies": "study", "studied": "study",
+    "builds": "build", "built": "build", "deploys": "deploy", "hosts": "host",
+    "stores": "store", "requires": "require", "depends_on": "depend_on",
 }
 _NEGATION = re.compile(
     r"^(?:(?:do|does|did|am|is|are|was|were)_)?"

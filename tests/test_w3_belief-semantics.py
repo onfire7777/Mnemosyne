@@ -254,3 +254,30 @@ def test_durable_working_constraint_still_becomes_a_preference(engine):
     seed("active_constraint", "Never log raw session tokens anywhere", 1, replace=first, metadata={"durable": True})
     res = call("working_consolidate", as_of=(T1 + timedelta(seconds=10)).isoformat())
     assert [pref["statement"] for pref in res["preferences"]] == ["Never log raw session tokens anywhere"]
+
+
+# --- [deeper-write-path:2] naturally multi-valued durable predicates accumulate --------
+
+
+@pytest.mark.parametrize("first,second,both", [
+    ("I love sushi.", "I love hiking.", True),
+    ("I avoid gluten.", "I avoid dairy.", True),
+    ("I study math.", "I study physics.", True),
+    ("I hate meetings.", "I hate traffic.", True),
+    ("I live in Paris.", "I live in Berlin.", False),
+])
+def test_multi_valued_durable_predicates_keep_both_values(engine, first, second, both):
+    from mnemosyne.memory_formation import project_direct_user_memory
+
+    for text, at in ((first, T1), (second, T2)):
+        project_direct_user_memory(engine, TENANT, _user_source(engine, text, at))
+    active = [row for row in engine.export_tenant(TENANT)["assertions"] if row["status"] == "active"]
+    assert len(active) == (2 if both else 1)
+
+
+def test_inflected_predicates_share_one_semantic_key():
+    from mnemosyne.assertion_semantics import assertion_predicate_key
+
+    for spelling, base in (("requires", "require"), ("loves", "love"), ("studied", "study"), ("depends_on", "depend_on")):
+        assert assertion_predicate_key(spelling) == assertion_predicate_key(base)
+
