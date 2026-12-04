@@ -4259,6 +4259,20 @@ def _point_time_window(
         )
     elif found := re.search(r"\byesterday\b", text):
         day, label = today - timedelta(days=1), "yesterday"
+    elif found := re.search(r"\b(?:a )?(few|couple(?: of)?) (days?|weeks?) ago\b", text):
+        # Vague counts are a range, not one exact day or week.
+        few = found.group(1) == "few"
+        if found.group(2).startswith("day"):
+            back, until = (5, 1) if few else (3, 1)
+        else:
+            back, until = (38, 10) if few else (24, 10)
+        return make_window(
+            today - timedelta(days=back),
+            today - timedelta(days=until),
+            found.group(0),
+            rest_without(found),
+            cased_rest_without(found),
+        )
     elif found := re.search(r"\b(" + _AGO_COUNT_PATTERN + r") days? ago\b", text):
         # User text can exceed both Python's integer conversion limit and the
         # datetime range. Unsupported dates must not crash ordinary retrieval.
@@ -4271,8 +4285,9 @@ def _point_time_window(
         try:
             weeks = _ago_count(found.group(1))
             target_day = today - timedelta(days=7 * weeks)
-            start = target_day - timedelta(days=target_day.weekday())
-            end = start + timedelta(days=7)
+            # Centred on the target, so the answer does not depend on the weekday asked.
+            start = target_day - timedelta(days=3)
+            end = target_day + timedelta(days=4)
             return make_window(
                 start, end, found.group(0), rest_without(found), cased_rest_without(found)
             )

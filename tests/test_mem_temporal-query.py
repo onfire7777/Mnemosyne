@@ -94,7 +94,7 @@ def test_since_question_is_a_moving_window_for_mental_models() -> None:
     ("query", "now", "start", "end"),
     [
         ("What did I say a month ago?", NOW, _d(19, 10), _d(18, 11)),
-        ("What did I say a couple of weeks ago?", NOW, _d(16, 11), _d(23, 11)),
+        ("What did I say a couple of weeks ago?", NOW, _d(9, 11), _d(23, 11)),
         ("What did I say 3 hours ago?", NOW, NOW - timedelta(hours=4), NOW - timedelta(hours=2)),
         ("What did I do last weekend?", NOW, _d(28, 11), _d(30, 11)),
         ("What did I do last weekend?", NOW + timedelta(days=3), _d(28, 11), _d(30, 11)),
@@ -291,5 +291,51 @@ def test_summarize_last_week_returns_the_week_without_abstaining() -> None:
         assert [hit.text for hit in res.hits] == [
             "Shipped the billing export and fixed the CSV header bug."
         ]
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("weekday_offset", range(7))
+@pytest.mark.parametrize("weeks", [1, 2, 4])
+def test_weeks_ago_is_centred_on_the_target_whatever_the_weekday(
+    weekday_offset: int, weeks: int
+) -> None:
+    now = NOW + timedelta(days=weekday_offset)
+    today = now.replace(hour=0)
+    window = query_time_window(f"What did I say {weeks} weeks ago?", now, query_timezone="UTC")
+    assert window is not None
+    target = today - timedelta(days=7 * weeks)
+    assert (window.start, window.end) == (target - timedelta(days=3), target + timedelta(days=4))
+
+
+@pytest.mark.parametrize(
+    ("query", "start", "end"),
+    [
+        ("What did we discuss a few days ago?", _d(28, 11), _d(2)),
+        ("What did we discuss a couple of days ago?", _d(30, 11), _d(2)),
+        ("What did we discuss a few weeks ago?", _d(26, 10), _d(23, 11)),
+    ],
+)
+def test_vague_counts_are_ranges(query: str, start: datetime, end: datetime) -> None:
+    window = query_time_window(query, NOW, query_timezone="UTC")
+    assert window is not None
+    assert (window.start, window.end) == (start, end)
+    assert window.rest == "what did we discuss"
+
+
+def test_a_week_ago_on_monday_prefers_seven_days_back_over_yesterday() -> None:
+    monday = datetime(2026, 12, 7, 15, tzinfo=UTC)
+    engine = _engine_with({
+        monday - timedelta(days=1): "Budget note: the hiring budget is frozen until March.",
+        monday - timedelta(days=8): "Budget note: we approved the hiring budget for two engineers.",
+    })
+    try:
+        res = engine.retrieve(
+            "What did I say about the hiring budget a week ago?",
+            tenant_id="t",
+            record_access=False,
+            filt={"query_timezone": "UTC", "evaluated_at": monday.isoformat()},
+        )
+        assert "approved" in res.hits[0].text
     finally:
         engine.close()
