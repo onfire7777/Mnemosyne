@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -20,10 +20,12 @@ from mnemosyne.access_policy import (
 )
 from mnemosyne.algorithms import fit_budget, rrf_fuse, u_curve_order
 from mnemosyne.assertion_semantics import (
+    assertion_predicate_key,
     assertion_replacement_id,
     assertions_conflict,
     assertions_same_value,
 )
+from mnemosyne.canary_overlay import _relation_group_keys
 from mnemosyne.calibration import (
     CalibrationSet,
     IsotonicCalibrator,
@@ -40,6 +42,7 @@ from mnemosyne.models import (
     Evidence,
     Hit,
     Preference,
+    Relation,
     RetrievalResult,
     dt_to_json,
     utc_now,
@@ -532,6 +535,47 @@ def register_entity_transition(
     row["updated_at"] = utc_now().isoformat()
     audit_diff = {"aliases": list(row["aliases"])}
     return canonical, row, audit_diff
+
+
+def reinstate_after_erasure(retracted_ids: Collection[str], assertions: Sequence[Assertion]) -> list[Assertion]:
+    """Superseded predecessors to reopen because the update that replaced them was erased.
+
+    Only a row closed exactly when its erased successor began (an ordinary supersede)
+    qualifies, so a trust-rejected row (no ``valid_to``) or one with its own stated end
+    stays closed. One row per slot, the newest, and none where a conflicting value is
+    still current.
+    """
+    by_id = {item.id: item for item in assertions}
+
+    def slot(item: Assertion) -> tuple[Any, ...]:
+        return (item.user_id, item.subject, assertion_predicate_key(item.predicate)[0],
+                json.dumps(item.scope, sort_keys=True))
+
+    newest: dict[tuple[Any, ...], Assertion] = {}
+    for item in assertions:
+        successor = by_id.get(item.superseded_by or "")
+        if (item.status != "superseded" or item.id in retracted_ids or successor is None
+                or successor.id not in retracted_ids or item.valid_to is None
+                or _to_utc_opt(item.valid_to) != _to_utc_opt(successor.valid_from)):
+            continue
+        key = slot(item)
+        if key not in newest or item.valid_from > newest[key].valid_from:
+            newest[key] = item
+    current = [item for item in assertions if item.status in {"active", "contested"}]
+    return [item for key, item in newest.items()
+            if not any(slot(peer) == key and assertions_conflict(peer, item) for peer in current)]
+
+
+def relation_closed_with(item: Assertion, closed_at: datetime | None, relation: Relation) -> bool:
+    """Was ``relation`` closed when ``item`` was superseded at ``closed_at``?"""
+    return (
+        relation.valid_to is not None
+        and _to_utc_opt(relation.valid_to) == _to_utc_opt(closed_at)
+        and (relation.source.strip().lower(), relation.predicate.strip().lower())
+        in _relation_group_keys(item.subject, item.predicate)
+        and relation.target.strip().lower() == item.object.strip().lower()
+        and (item.user_id is None or bool(set(item.source_evidence_cids) & set(relation.source_evidence_cids)))
+    )
 
 
 def _rebalance_contested(items: list[Assertion]) -> None:

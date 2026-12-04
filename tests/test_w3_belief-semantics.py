@@ -70,3 +70,47 @@ def test_newer_tier2_fact_still_cannot_supersede_tier0_fact(engine):
     rows = _rows(engine)
     assert rows["old"]["status"] == "active"
     assert rows["new"]["status"] == "superseded"
+
+
+# --- [deeper-consolidation-belief:2] forgetting an update reopens what it replaced -----
+
+
+def _user_source(engine, content: str, created_at) -> str:
+    return engine.append_evidence(Evidence(
+        tenant_id=TENANT, user_id="alice", actor="user", source_type="chat", content=content,
+        trust_tier=1, access_policy={"tenant": TENANT, "allow_principals": ["alice"]}, created_at=created_at,
+    ))
+
+
+def _residences(engine) -> dict[str, dict]:
+    return {row["object"]: row for row in engine.export_tenant(TENANT)["assertions"]
+            if row["predicate"] == "residence"}
+
+
+def test_forgetting_an_update_reinstates_the_value_it_replaced(engine):
+    from mnemosyne.memory_formation import project_direct_user_memory
+
+    project_direct_user_memory(engine, TENANT, _user_source(engine, "I live in Boston.", T1))
+    seattle = _user_source(engine, "I live in Seattle.", T2)
+    project_direct_user_memory(engine, TENANT, seattle)
+    assert _residences(engine)["Boston"]["status"] == "superseded"
+
+    report = engine.forget(TENANT, seattle)
+    boston = _residences(engine)["Boston"]
+    assert boston["status"] == "active"
+    assert boston["valid_to"] is None and boston["superseded_by"] is None
+    assert parse_dt(boston["valid_from"]) == T1
+    assert report["propagated"]["reinstated_assertions"] == [boston["id"]]
+    relations = [row for row in engine.export_tenant(TENANT)["relations"] if row["target"] == "Boston"]
+    assert relations and all(row["valid_to"] is None for row in relations)
+    assert "[erased]" in {row["object"] for row in engine.export_tenant(TENANT)["assertions"]}
+
+
+def test_forgetting_a_higher_trust_winner_does_not_promote_a_rejected_claim(engine):
+    keep = _cid(engine, "first")
+    winner = _cid(engine, "second")
+    engine.upsert_assertion(_assertion(id="win", object="topaz", valid_from=T1, cids=[winner], trust_tier=1))
+    engine.upsert_assertion(_assertion(id="rej", object="ruby", valid_from=T2, cids=[keep], trust_tier=3))
+    assert _rows(engine)["rej"]["status"] == "superseded"
+    engine.forget(TENANT, winner)
+    assert _rows(engine)["rej"]["status"] == "superseded"

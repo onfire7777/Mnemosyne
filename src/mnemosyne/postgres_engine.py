@@ -55,6 +55,8 @@ from mnemosyne._engine_common import (
     _to_utc_opt,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
+    reinstate_after_erasure,
+    relation_closed_with,
 )
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
@@ -8683,6 +8685,26 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             (_cid_list_to_bytes([]), row["id"]),
                         )
                         propagated["expired_relations"].append(str(row["id"]))
+                propagated["reinstated_assertions"] = []
+                cur.execute("SELECT * FROM assertions WHERE tenant_id = %s AND branch = %s", (db_tenant_id, branch))
+                branch_assertions = [_row_to_assertion(row) for row in cur.fetchall()]
+                for assertion in reinstate_after_erasure(set(propagated["retracted_assertions"]), branch_assertions):
+                    closed_at = assertion.valid_to
+                    cur.execute(
+                        "UPDATE assertions SET status = 'active', valid_to = NULL, superseded_by = NULL WHERE id = %s",
+                        (assertion.id,),
+                    )
+                    cur.execute(
+                        "SELECT * FROM relations WHERE tenant_id = %s AND branch = %s AND valid_to IS NOT NULL",
+                        (db_tenant_id, branch),
+                    )
+                    for row in cur.fetchall():
+                        if relation_closed_with(assertion, closed_at, _row_to_relation(row, tenant_id)):
+                            cur.execute("UPDATE relations SET valid_to = NULL WHERE id = %s", (row["id"],))
+                    propagated["reinstated_assertions"].append(assertion.id)
+                    self._audit(cur, db_tenant_id, "engine", "upsert_assertion.reinstated_after_erasure", assertion.id,
+                                {"source_evidence_cids": list(assertion.source_evidence_cids)},
+                                source="assertion", trust_tier=assertion.trust_tier)
                 self._ensure_entity_registry_schema(cur)
                 cur.execute(
                     """
