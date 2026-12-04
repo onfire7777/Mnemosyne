@@ -17,6 +17,7 @@ and prospective-memory tools already refuse to act without one.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Callable
@@ -71,6 +72,13 @@ def _parse_prospective_datetime(value: str, *, field: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field} must be timezone-aware")
     return parsed
+
+
+#: Function words ignored when forget_matching tests whether a source states every query word.
+_ERASE_STOPWORDS = frozenset(
+    "a an the and or of to in on at for from with by about is are was were be been my our your "
+    "me i we you it its this that these those where when what which who how please forget erase".split()
+)
 
 
 def _parse_valid_from(value: str | None) -> datetime | None:
@@ -432,6 +440,11 @@ TOOL_SPEC: list[dict[str, Any]] = [
         "name": "forget",
         "description": "Use only when the user asks to erase a memory. Erase evidence content on EVERY branch holding the cid and propagate retraction or provenance trimming. Reports branches_erased; pass all_branches=false to erase only the named branch.",
         "arguments": ["tenant_id", "cid"],
+    },
+    {
+        "name": "forget_matching",
+        "description": "Use when the user asks to forget a fact rather than one record. Dry run (default) lists every source stating the query phrase, including assistant restatements and hidden tiers, with a confirm_token; call again with dry_run=false and that token to erase them all through forget.",
+        "arguments": ["tenant_id", "query"],
     },
     {
         "name": "export",
@@ -3392,6 +3405,78 @@ class MemoryTools:
         result["branch_results"] = per_branch
         result["security"] = decision
         return result
+
+    def forget_matching(
+        self,
+        tenant_id: str,
+        query: str,
+        branch: str = "main",
+        dry_run: bool = True,
+        confirm_token: str | None = None,
+        user_id: str | None = None,
+        requested_by: str = "user",
+        role: WriteRole = "operator",
+        source_trust_tier: int = int(TrustTier.USER_AUTHORED),
+        erasure_mode: str = "tombstone_recompute",
+    ) -> dict[str, Any]:
+        """Erase every live source that states ``query``, including assistant restatements.
+
+        A dry run (the default) lists the matches at every trust tier and actor, on every
+        branch, and returns a confirm_token; erasure needs that token and refuses a stale one.
+        Each match goes through :meth:`forget`, so the derived-row cascade is unchanged.
+        """
+        decision = self._authorize("forget", role=role, source_trust_tier=source_trust_tier, destructive=True)
+        tokens = {token for token in tokenize(query) if token not in _ERASE_STOPWORDS}
+        if not tokens:
+            raise ValueError("forget_matching needs a query with at least one content word")
+        phrase = " ".join(query.casefold().split())
+        matches = [
+            row for row in self.engine.export_tenant(tenant_id).get("evidence", [])
+            if not row.get("erased") and isinstance(row.get("content"), str)
+            and (user_id is None or row.get("user_id") == user_id)
+            and (phrase in " ".join(row["content"].casefold().split()) or tokens <= set(tokenize(row["content"])))
+        ]
+        cids = sorted({row["cid"] for row in matches})
+        token = hashlib.sha256("\n".join(cids).encode()).hexdigest()
+        if dry_run:
+            return {
+                "count": len(cids),
+                "matches": [
+                    {
+                        "cid": row["cid"],
+                        "actor": row.get("actor"),
+                        "trust_tier": row.get("trust_tier"),
+                        "branch": row.get("branch", "main"),
+                        "snippet": " ".join(row["content"].split())[:160],
+                    }
+                    for row in matches
+                ],
+                "confirm_token": token,
+                "security": decision,
+            }
+        if confirm_token != token:
+            raise ValueError("preview_stale: the matching memories changed; run a dry run again")
+        erased: list[str] = []
+        refused: list[dict[str, Any]] = []
+        still_holding: dict[str, list[str]] = {}
+        for cid in cids:
+            outcome = self.forget(
+                tenant_id, cid, branch=branch, requested_by=requested_by, role=role,
+                source_trust_tier=source_trust_tier, erasure_mode=erasure_mode,
+            )
+            if outcome.get("erased"):
+                erased.append(cid)
+            else:
+                refused.append({"cid": cid, "reason": outcome.get("reason") or outcome.get("status")})
+            if outcome.get("branches_still_holding"):
+                still_holding[cid] = outcome["branches_still_holding"]
+        return {
+            "count": len(cids),
+            "erased": erased,
+            "refused": refused,
+            "branches_still_holding": still_holding,
+            "security": decision,
+        }
 
     def export(
         self,

@@ -3299,6 +3299,24 @@ def cmd_forget(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_forget_matching(args: argparse.Namespace) -> None:
+    tools = load_tools(args)
+    emit(
+        tools.forget_matching(
+            tenant_id=args.tenant,
+            query=args.query,
+            branch=args.branch,
+            dry_run=not args.confirm_token,
+            confirm_token=args.confirm_token,
+            user_id=args.user,
+            requested_by=args.requested_by,
+            role=args.role,
+            source_trust_tier=args.source_trust_tier,
+            erasure_mode=args.erasure_mode,
+        )
+    )
+
+
 def cmd_export(args: argparse.Namespace) -> None:
     tools = load_tools(args)
     emit(tools.export(args.tenant, **_read_context_kwargs(args)))
@@ -22204,6 +22222,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Erase from every branch holding the cid (default); --no-all-branches erases on --branch only",
     )
     forget.set_defaults(func=cmd_forget)
+
+    forget_matching = sub.add_parser(
+        "forget-matching", help="Preview, then erase, every source stating a phrase (pass the preview's --confirm-token)"
+    )
+    forget_matching.add_argument("--tenant", required=True)
+    forget_matching.add_argument("--query", required=True)
+    forget_matching.add_argument("--confirm-token", help="Token from the dry run; without it nothing is erased")
+    forget_matching.add_argument("--user")
+    forget_matching.add_argument("--branch", default="main")
+    forget_matching.add_argument("--requested-by", default="user")
+    forget_matching.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])
+    forget_matching.add_argument("--source-trust-tier", type=int, default=0)
+    forget_matching.add_argument("--erasure-mode", default="tombstone_recompute", choices=["tombstone_recompute", "hard_delete_legal"])
+    forget_matching.set_defaults(func=cmd_forget_matching)
 
     export = sub.add_parser("export")
     export.add_argument("--tenant", required=True)

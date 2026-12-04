@@ -122,3 +122,31 @@ def test_owner_supersede_replaces_an_assertion_only_for_user_stated_corrections(
         assert rows["Lisbon"]["status"] == "superseded" and rows["Lisbon"]["valid_to"] is not None
     finally:
         server.mnemosyne_mcp_facade.close()
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+def test_forget_matching_previews_then_erases_every_restatement(tmp_path, engine_kind):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine() if engine_kind == "local" else SqliteEngine(tmp_path / "s")
+    with closing(engine):
+        tools = MemoryTools(engine)
+
+        def add(content, actor="user", tier=1, session="s1"):
+            return engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor=actor, source_type="chat",
+                                                  session_id=session, content=content, trust_tier=tier))
+
+        planted = [add(f"Mira goes to Lincoln Elementary now ({s}).", session=s) for s in ("s1", "s2")]
+        planted += [add(f"Got it: Mira attends lincoln  elementary ({s}).", "assistant", 5, s) for s in ("s1", "s2")]
+        unrelated = add("Lincoln is my favourite president.")
+        preview = tools.forget_matching("t", "Lincoln Elementary")
+        assert sorted(match["cid"] for match in preview["matches"]) == sorted(planted)
+        assert all(engine.get_evidence("t", cid) is not None for cid in planted)
+        with pytest.raises(ValueError, match="preview_stale"):
+            tools.forget_matching("t", "Lincoln Elementary", dry_run=False, confirm_token="stale")
+        report = tools.forget_matching("t", "Lincoln Elementary", dry_run=False,
+                                       confirm_token=preview["confirm_token"])
+        assert sorted(report["erased"]) == sorted(planted) and not report["refused"]
+        assert all(engine.get_evidence("t", cid) is None for cid in planted)
+        assert engine.get_evidence("t", unrelated) is not None
+        assert tools.forget_matching("t", "Lincoln Elementary")["count"] == 0
