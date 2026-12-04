@@ -41,6 +41,7 @@ _INTERNAL_SCOPE_KEYS = frozenset({
     "graduated_from",
     "drift_history",
     "_learning_source_cids",
+    "_preference_id",
 })
 
 

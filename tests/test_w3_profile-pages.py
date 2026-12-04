@@ -64,3 +64,38 @@ def test_ordinary_turns_do_not_decay_stated_preferences():
 
     tools.observe_turn("t", "u", "s9", "I prefer detailed answers.", "ok", source_trust_tier=0)
     assert confidences()["I prefer short answers."] < 0.9
+
+
+def _preference_rows(engine, statement):
+    return [row for row in engine.export_tenant("t")["preferences"] if row["statement"] == statement]
+
+
+def _search_kinds(tools, query):
+    return {hit.get("kind") for hit in tools.search("t", query, user_id="u")["hits"]}
+
+
+def test_preference_reaches_profile_and_profile_closes_its_twin(engine):
+    tools = MemoryTools(engine)
+    result = tools.preference("t", "u", "format", "Prefers tables for comparisons.", explicit=True)
+    assert result["id"] and result["profile_id"]
+    relevant = tools.profile_get_relevant("t", "u")
+    assert "Prefers tables for comparisons." in str(relevant)
+
+    tools.observe_turn("t", "u", "s1", "Never use emojis in commit messages.", "ok", source_trust_tier=0)
+    tools._refresh_user_model()
+    entry = next(e for e in tools.user_model.entries.values()
+                 if e.statement == "Never use emojis in commit messages.")
+    retired = tools.profile_retire("t", "u", entry.id)
+    assert retired["preference_ids"]
+    [row] = _preference_rows(engine, "Never use emojis in commit messages.")
+    assert row["status"] == "retracted" and row["valid_to"]
+    assert "preference" not in _search_kinds(tools, "emojis commit messages")
+
+    corrected = tools.profile_correct("t", "u", result["profile_id"], "Prefers bullet lists for comparisons.")
+    assert corrected["preference_ids"] == [result["id"]]
+    assert [r["status"] for r in _preference_rows(engine, "Prefers tables for comparisons.")] == ["superseded"]
+    [new_row] = _preference_rows(engine, "Prefers bullet lists for comparisons.")
+    assert new_row["status"] == "active"
+    active = [r for r in engine.export_tenant("t")["preferences"]
+              if r["status"] == "active" and "comparisons" in r["statement"]]
+    assert active == [new_row]
