@@ -148,3 +148,28 @@ def test_comparative_preference_swap_is_one_choice(old, new, conflict):
     from mnemosyne.assertion_semantics import assertions_conflict
 
     assert assertions_conflict(_row("prefer", old), _row("prefers", new)) is conflict
+
+
+class _RecordingProposer:
+    def __init__(self):
+        self.quotes = []
+
+    def propose_memory(self, payload):
+        self.quotes += [clause["quote"] for clause in payload["clauses"]]
+        return {"claims": [], "coverage_complete": True}
+
+
+@pytest.mark.parametrize("statement,sent", [
+    ("Currently I am fond of the Lisbon riverside.", True),
+    ("Honestly, I am really into bouldering.", True),
+    ("My desk is messy.", True),
+    ("My cat sleeps a lot.", True),
+    ("Yesterday I ran the build.", False),
+    ("Tell Bob hello.", False),
+])
+def test_provider_sees_first_person_clause_behind_a_lead(statement, sent):
+    store = LocalMemoryEngine()
+    cid = store.append_evidence(Evidence("tenant", "alice", "user", "chat", statement, session_id="s", trust_tier=1))
+    proposer = _RecordingProposer()
+    project_direct_user_memory(store, "tenant", cid, semantic_proposer=proposer)
+    assert (statement in proposer.quotes) is sent

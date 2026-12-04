@@ -658,13 +658,16 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
         # are not provider work. Substantive owned/named entity clauses,
         # first-person facts/preferences/decisions, and durable directives that
         # were not captured deterministically can use bounded semantic proposals.
+        from mnemosyne.memory_formation import _split_lead  # function-level: memory_formation imports this module
+
+        core = _split_lead(text)[1]  # "Currently I live in Lisbon" is as first-person as "I live in Lisbon"
         first_person = bool(
-            re.match(r"^(?:I\b|I['’](?:m|ve|ll|d)\b|We\b|We['’](?:re|ve|ll|d)\b|My\b|Our\b)", text, re.I)
+            re.match(r"^(?:I\b|I['’](?:m|ve|ll|d)\b|We\b|We['’](?:re|ve|ll|d)\b|My\b|Our\b)", core, re.I)
         )
         operational_user_action = bool(
             re.match(
                 r"^(?:I|We)\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you|see|saw)\b",
-                text,
+                core,
                 re.I,
             )
         )
@@ -678,7 +681,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             )
         )
         substantive_user_clause = bool(
-            len(text) >= 25
+            (len(text) >= 25 or re.match(r"^(?:My|Our)\b", core, re.I))  # "My manager is Priya" is short and complete
             and (durable_directive or (first_person and not operational and not operational_user_action))
         )
         provider_candidate = bool(
