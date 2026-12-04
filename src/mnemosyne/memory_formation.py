@@ -99,9 +99,11 @@ _FINAL_STATE_ADVERB = re.compile(
 # A concessive "even if ..." passes the hedge veto but is not part of the value.
 _CONCESSIVE_TAIL = re.compile(r",?\s+even\s+if\b.*$", re.I | re.S)
 # A change of state, restated as the simple-present clauses the extractor reads.
-_PROGRESSIVE_STATE = re.compile(r"^I (?:am|have been) (not |no longer )?(working|living|studying|using)\b")
+# Only lasting-state frames: "I've been using it daily" is an activity, not a held value.
+_PROGRESSIVE_STATE = re.compile(r"^I (?:am|have been) (not |no longer )?(working(?= (?:at|for) )|living(?= in )|studying(?= at ))")
 _ASPECTUAL = re.compile(
     r"^I (?:have )?(?:(?P<stop>stopped|quit|gave up|ceased)|started|began) (?P<gerund>(?!being\b)[a-z]{2,}ing)\b"
+    r"(?! (?:it|them|this|that|these|those)\b)"  # a bare pronoun names no value to store or retire
 )
 _ROLE_TAIL = re.compile(r"^(?:(?P<head>I (?:work|study) (?:at|for) .+?) as|I work as) (?:an?|the) (?P<role>[^,;]+?)[.!]?$")
 _LEFT_JOB = re.compile(r"^I (?:have )?(?:quit|left) my (?:job|position|role) (?:at|with) ")

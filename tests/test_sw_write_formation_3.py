@@ -103,6 +103,9 @@ def test_sentiment_flip_supersedes_on_every_engine(engine, statements, expected)
     (["I switched from day shift to night shift."], {("switched_to", "night shift")}),
     (["I replaced the battery with a new one."], set()),
     (["I stopped by the store."], set()),
+    # Activities and pronouns are not held values.
+    (["I've been using Netflix for my TV series."], set()),
+    (["I've started using them recently."], set()),
 ])
 def test_stated_change_retires_the_old_value_and_keeps_the_new_edge(engine, statements, expected):
     say(engine, *statements)
