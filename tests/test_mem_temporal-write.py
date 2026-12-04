@@ -114,3 +114,22 @@ def test_sqlite_recomputes_stale_anchor_text_once(tmp_path):
 )
 def test_clause_tense_steers_weekday_duration_and_year(text, created, expected):
     assert anchors(text, created_at=f"{created}T12:00:00Z", tz="UTC") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("I couldn't sleep last night.", ["2026-12-02"]),
+        ("We're having dinner tonight.", ["2026-12-03"]),
+        ("I ran 5k this morning.", ["2026-12-03"]),
+        ("My appointment is on June 12.", ["2027-06-12"]),
+        ("I'll renew it on August 30.", ["2027-08-30"]),
+        ("I saw the dentist on June 12.", ["2026-06-12"]),
+        ("On the last night of our trip we saw the aurora.", []),
+        ("I work out in the morning.", []),
+        ("Kids today don't read.", []),
+        ("I did not go out last night.", []),
+    ],
+)
+def test_day_deictic_phrases_and_future_month_days(text, expected):
+    assert anchors(text, created_at="2026-12-03T15:00:00Z", tz="UTC") == expected

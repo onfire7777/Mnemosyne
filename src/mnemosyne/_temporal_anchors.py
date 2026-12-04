@@ -349,6 +349,16 @@ _LAST_WEEK_MONTH_RE = re.compile(
     r"\b(?P<mod>last|this\s+past)\s+(?P<unit>week|weekend|month|year)\b",
     re.IGNORECASE,
 )
+_DAY_DEICTIC_RE = re.compile(
+    r"\b(?P<kw>last\s+night(?!\s+of\b)|tonight|earlier\s+today|this\s+(?:morning|afternoon|evening))\b",
+    re.IGNORECASE,
+)
+# Future orientation in the words before a date; the last branch is a copula governing it ("is on").
+_FUTURE_CUE_RE = re.compile(
+    r"\b(?:will|going\s+to|plan(?:ning)?\s+to|scheduled\s+for|this\s+coming|upcoming|due|booked\s+for)\b"
+    r"|'ll\b|\b(?:is|are|'s)\s+(?:(?:due|scheduled|set)\s+)?(?:on|for)\s+$",
+    re.IGNORECASE,
+)
 _ON_WEEKDAY_RE = re.compile(
     r"\bon\s+(?P<wd>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b",
     re.IGNORECASE,
@@ -368,7 +378,7 @@ _ISO_OR_SLASH_DATE_RE = re.compile(
 
 _TEMPORAL_FAST_PRECHECK_RE = re.compile(
     r"(?:ago|earlier|before|prior|later|after|yesterday|tomorrow|"
-    r"days?|weeks?|months?|years?|"
+    r"days?|weeks?|months?|years?|night|morning|afternoon|evening|"
     r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
     r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d-\d|\d/\d)",
     re.IGNORECASE,
@@ -539,6 +549,11 @@ def resolve_inline_temporal_expressions(
             d = anchor_date + timedelta(days=2)
         _add(m.group(0), d, f"relative to {_format_date_with_wd(anchor_date)}", m.span())
 
+    for m in _DAY_DEICTIC_RE.finditer(text):
+        kw = m.group("kw").lower()
+        d = anchor_date - timedelta(days=1) if kw.startswith("last") else anchor_date
+        _add(m.group(0), d, f"relative to {_format_date_with_wd(anchor_date)}", m.span())
+
     for m in _REL_AGO_RE.finditer(text):
         n = _parse_num_word(m.group("num"))
         if n is None or n <= 0 or n > 3650:
@@ -618,9 +633,7 @@ def resolve_inline_temporal_expressions(
         wd_name = m.group("wd")
         target_wd = _WEEKDAY_MAP[wd_name.lower()]
         ctx_before = text[max(0, m.start() - 50) : m.start()].lower()
-        is_future = bool(
-            re.search(r"\b(?:will|going\s+to|plan(?:ning)?\s+to|scheduled\s+for|this\s+coming)\b", ctx_before)
-        ) or _clause_tense(text, m.start()) == "nonpast"
+        is_future = bool(_FUTURE_CUE_RE.search(ctx_before)) or _clause_tense(text, m.start()) == "nonpast"
         if is_future:
             days_fwd = (target_wd - anchor_date.weekday()) % 7
             d = anchor_date + timedelta(days=days_fwd)
@@ -651,9 +664,14 @@ def resolve_inline_temporal_expressions(
             yr = int(yr_raw)
         else:
             yr = anchor_date.year
+            month_start = m.start("full_month" if m.group("full_month") else "ab_month")
+            clause = re.split(r"[.!?;:\n]", text[:month_start])[-1].replace("\u2019", "'")
             try:
                 try_curr = date(yr, mon, day_num)
-                if (try_curr - anchor_date).days > 120:
+                if _FUTURE_CUE_RE.search(clause) and not re.search(r"\b(?:was|were|had)\b", clause, re.IGNORECASE):
+                    if try_curr < anchor_date:
+                        yr += 1  # a stated future date already past this year is next year's
+                elif (try_curr - anchor_date).days > 120:
                     yr -= 1
                 elif (anchor_date - try_curr).days > 245 and _clause_tense(text, m.start()) != "past":
                     yr += 1  # "the trip is on January 5" said in December
