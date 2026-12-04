@@ -33,6 +33,8 @@ _ID3_SKIP = {
 }
 _RIFF_SKIP = {b"ISFT", b"ICRD", b"IENG"}
 _MP4_SKIP = {b"\xa9too", b"\xa9day"}
+# zTXt/iTXt are attacker-controlled: cap decompressed text per file (zlib inflates ~1000x)
+_MAX_INFLATED = 4 << 20
 _SRT_TIMING = re.compile(rb"^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}", re.M)
 
 
@@ -81,6 +83,7 @@ def extract_embedded_text(data: bytes, *, media_type: str = "") -> tuple[str, li
 # --- PNG textual chunks ------------------------------------------------------
 def _png_text_chunks(data: bytes) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
+    budget = [_MAX_INFLATED]
     pos = 8
     n = len(data)
     while pos + 8 <= n:
@@ -100,11 +103,11 @@ def _png_text_chunks(data: bytes) -> list[tuple[str, str]]:
             nul = chunk.find(b"\x00")
             if nul != -1 and len(chunk) > nul + 2:
                 try:
-                    out.append((keyword, zlib.decompress(chunk[nul + 2 :]).decode("latin-1", "replace")))
+                    out.append((keyword, _inflate(chunk[nul + 2 :], budget).decode("latin-1", "replace")))
                 except zlib.error:
                     pass
         elif ctype == b"iTXt":
-            out.append((keyword, _png_itxt(chunk)))
+            out.append((keyword, _png_itxt(chunk, budget)))
         elif ctype == b"IEND":
             break
         pos = end + 4  # skip 4-byte CRC
@@ -121,7 +124,15 @@ def _xmp_text(packet: str) -> list[str]:
     return [" ".join(el.itertext()) for el in root.iter() if el.tag in _XMP_TAGS]
 
 
-def _png_itxt(chunk: bytes) -> str:
+def _inflate(raw: bytes, budget: list[int]) -> bytes:
+    if budget[0] <= 0:
+        return b""  # max_length=0 would mean unbounded
+    text = zlib.decompressobj().decompress(raw, budget[0])
+    budget[0] -= len(text)
+    return text
+
+
+def _png_itxt(chunk: bytes, budget: list[int]) -> str:
     try:
         i = chunk.find(b"\x00")
         if i == -1:
@@ -131,7 +142,7 @@ def _png_itxt(chunk: bytes) -> str:
         rest = rest[rest.find(b"\x00") + 1 :]  # skip language tag
         rest = rest[rest.find(b"\x00") + 1 :]  # skip translated keyword
         if comp_flag == 1:
-            rest = zlib.decompress(rest)
+            rest = _inflate(rest, budget)
         return rest.decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 - malformed chunk yields no text.
         return ""

@@ -328,3 +328,13 @@ def test_c2pa_wrapper_injects_root_only_after_trust_anchor_validation(tmp_path) 
 
     bare = json.loads(run([], "").stdout)
     assert "certificate_roots" not in bare and "signer" not in bare
+
+
+def test_png_ztxt_decompression_is_bounded() -> None:
+    import zlib
+
+    from mnemosyne.media_embedded_text import _MAX_INFLATED, extract_embedded_text
+
+    bomb = zlib.compress(b"a" * (64 << 20), 9)
+    text, _ = extract_embedded_text(_png((b"zTXt", b"Description\x00\x00" + bomb), (b"zTXt", b"Comment\x00\x00" + bomb)))
+    assert len(text) <= _MAX_INFLATED + 1
