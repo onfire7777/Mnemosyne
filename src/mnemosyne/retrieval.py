@@ -242,6 +242,8 @@ def prospective_memory_hits(
                     "due_at": due_at.astimezone(UTC).isoformat(),
                     "capability_tags": sorted(capability_tags),
                     "privacy": privacy,
+                    # A due reminder needs no topical cue; the score only orders it.
+                    "required": True,
                 },
             )
         )
@@ -51104,6 +51106,8 @@ def working_memory_hits(
         task_weight = 0.0
         content_weight = 0.0
 
+    from mnemosyne.pipeline import PRIORITY_WORKING_KINDS  # pipeline imports this module
+
     ranked: list[Hit] = []
     for row in candidates:
         task_relevance = min(1.0, float(row["task_raw"]) / max(max_task, 1.0))
@@ -51148,6 +51152,11 @@ def working_memory_hits(
         metadata["retrieved_text"] = sanitize_retrieved_text(
             row["content"], row["trust_tier"]
         )
+        # A live goal or constraint the user or agent set is shown without a topical
+        # cue; stored metadata never grants that, and tool- or web-derived items never do.
+        metadata.pop("required", None)
+        if row["kind"] in PRIORITY_WORKING_KINDS and row["trust_tier"] <= 1:
+            metadata["required"] = True
         ranked.append(
             Hit(
                 id=row["item_id"],
