@@ -600,7 +600,7 @@ def _stem_passage_token(tok: str) -> str:
         t = t[:-1]
     if len(t) >= 4 and t.endswith("e") and not t.endswith(("ee", "ie", "ye", "oe")):
         t = t[:-1]
-    return t
+    return text_kernels.truncate_non_ascii_stem(t)
 
 
 def _extract_user_lines(text: str) -> str:
@@ -638,7 +638,7 @@ def _normalize_for_passage_index(text: str) -> str:
 _PASSAGE_SIDECAR_ENVELOPE_MAGIC = b"MNPS"
 # Bump on any change to _stem_passage_token or retrieval.normalise_query_term:
 # persisted native sidecars hold stems from the Python stemmer.
-_PASSAGE_STEMMER_VERSION = 1
+_PASSAGE_STEMMER_VERSION = 2
 
 
 def _owner_sidecar_info(

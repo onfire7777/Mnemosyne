@@ -12,7 +12,8 @@ import re
 from collections.abc import Mapping
 
 from mnemosyne.retrieval import is_neural_rerank_metadata, normalise_query_term
-from mnemosyne.text import _CJK  # same Han/kana/Hangul ranges the retrieval tokenizer splits per character
+# _CJK: same Han/kana/Hangul ranges the retrieval tokenizer splits per character
+from mnemosyne.text import _CJK, truncate_non_ascii_stem
 
 
 def encode(value):
@@ -54,7 +55,7 @@ def _words(text):
     folded = str(text).casefold()
     words = set(re.findall(r"[\w-]{3,}", _CJK_RUN_RE.sub(" ", folded))) - _STOP
     # Stop words go first ("issues" must not become "issu") and again after ("wants" -> "want").
-    out = {normalise_query_term(w) for w in words} - _STOP
+    out = {truncate_non_ascii_stem(normalise_query_term(w)) for w in words} - _STOP
     for run in _CJK_RUN_RE.findall(folded):
         grams = [run] if len(run) == 1 else [run[i:i + 2] for i in range(len(run) - 1)]
         out.update(g for g in grams if not set(g) <= _CJK_FUNCTION)

@@ -238,3 +238,20 @@ def test_prepare_context_injects_matching_cjk_memory_only():
     for query, gold, other in (("我的猫叫什么名字？", mems[0], mems[1]), ("私の車は何色ですか？", mems[2], mems[3])):
         ctx = tools.prepare_context("t", "u", "s", query, source_trust_tier=0).get("_context_text") or ""
         assert gold[:6] in ctx and other[:6] not in ctx
+
+
+def test_non_ascii_case_variants_share_a_stem_and_ascii_stems_are_unchanged():
+    docs = ["Моя сестра живёт в Казани.", "Моя машина сломалась возле дома.", "Брат купил велосипед весной."]
+    for query, gold in (("Что я знаю о моей сестре?", 0), ("Что случилось с машиной?", 1),
+                        ("Расскажи о моём велосипеде", 2)):
+        scores = text_mod.bm25_lexical_scan(query, docs)
+        assert scores[gold] > 0 and scores[gold] == max(scores)
+    assert text_mod._bm25_stem("αδελφή") == text_mod._bm25_stem("αδελφός")
+    # Short non-ASCII words and non-alphabetic tokens stay whole.
+    assert text_mod._bm25_stem("дом") == "дом" and text_mod._bm25_stem("улица1") == "улица1"
+    ascii_golden = {"running": "run", "cities": "city", "boxes": "box", "status": "status", "stopped": "stop"}
+    assert {w: text_mod._bm25_stem(w) for w in ascii_golden} == ascii_golden
+    assert passages._stem_passage_token("сестре") == passages._stem_passage_token("сестра")
+    from mnemosyne.context_composer import _words
+
+    assert _words("моей сестре") & _words("Моя сестра")

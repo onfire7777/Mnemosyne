@@ -355,11 +355,18 @@ for _irr_word, _irr_stem in _BM25_IRREGULAR_STEMS.items():
 
 
 @lru_cache(maxsize=65_536)
+def truncate_non_ascii_stem(t: str) -> str:
+    # shortcut: 5-char truncation stems non-Latin scripts (McNamee & Mayfield 2004); upgrade to per-language Snowball if precision suffers
+    return t[:5] if len(t) > 5 and t.isalpha() and not t.isascii() else t
+
+
 def _bm25_stem(token: str) -> str:
     """Conservative, deterministic ASCII suffix stemmer for corpus-IDF BM25."""
     t = token.lower()
     if t in _BM25_IRREGULAR_STEMS:
         return _BM25_IRREGULAR_STEMS[t]
+    if not t.isascii():
+        return truncate_non_ascii_stem(t)
     if len(t) < 4 or not (t.isascii() and t.isalpha()):
         return t
     if len(t) >= 5 and t.endswith(("ies", "ied")):
