@@ -822,12 +822,44 @@ class GroundedAnswerOrchestrator:
                 in {"mental_model", "observation", "knowledge_page"}
                 and hierarchical["claims"]
             ):
-                h_claims: tuple[AnswerClaim, ...] = tuple(hierarchical["claims"])
-                if disp is not None:
-                    h_claims = h_claims[: disp.max_claims(len(h_claims))]
+                h_claims: tuple[AnswerClaim, ...] = ()
                 h_evidence: tuple[AnswerEvidence, ...] = tuple(
                     hierarchical["answer_evidence"]
                 )
+                if hierarchical.get("exact_question_match"):
+                    h_claims = tuple(hierarchical["claims"])
+                elif reader is not None and h_evidence:
+                    # Synthesized layers are prioritised evidence, not answers:
+                    # the reader must select spans, else the standard path runs.
+                    try:
+                        h_claims = self._claims(
+                            reader.read(
+                                {
+                                    "question": request.question,
+                                    "evidence": hierarchical["evidence_rows"],
+                                }
+                            ),
+                            {row.cid: row.content for row in h_evidence},
+                        )
+                    except Exception:
+                        h_claims = ()
+                    offsets = {row.cid: row.content_start for row in h_evidence}
+                    h_claims = tuple(
+                        replace(
+                            claim,
+                            spans=tuple(
+                                replace(
+                                    span,
+                                    start=span.start + offsets[span.cid],
+                                    end=span.end + offsets[span.cid],
+                                )
+                                for span in claim.spans
+                            ),
+                        )
+                        for claim in h_claims
+                    )
+                if disp is not None:
+                    h_claims = h_claims[: disp.max_claims(len(h_claims))]
                 if h_claims and h_evidence:
                     h_hop = AnswerHop(
                         index=0,
@@ -2098,6 +2130,10 @@ def _concise_query_span(
     return actual_s, actual_s + len(head), content[actual_s : actual_s + len(head)]
 
 
+# Lexical admission is only a prefilter; cap what each layer hands to the reader.
+_HIERARCHY_LAYER_TOP_K = 5
+
+
 def resolve_hierarchical_evidence(
     engine: Any,
     question: str = "",
@@ -2142,6 +2178,7 @@ def resolve_hierarchical_evidence(
     resolved_layer = "none"
     claims: list[AnswerClaim] = []
     verified_rows: dict[str, dict[str, Any]] = {}
+    exact_question_match = False
 
     # Layer 1: Ready, non-stale MentalModels (hybrid dense + BM25)
     layers_checked.append("mental_model")
@@ -2185,7 +2222,8 @@ def resolve_hierarchical_evidence(
             exact_q = _comparison(str(model.get("question", ""))) == _comparison(
                 question
             )
-            if not exact_q and overlap == 0 and bm25 <= 0.0 and dense_cos < 0.45:
+            # BM25 also matches words the substantive-term set excludes, so it is not an admit signal.
+            if not exact_q and overlap == 0 and dense_cos < 0.45:
                 continue
             cids = list(model.get("source_evidence_cids") or [])
             if not cids:
@@ -2234,7 +2272,10 @@ def resolve_hierarchical_evidence(
             if model_claims:
                 scored_models.append((exact_q, hybrid_sc, model, model_claims, live_map))
         scored_models.sort(key=lambda item: (not item[0], -item[1]))
-        for _, _, model, model_claims, live_map in scored_models:
+        exact_question_match = bool(scored_models and scored_models[0][0])
+        if exact_question_match:
+            scored_models = [item for item in scored_models if item[0]]
+        for _, _, model, model_claims, live_map in scored_models[:_HIERARCHY_LAYER_TOP_K]:
             matched_models.append(model)
             verified_rows.update(live_map)
             claims.extend(model_claims)
@@ -2332,7 +2373,7 @@ def resolve_hierarchical_evidence(
         for obs_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
             candidate_obs, obs_scores, strict=True
         ):
-            if q_terms and overlap == 0 and bm25 <= 0.0 and dense_cos < 0.45:
+            if q_terms and overlap == 0 and dense_cos < 0.45:
                 continue
             standing = float(obs_dict.get("standing", 0.51) or 0.51)
             raw_quotes = [
@@ -2421,7 +2462,7 @@ def resolve_hierarchical_evidence(
             scored_obs.append((-hybrid_sc, -standing, obs_dict, [obs_claim], live_map))
 
         scored_obs.sort(key=lambda item: (item[0], item[1]))
-        for _, _, obs_dict, obs_claims, live_map in scored_obs:
+        for _, _, obs_dict, obs_claims, live_map in scored_obs[:_HIERARCHY_LAYER_TOP_K]:
             matched_observations.append(obs_dict)
             verified_rows.update(live_map)
             claims.extend(obs_claims)
@@ -2520,7 +2561,7 @@ def resolve_hierarchical_evidence(
         for (_, page_dict), (overlap, bm25, dense_cos, hybrid_sc) in zip(
             candidate_pages, kp_scores, strict=True
         ):
-            if q_terms and overlap == 0 and bm25 <= 0.0 and dense_cos < 0.45:
+            if q_terms and overlap == 0 and dense_cos < 0.45:
                 continue
             p_cids = list(page_dict.get("source_evidence_cids") or [])
             if not p_cids:
@@ -2644,7 +2685,7 @@ def resolve_hierarchical_evidence(
                 scored_pages.append((-hybrid_sc, page_dict, page_claims, live_map))
 
         scored_pages.sort(key=lambda item: item[0])
-        for _, page_dict, page_claims, live_map in scored_pages:
+        for _, page_dict, page_claims, live_map in scored_pages[:_HIERARCHY_LAYER_TOP_K]:
             matched_pages.append(page_dict)
             verified_rows.update(live_map)
             claims.extend(page_claims)
@@ -2709,6 +2750,8 @@ def resolve_hierarchical_evidence(
         "answer_evidence": answer_evidence,
         "evidence_fingerprint": fingerprint,
         "claims": claims,
+        # Only an exact-question mental model was already reader-validated at refresh.
+        "exact_question_match": resolved_layer == "mental_model" and exact_question_match,
         "contested_caveats": contested_caveats,
         "mission_applied": disp.mission if disp is not None else None,
         "disposition": disp.to_dict() if disp is not None else None,
@@ -3263,6 +3306,8 @@ class AgenticReflectController:
         matched_observations: list[dict[str, Any]] = []
         matched_pages: list[dict[str, Any]] = []
         hierarchy_claims: list[AnswerClaim] = []
+        # Only an exact-question mental model may skip the reader; other layers are evidence.
+        hierarchy_exact = False
         resolved_layer = "none"
         hops: list[AnswerHop] = []
 
@@ -3286,7 +3331,7 @@ class AgenticReflectController:
         def _run_tool(
             iteration: int, tool: str, tool_query: str, cids_arg: Sequence[str] = ()
         ) -> tuple[str, list[str]]:
-            nonlocal resolved_layer
+            nonlocal resolved_layer, hierarchy_exact
             clean_q = (tool_query or request.question).strip()[: self.limits.max_query_characters]
             if tool == "search_mental_models":
                 hier = resolve_hierarchical_evidence(
@@ -3307,6 +3352,10 @@ class AgenticReflectController:
                         if m not in matched_models:
                             matched_models.append(m)
                     hierarchy_claims.extend(hier.get("claims") or [])
+                    hierarchy_exact = hierarchy_exact or (
+                        bool(hier.get("exact_question_match"))
+                        and _comparison(clean_q) == _comparison(request.question)
+                    )
                     if resolved_layer == "none":
                         resolved_layer = "mental_model"
                     cids_found = sorted(live)
@@ -3589,6 +3638,7 @@ class AgenticReflectController:
                     elif layer_name == "knowledge_page":
                         matched_pages.extend(items_found)
                     hierarchy_claims.extend(hier.get("claims") or [])
+                    hierarchy_exact = bool(hier.get("exact_question_match"))
                     resolved_layer = layer_name
                     hops.append(
                         AnswerHop(
@@ -3619,7 +3669,7 @@ class AgenticReflectController:
                     )
                 )
 
-            if not hierarchy_claims and iteration < self.max_iterations:
+            if not hierarchy_exact and iteration < self.max_iterations:
                 iteration += 1
                 _, first_cids = _run_tool(iteration, "recall_facts", request.question)
                 if first_cids and iteration < self.max_iterations - 1:
@@ -3698,7 +3748,7 @@ class AgenticReflectController:
 
         # Synthesize claims if hierarchy didn't already yield verified claims.
         candidate_claims: tuple[AnswerClaim, ...] = ()
-        if hierarchy_claims:
+        if hierarchy_claims and hierarchy_exact:
             candidate_claims = tuple(hierarchy_claims)
         else:
             evidence_map = {cid: row["content"] for cid, row in authorized_rows.items()}
