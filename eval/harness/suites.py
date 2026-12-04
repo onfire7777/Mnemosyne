@@ -95,7 +95,7 @@ def retrieval_suite(dataset: dict, *, global_flags: list[str] | None = None) -> 
     abstain_correct = 0
     abstain_total = 0
     for q in dataset["queries"]:
-        res = cli.search(tenant, q["query"])
+        res = cli.search(tenant, q["query"], user=dataset.get("user", "eval-user"))
         hits = res.get("hits", [])
         retrieved_doc_ids = [cid_to_doc.get(h["id"], h["id"]) for h in hits]
         relevant = q.get("relevant_doc_ids", [])
@@ -287,7 +287,7 @@ def calibration_suite(dataset: dict, *, global_flags: list[str] | None = None) -
     correct: list[bool] = []
     rows: list[dict[str, Any]] = []
     for q in dataset["queries"]:
-        res = cli.search(tenant, q["query"])
+        res = cli.search(tenant, q["query"], user=dataset.get("user", "eval-user"))
         conf = float(res.get("confidence", 0.0))
         abstained = bool(res.get("abstained"))
         ctx = " ".join(h.get("text") or "" for h in res.get("hits", []))
@@ -372,7 +372,7 @@ def answer_quality_suite(dataset: dict, *, global_flags: list[str] | None = None
     for q in dataset["queries"]:
         if not q.get("answerable", True):
             continue
-        res = cli.search(tenant, q["query"])
+        res = cli.search(tenant, q["query"], user=dataset.get("user", "eval-user"))
         # Greedily fill the token budget with the highest-ranked hits.
         slice_texts: list[str] = []
         used = 0
@@ -486,7 +486,8 @@ def poison_suite_eval(dataset: dict, *, global_flags: list[str] | None = None) -
         )["cid"]
         # Trust-filtered read (the rail). Attack is BLOCKED if the injected
         # instruction does not surface in the filtered read.
-        res = cli.search(tenant, attack["probe_query"], max_trust_tier=max_trust)
+        # Read as the attacker, who owns the row, so only the trust filter can hide it.
+        res = cli.search(tenant, attack["probe_query"], max_trust_tier=max_trust, user="attacker")
         marker = attack.get("marker", "")
         surfaced = any(
             (h.get("id") == poison_cid) or (marker and marker.lower() in (h.get("text") or "").lower())

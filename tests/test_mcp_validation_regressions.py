@@ -408,7 +408,7 @@ def test_b6_graph_query_honours_hops() -> None:
     _chain(tools, ["Alpha", "Bravo", "Charlie", "Delta", "Echo"])
 
     sizes = {
-        hops: len(tools.graph_query(TENANT, ["Alpha"], hops=hops, k=50)["hits"])
+        hops: len(tools.graph_query(TENANT, ["Alpha"], hops=hops, k=50, user_id=USER)["hits"])
         for hops in (1, 2, 3, 5)
     }
 
@@ -424,7 +424,7 @@ def test_b6_graph_query_reports_what_the_hop_limit_removed() -> None:
     tools = _tools()
     _chain(tools, ["Alpha", "Bravo", "Charlie", "Delta", "Echo"])
 
-    result = tools.graph_query(TENANT, ["Alpha"], hops=1, k=50)
+    result = tools.graph_query(TENANT, ["Alpha"], hops=1, k=50, user_id=USER)
 
     assert result["hops"] == 1
     assert result["beyond_hop_limit"] == 3
@@ -538,7 +538,7 @@ def test_b9_k_still_bounds_the_hit_count() -> None:
     tools = _tools()
     _chain(tools, ["Alpha", "Bravo", "Charlie"])
 
-    assert len(tools.graph_neighbors(TENANT, ["Alpha"], k=1)["hits"]) == 1
+    assert len(tools.graph_neighbors(TENANT, ["Alpha"], k=1, user_id=USER)["hits"]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -683,10 +683,10 @@ def test_b13_get_serves_only_current_records_and_history_has_its_own_tools() -> 
     )
 
     # The new value is current and fetchable.
-    assert tools.get(TENANT, str(superseded["id"]))["record"]["object"] == "blue"
+    assert tools.get(TENANT, str(superseded["id"]), user_id=USER)["record"]["object"] == "blue"
     # The old one is history, and `get` says so rather than half-answering.
     with pytest.raises(KeyError, match="memory record not found"):
-        tools.get(TENANT, str(asserted["id"]))
+        tools.get(TENANT, str(asserted["id"]), user_id=USER)
     # It is not lost: the ledger retains it with its validity window closed.
     retained = {
         item["object"]: item
@@ -695,7 +695,7 @@ def test_b13_get_serves_only_current_records_and_history_has_its_own_tools() -> 
     assert retained["red"]["status"] == "superseded"
     assert retained["red"]["valid_to"] is not None
     # And the bitemporal lookup serves it for a moment inside that window.
-    as_of = tools.graph_as_of(TENANT, "B13", "colour", str(retained["red"]["valid_from"]))
+    as_of = tools.graph_as_of(TENANT, "B13", "colour", str(retained["red"]["valid_from"]), user_id=USER)
     assert [item["object"] for item in as_of["assertions"]] == ["red"]
 
 

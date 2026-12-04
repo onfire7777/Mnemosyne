@@ -246,6 +246,7 @@ def test_graph_fix_preserves_dense_lexical_single_hop_retrieval(
             {
                 "question_id": "single-hop",
                 "tenant": "eval",
+                "user": "benchmark-corpus",
                 "query": "Who owns Helios?",
             }
         )

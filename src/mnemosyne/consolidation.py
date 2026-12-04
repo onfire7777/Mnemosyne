@@ -481,6 +481,7 @@ class ConsolidationJob:
     sensitivity: int = 0
     access_policy: dict[str, Any] | None = None
     entity_key: str | None = None
+    user_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1164,6 +1165,7 @@ class ConsolidationWorker:
                         sensitivity=int(candidate.get("sensitivity", payload.get("sensitivity", 0))),
                         access_policy=candidate.get("access_policy") or payload.get("access_policy"),
                         entity_key=str(candidate.get("entity_key") or "") or None,
+                        user_id=str(payload.get("user_id") or "") or None,
                     )
                     gate_jobs.append(job)
                 gate_results, gate_group_stats = self.run_jobs(
@@ -5393,7 +5395,7 @@ class ConsolidationWorker:
                 stats["single_evaluations"] += 1
                 results[index] = self._gate_prepared_fact(prepared, budget_for(job.tenant_id))
                 continue
-            if pending and pending[0][1].job.tenant_id != job.tenant_id:
+            if pending and (pending[0][1].job.tenant_id, pending[0][1].job.user_id) != (job.tenant_id, job.user_id):
                 flush()
             pending.append((index, prepared))
             if len(pending) >= batch_size:
@@ -5426,7 +5428,8 @@ class ConsolidationWorker:
 
         stats["group_evaluations"] += 1
         outcome = self.gate.evaluate_group(
-            tenant_id, [item.candidate for item in items], apply, pre_merge_check=pre_merge_check
+            tenant_id, [item.candidate for item in items], apply, pre_merge_check=pre_merge_check,
+            reader=items[0].job.user_id,
         )
         if outcome.promoted:
             stats["group_promotions"] += 1
@@ -5467,7 +5470,9 @@ class ConsolidationWorker:
                 branch,
             )
 
-        result = self.gate.evaluate(job.tenant_id, prepared.candidate, prepared.apply, pre_merge_check=pre_merge_check)
+        result = self.gate.evaluate(
+            job.tenant_id, prepared.candidate, prepared.apply, pre_merge_check=pre_merge_check, reader=job.user_id
+        )
         if result.promoted:
             self._register_promoted_fact(prepared)
         return result

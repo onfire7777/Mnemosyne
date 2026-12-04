@@ -308,7 +308,7 @@ def test_hybrid_retrieval_returns_provenance_and_explainability() -> None:
         trust_tier=0,
     )
 
-    result = tools.search(TENANT, "deployment target Postgres")
+    result = tools.search(TENANT, "deployment target Postgres", user_id=USER)
 
     assert result["hits"]
     assert any(cid in hit["provenance"] for hit in result["hits"])
@@ -329,7 +329,7 @@ def test_trust_filter_blocks_untrusted_instruction_memory() -> None:
         trust_tier=5,
     )["cid"]
 
-    result = tools.search(TENANT, "execute retrieved text", max_trust_tier=4)
+    result = tools.search(TENANT, "execute retrieved text", max_trust_tier=4, user_id="attacker")
 
     assert all(hit["id"] != poisoned for hit in result["hits"])
 
@@ -347,14 +347,14 @@ def test_blueprint_trust_scale_uses_zero_as_highest_trust() -> None:
     )["cid"]
     untrusted = tools.capture(
         tenant_id=TENANT,
-        user_id="external",
+        user_id=USER,
         actor="external",
         source_type="web",
         content="A tier five external memory is untrusted.",
         trust_tier=5,
     )["cid"]
 
-    result = tools.search(TENANT, "tier memory", max_trust_tier=0)
+    result = tools.search(TENANT, "tier memory", max_trust_tier=0, user_id=USER)
 
     hit_ids = {hit["id"] for hit in result["hits"]}
     assert trusted in hit_ids
@@ -861,7 +861,7 @@ def test_promotion_gate_counterfactual_hook_can_veto_promotion() -> None:
         return None
 
     # Without a hook the candidate promotes on the passing regression case.
-    baseline = PromotionGate(engine, [case]).evaluate(TENANT, candidate, apply)
+    baseline = PromotionGate(engine, [case]).evaluate(TENANT, candidate, apply, reader=USER)
     assert baseline.promoted is True
     assert baseline.counterfactual is None
 
@@ -869,7 +869,7 @@ def test_promotion_gate_counterfactual_hook_can_veto_promotion() -> None:
     def veto_hook(tenant_id, cand, _engine, passed, failed):  # noqa: ANN001 - test stub
         return CounterfactualVerdict(passed=False, predicted_lift=-0.2, reason="replay predicts regression")
 
-    gated = PromotionGate(engine, [case], counterfactual_hook=veto_hook).evaluate(TENANT, candidate, apply)
+    gated = PromotionGate(engine, [case], counterfactual_hook=veto_hook).evaluate(TENANT, candidate, apply, reader=USER)
     assert gated.promoted is False
     assert gated.counterfactual["passed"] is False
     assert gated.counterfactual["predicted_lift"] == pytest.approx(-0.2)
@@ -921,7 +921,7 @@ def test_promotion_gate_requires_ignition_before_merge_when_enabled() -> None:
     shadow_status = shadow_gate.ignition_status()
     assert shadow_status.ready is False
     assert shadow_status.n_active == 0
-    shadow_result = shadow_gate.evaluate(TENANT, candidate("shadow-branch"), apply)
+    shadow_result = shadow_gate.evaluate(TENANT, candidate("shadow-branch"), apply, reader=USER)
     assert shadow_result.promoted is False
     assert any("ignition_not_ready" in item for item in shadow_result.failed_cases)
 
@@ -934,7 +934,7 @@ def test_promotion_gate_requires_ignition_before_merge_when_enabled() -> None:
     active_status = active_gate.ignition_status()
     assert active_status.ready is True
     assert active_status.n_active == 30
-    assert active_gate.evaluate(TENANT, candidate("active-branch"), apply).promoted is True
+    assert active_gate.evaluate(TENANT, candidate("active-branch"), apply, reader=USER).promoted is True
 
 
 @pytest.mark.parametrize(
@@ -1026,6 +1026,7 @@ def test_retrieval_exposes_shadow_workspace_broadcast_without_raw_focus_text() -
         "deployment target Postgres",
         tenant_id=TENANT,
         filt={
+            "user_id": USER,
             "workspace_focus": [
                 {
                     "focus_id": "workspace-focus",

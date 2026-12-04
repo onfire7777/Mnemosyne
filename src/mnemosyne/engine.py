@@ -969,6 +969,7 @@ class MemoryEngine(Protocol):
         pii_sensitivity: int = 3,
         actor: str = "privacy_backfill",
         source: str = "privacy_backfill",
+        owner_principal: str | None = None,
     ) -> bool:
         raise NotImplementedError
 
@@ -5423,6 +5424,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         pii_sensitivity: int = 3,
         actor: str = "privacy_backfill",
         source: str = "privacy_backfill",
+        owner_principal: str | None = None,
     ) -> bool:
         tags = _normalise_privacy_tags(pii_tags)
         if tags and int(pii_sensitivity) < 3:
@@ -5440,6 +5442,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 current_access_policy=ev.access_policy,
                 current_metadata=ev.metadata,
                 source_type=ev.source_type,
+                owner_principal=owner_principal,
             )
             ev.sensitivity = plan.target_sensitivity
             ev.access_policy = plan.access_policy

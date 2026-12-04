@@ -243,8 +243,11 @@ def privacy_backfill_access_policy(
     tenant_id: str,
     pii_tags: list[str],
     target_sensitivity: int,
+    owner_principal: str | None = None,
 ) -> dict[str, Any]:
     policy = dict(access_policy or {})
+    if owner_principal and not policy.get("allow_principals"):
+        policy["allow_principals"] = [owner_principal]
     if pii_tags:
         policy["data_class"] = "pii"
         policy["max_sensitivity"] = max(
@@ -317,6 +320,7 @@ def prepare_privacy_backfill_plan(
     current_access_policy: Mapping[str, Any],
     current_metadata: Mapping[str, Any],
     source_type: str,
+    owner_principal: str | None = None,
 ) -> PrivacyBackfillPlan:
     before = privacy_backfill_controls(
         current_sensitivity, current_access_policy, current_metadata
@@ -330,6 +334,7 @@ def prepare_privacy_backfill_plan(
         tenant_id=tenant_id,
         pii_tags=tags,
         target_sensitivity=target_sensitivity,
+        owner_principal=owner_principal,
     )
     embedding_partition = vector_partition_for_item(
         sensitivity=target_sensitivity,
@@ -340,13 +345,14 @@ def prepare_privacy_backfill_plan(
         access_policy=access_policy,
         pii_tags=tags,
         embedding_partition=embedding_partition,
-    )
+    ) if tags or not owner_principal else {**current_metadata, "embedding_partition": embedding_partition}
     audit_diff = {
         "branch": branch,
         "pii_tags": tags,
         "before": before,
         "after": privacy_backfill_controls(target_sensitivity, access_policy, metadata),
         "source_type": source_type,
+        **({"owner_principal": owner_principal} if owner_principal else {}),
     }
     return PrivacyBackfillPlan(
         tags=tags,

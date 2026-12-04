@@ -1621,7 +1621,7 @@ def test_shared_engine_contract_ingests_raw_media_embedding_before_extraction(
         )
     )
     evidence = engine.get_evidence(tenant, result.cid)
-    retrieved = engine.retrieve("shared raw visual beacon", tenant)
+    retrieved = engine.retrieve("shared raw visual beacon", tenant, filt={"user_id": user})
     exported = next(item for item in engine.export_tenant(tenant)["evidence"] if item["cid"] == result.cid)
     expected_embedding = hashing_embedding("shared raw visual beacon", dims=dims)
 

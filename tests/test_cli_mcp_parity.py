@@ -238,7 +238,7 @@ def test_capture_metadata_is_stored_and_must_be_an_object(tmp_path: Path, capsys
     capture = ("capture", "--tenant", TENANT, "--user", USER, "--source-type", "cli")
 
     captured = _run(capsys, store, *capture, "--content", "Parity likes tea.", "--metadata", json.dumps({"origin": "parity"}))
-    record = _run(capsys, store, "get", "--tenant", TENANT, "--id", captured["cid"])["record"]
+    record = _run(capsys, store, "get", "--tenant", TENANT, "--user", USER, "--id", captured["cid"])["record"]
 
     assert record["metadata"]["origin"] == "parity"
     with pytest.raises(ValueError, match="--metadata must be a JSON object"):
@@ -248,7 +248,7 @@ def test_capture_metadata_is_stored_and_must_be_an_object(tmp_path: Path, capsys
 def test_search_and_deep_search_take_the_lean_and_budget_arguments(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     store = tmp_path / "store.json"
     _run(capsys, store, "capture", "--tenant", TENANT, "--user", USER, "--source-type", "cli", "--content", "Parity likes tea.")
-    query = ("--tenant", TENANT, "--query", "tea")
+    query = ("--tenant", TENANT, "--user", USER, "--query", "tea")
 
     full = _run(capsys, store, "search", *query)
     lean = _run(capsys, store, "search", *query, "--lean", "--token-budget", "400")

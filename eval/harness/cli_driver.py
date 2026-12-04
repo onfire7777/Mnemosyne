@@ -244,8 +244,11 @@ class MnemoCLI:
         min_trust_tier: int | None = None,
         max_trust_tier: int | None = None,
         max_sensitivity: int | None = None,
+        user: str | None = None,
     ) -> dict[str, Any]:
         args = ["--tenant", tenant, "--query", query]
+        if user:  # captures are owner-scoped: read as the person they were captured for
+            args += ["--user", user]
         if branch:
             args += ["--branch", branch]
         if min_trust_tier is not None:

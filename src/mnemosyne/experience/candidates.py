@@ -625,7 +625,7 @@ def evaluate_candidate(
 
     result = gate.evaluate(
         tenant, proposal, lambda engine, branch: None, pre_merge_check=check,
-        _case_evaluator=verify_quote,
+        _case_evaluator=verify_quote, reader=artifact.get("user_id"),
     )
     replay = sorted(
         replay_episodes or episodes, key=lambda e: (e["created_at"], e["id"])

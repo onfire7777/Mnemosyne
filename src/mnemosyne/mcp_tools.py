@@ -1040,7 +1040,9 @@ class MemoryTools:
                 branch=candidate_branch,
             )
 
-        gate = PromotionGate(self.engine, regression_cases).evaluate(tenant_id, candidate, apply_candidate)
+        gate = PromotionGate(self.engine, regression_cases).evaluate(
+            tenant_id, candidate, apply_candidate, reader=user_id
+        )
         return {"item_id": item.item_id, "gate": gate.to_dict(), "security": security}
 
     def working_replace(
@@ -1348,7 +1350,8 @@ class MemoryTools:
             content=content,
             metadata=metadata,
             trust_tier=trust_tier,
-            access_policy={"tenant": tenant_id},
+            # Whoever wrote it, a capture is the user's memory: readable as that user, not tenant-wide.
+            access_policy={"tenant": tenant_id, **({"allow_principals": [user_id]} if user_id else {})},
         )
         cid, created, idempotent, formation = self._capture_evidence(
             evidence, branch, session_id, session_identity
@@ -6066,6 +6069,7 @@ class MemoryTools:
             branch=branch,
             proof_quotes=quotes,
             source_evidence_cids=list(source_evidence_cids or []),
+            access_policy={"tenant": tenant_id, "allow_principals": [user_id]},
         )
         if observation_id:
             existing = self.engine.observation_get(tenant_id, observation_id, branch=branch, validate_custody=False)
@@ -6144,6 +6148,7 @@ class MemoryTools:
             branch=branch,
             proof_quotes=quotes,
             source_evidence_cids=list(source_evidence_cids or []),
+            access_policy={"tenant": tenant_id, "allow_principals": [user_id]},
         )
         reconciled, is_contradiction = self.engine.observation_reconcile(tenant_id, branch=branch, observation=obs)
         return {

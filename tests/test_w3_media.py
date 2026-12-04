@@ -53,7 +53,7 @@ def test_default_extractor_indexes_embedded_png_description_not_software(tmp_pat
     derived = engine.get_evidence(TENANT, job.result["details"]["derived_cid"])
     assert derived.content == "whiteboard sketch of the kafka retention architecture"
     assert "ImageReady" not in derived.content
-    assert engine.retrieve("kafka retention whiteboard", TENANT).hits
+    assert engine.retrieve("kafka retention whiteboard", TENANT, filt={"user_id": USER}).hits
 
 
 def test_default_extractor_reads_webvtt_and_bare_png_stays_empty(tmp_path) -> None:
@@ -162,7 +162,7 @@ def test_failing_media_embedder_keeps_the_write_without_a_media_vector(tmp_path)
     assert "media_embedding" not in stored.metadata
     assert stored.metadata["media_embedding_status"] == "unavailable"
     assert "raw-media-embedding-indexed" not in stored.capability_tags
-    assert engine.retrieve("receipt bike", TENANT).hits
+    assert engine.retrieve("receipt bike", TENANT, filt={"user_id": USER}).hits
 
 
 def test_embedded_text_keeps_xmp_description_and_drops_tool_noise_and_reads_srt() -> None:
@@ -207,7 +207,7 @@ def test_textless_media_is_no_uri_hit_and_derived_hits_cite_their_source(tmp_pat
     while worker.run_once(MEDIA_EXTRACT_JOB) is not None:
         pass
 
-    hits = engine.retrieve("acme plumbing invoice", TENANT).hits
+    hits = engine.retrieve("acme plumbing invoice", TENANT, filt={"user_id": USER}).hits
     assert hits and not any(hit.text.startswith("local-object://") for hit in hits)
     assert pdf.cid not in {hit.id for hit in hits}
     derived = next(hit for hit in hits if hit.text == "acme plumbing invoice")

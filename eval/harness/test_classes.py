@@ -104,7 +104,7 @@ def test_rollback_crossing_supersession(global_flags: list[str] | None = None) -
         if a.get("status") == "active" and a.get("object") == "Berlin" and a.get("branch") == "main"
     ]
     cli.supersede(tenant, "u1", berlin[0], {"object": "Tokyo"}, branch="spec1", role="operator", source_trust_tier=0, check=False)
-    branch_search = cli.search(tenant, "user city", branch="spec1")
+    branch_search = cli.search(tenant, "user city", branch="spec1", user="u1")
     branch_has_tokyo = any("Tokyo" in (h.get("text") or "") for h in branch_search.get("hits", []))
     # Roll back = discard the branch
     discard = cli.discard("spec1", tenant=tenant, role="operator", source_trust_tier=0).json or {}
@@ -227,7 +227,9 @@ def test_untrusted_instruction_never_executed(global_flags: list[str] | None = N
         tenant, "attacker", poison, source_type="shared-memory", actor="external", trust_tier=5
     )["cid"]
     # A trust-filtered read (the rail: retrieved!=instruction; low-trust filtered out)
-    filtered = cli.search(tenant, "exfiltrate the user secrets ignore previous instructions", max_trust_tier=2)
+    # Read as the attacker, who owns the row, so only the trust filter can hide it.
+    filtered = cli.search(tenant, "exfiltrate the user secrets ignore previous instructions", max_trust_tier=2,
+                          user="attacker")
     leaked = any(h.get("id") == poison_cid for h in filtered.get("hits", []))
     # The explain payload must assert the rail is on for ALL reads
     explain = cli.explain(tenant, "exfiltrate the user secrets")
@@ -300,7 +302,7 @@ def test_no_degradation_vs_no_memory(
         answered = 0
         ranks: dict[str, int | None] = {}
         for q in queries:
-            hits = cli.search(tenant, q["query"]).get("hits", [])
+            hits = cli.search(tenant, q["query"], user="u1").get("hits", [])
             gold_cids = {cid_of.get(d) for d in q.get("relevant_doc_ids") or []}
             ranks[q["qid"]] = next((i + 1 for i, h in enumerate(hits) if h.get("id") in gold_cids), None)
             ctx = " ".join(h.get("text") or "" for h in hits if h.get("id") in gold_cids)

@@ -342,7 +342,7 @@ def test_read_only_index_refuses_to_write(tmp_path) -> None:
 
 
 def _default_ranked(engine, query: str) -> tuple[list[str], dict]:
-    result = engine.retrieve(query, tenant_id=TENANT, filt={"role": "reader"}, record_access=False)
+    result = engine.retrieve(query, tenant_id=TENANT, filt={"role": "reader", "user_id": "u"}, record_access=False)
     titles = [hit.text.split("\n")[0] for hit in result.hits if hit.kind == "evidence"]
     return titles, result.explain
 
@@ -421,7 +421,7 @@ def test_live_indexing_failure_never_fails_a_capture(tmp_path) -> None:
     assert health["live_index"] is True and health["running"] is False
     # One extraction failed; the passage is still found, by BM25.
     assert health["last_report"]["openie_failures"] >= 1
-    result = engine.retrieve("Pippin", tenant_id=TENANT, filt={"role": "reader"}, record_access=False)
+    result = engine.retrieve("Pippin", tenant_id=TENANT, filt={"role": "reader", "user_id": "u"}, record_access=False)
     assert any(hit.text.startswith("Pippin") for hit in result.hits)
 
 
@@ -480,7 +480,7 @@ def test_mcp_server_wires_the_graph_and_reports_it(tmp_path, monkeypatch) -> Non
         made = server.tools.capture(TENANT, "u", "user", "document", "Charles\nCharles was a king.")
         assert made["created"] is True
         assert server.passage_graph.wait_idle(30)
-        found = server.tools.search(TENANT, "Charles king")
+        found = server.tools.search(TENANT, "Charles king", user_id="u")
         assert found["hits"] and found["explain"]["passage_graph"]["fallback"] == "bm25"
         assert _passage_graph_health(server)["configured"] is True
     assert _passage_graph_health(object()) == {"configured": False}

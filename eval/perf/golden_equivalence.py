@@ -537,7 +537,9 @@ def run(name: str, data_dir: Path | None = None) -> dict[str, Any]:
                                    "--cid", captured[batch][row]]))
         clock.tick()
         queries = work / "queries.jsonl"
-        queries.write_text("".join(json.dumps(q, sort_keys=True) + "\n" for q in spec["queries"]), encoding="utf-8", newline="\n")
+        # Captures are owner-scoped, so the queries read as the corpus owner every capture row names.
+        queries.write_text("".join(json.dumps({"user": "benchmark-corpus", **q}, sort_keys=True) + "\n"
+                                   for q in spec["queries"]), encoding="utf-8", newline="\n")
         answers = _cli(["--backend", "local", "--store", str(store), "--evaluation-read-only", "eval-query-batch",
                         "--input-jsonl", str(queries)])
         state = {tenant: _main_state(store, tenant) for tenant in spec["tenants"]}

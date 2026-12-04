@@ -278,12 +278,12 @@ def test_fr9_capture_search_explain_correct_forget_lifecycle(tmp_path: Path) -> 
     cid = captured["structuredContent"]["cid"]
     assert cid
 
-    searched = _call(server, "search", {"tenant_id": "t1", "query": "Pluto dwarf planet"})
+    searched = _call(server, "search", {"tenant_id": "t1", "user_id": "u1", "query": "Pluto dwarf planet"})
     assert searched["isError"] is False
     assert searched["structuredContent"]["hits"][0]["provenance"] == [cid]
 
     for tool in ("deep_search", "explain"):
-        result = _call(server, tool, {"tenant_id": "t1", "query": "Pluto dwarf planet"})
+        result = _call(server, tool, {"tenant_id": "t1", "user_id": "u1", "query": "Pluto dwarf planet"})
         assert result["isError"] is False, (tool, result["content"])
         assert "hits" in result["structuredContent"], tool
 

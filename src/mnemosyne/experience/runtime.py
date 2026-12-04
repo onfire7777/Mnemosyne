@@ -2230,7 +2230,7 @@ class LearningRuntime:
 
         result = self.writer.apply(tenant_id, "resolve", resolve_episode)
         self._flush_skill_outbox(tenant_id)
-        self._evaluate_policy_learning(tenant_id, result["task_class"])
+        self._evaluate_policy_learning(tenant_id, result["task_class"], result.get("user_id"))
         return result
 
     def _update_goal_state(self, state: dict, episode: dict) -> None:
@@ -2884,7 +2884,7 @@ class LearningRuntime:
             if not tripwire.passed:
                 state["policy"].setdefault("active_policy_variants", {}).pop(task, None)
 
-    def _evaluate_policy_learning(self, tenant: str, task: str) -> None:
+    def _evaluate_policy_learning(self, tenant: str, task: str, user_id: str | None = None) -> None:
         from mnemosyne.self_optimization import (
             SelfModelStore,
             ShadowPolicyOptimizer,
@@ -2923,7 +2923,7 @@ class LearningRuntime:
         facade = _PolicyEvaluationEngine(self.engine)
         gate = ShadowPolicyOptimizer(
             facade, cases, self_model=model, require_ignition=True
-        ).evaluate_variant(tenant, candidate)
+        ).evaluate_variant(tenant, candidate, reader=user_id)
 
         def persist(current):
             if not self._enabled(current, "routes"):

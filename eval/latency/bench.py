@@ -918,7 +918,7 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
             svc.note_request("POST /embed")
         except Exception:  # noqa: BLE001 - warm-up is best-effort
             pass
-        engine_pool[idx % len(engine_pool)].search(tenant_id=tenant, query=q)
+        engine_pool[idx % len(engine_pool)].search(tenant_id=tenant, query=q, user_id=dataset.get("user", "eval-user"))
 
     # --- the measured concurrent load: N clients x M queries ---
     n_clients = args.clients
@@ -947,7 +947,8 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         # Pure engine fast-path latency (in-process, no subprocess/model round-trip).
         g0 = time.perf_counter()
         try:
-            client_tools.search(tenant_id=tenant, query=query)
+            # Captures are owner-scoped: read as the corpus owner, or the search times an empty result.
+            client_tools.search(tenant_id=tenant, query=query, user_id=dataset.get("user", "eval-user"))
             g_ms = (time.perf_counter() - g0) * 1000.0
         except Exception as exc:  # noqa: BLE001
             g_ms = (time.perf_counter() - g0) * 1000.0

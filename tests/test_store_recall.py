@@ -204,7 +204,7 @@ def test_real_sqlite_evaluation_preserves_source_store(tmp_path, monkeypatch):
     ]), encoding="utf-8")
     output = tmp_path / "report.json"
     monkeypatch.setattr("sys.argv", [
-        "store_recall", "--store", str(source), "--tenant", "synthetic",
+        "store_recall", "--store", str(source), "--tenant", "synthetic", "--user", "tester",
         "--questions", str(questions), "--out", str(output),
     ])
     store_recall.main()
