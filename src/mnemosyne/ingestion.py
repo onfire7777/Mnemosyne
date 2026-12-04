@@ -420,7 +420,7 @@ class IngestionPipeline:
                     metadata=metadata,
                 )
             except (ValueError, OSError):
-                # keep the write; the retrieval maintenance pass embeds its text later.
+                # keep the write: the row stays lexically findable (maintenance embeds text rows only).
                 # No "media_embedding" key: engines read that key as "row carries a media vector".
                 metadata["media_embedding_status"] = "unavailable"
             else:
