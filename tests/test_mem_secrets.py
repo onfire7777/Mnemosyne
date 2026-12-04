@@ -90,3 +90,24 @@ def test_post_turn_capture_stores_redacted_turn_and_matches_its_source():
     assert "episode_id" in episode
     stored = [row for row in engine.export_tenant("t")["evidence"]]
     assert stored and all(key not in str(row.get("content")) for row in stored)
+
+
+def test_privacy_backfill_scan_tags_stored_credentials_and_apply_clears_them():
+    from mnemosyne.cli import _privacy_backfill_scan
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    key = _token()
+    cid = engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                          content=f"my api key is {key}", access_policy={"tenant": "t"}))
+    engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                    content="I like tea.", access_policy={"tenant": "t"}))
+    report = _privacy_backfill_scan(engine, tenant_id="t", branch="main", pii_sensitivity=3,
+                                    include_clean=False)
+    assert [f["cid"] for f in report["findings"]] == [cid]
+    assert report["findings"][0]["pii_tags"] == ["credential"]
+    assert key not in repr(report)
+    assert engine.backfill_evidence_privacy("t", cid, ["credential"], pii_sensitivity=3)
+    after = _privacy_backfill_scan(engine, tenant_id="t", branch="main", pii_sensitivity=3,
+                                   include_clean=False)
+    assert after["ok"] is True and engine.get_evidence("t", cid).sensitivity == 3
