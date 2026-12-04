@@ -88,3 +88,67 @@ def test_since_question_is_a_moving_window_for_mental_models() -> None:
     with pytest.raises(ValueError, match="explicit as_of"):
         _question_clock(question, AnswerReadContext(tenant_id="t"))
     assert _question_clock(question, AnswerReadContext(tenant_id="t", as_of=NOW))
+
+
+@pytest.mark.parametrize(
+    ("query", "now", "start", "end"),
+    [
+        ("What did I say a month ago?", NOW, _d(19, 10), _d(18, 11)),
+        ("What did I say a couple of weeks ago?", NOW, _d(16, 11), _d(23, 11)),
+        ("What did I say 3 hours ago?", NOW, NOW - timedelta(hours=4), NOW - timedelta(hours=2)),
+        ("What did I do last weekend?", NOW, _d(28, 11), _d(30, 11)),
+        ("What did I do last weekend?", NOW + timedelta(days=3), _d(28, 11), _d(30, 11)),
+        ("What did I do over the weekend?", NOW + timedelta(days=3), _d(5), NOW + timedelta(days=3)),
+        ("What did I do last weekend?", NOW + timedelta(days=4), _d(5), _d(7)),
+        ("What did I say on March 5th?", NOW, _d(5, 3), _d(6, 3)),
+        ("What did I say on 5 March?", NOW, _d(5, 3), _d(6, 3)),
+        ("What did I say on Dec 15?", NOW, datetime(2025, 12, 15, tzinfo=UTC), datetime(2025, 12, 16, tzinfo=UTC)),
+        ("What did I say March 5th 2025?", NOW, datetime(2025, 3, 5, tzinfo=UTC), datetime(2025, 3, 6, tzinfo=UTC)),
+        ("What did I say in sept 2025?", NOW, datetime(2025, 9, 1, tzinfo=UTC), datetime(2025, 10, 1, tzinfo=UTC)),
+        ("What did I say in early November?", NOW, _d(1, 11), _d(1)),
+        ("What did I say last December?", NOW, datetime(2025, 12, 1, tzinfo=UTC), datetime(2026, 1, 1, tzinfo=UTC)),
+    ],
+)
+def test_month_year_weekend_and_month_day_windows(
+    query: str, now: datetime, start: datetime, end: datetime
+) -> None:
+    window = query_time_window(query, now, query_timezone="UTC")
+    assert window is not None
+    assert (window.start, window.end) == (start, end)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "How many months ago did I buy the lamp?",
+        "What did I say about my weekend plans?",
+        "Did the group march 5 miles?",
+        "What did I say about the trip this weekend?",
+        "Did I renew my passport in March 14th, 2026?",
+        "What did I say 999999 years ago?",
+    ],
+)
+def test_topical_or_unrepresentable_dates_get_no_window(query: str) -> None:
+    assert query_time_window(query, NOW, query_timezone="UTC") is None
+
+
+def test_months_ago_outranks_recency() -> None:
+    engine = LocalMemoryEngine()
+    try:
+        for created, text in {
+            NOW - timedelta(days=91): "Marketing budget: we moved spend from print to podcasts.",
+            NOW - timedelta(days=2): "Marketing budget: the podcast spend is under review.",
+        }.items():
+            engine.append_evidence(
+                Evidence(tenant_id="t", branch="main", user_id="u", actor="user",
+                         source_type="conversation", content=text, created_at=created)
+            )
+        res = engine.retrieve(
+            "What did I say about the marketing budget three months ago?",
+            tenant_id="t",
+            record_access=False,
+            filt={"query_timezone": "UTC", "evaluated_at": NOW.isoformat()},
+        )
+        assert "print" in res.hits[0].text
+    finally:
+        engine.close()

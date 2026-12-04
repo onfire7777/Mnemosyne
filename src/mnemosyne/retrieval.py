@@ -28,6 +28,8 @@ from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezone
 from mnemosyne._temporal_anchors import (
     _MONTH_MAP as _ANCHOR_MONTH_MAP,
     _NUMBER_WORDS,
+    _parse_num_word,
+    _shift_months,
     extract_write_time_temporal_anchors,
     lexical_index_text_for_hit,
     normalize_temporal_anchors,
@@ -4032,6 +4034,28 @@ _BOUNDARY_RE = re.compile(
     + _WEEKDAYS_PATTERN
     + r"))(?![\w'-])"
 )
+_MONTH_DAY_RE = re.compile(
+    r"(?<![\w'-])(?:(on|in|during) )?(?:(" + _MONTH_ANY_PATTERN + r") (\d{1,2})(st|nd|rd|th)?"
+    r"|(\d{1,2})(st|nd|rd|th)? (?:of )?(" + _MONTH_ANY_PATTERN + r"))(?: (\d{4}))?(?![\w'-])"
+)
+
+
+def _ago_count(raw: str) -> int:
+    count = _parse_num_word(raw)
+    return count if count is not None else _SMALL_NUMBERS[raw.split()[-1]]
+
+
+def _month_day_match(text: str) -> re.Match[str] | None:
+    """A calendar day like "on March 5th" / "5 Nov 2025"; "march 5 miles" and the
+    pinned "in March 14th, 2026" are not one."""
+    for found in _MONTH_DAY_RE.finditer(text):
+        if found.group(1) in {"in", "during"}:
+            continue
+        if found.group(1) or found.group(4) or found.group(6) or found.group(8):
+            return found
+    return None
+
+
 _BOUNDARY_SINCE_PREPS = frozenset({"since", "ever since", "starting", "starting from"})
 # "the day before yesterday" / "the week after Monday" name a point, not a range.
 _BOUNDARY_UNIT_BEFORE = frozenset(
@@ -4050,7 +4074,8 @@ def _point_time_window(
 
     Deterministic, no model: today, yesterday, the day before yesterday, this morning /
     afternoon / evening, tonight, last night, (on / last) <weekday> with an optional part of
-    the day, this/last week, month or year, N days ago, in <month>/<year>, and ISO days.
+    the day, this/last week, month or year, N hours/days/weeks/months/years ago, last /
+    this past / over the weekend, in / last <month>, in <year>, "on March 5th", and ISO days.
     Speech/record questions use source time; other retrospective questions use event time.
     ``now`` is the instant the
     question is asked at. An explicit IANA ``query_timezone`` supplies the caller's
@@ -4136,9 +4161,9 @@ def _point_time_window(
         )
     )
     month_expression = (
-        r"\b(?:in|during|back in) ("
-        + "|".join(_MONTHS)
-        + r")(?: ((?:19|20)\d{2}))?(?!\s+\d+(?:st|nd|rd|th)?\b)\b"
+        r"\b(?:(?:in|during|back in)(?: (?:early|mid|late))?|(last|this past)) ("
+        + _MONTH_ANY_PATTERN
+        + r")(?: ((?:19|20)\d{2}))?(?!\s+\d+(?:st|nd|rd|th)?\b)(?![\w'-])"
     )
     year_expression = r"\b(?:in|during|back in) (\d{4})(?![\d-])\b"
     if _is_multi_period_or_comparative_query(query):
@@ -4170,28 +4195,40 @@ def _point_time_window(
         )
     elif found := re.search(r"\byesterday\b", text):
         day, label = today - timedelta(days=1), "yesterday"
-    elif found := re.search(
-        r"\b(\d+|" + "|".join(_SMALL_NUMBERS) + r") days? ago\b", text
-    ):
-        count = found.group(1)
+    elif found := re.search(r"\b(" + _AGO_COUNT_PATTERN + r") days? ago\b", text):
         # User text can exceed both Python's integer conversion limit and the
         # datetime range. Unsupported dates must not crash ordinary retrieval.
         try:
-            day = today - timedelta(
-                days=int(count) if count.isdigit() else _SMALL_NUMBERS[count]
-            )
+            day = today - timedelta(days=_ago_count(found.group(1)))
         except (ValueError, OverflowError):
             return None
         label = found.group(0)
-    elif found := re.search(
-        r"\b(\d+|" + "|".join(_SMALL_NUMBERS) + r") weeks? ago\b", text
-    ):
-        count = found.group(1)
+    elif found := re.search(r"\b(" + _AGO_COUNT_PATTERN + r") weeks? ago\b", text):
         try:
-            weeks = int(count) if count.isdigit() else _SMALL_NUMBERS[count]
+            weeks = _ago_count(found.group(1))
             target_day = today - timedelta(days=7 * weeks)
             start = target_day - timedelta(days=target_day.weekday())
             end = start + timedelta(days=7)
+            return make_window(
+                start, end, found.group(0), rest_without(found), cased_rest_without(found)
+            )
+        except (ValueError, OverflowError):
+            return None
+    elif found := re.search(
+        r"\b(" + _AGO_COUNT_PATTERN + r") (months?|years?|hours?) ago\b", text
+    ):
+        try:
+            n = _ago_count(found.group(1))
+            if found.group(2).startswith("hour"):
+                start, end = local - timedelta(hours=n + 1), local - timedelta(hours=n - 1)
+            else:
+                # Centred on the target, not its calendar month/year: "a month ago" on
+                # 3 Dec is around 3 Nov, not all of November.
+                months = n if found.group(2).startswith("month") else 12 * n
+                target = _shift_months(today.date(), -months)
+                target_day = today.replace(year=target.year, month=target.month, day=target.day)
+                half = timedelta(days=15 if months == n else 91)
+                start, end = target_day - half, min(target_day + half, local)
             return make_window(
                 start, end, found.group(0), rest_without(found), cased_rest_without(found)
             )
@@ -4260,6 +4297,17 @@ def _point_time_window(
             rest_without(found),
             cased_rest_without(found),
         )
+    elif found := re.search(r"\b(last|this past|over the) weekend\b", text):
+        saturday = today - timedelta(days=(today.weekday() - 5) % 7)
+        if found.group(1) == "last" and today.weekday() >= 5:
+            saturday -= timedelta(days=7)  # the weekend in progress is not "last weekend"
+        return make_window(
+            saturday,
+            min(saturday + timedelta(days=2), local),
+            found.group(0),
+            rest_without(found),
+            cased_rest_without(found),
+        )
     elif found := re.search(r"\bsince\s+the\s+start\s+of\s+the\s+year\b", text):
         try:
             start = today.replace(month=1, day=1)
@@ -4291,6 +4339,17 @@ def _point_time_window(
             )
         except (ValueError, OverflowError):
             return None
+    elif found := _month_day_match(text):
+        month = _ANCHOR_MONTH_MAP[found.group(2) or found.group(7)]
+        try:
+            day = today.replace(month=month, day=int(found.group(3) or found.group(5)))
+            if found.group(8):
+                day = day.replace(year=int(found.group(8)))
+            elif day > today:
+                day = day.replace(year=day.year - 1)
+        except (ValueError, OverflowError):
+            return None
+        label = found.group(0).removeprefix("on ")
     elif found := re.search(
         r"\b(?:(last|on|this past) )?(" + "|".join(_WEEKDAYS) + r")\b", text
     ):
@@ -4299,13 +4358,15 @@ def _point_time_window(
             offset = 7
         day, label = today - timedelta(days=offset), found.group(2)
     elif found := re.search(month_expression, text):
-        month = _MONTHS.index(found.group(1)) + 1
-        explicit_year = found.group(2)
+        month = _ANCHOR_MONTH_MAP[found.group(2)]
+        explicit_year = found.group(3)
         try:
+            # "last December" is the most recent one strictly before this month.
+            this_year = month < local.month if found.group(1) else month <= local.month
             year = (
                 int(explicit_year)
                 if explicit_year
-                else (local.year if month <= local.month else local.year - 1)
+                else (local.year if this_year else local.year - 1)
             )
             start = today.replace(year=year, month=month, day=1)
             end = (
@@ -4315,7 +4376,7 @@ def _point_time_window(
             )
         except (ValueError, OverflowError):
             return None
-        label = f"{found.group(1)} {explicit_year}" if explicit_year else found.group(1)
+        label = f"{found.group(2)} {explicit_year}" if explicit_year else found.group(2)
         return make_window(
             start, end, label, rest_without(found), cased_rest_without(found)
         )
