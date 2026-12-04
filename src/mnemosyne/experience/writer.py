@@ -6,7 +6,7 @@ import copy
 from datetime import UTC, datetime
 from mnemosyne.ids import new_id
 
-from .guards import LearningGuardError, validate
+from .guards import LearningGuardError, changed_records, validate
 from .receipts import digest
 from .store import LearningStore, _CowDict, _CowList, _to_plain, _wrap_state_cow
 
@@ -48,10 +48,11 @@ class LearningWriter:
     def __init__(self, engine):
         self.store = LearningStore(engine)
         self._migrated = set()
+        self._bounds = {}  # tenant -> (episodes, receipts, outcome ceilings) of the last saved snapshot
 
     def read(self, tenant: str) -> dict:
         state = self.store.read(tenant)
-        if "legacy_learning" in state["policy"] or any("legacy_trajectory" in row for row in state["episodes"].values()):
+        if "legacy_learning" in state["policy"] or any("legacy_trajectory" in row for row in dict.values(state["episodes"])):
             from mnemosyne.learning import merge_legacy_learning
             self.apply(tenant, "legacy_migration",
                        lambda current: merge_legacy_learning(current, self.store.engine, tenant))
@@ -82,6 +83,8 @@ class LearningWriter:
             revision = state["policy"].get("revision", 0)
             if expected_revision is not None and revision != expected_revision:
                 raise ValueError("learning revision conflict")
+            cached = self._bounds.get(tenant)
+            index = dict(zip(("episodes", "receipts", "bounds"), cached)) if cached else {}
             try:
                 result = mutation(state)
                 validate(
@@ -91,6 +94,8 @@ class LearningWriter:
                     source_lookup=lambda cid: self.store.engine.get_evidence(
                         tenant, cid
                     ),
+                    changed=changed_records(before, state),
+                    index=index,
                 )
             except LearningGuardError as caught:
                 attempted = copy.deepcopy(state)
@@ -177,8 +182,11 @@ class LearningWriter:
             self.store.save(
                 tenant, before, state, handle, event, erasure_terms=erasure_terms
             )
+            saved = getattr(self.store, "_pending_save", None)
         if error:
             raise error
+        if saved is not None and index.get("bounds") is not None:
+            self._bounds[tenant] = (saved["episodes"], saved["receipts"], index["bounds"])
         return copy.deepcopy(result)
 
     def rollback(self, tenant: str, audit_id: str) -> dict:

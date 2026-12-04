@@ -353,6 +353,107 @@ class LearningStore:
         return int(row[0]) if row is not None else 0
 
     @staticmethod
+    def _sqlite_change_seq(conn, tenant: str) -> int | None:
+        try:
+            row = conn.execute(
+                "SELECT MAX(seq) FROM learning_changes WHERE tenant_id = ?", (tenant,)
+            ).fetchone()
+        except Exception:
+            return None
+        return int(row[0] or 0)
+
+    @staticmethod
+    def _patched_state(snapshot: dict, changed, fetch) -> dict | None:
+        """Apply rows changed since ``snapshot``; None asks for a full reload.
+
+        ``changed`` lists (table, key) pairs and ``fetch(table, keys)`` returns
+        their current payloads. Unchanged rows keep their objects, so identity
+        based change detection and compatibility reuse stay valid across writes
+        from other connections.
+        """
+        if len(changed) > 5000:  # shortcut: a bulk rewrite reloads, raise if large patches beat a reload
+            return None
+        snapshot = dict(snapshot)
+        for key, table in TABLES.items():
+            keys = sorted({record_key for name, record_key in changed if name == table})
+            if not keys:
+                continue
+            rows = dict(snapshot[key])
+            found = {}
+            for start in range(0, len(keys), 500):
+                found.update(fetch(table, keys[start:start + 500]))
+            for record_key in keys:
+                if record_key in found:
+                    rows[record_key] = found[record_key]
+                else:
+                    rows.pop(record_key, None)
+            snapshot[key] = rows
+        return snapshot
+
+    def _patched_sqlite_state(self, conn, tenant: str, cached: dict, seq: int | None) -> dict | None:
+        if seq is None or cached.get("seq") is None or seq < cached["seq"]:
+            return None
+        changed = conn.execute(
+            "SELECT record_table, record_key FROM learning_changes WHERE tenant_id = ? AND seq > ?",
+            (tenant, cached["seq"]),
+        ).fetchall()
+        return self._patched_state(cached["snapshot"], changed, lambda table, keys: (
+            (record_key, json.loads(payload))
+            for record_key, payload in conn.execute(
+                f"SELECT record_key, payload FROM {table} WHERE tenant_id = ? "
+                f"AND record_key IN ({','.join('?' * len(keys))})",
+                (tenant, *keys),
+            )
+        ))
+
+    @staticmethod
+    def _postgres_learning_revision(cursor, db_tenant) -> int | None:
+        """The tenant's learning revision, or None before the change-log migration is applied."""
+        cursor.execute("""
+            SELECT to_regclass('learning_revisions'), to_regclass('learning_changes'),
+                   (SELECT count(*) FROM pg_trigger WHERE tgname = 'learning_change' AND tgenabled IN ('O', 'A'))
+        """)
+        availability = cursor.fetchone()
+        if not availability[0] or not availability[1] or availability[2] != len(TABLES):
+            return None
+        cursor.execute("SELECT revision FROM learning_revisions WHERE tenant_id = %s", (db_tenant,))
+        row = cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    def _cached_postgres_snapshot(self, cursor, tenant: str, db_tenant, rev: int | None) -> dict:
+        cache = self._sqlite_cache()
+        cached = cache.get(tenant) if rev is not None else None
+        if cached is not None and cached["rev"] == rev:
+            return cached["snapshot"]
+        snapshot = None
+        if cached is not None and cached["rev"] < rev:
+            cursor.execute(
+                "SELECT record_table, record_key FROM learning_changes WHERE tenant_id = %s AND revision > %s",
+                (db_tenant, cached["rev"]),
+            )
+
+            def fetch(table, keys):
+                cursor.execute(
+                    f"SELECT record_key, payload FROM {table} WHERE tenant_id = %s AND record_key = ANY(%s)",
+                    (db_tenant, keys),
+                )
+                return cursor.fetchall()
+
+            snapshot = self._patched_state(cached["snapshot"], cursor.fetchall(), fetch)
+        if snapshot is None:
+            snapshot = empty_state()
+            for key, table in TABLES.items():
+                cursor.execute(
+                    f"SELECT record_key, payload FROM {table} WHERE tenant_id=%s",
+                    (db_tenant,),
+                )
+                for record_key, payload in cursor.fetchall():
+                    snapshot[key][record_key] = payload
+        if rev is not None:
+            cache[tenant] = {"rev": rev, "snapshot": snapshot}
+        return snapshot
+
+    @staticmethod
     def _load_sqlite_state(conn, tenant: str) -> dict:
         state = empty_state()
         for key, table in TABLES.items():
@@ -376,11 +477,18 @@ class LearningStore:
                 dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
                 if cached["fp"] == (conn.total_changes, dv):
                     return cached["snapshot"]
-        snapshot = self._load_sqlite_state(conn, tenant)
+        # Read the counters before the rows: a write in between is fetched again next time.
+        seq = self._sqlite_change_seq(conn, tenant)
+        snapshot = None
+        if cached is not None and cached["conn_id"] == id(conn) and rev:
+            snapshot = self._patched_sqlite_state(conn, tenant, cached, seq)
+        if snapshot is None:
+            snapshot = self._load_sqlite_state(conn, tenant)
         dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
         cache[tenant] = {
             "conn_id": id(conn),
             "rev": rev,
+            "seq": seq,
             "fp": (conn.total_changes, dv),
             "snapshot": snapshot,
         }
@@ -416,13 +524,17 @@ class LearningStore:
                         pending_snapshot = self._pending_save
                         self._pending_save = None
                         if not nested:
-                            conn.commit()
+                            # Label the saved snapshot while this write lock still excludes other writers.
                             if pending_snapshot is not None:
                                 rev = self._sqlite_learning_revision(conn, tenant)
+                                seq = self._sqlite_change_seq(conn, tenant)
+                            conn.commit()
+                            if pending_snapshot is not None:
                                 dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
                                 self._sqlite_cache()[tenant] = {
                                     "conn_id": id(conn),
                                     "rev": rev,
+                                    "seq": seq,
                                     "fp": (conn.total_changes, dv),
                                     "snapshot": pending_snapshot,
                                 }
@@ -441,6 +553,9 @@ class LearningStore:
             from mnemosyne.postgres_engine import _stable_uuid
 
             db_tenant = _stable_uuid("tenant", tenant)
+            # An outer source transaction may still roll back, so it neither reads nor fills the cache.
+            nested = self.engine._source_transaction_state() is not None
+            pending_snapshot = label = None
             with self.engine._source_connection(tenant, "main") as conn:
                 with conn.cursor() as cursor:
                     self.engine._set_tenant(cursor, db_tenant)
@@ -449,15 +564,22 @@ class LearningStore:
                         (db_tenant, tenant),
                     )
                     self.engine._lock_working_tenant(cursor, tenant)
-                    state = empty_state()
-                    for key, table in TABLES.items():
-                        cursor.execute(
-                            f"SELECT record_key, payload FROM {table} WHERE tenant_id=%s",
-                            (db_tenant,),
-                        )
-                        for record_key, payload in cursor.fetchall():
-                            state[key][record_key] = payload
-                    yield state, cursor
+                    rev = None if nested else self._postgres_learning_revision(cursor, db_tenant)
+                    self._pending_save = None
+                    try:
+                        yield _wrap_state_cow(self._cached_postgres_snapshot(cursor, tenant, db_tenant, rev)), cursor
+                    except BaseException:
+                        self._pending_save = None
+                        self._sqlite_cache().pop(tenant, None)
+                        raise
+                    pending_snapshot, self._pending_save = self._pending_save, None
+                    if pending_snapshot is not None and rev is not None:
+                        # Label inside the transaction: the tenant lock still excludes other learning writers.
+                        label = self._postgres_learning_revision(cursor, db_tenant)
+                    elif pending_snapshot is not None:
+                        self._sqlite_cache().pop(tenant, None)
+            if label is not None:
+                self._sqlite_cache()[tenant] = {"rev": label, "snapshot": pending_snapshot}
 
     def save(
         self,
@@ -498,7 +620,7 @@ class LearningStore:
 
             db_tenant = _stable_uuid("tenant", tenant)
         placeholder = "?" if self.backend == "sqlite" else "%s"
-        next_snapshot = {} if self.backend == "sqlite" else None
+        next_snapshot = {} if self.backend != "local" else None
         for key, table in TABLES.items():
             col_state = state[key]
             col_before = before[key]
@@ -547,6 +669,7 @@ class LearningStore:
             )
             self._pending_save = next_snapshot
         else:
+            self._pending_save = next_snapshot
             self.engine._audit(
                 handle,
                 db_tenant,

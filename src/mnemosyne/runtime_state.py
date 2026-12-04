@@ -62,16 +62,21 @@ def migrate_legacy_learning(runtime, learning: LearningSystem, tenant_id: str) -
     """Import compatibility objects into their canonical records exactly once."""
     before = runtime.writer.read(tenant_id)
     if learning.engine is runtime.engine:
+        # Without compatibility edits since the last clean walk, nothing can be pending.
+        view_unchanged = getattr(learning, "_view_unchanged", None)
         pending = False
-        for name, collection in (("episodes", learning.trajectories),
-                                 ("artifacts", learning.lessons),
-                                 ("artifacts", learning.procedures)):
+        at_baseline = True
+        for name, collection in () if view_unchanged and view_unchanged(tenant_id) else (
+                                ("episodes", learning.trajectories),
+                                ("artifacts", learning.lessons),
+                                ("artifacts", learning.procedures)):
             unmodified_check = getattr(learning, "_item_unmodified_from_baseline", None)
             for item in collection.values():
                 if item.tenant_id != tenant_id:
                     continue
                 if unmodified_check is not None and unmodified_check(tenant_id, name, item):
                     continue
+                at_baseline = False
                 row = item.to_record()
                 if name == "episodes" and item.id in learning.attributions:
                     row["failure_attribution"] = learning.attributions[item.id].to_dict()
@@ -85,6 +90,9 @@ def migrate_legacy_learning(runtime, learning: LearningSystem, tenant_id: str) -
             # compatibility view from the current owner, but avoid a no-op
             # guarded write and two additional full learning-state copies.
             learning._refresh(tenant_id, before)
+            mark = learning._view_mark(tenant_id, before) if at_baseline and view_unchanged else None
+            if mark is not None:
+                learning.__dict__.setdefault("_unchanged_views", {})[tenant_id] = mark
             return {"archived": 0}
         learning.persist_native([tenant_id])
     else:

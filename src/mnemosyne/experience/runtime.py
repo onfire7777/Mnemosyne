@@ -1616,9 +1616,9 @@ class LearningRuntime:
                 raise ValueError("captured source does not match the observed turn")
             supplied.append(source)
         receipts = [state["receipts"][key] for key in (receipt_ids or [])]
-        used = {
+        used = {  # read-only scans use raw rows; copy-on-write wrapping is for writes
             key
-            for episode in state["episodes"].values()
+            for episode in dict.values(state["episodes"])
             for key in episode["receipt_ids"]
         }
         if len({r["id"] for r in receipts}) != len(receipts):
@@ -1632,7 +1632,7 @@ class LearningRuntime:
                 raise ValueError("receipt belongs to a different turn")
         previous = [
             e
-            for e in state["episodes"].values()
+            for e in dict.values(state["episodes"])
             if e["session_id"] == session_id
             and e["user_id"] == user_id
             and not e.get("feedback_for_episode_id")
@@ -1903,7 +1903,7 @@ class LearningRuntime:
             "reward": None,
             "rpe": None,
             "turn_index": len(
-                [e for e in state["episodes"].values()
+                [e for e in dict.values(state["episodes"])
                  if e["session_id"] == session_id and not e.get("feedback_for_episode_id")]
             ),
         }).to_record()
@@ -1933,16 +1933,16 @@ class LearningRuntime:
         def observe(current):
             if observation_key is not None and observation_key in current["episodes"]:
                 return observation_key, None, True
-            if any(
+            if any(  # read-only scans use raw rows; copy-on-write wrapping is for writes
                 receipt_id in row["receipt_ids"]
-                for row in current["episodes"].values()
+                for row in dict.values(current["episodes"])
                 for receipt_id in episode["receipt_ids"]
             ):
                 raise ValueError("receipt was consumed concurrently")
             feedback_id = None
             if feedback is not None:
                 latest = max(
-                    (row for row in current["episodes"].values()
+                    (row for row in dict.values(current["episodes"])
                      if row["session_id"] == session_id and row["user_id"] == user_id
                      and not row.get("feedback_for_episode_id")),
                     key=lambda row: (row["created_at"], row["id"]), default=None,
@@ -3059,7 +3059,7 @@ class LearningRuntime:
 
     def expire(self, tenant_id: str) -> None:
         open_rows = self._open_episodes_sqlite(tenant_id)
-        episodes = open_rows if open_rows is not None else self.writer.read(tenant_id)["episodes"].values()
+        episodes = open_rows if open_rows is not None else dict.values(self.writer.read(tenant_id)["episodes"])
         for episode in episodes:
             if (
                 episode["status"] == "open"
@@ -3069,7 +3069,7 @@ class LearningRuntime:
 
     def end_session(self, tenant_id: str, session_id: str) -> dict:
         open_rows = self._open_episodes_sqlite(tenant_id)
-        episodes = open_rows if open_rows is not None else self.writer.read(tenant_id)["episodes"].values()
+        episodes = open_rows if open_rows is not None else dict.values(self.writer.read(tenant_id)["episodes"])
         for episode in episodes:
             if episode["session_id"] == session_id and episode["status"] == "open":
                 self.resolve(tenant_id, episode["id"], expired=True)

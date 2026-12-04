@@ -123,7 +123,7 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
         return task, query, None
     candidates = []
     proposal_candidates = []
-    for episode in state["episodes"].values():
+    for episode in dict.values(state["episodes"]):  # read-only: skip copy-on-write wrapping
         if (
             episode.get("tenant_id") != tenant_id or episode.get("user_id") != user_id
             or episode.get("status") not in {"open", "resolved"}

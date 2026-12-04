@@ -1063,6 +1063,66 @@ CREATE POLICY learning_policy_state_tenant_isolation ON learning_policy_state
   USING (tenant_id = mnemosyne_current_tenant())
   WITH CHECK (tenant_id = mnemosyne_current_tenant());
 
+-- Per-row learning change log (keys only): a cached learning snapshot patches
+-- the rows other connections changed instead of reloading every row.
+CREATE TABLE IF NOT EXISTS learning_revisions (
+  tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  revision BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS learning_changes (
+  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  record_table TEXT NOT NULL,
+  record_key TEXT NOT NULL,
+  revision BIGINT NOT NULL,
+  PRIMARY KEY (tenant_id, record_table, record_key)
+);
+CREATE INDEX IF NOT EXISTS learning_changes_revision_idx ON learning_changes (tenant_id, revision);
+ALTER TABLE learning_revisions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE learning_revisions FORCE ROW LEVEL SECURITY;
+ALTER TABLE learning_changes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE learning_changes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS learning_revisions_tenant ON learning_revisions;
+CREATE POLICY learning_revisions_tenant ON learning_revisions
+  USING (tenant_id = mnemosyne_current_tenant()) WITH CHECK (tenant_id = mnemosyne_current_tenant());
+DROP POLICY IF EXISTS learning_changes_tenant ON learning_changes;
+CREATE POLICY learning_changes_tenant ON learning_changes
+  USING (tenant_id = mnemosyne_current_tenant()) WITH CHECK (tenant_id = mnemosyne_current_tenant());
+
+CREATE OR REPLACE FUNCTION mnemosyne_record_learning_change()
+RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  change_tenant UUID;
+  change_key TEXT;
+  next_revision BIGINT;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    change_tenant := OLD.tenant_id;
+    change_key := OLD.record_key;
+  ELSE
+    change_tenant := NEW.tenant_id;
+    change_key := NEW.record_key;
+  END IF;
+  INSERT INTO learning_revisions(tenant_id, revision) VALUES (change_tenant, 1)
+    ON CONFLICT(tenant_id) DO UPDATE SET revision = learning_revisions.revision + 1
+    RETURNING revision INTO next_revision;
+  INSERT INTO learning_changes(tenant_id, record_table, record_key, revision)
+    VALUES (change_tenant, TG_TABLE_NAME, change_key, next_revision)
+    ON CONFLICT(tenant_id, record_table, record_key) DO UPDATE SET revision = EXCLUDED.revision;
+  RETURN NULL;
+END;
+$$;
+
+DO $$
+DECLARE learning_table TEXT;
+BEGIN
+  FOREACH learning_table IN ARRAY ARRAY['learning_receipts', 'learning_episodes', 'learning_credit',
+      'learning_stats', 'learning_artifacts', 'learning_defects', 'learning_policy_state'] LOOP
+    EXECUTE format('DROP TRIGGER IF EXISTS learning_change ON %I', learning_table);
+    EXECUTE format('CREATE TRIGGER learning_change AFTER INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION mnemosyne_record_learning_change()', learning_table);
+  END LOOP;
+END;
+$$;
+
 -- Transactional source revisions serialize tenant source changes before commit.
 -- A BIGSERIAL audit cursor alone can skip a transaction that commits out of order.
 CREATE TABLE IF NOT EXISTS memory_source_revisions (
@@ -1165,13 +1225,16 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_app') THEN
     GRANT SELECT, INSERT, UPDATE ON memory_source_revisions TO mnemosyne_app;
     GRANT SELECT, INSERT, DELETE ON memory_source_changes TO mnemosyne_app;
+    GRANT SELECT, INSERT, UPDATE ON learning_revisions, learning_changes TO mnemosyne_app;
     GRANT SELECT, INSERT, UPDATE, DELETE ON isotonic_calibrators TO mnemosyne_app;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_consolidator') THEN
     GRANT SELECT, INSERT, UPDATE, DELETE ON memory_source_revisions, memory_source_changes, isotonic_calibrators TO mnemosyne_consolidator;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON learning_revisions, learning_changes TO mnemosyne_consolidator;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_readonly') THEN
     GRANT SELECT ON memory_source_revisions, memory_source_changes, isotonic_calibrators TO mnemosyne_readonly;
+    GRANT SELECT ON learning_revisions, learning_changes TO mnemosyne_readonly;
   END IF;
 END;
 $$;
