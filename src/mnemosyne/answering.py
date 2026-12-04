@@ -895,9 +895,23 @@ class GroundedAnswerOrchestrator:
         if assembled.abstained:
             verifier = PremiseConsistencyVerifier()
             try:
-                # shortcut: re-checks every row the caller may read, O(tenant evidence) per abstention; pass retrieval candidates instead if abstentions get slow
+                # Check the premise against the question's own retrieval candidates,
+                # bounded by deep_top_k rather than tenant size.
+                retrieved = self.engine.retrieve(
+                    request.question,
+                    tenant_id=request.context.tenant_id,
+                    branch=request.context.branch,
+                    deep=True,
+                    filt=request.context.to_filter(),
+                    record_access=False,
+                )
+                candidates = {
+                    str(cid)
+                    for hit in retrieved.hits
+                    for cid in ((hit.id,) if hit.kind == "evidence" else hit.provenance)
+                }
                 evidence_pool = list(
-                    self._authorized_rows(request.context, None).values()
+                    self._authorized_rows(request.context, candidates).values()
                 )
             except Exception:
                 evidence_pool = []

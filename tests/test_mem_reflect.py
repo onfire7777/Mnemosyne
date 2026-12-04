@@ -104,3 +104,21 @@ def test_assembly_uses_the_question_and_truncates_instead_of_failing_on_busy_sto
     # A deny-term question with no hop-0 anchor still retrieves by the question itself.
     policy = orchestrator.assemble(AnswerRequest("What is our refund policy?", context))
     assert refund in {row.cid for row in policy.evidence}
+
+
+def test_abstention_premise_check_does_not_scan_the_whole_tenant(monkeypatch):
+    engine = LocalMemoryEngine()
+    for index in range(400):
+        _seed(engine, f"Entry {index} records a quiet afternoon walk number {index}.")
+    calls = 0
+    original = engine.get_evidence
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "get_evidence", counting)
+    result = _answer(engine, "zqxv?", RecordingReader())
+    assert result.abstained is True
+    assert calls < 400
