@@ -33,7 +33,7 @@ import runtime as _runtime  # noqa: E402
 from runtime import AGENT, ROOT, STATE, configure_retrieval, invoke, open_facade  # noqa: E402
 
 TENANT = getattr(_runtime, 'TENANT', os.environ.get('MNEMOSYNE_TENANT', 'personal'))
-USER = getattr(_runtime, 'USER', os.environ.get('MNEMOSYNE_USER', 'jake'))
+USER = getattr(_runtime, 'USER', os.environ.get('MNEMOSYNE_USER'))
 
 def _is_unix_socket_provider(provider):
     if provider is None:

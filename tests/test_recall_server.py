@@ -184,6 +184,7 @@ def test_runtime_template_preserves_antigravity_and_normalizes_local_unix(tmp_pa
     for key in tuple(os.environ):
         if key.startswith("MNEMOSYNE_"):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MNEMOSYNE_USER", "jake")  # the runtime has no default owner
 
     rt_path = Path(__file__).resolve().parents[1] / "integrations/codex/runtime_template.py"
     spec = importlib.util.spec_from_file_location("runtime_template_under_test", rt_path)

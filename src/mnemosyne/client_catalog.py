@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -188,12 +190,114 @@ def client_recipe(client: str, command: str, args: list[str], *, name: str = "mn
         recipe["instructions"] = ("Use a personal gateway whose agents may access this owner's memory, "
                                   "its settings file, and an executable reachable on its host. "
                                   "Run openclaw mcp doctor " + name + " --probe to check it.")
-    elif client == "claude-code":
-        # Not installed here: the hook needs the local host's runtime.py and recall server.
-        recipe["instructions"] += (" On a local host install, run integrations/codex/install.py with --claude-hooks "
-                                   "to add the UserPromptSubmit and Stop memory hooks (integrations/claude_code/hook.py) "
-                                   "to ~/.claude/settings.json; without it the installer prints the hook entries.")
+    elif client in HOOK_CLIENTS:
+        recipe["instructions"] += (" Add --hooks for automatic memory: recall before each prompt and capture after "
+                                   "each reply (UserPromptSubmit and Stop hooks in " + str(hook_settings_path(client))
+                                   + "); 'mneme profile disconnect " + client + "' removes them.")
     return recipe
+
+
+HOOK_CLIENTS = ("claude-code", "codex")
+
+
+def hook_settings_path(client: str) -> Path:
+    """Where the client reads user-level lifecycle hooks."""
+    if client == "codex":
+        return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "hooks.json"
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+
+
+def _hook_profile(hook, client: str) -> Path | None:
+    """--profile of a `mnemosyne.profile_cli hook <client>` command entry, else None."""
+    try:
+        argv = shlex.split(hook.get("command", "")) if isinstance(hook, dict) else []
+    except (ValueError, AttributeError):
+        return None
+    if not any(argv[i:i + 3] == ["mnemosyne.profile_cli", "hook", client] for i in range(len(argv))):
+        return None
+    profile = dict(zip(argv, argv[1:])).get("--profile")
+    return Path(profile).resolve() if profile else None
+
+
+def update_hooks(client: str, profile: Path, command: str | None, *, path: Path | None = None) -> dict:
+    """Install (command) or remove (None) this profile's memory hooks. Other hooks stay; the file is backed up
+    before it changes. A hook for another profile is refused: two would inject two memories into each prompt."""
+    from mnemosyne.hosts.profile_hooks import EVENTS
+    from mnemosyne.storage import _atomic_write_bytes
+
+    destination = Path(path or hook_settings_path(client)).expanduser().resolve()
+    profile = profile.resolve()
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(destination.with_name(destination.name + ".mnemosyne.lock"), timeout=10):
+        original = destination.read_text(encoding="utf-8-sig") if destination.is_file() else ""
+        data = json.loads(original) if original.strip() else {}
+        hooks = data.get("hooks", {}) if isinstance(data, dict) else None
+        if not isinstance(hooks, dict) or not all(isinstance(groups, list) for groups in hooks.values()):
+            raise ValueError(f"{destination} must hold a JSON object whose hooks map events to lists.")
+        current = json.loads(json.dumps(hooks))
+        for event, timeout in EVENTS.items():
+            desired = {"type": "command", "command": command, "timeout": timeout} if command is not None else None
+            groups, found = [], False
+            for group in hooks.get(event, []):
+                inner = group.get("hooks") if isinstance(group, dict) else None
+                if not isinstance(inner, list):
+                    groups.append(group)
+                    continue
+                kept = []
+                for hook in inner:
+                    other = _hook_profile(hook, client)
+                    if desired and other is not None and other != profile:
+                        raise ValueError(f"{destination} already has Mnemosyne hooks for {other}. Run "
+                                         f"'mneme profile disconnect {client} --profile {other}' first.")
+                    if other != profile or (hook == desired and not found):
+                        found = found or other == profile
+                        kept.append(hook)
+                if kept or not inner:
+                    groups.append({**group, "hooks": kept})
+            if desired and not found:
+                groups.append({"hooks": [desired]})
+            if groups:
+                hooks[event] = groups
+            else:
+                hooks.pop(event, None)
+        status = "already-configured" if command is not None else "not-configured"
+        if hooks != current:
+            data["hooks"] = hooks
+            if destination.is_file():
+                shutil.copy2(destination, destination.with_name(destination.name + ".mnemosyne-backup"))
+            _atomic_write_bytes(destination, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            status = "configured" if command is not None else "removed"
+    result = {"client": client, "hooks_path": str(destination), "hooks_status": status}
+    if client == "codex" and command is not None:
+        result["features"] = _enable_codex_hooks(destination.with_name("config.toml"))
+        result["hooks_instructions"] = "Restart Codex and trust the Mnemosyne hooks when it asks."
+    return result
+
+
+def _enable_codex_hooks(config: Path) -> str:
+    """Turn on Codex's hooks feature ([features] hooks = true); an explicit false is the user's choice."""
+    with exclusive_file_lock(config.with_name(config.name + ".mnemosyne.lock"), timeout=10):
+        source = config.read_text(encoding="utf-8") if config.is_file() else ""
+        features = tomllib.loads(source).get("features", {})
+        if isinstance(features, dict) and features.get("hooks") is True:
+            return "already-enabled"
+        if isinstance(features, dict) and "hooks" in features:
+            raise ValueError(f"Codex hooks are turned off in {config}. Set hooks = true under [features].")
+        header = re.search(r"^\[features\][ \t]*(?:#.*)?$", source, re.M)
+        if header:
+            updated = source[:header.end()] + "\nhooks = true" + source[header.end():]
+        elif "features" not in tomllib.loads(source):
+            updated = source + ("\n" if source and not source.endswith("\n") else "") + "\n[features]\nhooks = true\n"
+        else:
+            updated = None
+        if updated is None or tomllib.loads(updated).get("features", {}).get("hooks") is not True:
+            raise ValueError(f"Add hooks = true under [features] in {config} to let Codex run hooks.")
+        if config.is_file():
+            shutil.copy2(config, config.with_name(config.name + ".mnemosyne-backup"))
+        from mnemosyne.storage import _atomic_write_bytes
+
+        _atomic_write_bytes(config, updated.encode("utf-8"))
+    return "enabled"
 
 
 def _recipe(client: str, entry: dict, name: str, platform: str) -> dict:

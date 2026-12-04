@@ -105,14 +105,14 @@ git clone https://github.com/onfire7777/Mnemosyne.git
 cd Mnemosyne
 uv sync --locked --extra mcp --extra native
 uv run --locked --extra mcp mneme profile init
-uv run --locked --extra mcp mneme profile connect claude-code
-uv run --locked --extra mcp mneme profile connect codex
+uv run --locked --extra mcp mneme profile connect claude-code --hooks
+uv run --locked --extra mcp mneme profile connect codex --hooks
 uv run --locked --extra mcp mneme profile doctor
 ```
 
 `--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra.
 
-Reopen the connected clients. In Claude Code, ask Mnemosyne to remember a fictional workshop name. In Codex, ask Mnemosyne for the name and its source. To add Hermes or Gemini CLI, run the same connect command with `hermes` or `gemini-cli`. [Shared profile guide](docs/shared-profiles.md)
+`--hooks` adds automatic memory: recall before each prompt and capture after each reply. Without it the clients use memory only when the agent calls a tool; `mneme profile disconnect <client>` removes the hooks. Reopen the connected clients. In Claude Code, ask Mnemosyne to remember a fictional workshop name. In Codex, ask Mnemosyne for the name and its source. To add Hermes or Gemini CLI, run the same connect command with `hermes` or `gemini-cli`. [Shared profile guide](docs/shared-profiles.md)
 
 The profile searches by keyword plus hashing vectors until you enable a local embedding model, so a question worded differently from a memory can miss it. To add one (a one-time download, then fully offline): `uv sync --locked --extra mcp --extra semantic`, then `uv run --locked --extra mcp --extra semantic mneme profile embeddings enable --yes`. [Semantic recall](docs/shared-profiles.md#semantic-recall)
 
