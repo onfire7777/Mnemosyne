@@ -33,6 +33,9 @@ from mnemosyne.security import SecurityPolicy
 
 SCHEMA = "mnemosyne.automatic-knowledge/v1"
 _TAG = "automatic-knowledge"
+# Every automatic page is read: a cap would hide the topics whose paths sort last.
+# shortcut: one bound instead of paging, raise it (or page by path) past this many pages.
+_ALL_PAGES = 1_000_000
 _PRONOUNS = {"i", "me", "my", "we", "our", "you", "your", "it", "this", "that", "they", "he", "she"}
 _SECTIONS = ("Decisions", "Preferences and constraints", "Known failure modes", "Pending commitments",
              "Established facts", "Observed configuration", "Observed facts",
@@ -484,7 +487,7 @@ def _cached_knowledge_pages(engine: Any, tenant_id: str, branch: str) -> list[tu
         entry = cache.get(cache_key)
         if entry is not None and entry[0] == watermark:
             return entry[1]
-    pages = engine.knowledge_page_list(tenant_id, branch, tags=[_TAG], status="all", limit=1000)
+    pages = engine.knowledge_page_list(tenant_id, branch, tags=[_TAG], status="all", limit=_ALL_PAGES)
     prepared: list[tuple[Any, set[str], set[str]]] = []
     for page in pages:
         content = " ".join(str(c.get(key, "")) for c in page.maintenance.get("claims", [])
@@ -802,7 +805,7 @@ class KnowledgeMaintenanceWorker:
             deadline = monotonic() + self.max_seconds
             report["discovery_complete"] = self._discover(deadline)
             pages = [p for p in self.engine.knowledge_page_list(self.context.tenant_id, self.context.branch,
-                      tags=[_TAG], status="all", limit=1000) if p.user_id == self.context.user_id]
+                      tags=[_TAG], status="all", limit=_ALL_PAGES) if p.user_id == self.context.user_id]
             existing, report["merged"] = self._coalesce(pages, deadline)
             topics: dict[str, list[str]] = defaultdict(list)
             titles = {}

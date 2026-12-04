@@ -124,3 +124,21 @@ def test_changed_knowledge_topic_is_rebuilt_on_the_next_tick(tmp_path):
     pages = read_knowledge_context(store, context, "What OS does Server07 run?")
     assert pages and "Fedora" in pages[0]["text"]
     store.close()
+
+
+def test_knowledge_page_list_filters_tags_and_prefix_before_limit(engine):
+    from mnemosyne.knowledge_pages import KnowledgePage
+    from mnemosyne.models import Evidence
+
+    cid = engine.append_evidence(Evidence("t", "u", "user", "chat", "Atlas runs Debian.", trust_tier=1))
+    for index in range(12):
+        tagged = index >= 8  # the tagged pages sort last
+        engine.knowledge_page_create(KnowledgePage(
+            tenant_id="t", user_id="u", page_id=f"kp-{index:02d}",
+            path=f"{'b' if tagged else 'a'}/page-{index:02d}", title=f"Page {index}",
+            content_markdown="Atlas runs Debian.", source_evidence_cids=[cid],
+            tags=["wanted"] if tagged else []))
+    pages = engine.knowledge_page_list("t", tags=["wanted"], status="all", limit=3)
+    assert [p.page_id for p in pages] == ["kp-08", "kp-09", "kp-10"]
+    assert [p.page_id for p in engine.knowledge_page_list("t", path_prefix="b", status="all", limit=2)] == [
+        "kp-08", "kp-09"]
