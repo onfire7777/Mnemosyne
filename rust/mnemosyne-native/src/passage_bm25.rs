@@ -3,7 +3,7 @@
 //! Matches `mnemosyne.passages.PassageIndex` scoring, stemming, subpassage
 //! extraction (speaker rounds/turns, paragraphs, 3-sentence sliding windows),
 //! and incremental `add_text` semantics while running cold builds in parallel
-//! across cores and persisting a compact binary sidecar (`MNPB` v1) verified by
+//! across cores and persisting a compact binary sidecar (`MNPB`, see `SIDECAR_VERSION`) verified by
 //! per-document `(session_id, blake2b-128)` digests on reload.
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use crate::tokenize::for_each_term;
 type Blake2b128 = Blake2b<U16>;
 
 const SIDECAR_MAGIC: &[u8; 4] = b"MNPB";
-const SIDECAR_VERSION: u32 = 1;
+const SIDECAR_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // Digest & Unicode-aware tokenizer (parity with mnemosyne.text._tokenize_pure)
@@ -118,88 +118,6 @@ fn for_each_term_any(text: &str, mut f: impl FnMut(&str)) {
             }
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Passage stemmer — exact port of normalise_query_term + _stem_passage_token
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn ends_with_protected_s(t: &str) -> bool {
-    t.ends_with("ss")
-        || t.ends_with("us")
-        || t.ends_with("is")
-        || t.ends_with("as")
-        || t.ends_with("os")
-        || t.ends_with("yes")
-        || t.ends_with("was")
-        || t.ends_with("has")
-        || t.ends_with("his")
-}
-
-#[inline]
-fn normalise_query_term_rust(tok: &str) -> String {
-    match tok {
-        "owned" | "owning" | "owns" => return "own".to_owned(),
-        "notifications" | "notification" | "notified" | "notifies" | "notify" => {
-            return "notify".to_owned()
-        }
-        "co2" => return "carbon".to_owned(),
-        _ => {}
-    }
-    let char_len = tok.chars().count();
-    for suffix in ["ingly", "edly", "ing", "ied", "ies", "ed", "es", "s"] {
-        if char_len > suffix.len() + 3 && tok.ends_with(suffix) {
-            let base = &tok[..tok.len() - suffix.len()];
-            return if suffix == "ies" || suffix == "ied" {
-                let mut out = String::with_capacity(base.len() + 1);
-                out.push_str(base);
-                out.push('y');
-                out
-            } else {
-                base.to_owned()
-            };
-        }
-    }
-    if char_len == 4 && tok.ends_with('s') && !ends_with_protected_s(tok) {
-        return tok[..tok.len() - 1].to_owned();
-    }
-    tok.to_owned()
-}
-
-pub(crate) fn stem_passage_token_rust(tok: &str) -> String {
-    let mut t = normalise_query_term_rust(tok);
-    match t.as_str() {
-        "bought" => t = "buy".to_owned(),
-        "went" => t = "go".to_owned(),
-        "took" | "taken" => t = "take".to_owned(),
-        "spent" => t = "spend".to_owned(),
-        "made" => t = "make".to_owned(),
-        "gave" | "given" => t = "give".to_owned(),
-        "ate" | "eaten" => t = "eat".to_owned(),
-        "saw" | "seen" => t = "see".to_owned(),
-        "got" | "gotten" => t = "get".to_owned(),
-        "sold" => t = "sell".to_owned(),
-        "ran" => t = "run".to_owned(),
-        "drove" | "driven" => t = "drive".to_owned(),
-        "flew" | "flown" => t = "fly".to_owned(),
-        "met" => t = "meet".to_owned(),
-        "paid" => t = "pay".to_owned(),
-        "wore" | "worn" => t = "wear".to_owned(),
-        _ => {}
-    }
-    let mut char_len = t.chars().count();
-    if char_len == 4 && t.ends_with('s') && !ends_with_protected_s(&t) {
-        t.pop();
-        char_len -= 1;
-    }
-    if char_len >= 4
-        && t.ends_with('e')
-        && !(t.ends_with("ee") || t.ends_with("ie") || t.ends_with("ye") || t.ends_with("oe"))
-    {
-        t.pop();
-    }
-    t
 }
 
 // ---------------------------------------------------------------------------
@@ -481,11 +399,10 @@ fn extract_rounds_and_turns(text: &str) -> ExtractedSubpassages {
 
 struct TermBag {
     exact: HashMap<String, u32>,
-    stems: HashMap<String, u32>,
     len: u32,
 }
 
-fn count_and_stem(text: &str) -> TermBag {
+fn count_terms(text: &str) -> TermBag {
     let mut exact: HashMap<String, u32> = HashMap::new();
     let mut len: u32 = 0;
     for_each_term_any(text, |tok| {
@@ -496,12 +413,36 @@ fn count_and_stem(text: &str) -> TermBag {
             exact.insert(tok.to_owned(), 1);
         }
     });
-    let mut stems: HashMap<String, u32> = HashMap::with_capacity(exact.len());
-    for (term, &cnt) in &exact {
-        let st = stem_passage_token_rust(term);
-        *stems.entry(st).or_insert(0) += cnt;
+    TermBag { exact, len }
+}
+
+/// Stems come from Python's `_stem_passage_token` (the single stemmer), via
+/// `stem_map`, so native and pure indexes share one stem vocabulary.
+fn stem_counts<'a>(
+    terms: impl Iterator<Item = (&'a String, u32)>,
+    stem_map: &HashMap<String, String>,
+) -> HashMap<String, u32> {
+    let mut stems: HashMap<String, u32> = HashMap::new();
+    for (term, cnt) in terms {
+        let st = stem_map.get(term).unwrap_or(term);
+        *stems.entry(st.clone()).or_insert(0) += cnt;
     }
-    TermBag { exact, stems, len }
+    stems
+}
+
+fn stem_sub_counts(
+    exact: &[(String, u32, u32)],
+    stem_map: &HashMap<String, String>,
+) -> Vec<(String, u32, u32)> {
+    let mut stems: HashMap<(&String, u32), u32> = HashMap::new();
+    for (term, idx, cnt) in exact {
+        let st = stem_map.get(term).unwrap_or(term);
+        *stems.entry((st, *idx)).or_insert(0) += cnt;
+    }
+    stems
+        .into_iter()
+        .map(|((st, idx), cnt)| (st.clone(), idx, cnt))
+        .collect()
 }
 
 struct DocIndexed {
@@ -509,6 +450,7 @@ struct DocIndexed {
     doc_len: u32,
     user_len: u32,
     exact: HashMap<String, u32>,
+    user_exact: Option<HashMap<String, u32>>,
     stems: HashMap<String, u32>,
     user_stems: HashMap<String, u32>,
     round_lens: Vec<u32>,
@@ -521,16 +463,51 @@ struct DocIndexed {
     total_turn_len: u64,
 }
 
+impl DocIndexed {
+    fn terms(&self) -> impl Iterator<Item = &String> {
+        self.exact
+            .keys()
+            .chain(self.user_exact.iter().flat_map(|u| u.keys()))
+            .chain(self.round_exact.iter().map(|(t, _, _)| t))
+            .chain(self.turn_exact.iter().map(|(t, _, _)| t))
+    }
+
+    fn apply_stems(&mut self, stem_map: &HashMap<String, String>) {
+        self.stems = stem_counts(self.exact.iter().map(|(t, &c)| (t, c)), stem_map);
+        self.user_stems = match &self.user_exact {
+            None => self.stems.clone(),
+            Some(u) => stem_counts(u.iter().map(|(t, &c)| (t, c)), stem_map),
+        };
+        self.round_stem = stem_sub_counts(&self.round_exact, stem_map);
+        self.turn_stem = stem_sub_counts(&self.turn_exact, stem_map);
+    }
+}
+
+/// Adds Python stems for every term of `doc` missing from `stem_map`.
+fn extend_stem_map(
+    stem_map: &mut HashMap<String, String>,
+    doc: &DocIndexed,
+    stem_fn: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    for term in doc.terms() {
+        if !stem_map.contains_key(term) {
+            let st: String = stem_fn.call1((term.as_str(),))?.extract()?;
+            stem_map.insert(term.clone(), st);
+        }
+    }
+    Ok(())
+}
+
 fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
     let digest = digest_text(raw_text);
-    let main_bag = count_and_stem(norm_text);
+    let main_bag = count_terms(norm_text);
     let doc_len = main_bag.len;
 
-    let (user_stems, user_len) = match extract_user_lines_rust(norm_text) {
-        None => (main_bag.stems.clone(), doc_len.max(1)),
+    let (user_exact, user_len) = match extract_user_lines_rust(norm_text) {
+        None => (None, doc_len.max(1)),
         Some(u_txt) => {
-            let ub = count_and_stem(&u_txt);
-            (ub.stems, ub.len.max(1))
+            let ub = count_terms(&u_txt);
+            (Some(ub.exact), ub.len.max(1))
         }
     };
 
@@ -543,7 +520,6 @@ fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
 
     let mut round_lens = Vec::with_capacity(subs.rounds.len());
     let mut round_exact = Vec::new();
-    let mut round_stem = Vec::new();
     let mut total_round_len: u64 = 0;
 
     for (r_idx, r_txt) in subs.rounds.iter().enumerate() {
@@ -551,7 +527,7 @@ fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
             id
         } else {
             let id = extra_bags.len();
-            extra_bags.push(count_and_stem(r_txt));
+            extra_bags.push(count_terms(r_txt));
             bag_cache.insert(r_txt.as_str(), id);
             id
         };
@@ -567,14 +543,10 @@ fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
         for (term, &cnt) in &bag.exact {
             round_exact.push((term.clone(), ri, cnt));
         }
-        for (st, &cnt) in &bag.stems {
-            round_stem.push((st.clone(), ri, cnt));
-        }
     }
 
     let mut turn_lens = Vec::with_capacity(subs.turns.len());
     let mut turn_exact = Vec::new();
-    let mut turn_stem = Vec::new();
     let mut total_turn_len: u64 = 0;
 
     for (t_idx, t_txt) in subs.turns.iter().enumerate() {
@@ -582,7 +554,7 @@ fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
             id
         } else {
             let id = extra_bags.len();
-            extra_bags.push(count_and_stem(t_txt));
+            extra_bags.push(count_terms(t_txt));
             bag_cache.insert(t_txt.as_str(), id);
             id
         };
@@ -598,9 +570,6 @@ fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
         for (term, &cnt) in &bag.exact {
             turn_exact.push((term.clone(), ti, cnt));
         }
-        for (st, &cnt) in &bag.stems {
-            turn_stem.push((st.clone(), ti, cnt));
-        }
     }
 
     DocIndexed {
@@ -608,14 +577,15 @@ fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
         doc_len,
         user_len,
         exact: main_bag.exact,
-        stems: main_bag.stems,
-        user_stems,
+        user_exact,
+        stems: HashMap::new(),
+        user_stems: HashMap::new(),
         round_lens,
         turn_lens,
         round_exact,
-        round_stem,
+        round_stem: Vec::new(),
         turn_exact,
-        turn_stem,
+        turn_stem: Vec::new(),
         total_round_len,
         total_turn_len,
     }
@@ -655,7 +625,7 @@ fn damerau_levenshtein_le_one(a: &str, b: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Compact binary sidecar codec (`MNPB` v1)
+// Compact binary sidecar codec (`MNPB`, see `SIDECAR_VERSION`)
 // ---------------------------------------------------------------------------
 
 fn write_u32(buf: &mut Vec<u8>, v: u32) {
@@ -789,6 +759,8 @@ pub struct NativePassageIndex {
     total_rounds: u64,
     total_turn_length: u64,
     total_turns: u64,
+    // Python stems per exact term; a cache, not persisted in the sidecar.
+    stem_map: HashMap<String, String>,
 }
 
 impl NativePassageIndex {
@@ -928,12 +900,13 @@ impl NativePassageIndex {
 #[pymethods]
 impl NativePassageIndex {
     #[new]
-    #[pyo3(signature = (raw_texts, norm_texts, session_ids))]
+    #[pyo3(signature = (raw_texts, norm_texts, session_ids, stem_fn))]
     pub fn new(
         py: Python<'_>,
         raw_texts: Vec<String>,
         norm_texts: Vec<String>,
         session_ids: Vec<String>,
+        stem_fn: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
         if raw_texts.len() != norm_texts.len() || raw_texts.len() != session_ids.len() {
             return Err(PyValueError::new_err(
@@ -941,7 +914,7 @@ impl NativePassageIndex {
             ));
         }
         let n = raw_texts.len();
-        let docs: Vec<DocIndexed> = py.detach(|| {
+        let mut docs: Vec<DocIndexed> = py.detach(|| {
             if n >= 16 {
                 raw_texts
                     .par_iter()
@@ -977,20 +950,40 @@ impl NativePassageIndex {
             total_rounds: 0,
             total_turn_length: 0,
             total_turns: 0,
+            stem_map: HashMap::new(),
         };
+        for doc in &docs {
+            extend_stem_map(&mut index.stem_map, doc, stem_fn)?;
+        }
+        let stem_map = &index.stem_map;
+        py.detach(|| {
+            if n >= 16 {
+                docs.par_iter_mut().for_each(|d| d.apply_stems(stem_map));
+            } else {
+                docs.iter_mut().for_each(|d| d.apply_stems(stem_map));
+            }
+        });
         for (i, (sid, doc)) in session_ids.into_iter().zip(docs.into_iter()).enumerate() {
             index.append_doc_indexed(i as u32, sid, doc);
         }
         Ok(index)
     }
 
-    pub fn add_text(&mut self, raw_text: &str, norm_text: &str, session_id: String) -> (u32, u32) {
-        let doc = index_one_doc(raw_text, norm_text);
+    pub fn add_text(
+        &mut self,
+        raw_text: &str,
+        norm_text: &str,
+        session_id: String,
+        stem_fn: &Bound<'_, PyAny>,
+    ) -> PyResult<(u32, u32)> {
+        let mut doc = index_one_doc(raw_text, norm_text);
+        extend_stem_map(&mut self.stem_map, &doc, stem_fn)?;
+        doc.apply_stems(&self.stem_map);
         let t_len = doc.doc_len;
         let u_len = doc.user_len;
         let idx = self.lengths.len() as u32;
         self.append_doc_indexed(idx, session_id, doc);
-        (t_len, u_len)
+        Ok((t_len, u_len))
     }
 
     pub fn len(&self) -> usize {
@@ -1290,7 +1283,7 @@ impl NativePassageIndex {
         self.turn_stem_postings.clone()
     }
 
-    /// Serialize to compact binary sidecar bytes (`MNPB` v1). Stores NO raw passage text.
+    /// Serialize to compact binary sidecar bytes (`MNPB`, see `SIDECAR_VERSION`). Stores NO raw passage text.
     pub fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let bytes = py.detach(|| {
             let mut buf: Vec<u8> = Vec::with_capacity(65_536);
@@ -1433,6 +1426,7 @@ impl NativePassageIndex {
                 total_rounds,
                 total_turn_length,
                 total_turns,
+                stem_map: HashMap::new(),
             })
         })
     }
@@ -1441,20 +1435,6 @@ impl NativePassageIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stemmer_matches_python_rules() {
-        assert_eq!(stem_passage_token_rust("owned"), "own");
-        assert_eq!(stem_passage_token_rust("notifications"), "notify");
-        assert_eq!(stem_passage_token_rust("co2"), "carbon");
-        assert_eq!(stem_passage_token_rust("bought"), "buy");
-        assert_eq!(stem_passage_token_rust("taken"), "tak");
-        assert_eq!(stem_passage_token_rust("cats"), "cat");
-        assert_eq!(stem_passage_token_rust("baking"), "baking");
-        assert_eq!(stem_passage_token_rust("playing"), "play");
-        assert_eq!(stem_passage_token_rust("cities"), "citi");
-        assert_eq!(stem_passage_token_rust("stories"), "story");
-    }
 
     #[test]
     fn speaker_prefix_matches_dialogue() {
