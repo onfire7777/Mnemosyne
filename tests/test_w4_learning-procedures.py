@@ -232,3 +232,63 @@ def test_unverifiable_dream_associations_are_not_queued_purged_or_reinjected():
     assert "dream:legacy" not in runtime.writer.read("t")["policy"]["hypotheses"]
     context = runtime.prepare_context("t", "u", "q1", query, [])
     assert "may relate to" not in json.dumps(context["verification_requests"])
+
+
+def _environment_runtime(files, failed, runner="unittest"):
+    engine = LocalMemoryEngine()
+    calls = []
+    engine._learning_configuration = {"environment_experiment_proposer": lambda **payload: calls.append(payload)}
+    runtime = LearningRuntime(engine)
+    environment = {"version": 1, "kind": "python", "runner": runner, "files": files,
+                   "tests": ["test_calc.py"], "original_failed_tests": failed}
+    receipt = runtime.prepare_context("t", "u", "s", "fix calc", ["checker"])
+    runtime.observe_turn("t", "u", "s", "fix calc", "", receipt_ids=[receipt["receipt_id"]],
+                         tool_events=[{"name": "checker", "source": "tool", "verdict": False, "output": "1 failed",
+                                       "check_id": "calc", "experiment_environment": environment}])
+    return runtime, calls
+
+
+def _single_miss(runtime):
+    from mnemosyne.experience.environment_experiments import environment_retry_pending
+
+    state = runtime.writer.read("t")
+    (miss,) = state["policy"]["environment_proposal_misses"].values()
+    assert not environment_retry_pending(state)
+    return miss
+
+
+def test_unreproducible_environment_failure_is_never_sent_to_the_proposer():
+    from mnemosyne.experience.environment_experiments import MAX_MISSES
+
+    files = {"calc.py": "def add(a, b): return a - b\n",
+             "test_calc.py": "import unittest\nimport mnemosyne_absent_package\nfrom calc import add\n"
+                             "class Tests(unittest.TestCase):\n def test_sum(self): self.assertEqual(add(3, 2), 5)\n"}
+    runtime, calls = _environment_runtime(files, ["test_calc.Tests.test_sum"])
+    runtime.consolidate("t")
+    miss = _single_miss(runtime)
+    assert not calls
+    assert miss["n"] == MAX_MISSES and miss["reason"] == "original_failure_not_reproduced"
+
+
+def test_missing_pytest_runner_is_never_sent_to_the_proposer(monkeypatch):
+    import importlib.util
+
+    from mnemosyne.experience import environment_experiments
+
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(environment_experiments.importlib.util, "find_spec",
+                        lambda name, *args: None if name == "pytest" else find_spec(name, *args))
+    files = {"calc.py": "def add(a, b): return a - b\n",
+             "test_calc.py": "from calc import add\ndef test_sum(): assert add(3, 2) == 5\n"}
+    runtime, calls = _environment_runtime(files, ["test_calc.py::test_sum"], runner="pytest")
+    runtime.consolidate("t")
+    assert not calls and _single_miss(runtime)["reason"] == "runner_unavailable"
+
+
+def test_sandbox_denied_process_spawn_is_inconclusive_not_a_rejection():
+    from mnemosyne.experience.environment_experiments import comparison
+
+    baseline = {"passed": 0, "failed": 1, "total": 1, "failed_tests": ["t"], "process_denied": True}
+    candidate = {**baseline}
+    assert comparison(baseline, candidate)["reason"] == "process_spawn_unsupported"
+    assert comparison({**baseline, "process_denied": False}, {**candidate, "process_denied": False})["status"] == "not_improved"
