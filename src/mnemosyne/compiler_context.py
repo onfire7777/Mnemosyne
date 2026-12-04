@@ -1134,6 +1134,52 @@ def _bracket_safe_truncate(
     return cand
 
 
+def _fit_snippet(text: str, query_words: set[str], max_chars: int) -> str:
+    """Whole text when it fits, else whole sentences that share query words, in source order.
+
+    Segments close only at bracket depth 0, so ``[ref:...]`` handles are never split; gaps are
+    marked with an ellipsis. Falls back to the head cut when no single segment fits.
+    """
+    if len(text) <= max_chars:
+        return text
+    from mnemosyne.context_composer import _words
+
+    segments: list[str] = []
+    start = depth = 0
+    for idx, ch in enumerate(text):
+        depth += (ch == "[") - (ch == "]" and depth > 0)
+        boundary = idx + 1 == len(text) or text[idx + 1] == " "
+        # Unpunctuated runs (code, lists) are hard-split at whitespace.
+        if depth == 0 and boundary and (ch in ".!?" or idx + 1 - start >= 200):
+            segments.append(text[start:idx + 1].strip())
+            start = idx + 1
+    if start < len(text) and text[start:].strip():
+        segments.append(text[start:].strip())
+    last = len(segments) - 1
+
+    def render(chosen: set[int]) -> str:
+        out = ""
+        for i in sorted(chosen):
+            out += (" " if out and i - 1 in chosen else " … " if out else "") + segments[i]
+        return out + (" …" if last not in chosen else "")
+
+    scores = {i: len(_words(seg) & query_words) for i, seg in enumerate(segments)}
+    matched = sorted((i for i in scores if scores[i]), key=lambda i: (-scores[i], i))
+    order = [0, *matched] if matched else [0, last]
+    chosen: set[int] = set()
+    for i in order:
+        if i not in chosen and len(render(chosen | {i})) <= max_chars:
+            chosen.add(i)
+    # Qualifiers often sit in the sentence next to the one that matched.
+    for i in sorted(chosen, key=lambda i: (-scores[i], i)):
+        for j in (i + 1, i - 1):
+            if 0 <= j <= last and j not in chosen and len(render(chosen | {j})) <= max_chars:
+                chosen.add(j)
+    if not chosen:
+        return _bracket_safe_truncate(text, max_chars=max_chars)
+    return render(chosen)
+
+
 def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: str) -> str:
     status = str(meta.get("status") or row.get("status") or "").strip().lower()
     if meta.get("superseded_by") or status == "superseded":
@@ -1530,8 +1576,11 @@ def compile_retrieved_context(
     inline_anchors: list[dict[str, Any]] = []
 
     header_bytes = len(header.encode("utf-8"))
+    from mnemosyne.context_composer import _words
+
+    query_words = _words(query or "")
     if byte_budget is None or header_bytes <= byte_budget:
-        for entry in entries:
+        for position, entry in enumerate(entries):
             cand_c2h = dict(cid_to_handle)
             cand_h2c = dict(handle_to_cid)
             handles = list(
@@ -1553,7 +1602,6 @@ def compile_retrieved_context(
             sanitized = _HEX64_RE.sub(
                 lambda m: _register_citation(cand_c2h, cand_h2c, m.group(0)), sanitized
             )
-            snippet = _bracket_safe_truncate(sanitized, max_chars=480)
             cid_suffix = (
                 f" (sources: {', '.join(handles)})" if handles else ""
             )
@@ -1568,6 +1616,14 @@ def compile_retrieved_context(
                 ]
                 inline_suffix = " [dates: " + "; ".join(resolved_bits) + "]"
 
+            # Unbudgeted digests keep 480 characters per entry. A budgeted digest shares what is
+            # left of the budget among the remaining entries (480 floor), so unused share rolls on.
+            cap = 480
+            if byte_budget is not None:
+                overhead = len(f"\n- {entry['header_tag']} {inline_suffix}{cid_suffix}".encode("utf-8"))
+                used = len("\n".join(lines).encode("utf-8"))
+                cap = max(480, (byte_budget - used) // (len(entries) - position) - overhead)
+            snippet = _fit_snippet(sanitized, query_words, cap)
             line = f"- {entry['header_tag']} {snippet}{inline_suffix}{cid_suffix}"
             if byte_budget is not None:
                 candidate_bytes = len(("\n".join([*lines, line])).encode("utf-8"))
@@ -1584,7 +1640,7 @@ def compile_retrieved_context(
                         avail = byte_budget - overhead
                         if avail >= 12:
                             short_snip = _bracket_safe_truncate(
-                                sanitized, max_chars=480, max_bytes=avail
+                                _fit_snippet(sanitized, query_words, min(cap, avail)), max_bytes=avail
                             )
                             if short_snip:
                                 line = f"{prefix_str}{short_snip}{suffix_str}"

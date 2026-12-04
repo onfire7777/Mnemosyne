@@ -93,3 +93,39 @@ def test_session_scoped_directive_is_delivered_only_in_its_session(tmp_path):
     assert "keep your replies short" in CodexAdapter._context_text(own)
     assert "keep your replies short" not in CodexAdapter._context_text(other)
     engine.close()
+
+
+def test_fit_snippet_keeps_query_sentences_whole_and_brackets_balanced():
+    from mnemosyne.compiler_context import _fit_snippet
+    from mnemosyne.context_composer import _words
+
+    assert _fit_snippet("Short text.", set(), 480) == "Short text."
+    filler = " ".join(f"Filler sentence {i} about weather [ref:abcd{i}:0-4] today." for i in range(40))
+    answer = "The Valkey cache must not run in Berlin until the Friday audit."
+    text = f"User asked about caching. {filler} {answer} {filler}"
+    out = _fit_snippet(text, _words("where can the Valkey cache run"), 480)
+    assert answer in out and len(out) <= 480 and out.count("[") == out.count("]")
+    head_tail = _fit_snippet(text, _words("unrelated zebra"), 480)
+    assert head_tail.startswith("User asked") and len(head_tail) <= 480
+    assert len(_fit_snippet("x" * 2000, set(), 480)) <= 480
+
+
+def test_injected_digest_keeps_the_answer_sentence_of_long_turns(tmp_path):
+    from mnemosyne.hosts.codex import CodexAdapter
+
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    answer = "Decision: the invoice export must not run on Sundays until the ledger audit closes."
+    for index, (size, where) in enumerate([(700, 0), (2000, 1), (8000, 2)]):
+        filler = " ".join(f"Note {n} covers routine weather chatter." for n in range(size // 40))
+        parts = [filler[: len(filler) // 2], filler[len(filler) // 2:]]
+        parts.insert(where, answer)
+        tools.observe_turn("t", "u", f"old{index}", " ".join(parts), "Recorded.",
+                           observation_id=f"long:{index}", session_identity=_identity(f"old{index}"))
+    prepared = tools.prepare_context("t", "u", "now", "when can the invoice export run?",
+                                     session_identity=_identity("now"))
+    text = CodexAdapter._context_text(prepared)
+    budget = prepared["context_delivery"]["delivery_byte_budget"]
+    assert "### Compiled Memory Context" in text
+    assert text.count(answer) == 3 and len(text.encode()) <= budget and text.count("[") == text.count("]")
+    engine.close()
