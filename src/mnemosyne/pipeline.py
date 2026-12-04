@@ -1519,6 +1519,9 @@ def deduplicate_observation_preferred(
                 expansion_tokens_used += t_cost
 
     combined = primary_hits + expanded_sources
+    # Superseded values stay available ("what did I use before") but never lead.
+    combined = ([h for h in combined if not h.metadata.get("superseded_by")]
+                + [h for h in combined if h.metadata.get("superseded_by")])
     report = {
         "applied": True,
         "primary_count": len(primary_hits),
@@ -2212,14 +2215,17 @@ def _lift_current_over_superseded(
     get_proj = getattr(ops, "_get_projection_for_adapter", None)
     wanted_evidence = {hit.id for hit in ordered if hit.kind == "evidence"}
     assertion_hits = [hit for hit in ordered if hit.kind == "assertion"]
+    observation_hits = [hit for hit in ordered if hit.kind == "observation"]
+    observation_cids = {str(cid) for hit in observation_hits for cid in hit.provenance}
     live = {"active", "contested"}
 
-    citing: list[Any] = (
-        list(lookup(tenant_id, sorted(wanted_evidence), branch))
-        if (lookup is not None and wanted_evidence)
+    citing_all: list[Any] = (
+        list(lookup(tenant_id, sorted(wanted_evidence | observation_cids), branch))
+        if (lookup is not None and (wanted_evidence or observation_cids))
         else []
     )
-    by_id: dict[str, Any] = {item.id: item for item in citing}
+    citing = [item for item in citing_all if wanted_evidence.intersection(item.source_evidence_cids)]
+    by_id: dict[str, Any] = {item.id: item for item in citing_all}
 
     def _resolve_assertion(aid: str) -> Any | None:
         found = by_id.get(aid)
@@ -2312,7 +2318,26 @@ def _lift_current_over_superseded(
                         if item.id not in existing:
                             existing.append(item.id)
 
-    if not stale_evidence and not stale_assertions and not contested_assertion_ids and not contested_evidence_ids:
+    # 3. Observation staleness at claim level: the assertions citing its sources whose
+    # object it states are all superseded, and one of them has a live successor.
+    stale_observations: dict[str, list[str]] = {}
+    for hit in observation_hits:
+        provenance = {str(cid) for cid in hit.provenance}
+        text_terms = set(re.findall(r"\w+", hit.text.casefold()))
+        about = [
+            item for item in citing_all
+            if provenance.intersection(item.source_evidence_cids)
+            and (object_terms := set(re.findall(r"\w+", str(item.object).casefold())))
+            and object_terms <= text_terms
+        ]
+        if not about or any(item.status in live for item in about):
+            continue
+        succ = next((found for item in about if (found := _walk_to_live_successor(item)) is not None), None)
+        if succ is not None:
+            stale_observations[hit.id] = [c for c in succ.source_evidence_cids if c not in provenance]
+
+    if (not stale_evidence and not stale_assertions and not contested_assertion_ids
+            and not contested_evidence_ids and not any(stale_observations.values())):
         return ordered
 
     ranked_evidence = {hit.id: hit for hit in ordered if hit.kind == "evidence"}
@@ -2359,6 +2384,21 @@ def _lift_current_over_superseded(
                     ))
             if succ_id in above_as:
                 hit = replace(hit, metadata={**hit.metadata, "superseded_by": [succ_id]})
+        elif hit.kind == "observation" and stale_observations.get(hit.id):
+            for cid in stale_observations[hit.id]:
+                if cid in above_ev:
+                    continue
+                found = ([ranked_evidence[cid]] if cid in ranked_evidence else filter_derived_adapter_hits(
+                    ops, [replace(hit, id=cid, kind="evidence", provenance=[cid], metadata={})], filt))
+                for successor in found:
+                    above_ev.add(cid)
+                    moved_ev.add(cid)
+                    lifted.append(replace(
+                        successor, score=hit.score, metadata={**successor.metadata, "supersedes": hit.id}
+                    ))
+            shown = [cid for cid in stale_observations[hit.id] if cid in above_ev]
+            if shown:
+                hit = replace(hit, metadata={**hit.metadata, "superseded_by": shown})
 
         if hit.kind == "evidence" and hit.id in contested_evidence_ids:
             hit = replace(hit, metadata={**hit.metadata, "contested": True})

@@ -130,3 +130,42 @@ def test_observation_synthesizer_skips_pronoun_and_deictic_subjects():
     assert {"rigel", "our-release-day", "my-favorite-editor"} <= subjects
     assert not subjects & {"i", "it", "that", "here", "i-think-the-bug"}
     assert not any(obs.content.rstrip().endswith(":") for obs in observations)
+
+
+def test_stale_observation_yields_to_successor_evidence_at_claim_level():
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.models import Assertion, Hit
+    from mnemosyne.pipeline import _lift_current_over_superseded, deduplicate_observation_preferred
+
+    engine = LocalMemoryEngine()
+    pol = {"tenant": "t", "allow_principals": ["u"]}
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def ev(text, days):
+        return engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                               content=text, access_policy=pol, created_at=t0 + timedelta(days=days)))
+
+    old = ev("I live in Seattle and I love hiking.", 0)
+    new = ev("I moved to Berlin last month.", 30)
+    for predicate, obj, cid, days in [("residence", "Seattle", old, 0), ("love", "hiking", old, 0),
+                                      ("residence", "Berlin", new, 30)]:
+        engine.upsert_assertion(Assertion("t", "user", predicate, obj, user_id="u", source_evidence_cids=[cid],
+                                          access_policy=pol, valid_from=t0 + timedelta(days=days)))
+
+    def hit(hid, kind, text, cid, score):
+        return Hit(id=hid, kind=kind, tenant_id="t", branch="main", text=text, score=score, channel="lexical",
+                   provenance=[cid], metadata={"memory_type": kind})
+
+    filt = {"tenant_id": "t", "branch": "main", "user_id": "u"}
+    lifted = _lift_current_over_superseded(engine, [hit("obs-home", "observation", "I live in Seattle", old, 0.9),
+                                                    hit(old, "evidence", "I live in Seattle and I love hiking.", old, 0.5)],
+                                           filt, 5)
+    assert [h.id for h in lifted][:2] == [new, "obs-home"]
+    assert lifted[0].metadata["supersedes"] == "obs-home"
+    assert lifted[1].metadata["superseded_by"] == [new]
+    assert "superseded_by" not in lifted[2].metadata  # the compound source still backs a live fact
+    hobby = _lift_current_over_superseded(engine, [hit("obs-hobby", "observation", "I love hiking", old, 0.9)], filt, 5)
+    assert [h.id for h in hobby] == ["obs-hobby"] and "superseded_by" not in hobby[0].metadata
+    stale_first = [lifted[1], lifted[0], lifted[2]]
+    assert deduplicate_observation_preferred(stale_first)[0][-1].id == "obs-home"
