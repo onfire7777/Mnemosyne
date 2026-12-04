@@ -85,7 +85,241 @@ _MONTH_MAP: dict[str, int] = {
 }
 
 # Bump when resolution rules change so stores recompute persisted anchor text once.
-TEMPORAL_ANCHOR_VERSION = 2
+TEMPORAL_ANCHOR_VERSION = 3
+
+_IRREGULAR_PAST_TO_BASE: dict[str, str] = {
+    "slept": "sleep",
+    "swam": "swim",
+    "swum": "swim",
+    "flew": "fly",
+    "flown": "fly",
+    "bought": "buy",
+    "taught": "teach",
+    "caught": "catch",
+    "wrote": "write",
+    "written": "write",
+    "ate": "eat",
+    "eaten": "eat",
+    "ran": "run",
+    "sang": "sing",
+    "sung": "sing",
+    "drank": "drink",
+    "drunk": "drink",
+    "woke": "wake",
+    "woken": "wake",
+    "drove": "drive",
+    "driven": "drive",
+    "rode": "ride",
+    "ridden": "ride",
+    "broke": "break",
+    "broken": "break",
+    "chose": "choose",
+    "chosen": "choose",
+    "stole": "steal",
+    "stolen": "steal",
+    "threw": "throw",
+    "thrown": "throw",
+    "drew": "draw",
+    "drawn": "draw",
+    "grew": "grow",
+    "grown": "grow",
+    "knew": "know",
+    "known": "know",
+    "sold": "sell",
+    "built": "build",
+    "sent": "send",
+    "stood": "stand",
+    "kept": "keep",
+    "held": "hold",
+    "began": "begin",
+    "begun": "begin",
+    "heard": "hear",
+    "paid": "pay",
+    "forgave": "forgive",
+    "forgiven": "forgive",
+    "forgot": "forget",
+    "forgotten": "forget",
+    "dug": "dig",
+    "gave": "give",
+    "given": "give",
+    "took": "take",
+    "taken": "take",
+    "spoke": "speak",
+    "spoken": "speak",
+    "wore": "wear",
+    "worn": "wear",
+    "tore": "tear",
+    "torn": "tear",
+    "froze": "freeze",
+    "frozen": "freeze",
+    "shook": "shake",
+    "shaken": "shake",
+    "hid": "hide",
+    "hidden": "hide",
+    "bitten": "bite",
+    "fell": "fall",
+    "fallen": "fall",
+    "blew": "blow",
+    "blown": "blow",
+    "rang": "ring",
+    "rung": "ring",
+    "risen": "rise",
+    "sank": "sink",
+    "sunk": "sink",
+    "swept": "sweep",
+    "swung": "swing",
+    "lent": "lend",
+    "meant": "mean",
+    "struck": "strike",
+    "stuck": "stick",
+    "hung": "hang",
+    "lit": "light",
+    "spent": "spend",
+    "brought": "bring",
+    "won": "win",
+    "lost": "lose",
+    "met": "meet",
+    "sat": "sit",
+    "made": "make",
+    "came": "come",
+    "shone": "shine",
+    "swore": "swear",
+    "sworn": "swear",
+    "fought": "fight",
+    "sought": "seek",
+    "fed": "feed",
+    "bled": "bleed",
+    "fled": "flee",
+    "sped": "speed",
+    "bent": "bend",
+    "crept": "creep",
+    "wept": "weep",
+    "knelt": "kneel",
+    "dealt": "deal",
+    "dreamt": "dream",
+    "leapt": "leap",
+    "burnt": "burn",
+    "learnt": "learn",
+    "spilt": "spill",
+    "spoilt": "spoil",
+    "smelt": "smell",
+    "shrank": "shrink",
+    "shrunk": "shrink",
+    "stank": "stink",
+    "stunk": "stink",
+    "slid": "slide",
+    "spun": "spin",
+    "sprang": "spring",
+    "sprung": "spring",
+    "stung": "sting",
+    "strung": "string",
+    "wove": "weave",
+    "woven": "weave",
+    "trod": "tread",
+    "trodden": "tread",
+    "forbade": "forbid",
+    "forbidden": "forbid",
+    "arose": "arise",
+    "arisen": "arise",
+    "awoke": "awake",
+    "awoken": "awake",
+    "became": "become",
+    "overcame": "overcome",
+    "understood": "understand",
+    "withstood": "withstand",
+    "undertook": "undertake",
+    "undertaken": "undertake",
+    "withdrew": "withdraw",
+    "withdrawn": "withdraw",
+    "mistook": "mistake",
+    "mistaken": "mistake",
+    "clung": "cling",
+    "flung": "fling",
+    "slung": "sling",
+    "wrung": "wring",
+    "strove": "strive",
+    "laid": "lay",
+    "felt": "feel",
+    "wound": "wind",
+}
+_CLAUSE_FINITE_PAST_VERBS = frozenset(
+    {
+        "went",
+        "got",
+        "bought",
+        "sold",
+        "met",
+        "slept",
+        "ran",
+        "swam",
+        "sang",
+        "drank",
+        "taught",
+        "caught",
+        "brought",
+        "won",
+        "broke",
+        "chose",
+        "spoke",
+        "wore",
+        "stole",
+        "threw",
+        "drew",
+        "grew",
+        "knew",
+        "fell",
+        "felt",
+        "kept",
+        "built",
+        "sent",
+        "stood",
+        "sat",
+        "held",
+        "began",
+        "came",
+        "heard",
+        "told",
+        "said",
+        "woke",
+        "forgot",
+        "hid",
+        "shook",
+        "rang",
+        "sank",
+        "tore",
+        "blew",
+        "froze",
+        "lent",
+        "meant",
+        "rose",
+        "swept",
+        "swung",
+        "understood",
+        "flew",
+        "drove",
+        "rode",
+        "paid",
+        "spent",
+        "took",
+        "gave",
+        "saw",
+        "ate",
+        "wrote",
+        "made",
+        "did",
+        "was",
+        "were",
+        "had",
+        "left",
+        "lost",
+        "found",
+        "shot",
+        "ground",
+        "wound",
+        "bore",
+        "bit",
+    }
+)
 
 _WEEKDAY_ABBR = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
@@ -107,7 +341,7 @@ _YESTERDAY_TOMORROW_RE = re.compile(
     re.IGNORECASE,
 )
 _LAST_NEXT_WEEKDAY_RE = re.compile(
-    r"\b(?P<mod>this\s+past|last|this\s+coming|next)\s+"
+    r"\b(?P<mod>this\s+past|last|this\s+coming|next|this)\s+"
     r"(?P<wd>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b",
     re.IGNORECASE,
 )
@@ -195,6 +429,49 @@ def _snippet_around(text: str, start: int, end: int, radius: int = 75) -> str:
     if hi < len(text):
         s = s + "..."
     return s
+
+
+_TENSE_PAST_AUX = frozenset({"was", "were", "did", "had", "been"})
+_TENSE_NONPAST = frozenset(
+    {
+        "will", "won't", "shall", "is", "are", "am", "can", "must", "should", "need", "needs",
+        "plan", "plans", "going", "gonna", "due", "have", "has",
+        # Futurate present: "my flight leaves on Saturday".
+        "leaves", "starts", "begins", "opens", "closes", "arrives", "departs", "lands", "ends",
+    }
+)
+_TENSE_PRESENT_BE = frozenset({"is", "are", "am"})
+_TENSE_S_PRONOUNS = frozenset({"he", "she", "it", "that", "there", "what", "who", "here", "where", "let"})
+_TENSE_ED_NON_VERBS = frozenset(
+    {"need", "feed", "speed", "indeed", "hundred", "seed", "breed", "proceed", "succeed", "exceed", "shed"}
+)
+
+
+def _is_present_be(tok: str) -> bool:
+    if tok in _TENSE_PRESENT_BE or tok.endswith(("'re", "'m")):
+        return True
+    return tok.endswith("'s") and tok[:-2] in _TENSE_S_PRONOUNS
+
+
+def _clause_tense(text: str, pos: int) -> str | None:
+    """Tense of the clause before ``pos``: ``"past"``, ``"nonpast"`` or ``None`` (no cue).
+
+    Scans the last 12 words of the clause right to left; the nearest cue wins.
+    """
+    clause = re.split(r"[.!?;:\n]", text[:pos])[-1].lower().replace("’", "'")
+    toks = re.findall(r"[a-z]+(?:'[a-z]+)?", clause)[-12:]
+    for i in range(len(toks) - 1, -1, -1):
+        tok = toks[i]
+        if tok in _TENSE_PAST_AUX:
+            return "past"
+        if tok in _TENSE_NONPAST or tok.endswith(("'ll", "'re", "'m")) or _is_present_be(tok):
+            return "nonpast"
+        if tok in _IRREGULAR_PAST_TO_BASE or tok in _CLAUSE_FINITE_PAST_VERBS or (
+            len(tok) > 3 and tok.endswith("ed") and tok not in _TENSE_ED_NON_VERBS
+        ):
+            # A participle after a present be-form is passive present: "is scheduled".
+            return "nonpast" if i > 0 and _is_present_be(toks[i - 1]) else "past"
+    return None
 
 
 def resolve_inline_temporal_expressions(
@@ -289,6 +566,8 @@ def resolve_inline_temporal_expressions(
         if m.group("lat_num"):
             event_relative.append((m, n, unit))
             continue
+        if _clause_tense(text, m.start()) == "past":
+            continue  # "finished it in 3 days" is a duration, not a future date
         if unit.startswith("day"):
             d = anchor_date + timedelta(days=n)
         elif unit.startswith("week"):
@@ -314,6 +593,13 @@ def resolve_inline_temporal_expressions(
                 f"preceding {wd_name} before {_format_date_with_wd(anchor_date)}",
                 m.span(),
             )
+        elif mod == "this":
+            # Bare "this <weekday>": the one in the current week, ahead unless the clause is past.
+            if _clause_tense(text, m.start()) == "past":
+                d = anchor_date - timedelta(days=(anchor_date.weekday() - target_wd) % 7)
+            else:
+                d = anchor_date + timedelta(days=(target_wd - anchor_date.weekday()) % 7)
+            _add(m.group(0), d, f"{wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
         else:
             days_fwd = (target_wd - anchor_date.weekday()) % 7
             if days_fwd == 0:
@@ -334,7 +620,7 @@ def resolve_inline_temporal_expressions(
         ctx_before = text[max(0, m.start() - 50) : m.start()].lower()
         is_future = bool(
             re.search(r"\b(?:will|going\s+to|plan(?:ning)?\s+to|scheduled\s+for|this\s+coming)\b", ctx_before)
-        )
+        ) or _clause_tense(text, m.start()) == "nonpast"
         if is_future:
             days_fwd = (target_wd - anchor_date.weekday()) % 7
             d = anchor_date + timedelta(days=days_fwd)
@@ -369,6 +655,8 @@ def resolve_inline_temporal_expressions(
                 try_curr = date(yr, mon, day_num)
                 if (try_curr - anchor_date).days > 120:
                     yr -= 1
+                elif (anchor_date - try_curr).days > 245 and _clause_tense(text, m.start()) != "past":
+                    yr += 1  # "the trip is on January 5" said in December
             except ValueError:
                 pass
         try:

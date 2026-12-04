@@ -91,3 +91,26 @@ def test_sqlite_recomputes_stale_anchor_text_once(tmp_path):
     engine = reopen(engine, "kept", drop_marker=False)
     assert stored(engine, cid) == "kept"
     engine.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "created", "expected"),
+    [
+        ("The dentist appointment is on Friday at 3pm.", "2026-12-01", ["2026-12-04"]),
+        ("My flight leaves on Saturday.", "2026-12-01", ["2026-12-05"]),
+        ("My flight is scheduled on Saturday.", "2026-12-01", ["2026-12-05"]),
+        ("Let's meet this Friday.", "2026-12-01", ["2026-12-04"]),
+        ("I went to the gym on Monday.", "2026-12-01", ["2026-11-30"]),
+        ("My sister, who is a nurse, visited on Friday.", "2026-12-01", ["2026-11-27"]),
+        ("I finished the migration in 3 days.", "2026-12-01", []),
+        ("We shipped it in a month.", "2026-12-01", []),
+        ("I'll be back in 3 days.", "2026-12-01", ["2026-12-04"]),
+        ("Trip in two weeks.", "2026-12-01", ["2026-12-15"]),
+        ("I need it in 3 days.", "2026-12-01", ["2026-12-04"]),
+        ("The trip is on January 5.", "2026-12-03", ["2027-01-05"]),
+        ("I met her on January 5.", "2026-12-03", ["2026-01-05"]),
+        ("I moved on October 5.", "2026-01-10", ["2025-10-05"]),
+    ],
+)
+def test_clause_tense_steers_weekday_duration_and_year(text, created, expected):
+    assert anchors(text, created_at=f"{created}T12:00:00Z", tz="UTC") == expected
