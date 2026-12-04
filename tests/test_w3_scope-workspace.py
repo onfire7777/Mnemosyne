@@ -87,3 +87,27 @@ def test_other_project_observed_claims_are_demoted_and_labelled(kind, tmp_path):
         foreign = [i for i, hit in enumerate(hits) if other in hit["text"]]
         assert mine and foreign and max(mine) < min(foreign)
         assert all(labels[i] == name for i in foreign) and not any(labels[i] for i in mine)
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_scoped_project_facts_demoted_but_personal_facts_stay_global(kind, tmp_path):
+    engine = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path / "db")
+    tools = MemoryTools(engine)
+    for session, ws, text in (("sA", "/repos/alpha", "Our database is Postgres."),
+                              ("sB", "/repos/beta", "Our database is MongoDB."),
+                              ("sA", "/repos/alpha", "I live in Paris."),
+                              ("sB", "/repos/beta", "I moved to London.")):
+        prepared = tools.prepare_context("t", "u", session, text, workspace=ws, session_identity=_ident(session))
+        tools.observe_turn("t", "u", session, text, "Noted.", receipt_ids=[prepared["receipt_id"]],
+                           session_identity=_ident(session))
+    for ws in ("/repos/alpha", "/repos/alpha/src"):
+        hits = tools.prepare_context("t", "u", "q" + ws, "Which database do we use?", workspace=ws,
+                                     session_identity=_ident("q" + ws))["hits"]
+        facts = [hit for hit in hits if hit["kind"] == "assertion"]
+        assert "Postgres" in facts[0]["text"] and not (facts[0].get("metadata") or {}).get("other_project")
+        mongo = next(hit for hit in facts if "MongoDB" in hit["text"])
+        assert mongo["metadata"]["other_project"] == "beta"
+    hits = tools.prepare_context("t", "u", "qres", "user residence London", workspace="/repos/alpha",
+                                 session_identity=_ident("qres"))["hits"]
+    london = next(hit for hit in hits if hit["kind"] == "assertion" and "London" in hit["text"])
+    assert not (london.get("metadata") or {}).get("other_project")

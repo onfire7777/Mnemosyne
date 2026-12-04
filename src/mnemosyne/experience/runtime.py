@@ -660,7 +660,8 @@ class LearningRuntime:
                         tool = meta.get("tool_observation")
                         origins[id(hit)] = meta.get("workspace") or (tool.get("cwd") if isinstance(tool, dict) else None)
             if ws:
-                # Project-observed claims keep the workspace they were observed in on their scope.
+                # Project-observed claims and project facts keep their workspace on their scope;
+                # personal facts have none and stay global.
                 cited: dict[str, list[str]] = {}
                 for hit in hits:
                     if hit.get("kind") == "assertion":
@@ -669,7 +670,10 @@ class LearningRuntime:
                           for item in self.engine.assertions_citing(tenant_id, list(dict.fromkeys(cids)), branch=b)}
                 for hit in hits:
                     if hit.get("kind") == "assertion" and hit["id"] in scopes:
-                        origins[id(hit)] = scopes[hit["id"]].get("workspace")
+                        scope = scopes[hit["id"]]
+                        entity_scope = scope.get("entity_scope")
+                        origins[id(hit)] = scope.get("workspace") or (
+                            entity_scope.get("workspace") if isinstance(entity_scope, dict) else None)
                 demoted = False
                 for hit in hits:
                     src_ws = normalize_workspace(origins.get(id(hit)))
