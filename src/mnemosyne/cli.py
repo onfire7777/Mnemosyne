@@ -3773,6 +3773,8 @@ def cmd_owner_scope_captures(args: argparse.Namespace) -> None:
     by itself: the operator runs it, and only rows whose policy is exactly what capture/ingest wrote
     change, each through the audited evidence-policy backfill.
     """
+    from mnemosyne.source_truth import SOURCE_TRUTH_CAPABILITY_TAG
+
     engine = load_engine(args)
     branch = str(args.branch)
     rows = engine.export_tenant(args.tenant).get("evidence")
@@ -3784,6 +3786,8 @@ def cmd_owner_scope_captures(args: argparse.Namespace) -> None:
         and not row.get("erased") and row.get("actor") != "system" and str(row.get("user_id") or "")
         and isinstance(row.get("access_policy"), Mapping) and not row["access_policy"].get("allow_principals")
         and set(row["access_policy"]) <= _LEGACY_CAPTURE_POLICY_KEYS
+        # source-sync rows are the tenant's shared human source truth, not one person's capture
+        and SOURCE_TRUTH_CAPABILITY_TAG not in (row.get("capability_tags") or [])
     ]
     applied: list[str] = []
     failures: list[str] = []

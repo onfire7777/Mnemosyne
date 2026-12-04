@@ -156,6 +156,9 @@ def test_owner_scope_captures_limits_legacy_tenant_wide_captures_to_their_owner(
     shared = engine.append_evidence(Evidence(
         tenant_id=tenant, user_id="", actor="system", source_type="relation_self_attested",
         content="Acme uses Postgres.", access_policy={"tenant": tenant}))
+    engine.append_evidence(Evidence(  # source-sync truth is the tenant's, never one syncer's
+        tenant_id=tenant, user_id="alice", actor="user", source_type="markdown_git",
+        content="Acme deploys on Fridays.", capability_tags=["human-source-truth"], access_policy={"tenant": tenant}))
     engine.close_connections() if hasattr(engine, "close_connections") else engine.close()
 
     def run(*argv: str) -> dict:
