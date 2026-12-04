@@ -47,8 +47,10 @@ from mnemosyne.calibration import (
 )
 from mnemosyne._temporal_anchors import (
     extract_write_time_temporal_anchors,
+    extract_write_time_temporal_intervals,
     lexical_index_text_for_hit,
     normalize_temporal_anchors,
+    normalize_temporal_intervals,
     valid_source_timezone,
 )
 from mnemosyne.branch_index import BranchIndexedStore, indexed
@@ -251,6 +253,7 @@ def _candidate_time_metadata(
     actor: str = "user",
     source_type: str = "",
     precomputed_anchors: Sequence[str] | None = None,
+    precomputed_intervals: Sequence[Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Expose canonical dates, never arbitrary text stored under date keys.
 
@@ -292,6 +295,16 @@ def _candidate_time_metadata(
             )
         else:
             anchors = []
+        if precomputed_intervals is not None and not redacted:
+            intervals = normalize_temporal_intervals(precomputed_intervals)
+        else:
+            intervals = (
+                extract_write_time_temporal_intervals(text, created_at=created_at, actor=actor, tz=source_tz)
+                if text
+                else []
+            )
+        if intervals:
+            result["temporal_intervals"] = intervals
         if anchors:
             result["temporal_anchors"] = anchors
             if source_tz is not None:
@@ -4479,8 +4492,17 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             tz=stored.metadata.get("source_timezone"),
                         )
                     )
+                    self._temporal_intervals_cache()[key] = (
+                        extract_write_time_temporal_intervals(
+                            stored.content,
+                            created_at=stored.created_at,
+                            actor=stored.actor,
+                            tz=stored.metadata.get("source_timezone"),
+                        )
+                    )
                 else:
                     self._temporal_anchors_cache()[key] = []
+                    self._temporal_intervals_cache()[key] = []
                 self._audit(
                     ev.tenant_id,
                     ev.actor,
@@ -4542,6 +4564,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         if cache is None:
             cache = {}
             self._evidence_temporal_anchors = cache
+        return cache
+
+    def _temporal_intervals_cache(self) -> dict[str, list[dict[str, str]]]:
+        cache = getattr(self, "_evidence_temporal_intervals", None)
+        if cache is None:
+            cache = {}
+            self._evidence_temporal_intervals = cache
         return cache
 
     def get_evidence(
@@ -6386,6 +6415,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             else self._temporal_anchors_cache().get(
                                 self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
                             ),
+                            precomputed_intervals=None
+                            if ev_decision.redacted
+                            else self._temporal_intervals_cache().get(
+                                self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
+                            ),
                         ),
                     }
                     seen_evidence_cids.add(cid)
@@ -7368,16 +7402,19 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if mode is ErasureMode.HARD_DELETE_LEGAL:
                 self.evidence.pop(key, None)
                 self._temporal_anchors_cache().pop(key, None)
+                self._temporal_intervals_cache().pop(key, None)
                 for derived_cid in derived_cids:
                     dkey = self._evidence_key(tenant_id, branch, derived_cid)
                     self.evidence.pop(dkey, None)
                     self._temporal_anchors_cache().pop(dkey, None)
+                    self._temporal_intervals_cache().pop(dkey, None)
             else:
                 ev.content = ""
                 ev.erased = True
                 ev.embedding = None
                 ev.metadata = erased_metadata(ev.metadata)
                 self._temporal_anchors_cache().pop(key, None)
+                self._temporal_intervals_cache().pop(key, None)
                 for derived_cid in derived_cids:
                     dkey = self._evidence_key(tenant_id, branch, derived_cid)
                     derived = self.evidence.get(dkey)
@@ -7387,6 +7424,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         derived.embedding = None
                         derived.metadata = erased_metadata(derived.metadata)
                         self._temporal_anchors_cache().pop(dkey, None)
+                        self._temporal_intervals_cache().pop(dkey, None)
             for retained_cid, metadata in retained_derived.items():
                 retained = self.evidence.get(
                     self._evidence_key(tenant_id, branch, retained_cid)
@@ -8420,6 +8458,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             )
             ev_key = self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
             precomputed_anchors: list[str] | None = None
+            precomputed_intervals: list[dict[str, str]] | None = None
             if not decision.redacted and ev.source_type not in OPERATIONAL_SOURCE_TYPES:
                 anchors_cache = self._temporal_anchors_cache()
                 precomputed_anchors = anchors_cache.get(ev_key)
@@ -8435,6 +8474,20 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         else []
                     )
                     anchors_cache[ev_key] = precomputed_anchors
+                intervals_cache = self._temporal_intervals_cache()
+                precomputed_intervals = intervals_cache.get(ev_key)
+                if precomputed_intervals is None:
+                    precomputed_intervals = (
+                        extract_write_time_temporal_intervals(
+                            text,
+                            created_at=ev.created_at,
+                            actor=ev.actor,
+                            tz=ev.metadata.get("source_timezone"),
+                        )
+                        if text
+                        else []
+                    )
+                    intervals_cache[ev_key] = precomputed_intervals
             metadata = {
                 "actor": ev.actor,
                 "source_type": ev.source_type,
@@ -8456,6 +8509,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     actor=ev.actor,
                     source_type=ev.source_type,
                     precomputed_anchors=precomputed_anchors,
+                    precomputed_intervals=precomputed_intervals,
                 ),
             }
             if isinstance(ev.metadata.get("media_embedding"), dict):

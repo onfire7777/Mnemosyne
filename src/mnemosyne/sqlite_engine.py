@@ -79,8 +79,10 @@ from mnemosyne._temporal_anchors import (
     TEMPORAL_ANCHOR_VERSION,
     extract_iso_dates_from_text,
     extract_write_time_temporal_anchors,
+    extract_write_time_temporal_intervals,
     format_temporal_anchor_index_text,
     lexical_index_text_for_hit,
+    normalize_temporal_intervals,
 )
 from mnemosyne.access_policy import (
     VECTOR_PARTITION_NONE,
@@ -367,8 +369,8 @@ INSERT INTO evidence (
     source_identity, session_id, metadata, content_pointer, modality,
     embedding, signed_provenance, trust_tier, capability_tags, sensitivity,
     access_policy, created_at, erased, document_segment_id, retired_at,
-    temporal_anchors, anchor_version
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    temporal_anchors, anchor_version, temporal_intervals
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 # Branch row-copy variant: evidence keeps its cid, so an INSERT OR IGNORE on the
@@ -468,6 +470,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
     if not ev.cid:
         raise ValueError("sqlite evidence rows require a cid")
     anchor_text = ""
+    intervals: list[dict[str, str]] = []
     if not ev.erased and ev.source_type not in OPERATIONAL_SOURCE_TYPES and ev.content:
         anchors = extract_write_time_temporal_anchors(
             ev.content,
@@ -476,6 +479,12 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
             tz=ev.metadata.get("source_timezone"),
         )
         anchor_text = format_temporal_anchor_index_text(anchors)
+        intervals = extract_write_time_temporal_intervals(
+            ev.content,
+            created_at=ev.created_at,
+            actor=ev.actor,
+            tz=ev.metadata.get("source_timezone"),
+        )
     return (
         ev.tenant_id,
         ev.branch,
@@ -501,6 +510,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
         dt_to_json(ev.retired_at),
         anchor_text,
         TEMPORAL_ANCHOR_VERSION,
+        json_text(intervals),
     )
 
 
@@ -521,7 +531,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261207
+_SCHEMA_FAST_STAMP = 20261208
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -530,6 +540,17 @@ _GRAPH_EVIDENCE_COLUMNS = (
     "content_pointer, modality, NULL AS embedding, signed_provenance, trust_tier, "
     "capability_tags, sensitivity, access_policy, created_at, erased, temporal_anchors"
 )
+
+
+def _row_temporal_intervals(row: sqlite3.Row) -> list[dict[str, str]] | None:
+    """Stored typed intervals, or None when the row predates them (derived lazily on read)."""
+    raw = row["temporal_intervals"] if "temporal_intervals" in row.keys() else None
+    if raw is None:
+        return None
+    try:
+        return normalize_temporal_intervals(json.loads(raw or "[]"))
+    except ValueError:
+        return None
 
 
 def _evidence_from_row(row: sqlite3.Row) -> Evidence:
@@ -1101,6 +1122,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 conn.execute(
                     "DELETE FROM meta WHERE key IN ('temporal_anchor_version', 'temporal_anchor_backfill')"
                 )
+            if "temporal_intervals" not in evidence_columns:
+                # NULL means not yet derived: reads derive it, the anchor backfill persists it.
+                conn.execute("ALTER TABLE evidence ADD COLUMN temporal_intervals TEXT")
             # Keeps the stale-row probe after every open cheap.
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS evidence_anchor_version_idx ON evidence(anchor_version)"
@@ -1349,8 +1373,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     conn.execute("BEGIN IMMEDIATE")
                     # Erasure is re-checked inside each transaction, so a forget always wins.
                     rows = conn.execute(stale_sql, (version, batch)).fetchall()
-                    updates: list[tuple[str, int, int]] = []
+                    updates: list[tuple[str, int, str, int]] = []
+                    intervals_by_row: dict[int, str] = {}
                     for erow in rows:
+                        intervals_by_row[erow["rowid"]] = "[]"
                         if erow["erased"] or not erow["content"] or erow["source_type"] in OPERATIONAL_SOURCE_TYPES:
                             continue
                         try:
@@ -1365,11 +1391,20 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 tz=source_tz,
                             )
                         )
+                        intervals_by_row[erow["rowid"]] = json_text(
+                            extract_write_time_temporal_intervals(
+                                erow["content"] or "",
+                                created_at=erow["created_at"],
+                                actor=erow["actor"] or "user",
+                                tz=source_tz,
+                            )
+                        )
                         if anchor_text != (erow["temporal_anchors"] or ""):
-                            updates.append((anchor_text, version, erow["rowid"]))
+                            updates.append((anchor_text, version, intervals_by_row[erow["rowid"]], erow["rowid"]))
                     if updates:
                         conn.executemany(
-                            "UPDATE evidence SET temporal_anchors = ?, anchor_version = ? WHERE rowid = ?",
+                            "UPDATE evidence SET temporal_anchors = ?, anchor_version = ?, temporal_intervals = ? "
+                            "WHERE rowid = ?",
                             updates,
                         )
                         # One wildcard source change per batch (anchor updates skip the row trigger).
@@ -1385,8 +1420,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                     # Unchanged rows only get the stamp: touching temporal_anchors would reindex them.
                     conn.executemany(
-                        "UPDATE evidence SET anchor_version = ? WHERE rowid = ? AND anchor_version < ?",
-                        [(version, erow["rowid"], version) for erow in rows],
+                        "UPDATE evidence SET anchor_version = ?, temporal_intervals = ? "
+                        "WHERE rowid = ? AND anchor_version < ?",
+                        [(version, intervals_by_row[erow["rowid"]], erow["rowid"], version) for erow in rows],
                     )
                     if len(rows) < batch:
                         return
@@ -4635,6 +4671,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         cited_op: set[str] = entry["cited_operational_cids"]
         ev_rows_to_apply: list[tuple[str, Evidence | None, bytes | None, int | None]] = []
         ev_anchors_to_apply: dict[str, list[str]] = {}
+        ev_intervals_to_apply: dict[str, list[dict[str, str]] | None] = {}
         a_rows_to_apply: list[tuple[str, Assertion | None, bytes | None, int | None]] = []
         p_rows_to_apply: list[tuple[str, Preference | None, bytes | None, int | None]] = []
         extra_cited_cids: set[str] = set()
@@ -4672,6 +4709,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         if "temporal_anchors" in row.keys()
                         else []
                     )
+                    ev_intervals_to_apply[key] = _row_temporal_intervals(row)
                     if getattr(oracle, "_embeddings_unpacked", False):
                         ev.embedding = unpack_embedding(row["embedding"])
                     ev_rows_to_apply.append((key, ev, row["embedding"], rowid))
@@ -4813,6 +4851,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         next_ev = dict(oracle.evidence)
         next_blobs = dict(raw_blobs)
         next_temporal_anchors = dict(oracle._temporal_anchors_cache())
+        next_temporal_intervals = dict(oracle._temporal_intervals_cache())
         next_assertions = dict(oracle.assertions)
         next_prefs = dict(oracle.preferences)
         next_item_blobs = dict(old_item_blobs)
@@ -4826,6 +4865,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     del next_ev[key]
                     next_blobs.pop(key, None)
                     next_temporal_anchors.pop(key, None)
+                    next_temporal_intervals.pop(key, None)
                     mutated = True
                     bm25_stale += 1
             else:
@@ -4836,6 +4876,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 next_blobs[key] = blob
                 if key in ev_anchors_to_apply:
                     next_temporal_anchors[key] = ev_anchors_to_apply[key]
+                if ev_intervals_to_apply.get(key) is not None:
+                    next_temporal_intervals[key] = ev_intervals_to_apply[key]
+                else:
+                    next_temporal_intervals.pop(key, None)
                 if rowid is not None and rowid > entry["max_ev_rowid"]:
                     entry["max_ev_rowid"] = rowid
                 mutated = True
@@ -4904,6 +4948,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             new_oracle._bm25_stats_cache = stats
             new_oracle._bm25_stats_stale = stale
             new_oracle._temporal_anchors_cache().update(next_temporal_anchors)
+            new_oracle._temporal_intervals_cache().update(next_temporal_intervals)
             new_oracle.evidence.update(next_ev)
             new_oracle.assertions.update(next_assertions)
             new_oracle.preferences.update(next_prefs)
@@ -5196,6 +5241,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         if "temporal_anchors" in row.keys()
                         else []
                     )
+                    row_intervals = _row_temporal_intervals(row)
+                    if row_intervals is not None:
+                        oracle._temporal_intervals_cache()[key] = row_intervals
                     oracle.evidence[key] = ev
                     raw_blobs[key] = row["embedding"]
                     rowid = int(row["rowid"])
@@ -5271,6 +5319,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             ev = _evidence_from_row_packed(row)
                             key = oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
                             oracle._temporal_anchors_cache()[key] = []
+                            oracle._temporal_intervals_cache()[key] = []
                             oracle.evidence[key] = ev
                             raw_blobs[key] = None
                             if ev.cid:
@@ -8736,7 +8785,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 else:
                     for affected_cid in affected_order:
                         conn.execute(
-                            "UPDATE evidence SET content = '', erased = 1, embedding = NULL, temporal_anchors = '', "
+                            "UPDATE evidence SET content = '', erased = 1, embedding = NULL, temporal_anchors = '', temporal_intervals = '[]', "
                             "metadata = ? WHERE tenant_id = ? AND branch = ? AND cid = ?",
                             (
                                 json_text(erased_metadata(json.loads(original_metadata.get(affected_cid, "{}")))),

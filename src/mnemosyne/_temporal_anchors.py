@@ -84,8 +84,8 @@ _MONTH_MAP: dict[str, int] = {
     "dec": 12,
 }
 
-# Bump when resolution rules change so stores recompute persisted anchor text once.
-TEMPORAL_ANCHOR_VERSION = 3
+# Bump when resolution rules change so stores recompute persisted anchor and interval text once.
+TEMPORAL_ANCHOR_VERSION = 4
 
 _IRREGULAR_PAST_TO_BASE: dict[str, str] = {
     "slept": "sleep",
@@ -538,6 +538,20 @@ def _clause_tense(text: str, pos: int) -> str | None:
     return None
 
 
+def _in_negated_clause(text: str, span: tuple[int, int]) -> bool:
+    """A mentioned date in a negated clause is not an asserted event date."""
+    boundary = r"[.!?;,]|\b(?:but|and)\b"
+    prefix = re.split(boundary, text[: span[0]], flags=re.IGNORECASE)[-1]
+    suffix = re.split(boundary, text[span[1] :], flags=re.IGNORECASE)[0]
+    return bool(
+        re.search(
+            r"\b(?:not|never|no longer|didn't|wasn't|weren't|haven't|hasn't|hadn't)\b",
+            prefix + " " + suffix,
+            re.IGNORECASE,
+        )
+    )
+
+
 def resolve_inline_temporal_expressions(
     text: str,
     *,
@@ -561,15 +575,7 @@ def resolve_inline_temporal_expressions(
     event_relative: list[tuple[re.Match[str], int, str]] = []
 
     def _add(expr: str, res_d: date, note: str, span: tuple[int, int], *, ambiguous: bool = False) -> None:
-        # A mentioned date in a negated clause is not an asserted event date.
-        boundary = r"[.!?;,]|\b(?:but|and)\b"
-        prefix = re.split(boundary, text[: span[0]], flags=re.IGNORECASE)[-1]
-        suffix = re.split(boundary, text[span[1] :], flags=re.IGNORECASE)[0]
-        if re.search(
-            r"\b(?:not|never|no longer|didn't|wasn't|weren't|haven't|hasn't|hadn't)\b",
-            prefix + " " + suffix,
-            re.IGNORECASE,
-        ):
+        if _in_negated_clause(text, span):
             return
         key = (*span, res_d)
         if key in seen_keys:
@@ -809,6 +815,115 @@ def resolve_inline_temporal_expressions(
     return sorted(found, key=lambda a: (a.source_start, a.source_end))
 
 
+# Deictic periods. Separate from _LAST_WEEK_MONTH_RE, which the query side uses. "the last week"
+# (a duration) and "last week of the trip" (a named part) are not the calendar period.
+_PERIOD_INTERVAL_RE = re.compile(
+    r"\b(?:earlier\s+this\s+(?P<earlier>week)|(?<!the )(?P<mod>last|this\s+past|this|next)\s+"
+    r"(?P<unit>weekend|week|month|year))\b(?!\s+of\b)",
+    re.IGNORECASE,
+)
+_FEW_AGO_RE = re.compile(r"\b(?:a\s+few|several)\s+(?P<unit>days?|weeks?)\s+ago\b", re.IGNORECASE)
+_END_OF_MONTH_RE = re.compile(r"\bend\s+of\s+(?:the|this)\s+month\b", re.IGNORECASE)
+_QUARTER_RE = re.compile(
+    r"\b(?:Q(?P<q>[1-4])|(?P<qw>first|second|third|fourth)\s+quarter)\s*(?:of\s+|,\s*)?(?:FY\s*)?"
+    r"(?P<year>(?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+# Capitalised month names only: "we march on", "I may go" are not months. A following day number
+# is a calendar date, which the day-anchor resolver already handles.
+_IN_MONTH_RE = re.compile(
+    r"\b(?:[Ii]n|[Dd]uring)\s+(?P<mon>January|February|March|April|May|June|July|August|September|"
+    r"October|November|December)\b(?:,?\s+(?:of\s+)?(?P<year>(?:19|20)\d{2})\b)?(?!\s*\d)"
+)
+_INTERVAL_PRECHECK_RE = re.compile(
+    r"week|month|year|ago|quarter|q[1-4]|january|february|march|april|may|june|july|august|"
+    r"september|october|november|december",
+    re.IGNORECASE,
+)
+
+
+def _month_end(year: int, month: int) -> date:
+    return date(year, month, calendar.monthrange(year, month)[1])
+
+
+def resolve_inline_temporal_intervals(
+    text: str, *, anchor_date: date, speaker: str
+) -> list[tuple[date, date, str, tuple[int, int]]]:
+    """Resolve period expressions to inclusive ``(start, end, precision, span)`` day ranges.
+
+    These are never day anchors: "last month" must not ground "on November 1".
+    """
+    if not text:
+        return []
+    if len(text) > 12000:
+        text = text[:12000]
+    found: list[tuple[date, date, str, tuple[int, int]]] = []
+
+    def _add(start: date, end: date, precision: str, span: tuple[int, int]) -> None:
+        if not _in_negated_clause(text, span):
+            found.append((start, end, precision, span))
+
+    week_start = anchor_date - timedelta(days=anchor_date.weekday())
+    for m in _PERIOD_INTERVAL_RE.finditer(text):
+        if m.group("earlier"):
+            _add(week_start, anchor_date, "week", m.span())
+            continue
+        mod = " ".join(m.group("mod").lower().split())
+        step = -1 if mod in {"last", "this past"} else 1 if mod == "next" else 0
+        unit = m.group("unit").lower()
+        if unit == "week":
+            start = week_start + timedelta(days=7 * step)
+            _add(start, start + timedelta(days=6), "week", m.span())
+        elif unit == "weekend":
+            if step == 0 and _clause_tense(text, m.start()) == "past":
+                step = -1 if anchor_date.weekday() < 5 else 0  # "I went hiking this weekend" said midweek
+            start = week_start + timedelta(days=7 * step + 5)
+            _add(start, start + timedelta(days=1), "weekend", m.span())
+        elif unit == "month":
+            first = _shift_months(anchor_date.replace(day=1), step)
+            _add(first, _month_end(first.year, first.month), "month", m.span())
+        else:
+            year = anchor_date.year + step
+            _add(date(year, 1, 1), date(year, 12, 31), "year", m.span())
+
+    for m in _FEW_AGO_RE.finditer(text):
+        days = 7 if m.group("unit").lower().startswith("week") else 1
+        _add(anchor_date - timedelta(days=6 * days), anchor_date - timedelta(days=2 * days), "approx", m.span())
+
+    for m in _END_OF_MONTH_RE.finditer(text):
+        end = _month_end(anchor_date.year, anchor_date.month)
+        _add(end - timedelta(days=6), end, "approx", m.span())
+
+    for m in _QUARTER_RE.finditer(text):
+        q = int(m.group("q")) if m.group("q") else ("first", "second", "third", "fourth").index(m.group("qw").lower()) + 1
+        year = int(m.group("year"))
+        _add(date(year, 3 * q - 2, 1), _month_end(year, 3 * q), "quarter", m.span())
+
+    if speaker == "user":
+        for m in _IN_MONTH_RE.finditer(text):
+            mon = _MONTH_MAP[m.group("mon").lower()]
+            if m.group("year"):
+                year = int(m.group("year"))
+            else:
+                clause = re.split(r"[.!?;:\n]", text[: m.start()])[-1].replace("’", "'")
+                future = (
+                    _FUTURE_CUE_RE.search(clause) and not re.search(r"\b(?:was|were|had)\b", clause, re.IGNORECASE)
+                ) or _clause_tense(text, m.start()) == "nonpast"
+                if future:
+                    year = anchor_date.year + (mon < anchor_date.month)
+                else:
+                    year = anchor_date.year - (mon > anchor_date.month)
+            _add(date(year, mon, 1), _month_end(year, mon), "month", m.span())
+
+    out: list[tuple[date, date, str, tuple[int, int]]] = []
+    seen: set[tuple[date, date, str]] = set()
+    for item in sorted(found, key=lambda f: f[3]):
+        if item[:3] not in seen:
+            seen.add(item[:3])
+            out.append(item)
+    return out
+
+
 def valid_source_timezone(tz: Any) -> tzinfo | None:
     """Return a usable zone for an IANA name (or ``tzinfo``), else ``None``. Never raises."""
     if isinstance(tz, tzinfo):
@@ -928,6 +1043,50 @@ def extract_write_time_temporal_anchors(
             seen.add(iso)
             out.append(iso)
     return out
+
+
+_INTERVAL_PRECISIONS = frozenset({"week", "weekend", "month", "quarter", "year", "approx"})
+
+
+def normalize_temporal_intervals(raw: Any) -> list[dict[str, str]]:
+    """Validate and deduplicate ``{"start", "end", "precision"}`` inclusive ISO day ranges."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict) or item.get("precision") not in _INTERVAL_PRECISIONS:
+            continue
+        bounds = normalize_temporal_anchors([item.get("start")]) + normalize_temporal_anchors([item.get("end")])
+        if len(bounds) != 2 or bounds[0] > bounds[1]:
+            continue
+        entry = {"start": bounds[0], "end": bounds[1], "precision": item["precision"]}
+        if entry not in out:
+            out.append(entry)
+    return out
+
+
+def extract_write_time_temporal_intervals(
+    content: str,
+    *,
+    created_at: datetime | date | str | None,
+    actor: str = "user",
+    tz: str | tzinfo | None = None,
+) -> list[dict[str, str]]:
+    """Period expressions ("last month", "Q2 2025") as typed day ranges, on the anchors' calendar day."""
+    if not content or not isinstance(content, str):
+        return []
+    if not _INTERVAL_PRECHECK_RE.search(content):
+        return []
+    anchor_d = coerce_local_date(created_at, tz)
+    if anchor_d is None:
+        return []
+    speaker = (actor or "user").strip().lower() or "user"
+    return [
+        {"start": start.isoformat(), "end": end.isoformat(), "precision": precision}
+        for start, end, precision, _span in resolve_inline_temporal_intervals(
+            content, anchor_date=anchor_d, speaker=speaker
+        )
+    ]
 
 
 def format_temporal_anchor_index_text(anchors: Sequence[str]) -> str:

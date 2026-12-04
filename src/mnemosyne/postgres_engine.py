@@ -5761,6 +5761,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             "_candidate_source_timezone",
                             "temporal_anchors",
                             "_temporal_anchors",
+                            "temporal_intervals",
                         }
                     },
                     "source_type": row.get("source_type"),

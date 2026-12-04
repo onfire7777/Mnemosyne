@@ -44,7 +44,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from mnemosyne._temporal_anchors import normalize_temporal_anchors
+from mnemosyne._temporal_anchors import normalize_temporal_anchors, normalize_temporal_intervals
 from mnemosyne.algorithms import normalized_mmr_context
 from mnemosyne.assertion_semantics import assertion_is_additive
 from mnemosyne.calibration import (
@@ -1348,6 +1348,22 @@ def _hit_temporal_anchor_dates(hit: Hit) -> list[date]:
     return out
 
 
+def _hit_typed_interval_overlapping(
+    hit: Hit, w_start: datetime, w_end: datetime, tz: tzinfo, *, use_local_tz: bool
+) -> tuple[datetime, datetime] | None:
+    """First write-time period ("last month") overlapping the window, as local-day bounds.
+
+    A period coarser than the window does not place the hit in it: "last month" says
+    nothing about "on September 1". The hour of slack absorbs a DST change.
+    """
+    for item in normalize_temporal_intervals(hit.metadata.get("temporal_intervals")):
+        start = _anchor_date_utc_interval(date.fromisoformat(item["start"]), tz, use_local_tz=use_local_tz)[0]
+        end = _anchor_date_utc_interval(date.fromisoformat(item["end"]), tz, use_local_tz=use_local_tz)[1]
+        if start < w_end and end > w_start and end - start <= w_end - w_start + timedelta(hours=1):
+            return start, end
+    return None
+
+
 def _anchor_date_utc_interval(
     anchor_date: date, window_tz: tzinfo | None, *, use_local_tz: bool = False
 ) -> tuple[datetime, datetime]:
@@ -1373,17 +1389,17 @@ def _hit_window_bounds(
         interval = _event_time_interval(hit)
         if interval is None:
             anchor_dates = _hit_temporal_anchor_dates(hit)
-            if anchor_dates:
-                w_start = window.start.astimezone(timezone.utc)
-                w_end = window.end.astimezone(timezone.utc)
-                tz = window.start.tzinfo or timezone.utc
-                use_local_tz = (
-                    type(tz) is timezone
-                    and (
-                        tz is not timezone.utc
-                        or window.start.utcoffset() != window.end.utcoffset()
-                    )
+            w_start = window.start.astimezone(timezone.utc)
+            w_end = window.end.astimezone(timezone.utc)
+            tz = window.start.tzinfo or timezone.utc
+            use_local_tz = (
+                type(tz) is timezone
+                and (
+                    tz is not timezone.utc
+                    or window.start.utcoffset() != window.end.utcoffset()
                 )
+            )
+            if anchor_dates:
                 first_interval: tuple[datetime, datetime] | None = None
                 for d in anchor_dates:
                     cand = _anchor_date_utc_interval(d, tz, use_local_tz=use_local_tz)
@@ -1392,6 +1408,8 @@ def _hit_window_bounds(
                     if cand[0] < w_end and cand[1] > w_start:
                         interval = cand
                         break
+                if interval is None:
+                    interval = _hit_typed_interval_overlapping(hit, w_start, w_end, tz, use_local_tz=use_local_tz)
                 if interval is None:
                     # A date in one turn does not date an entire conversation.
                     # Keep the recorded time available for topical recall when
@@ -1403,6 +1421,8 @@ def _hit_window_bounds(
                         and re.search(r"^assistant:\s", hit.text, re.I | re.M)
                     )
                     interval = (recorded, recorded) if multiple_speakers else first_interval
+            else:
+                interval = _hit_typed_interval_overlapping(hit, w_start, w_end, tz, use_local_tz=use_local_tz)
         if interval is None:
             source_created = times.get(hit.id) if not bare_happen else None
             if source_created is not None:
