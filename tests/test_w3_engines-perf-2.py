@@ -262,3 +262,34 @@ def test_postgres_mixed_script_query_keeps_the_cjk_row_like_local_and_sqlite(tmp
         hits = engine.lexical_search("小白 Python", 5, {"tenant_id": tenant, "branch": "main"})
         found.append({rows[h.id] for h in hits if h.id in rows})
     assert found[0] == found[1] == found[2] == {"我的猫叫小白，它三岁了。", "My Python project uses pytest."}
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite", "postgres"])
+def test_forgetter_lifecycle_label_alone_does_not_make_a_verbatim_row_a_gist(tmp_path, backend) -> None:
+    engine = _engine(tmp_path, backend)
+    tenant = f"t-{uuid4()}"
+    cid = engine.append_evidence(Evidence(tenant, "u", "user", "chat", "The kayak is stored in the blue garage.", trust_tier=0,
+                                          access_policy={"tenant": tenant}))
+    engine.update_evidence_metadata(tenant, cid, {"lifecycle": {"tier": "abstractive_gist", "confabulation_risk": True}})
+    result = engine.retrieve("where is the kayak stored", tenant)
+    assert result.hits and result.hits[0].id == cid
+    assert result.explain["gist_support"]["applied"] is False
+    assert result.abstained is False
+
+
+def test_forgetter_demotes_a_row_at_most_one_tier_per_dwell_period() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.lifecycle import FidelityTier, LifecycleState, demotion_decision, lifecycle_state_from_dict
+
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    state = LifecycleState("cid", FidelityTier.VERBATIM, salience=0.1, importance=0.1, access_count=0,
+                           last_accessed=None, last_outcome_at=now - timedelta(days=400))
+    tiers = []
+    for _ in range(3):  # three passes at the same instant, round-tripped through the stored dict
+        state, _ = demotion_decision(state, now)
+        state = lifecycle_state_from_dict({"item_id": "cid", **state.to_dict()})
+        tiers.append(state.tier)
+    assert tiers == [FidelityTier.EXTRACTIVE_SUMMARY] * 3
+    state, demoted = demotion_decision(state, now + timedelta(days=31))
+    assert demoted and state.tier == FidelityTier.ABSTRACTIVE_GIST

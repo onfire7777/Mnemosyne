@@ -25,6 +25,8 @@ FIDELITY_ORDER = [
     FidelityTier.ABSTRACTIVE_GIST,
     FidelityTier.STATISTICAL_TRACE,
 ]
+# A demoted memory keeps its new tier at least this long, so repeated passes cannot cascade it.
+DEMOTION_DWELL_DAYS = 30
 
 
 @dataclass(slots=True)
@@ -46,6 +48,7 @@ class LifecycleState:
     last_outcome_at: datetime | None = None
     # Predicted utility from the last forgetting pass; salience stays the base value so passes are idempotent.
     utility: float | None = None
+    demoted_at: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -58,6 +61,11 @@ class LifecycleState:
             self.last_rehearsed_at.astimezone(UTC).isoformat() if self.last_rehearsed_at else None
         )
         data["last_outcome_at"] = self.last_outcome_at.isoformat() if self.last_outcome_at else None
+        # Only demoted rows carry the key, so never-demoted lifecycle records keep their shape.
+        if self.demoted_at:
+            data["demoted_at"] = self.demoted_at.astimezone(UTC).isoformat()
+        else:
+            data.pop("demoted_at")
         data["rehearsal_interval_days"] = next_rehearsal_days(self.successful_rehearsals)
         return data
 
@@ -111,10 +119,11 @@ def demotion_decision(
     if state.protected:
         return state, False
     utility = decayed_salience(state, now, actr_decay=actr_decay)
+    dwelling = state.demoted_at is not None and now - state.demoted_at < timedelta(days=DEMOTION_DWELL_DAYS)
     # I7: must-keep memories are never demoted even when their decayed utility
     # falls below the threshold (e.g. when not yet due for rehearsal); they keep
     # their fidelity tier while their salience estimate is refreshed.
-    if state.must_keep or utility > utility_threshold or state.tier == FidelityTier.STATISTICAL_TRACE:
+    if state.must_keep or dwelling or utility > utility_threshold or state.tier == FidelityTier.STATISTICAL_TRACE:
         updated = LifecycleState(
             item_id=state.item_id,
             tier=state.tier,
@@ -132,6 +141,7 @@ def demotion_decision(
             outcome_utility=state.outcome_utility,
             last_outcome_at=state.last_outcome_at,
             utility=utility,
+            demoted_at=state.demoted_at,
         )
         return updated, False
     new_tier = next_fidelity_tier(state.tier)
@@ -156,6 +166,7 @@ def demotion_decision(
         outcome_utility=state.outcome_utility,
         last_outcome_at=state.last_outcome_at,
         utility=utility,
+        demoted_at=now,
     )
     return updated, True
 
@@ -200,6 +211,7 @@ def lifecycle_state_from_dict(row: Mapping[str, Any]) -> LifecycleState:
         confabulation_risk=bool(row.get("confabulation_risk", False)),
         protected=bool(row.get("protected", False)),
         verbatim_pointer=(str(row["verbatim_pointer"]) if row.get("verbatim_pointer") is not None else None),
+        demoted_at=parse_lifecycle_datetime(row.get("demoted_at")),
     )
 
 

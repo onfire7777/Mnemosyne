@@ -4682,6 +4682,7 @@ class ConsolidationWorker:
             confabulation_risk=bool(data.get("confabulation_risk", False)),
             protected=bool(data.get("protected", False)),
             verbatim_pointer=(str(pointer_raw) if pointer_raw is not None else None),
+            demoted_at=ConsolidationWorker._parse_datetime(data.get("demoted_at")),
         )
 
     @staticmethod
