@@ -45,9 +45,11 @@ For a **Client ID Metadata Document (CIMD)**, the registration ID is the full do
 From the repository checkout, install the locked MCP extra. Start the existing personal profile with the same OAuth mappings and store as your local clients. These commands work in PowerShell and POSIX shells.
 
 ```text
-uv sync --locked --extra mcp
+uv sync --locked --extra mcp --extra native
 uv run --locked --extra mcp mneme profile host --oauth-config hosted.json
 ```
+
+`--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra.
 
 If you created a named profile, add `--profile "PATH_TO_PROFILE_JSON"`. The command verifies that all configured OAuth subjects map to this profile's owner. A deployment serving several owners can use `uv run --locked --extra mcp mneme-mcp --sdk-streamable-http --backend sqlite --store "ABSOLUTE_STORE_DIRECTORY" --hosted-oauth hosted.json` with a separate tenant per owner.
 

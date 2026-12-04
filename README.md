@@ -101,12 +101,14 @@ Start from the branch containing this guide. While using the development version
 ```sh
 git clone https://github.com/onfire7777/Mnemosyne.git
 cd Mnemosyne
-uv sync --locked --extra mcp
+uv sync --locked --extra mcp --extra native
 uv run --locked --extra mcp mneme profile init
 uv run --locked --extra mcp mneme profile connect claude-code
 uv run --locked --extra mcp mneme profile connect codex
 uv run --locked --extra mcp mneme profile doctor
 ```
+
+`--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra.
 
 Reopen the connected clients. In Claude Code, ask Mnemosyne to remember a fictional workshop name. In Codex, ask Mnemosyne for the name and its source. To add Hermes or Gemini CLI, run the same connect command with `hermes` or `gemini-cli`. [Shared profile guide](docs/shared-profiles.md)
 
@@ -117,7 +119,7 @@ For ChatGPT, Claude or Gemini on the web, or a CLI on another computer, host the
 ```bash
 git clone https://github.com/onfire7777/Mnemosyne.git
 cd Mnemosyne
-uv sync --locked --extra mcp --group dev
+uv sync --locked --extra mcp --extra native --group dev
 
 # Use an explicit file so both processes share the same memory.
 uv run --locked mneme --store .mnemosyne/demo.json capture \
@@ -178,7 +180,7 @@ uv run --locked mneme --backend sqlite --store .mnemosyne/sqlite search \
   --tenant demo --query "workshop"
 
 # PostgreSQL development service
-uv sync --locked --extra mcp --extra postgres --group dev
+uv sync --locked --extra mcp --extra native --extra postgres --group dev
 docker compose up -d postgres
 export MNEMOSYNE_POSTGRES_DSN=postgresql://mnemosyne:mnemosyne-local-dev@127.0.0.1:54329/mnemosyne
 uv run --locked mneme --backend postgres search --tenant demo --query "workshop"
@@ -306,7 +308,7 @@ and confidence corrections, with linked regression evidence.
 ## Development and verification
 
 ```bash
-uv sync --locked --extra mcp --group dev
+uv sync --locked --extra mcp --extra native --group dev
 uv run --locked ruff check .
 uv run --locked python -m pytest
 ```

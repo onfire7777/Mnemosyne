@@ -152,11 +152,21 @@ def _run(args: argparse.Namespace) -> dict | None:
             return recipe
         if importlib.util.find_spec("mcp") is None:
             raise ValueError("Install the MCP transport before connecting a local client: "
-                             "uv sync --locked --extra mcp")
+                             "uv sync --locked --extra mcp (add --extra native when cargo is installed)")
         installed = install_client(args.client, executable, argv, name=args.name, path=args.config)
         return {**installed, "profile": str(path), "agent": agent}
     if command == "doctor":
-        return {**asyncio.run(_doctor(path)), "profile": str(path)}
+        from mnemosyne import capability
+
+        facts = capability.probe()  # same venv as the server the doctor just launched
+        native = facts["native"] and not facts["pure_forced"]
+        report = {**asyncio.run(_doctor(path)), "profile": str(path),
+                  "kernels": "native" if native else "pure-python",
+                  "tier": capability.resolve_tier(facts)[0]}
+        if not native:
+            report["hint"] = ("Native kernels are missing, so recall runs the slower pure-Python path. "
+                              "With a Rust toolchain, run 'uv sync --locked --extra mcp --extra native'.")
+        return report
     if command == "maintain":
         bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
         return {**_profile_tick(profile), "profile": str(path)}
@@ -218,7 +228,8 @@ def run(args: argparse.Namespace) -> None:
         result = _run(args)
     except ImportError as exc:
         raise SystemExit("The shared profile requires the repository's MCP extra. "
-                         "Run 'uv sync --locked --extra mcp' in the checkout.") from exc
+                         "Run 'uv sync --locked --extra mcp --extra native' in the checkout "
+                         "(drop --extra native without a Rust toolchain).") from exc
     except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
         raise SystemExit(str(exc)) from exc
     if result is not None:

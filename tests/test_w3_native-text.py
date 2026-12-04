@@ -106,3 +106,27 @@ def test_reranker_daemon_returns_raw_logits_and_pins_configured_model(
     assert [name for name, _ in calls] == ["cross-encoder/ms-marco-MiniLM-L-6-v2"]
     assert all(isinstance(kw["activation_fn"], Identity) for _, kw in calls)
     assert "Qwen/Qwen3-Reranker-0.6B" not in namespace["CANDIDATE_MODELS"]
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_profile_doctor_reports_kernel_path_and_tier(monkeypatch, tmp_path, native):
+    import argparse
+
+    from mnemosyne import capability, profile_cli
+    from mnemosyne.shared_profile import initialize_profile
+
+    initialize_profile(tmp_path / "p.json", tenant="t", user="u", store=tmp_path / "store")
+
+    async def fake_doctor(path):
+        return {"status": "connected"}
+
+    facts = {"native": native, "pure_forced": False, "total_ram_gb": 32.0}
+    monkeypatch.setattr(profile_cli, "_doctor", fake_doctor)
+    monkeypatch.setattr(capability, "probe", lambda env=None: dict(facts))
+    monkeypatch.delenv(capability.TIER_ENV, raising=False)
+    args = argparse.Namespace(profile=tmp_path / "p.json", profile_command="doctor")
+    report = profile_cli._run(args)
+    assert report["kernels"] == ("native" if native else "pure-python")
+    assert report["tier"] == ("standard" if native else "floor")
+    assert ("hint" in report) is not native
+    assert "--extra native" in report.get("hint", "--extra native")
