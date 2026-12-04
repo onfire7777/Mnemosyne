@@ -1564,7 +1564,7 @@ def similar_query_terms(left: str, right: str) -> bool:
                 and w_der[len(stem) :] in {"al", "ion", "ation", "ition", "ment", "ance", "ence"}
             ):
                 return True
-    _dl_s, _dl_l =(left, right) if len(left) <= len(right) else (right, left)
+    _dl_s, _dl_l = (left, right) if len(left) <= len(right) else (right, left)
     _is_e_ie_y_deriv_pair = (
         (
             len(left) == len(right)

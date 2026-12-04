@@ -3745,6 +3745,7 @@ def run_retrieval_pipeline(
         and len(hit_words & query_words) / len(hit_words | query_words) >= 0.75
     }
     support_hits = [h for h in support_hits if (h.kind, h.id) not in echo_keys]
+    unechoed = [h for h in budgeted if (h.kind, h.id) not in echo_keys]
     support_report = query_support(
         window_support_query(window) if use_stripped_window_query else query, support_hits, linked_facts
     )
@@ -3826,7 +3827,7 @@ def run_retrieval_pipeline(
             # 1. Cross-encoder logit / probability rescue (calibrated margin)
             ce_logits: list[float] = []
             ce_sims: list[float] = []
-            for h in budgeted:
+            for h in unechoed:
                 val_ce = resolve_neural_rerank_logit(h.metadata, hit_score=h.score)
                 if val_ce is not None:
                     ce_logits.append(val_ce)
@@ -3847,14 +3848,14 @@ def run_retrieval_pipeline(
                             "content": h.text,
                             "created_at": (h.metadata or {}).get("created_at"),
                         }
-                        for h in budgeted[:5]
+                        for h in unechoed[:5]
                     ]
                     if PremiseConsistencyVerifier().verify(query, evidence_rows=pv_rows).is_consistent:
                         sem_source = "cross_encoder_logit"
                         sem_top = top_logit
                         sem_floor = 3.0
             elif anchor_ok:
-                for h in budgeted[:3]:
+                for h in unechoed[:3]:
                     if not is_neural_rerank_metadata(h.metadata):
                         continue
                     if str((h.metadata or {}).get("rerank_score_kind") or "similarity").strip().lower() == "logit":
@@ -3874,10 +3875,10 @@ def run_retrieval_pipeline(
                 and sem_source is None
                 and not ce_logits
                 and not ce_sims
-                and not any(is_neural_rerank_metadata(h.metadata) for h in budgeted)
+                and not any(is_neural_rerank_metadata(h.metadata) for h in unechoed)
             ):
                 merged_cosines: dict[tuple[str, str], float] = dict(dense_cosines)
-                for h in budgeted:
+                for h in unechoed:
                     key_h = (h.kind, h.id)
                     if key_h in merged_cosines:
                         continue
@@ -3889,7 +3890,7 @@ def run_retrieval_pipeline(
                 if merged_cosines:
                     top_dense_scores = [
                         merged_cosines[(h.kind, h.id)]
-                        for h in budgeted[:3]
+                        for h in unechoed[:3]
                         if (h.kind, h.id) in merged_cosines
                     ]
                     if top_dense_scores:
@@ -3910,12 +3911,10 @@ def run_retrieval_pipeline(
                 }
                 support_score = max(support_score, QUERY_SUPPORT_THRESHOLD)
     insufficient_support = support_score < QUERY_SUPPORT_THRESHOLD
-    confidence = ops._confidence(
-        query, [h for h in budgeted if (h.kind, h.id) not in echo_keys], support_score=support_score
-    )
+    confidence = ops._confidence(query, unechoed, support_score=support_score)
     isotonic_cal = ops._isotonic_for(tenant_id, "fact") if hasattr(ops, "_isotonic_for") else None
     confidence, neural_cal_info = calibrate_neural_margin_confidence(
-        budgeted,
+        unechoed,
         base_confidence=confidence,
         isotonic_calibrator=isotonic_cal,
     )

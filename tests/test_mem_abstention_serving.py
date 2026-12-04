@@ -100,6 +100,27 @@ def test_a_stored_copy_of_the_question_does_not_support_its_own_answer() -> None
     assert history.explain["confidence"]["query_echo_excluded"] == 0
 
 
+def test_a_stored_copy_of_the_question_does_not_trigger_the_semantic_rescue() -> None:
+    from mnemosyne.retrieval import LocalSimilarityReranker, RetrievalAdapters
+
+    class Embedder:
+        name, dims = "echo-stub", 4
+
+        def embed(self, text: str) -> list[float]:
+            return [1.0, 0.0, 0.0, 0.0] if "dentist" in text.lower() else [0.0, 1.0, 0.0, 0.0]
+
+    stub = Embedder()
+    engine = LocalMemoryEngine(adapters=RetrievalAdapters(
+        embedding=stub, reranker=LocalSimilarityReranker(embedding_provider=stub)
+    ))
+    question = "Who is my dentist?"
+    for text in ["I like tea.", "The cat sleeps on the sofa.", "We repainted the hallway blue.", question, question]:
+        engine.append_evidence(Evidence(TENANT, "u", "user", "conversation", text, trust_tier=1))
+    result = engine.retrieve(question, tenant_id=TENANT, record_access=False)
+    assert result.explain["confidence"]["query_echo_excluded"] >= 1
+    assert "semantic" not in result.explain["confidence"]["query_support"]
+
+
 def test_a_past_request_with_new_facts_still_counts_as_support() -> None:
     engine = _engine("Can you recommend a restaurant near my office in Lisbon?", "I like tea.")
     result = engine.retrieve("Where is my office?", tenant_id=TENANT, record_access=False)
