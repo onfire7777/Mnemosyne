@@ -1332,6 +1332,8 @@ def main() -> None:
     )
     if args.mode == "dense":
         shape = f"compiled{args.top_k}-budget{args.budgets[0]}"
+    if args.distractors:  # a different store: never resume into, or overwrite, the unpadded run
+        shape += f"-distractors{args.distractors}"
     model_name = (
         (args.codex_model or "codex-default")
         if args.inference_provider == "codex"
