@@ -117,3 +117,18 @@ def test_assertion_hits_carry_status_on_every_engine(engine):
         for hit in hits:
             signals = engine._standing_signals_for_hit(hit, hit.metadata.get("reality_class", "unknown"))
             assert signals["contradiction_pressure"] == (1.0 if hit.metadata["status"] == "contested" else 0.0)
+
+
+def test_learning_observe_turn_matches_nul_sources_and_episode_text(engine, tmp_path):
+    from mnemosyne.experience.integration import build_learning_runtime
+
+    tenant = f"nul-learn-{uuid4().hex[:10]}"
+    runtime = build_learning_runtime(engine)
+    source = engine.append_evidence(Evidence(tenant_id=tenant, user_id="owner", actor="user", source_type="chat",
+                                             session_id="s1", content="read cfg\x00bin",
+                                             access_policy={"tenant": tenant}))
+    observed = runtime.observe_turn(tenant, "owner", "s1", "read cfg\x00bin", "header CFG\x00 ok",
+                                    source_cids=[source])
+    episode = runtime.episode(tenant, observed["episode_id"])
+    assert episode["user_text"] == "read cfg�bin"
+    assert source in episode["source_cids"]

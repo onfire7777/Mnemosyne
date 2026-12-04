@@ -1332,9 +1332,10 @@ class LearningRuntime:
         observation_id: str | None = None,
     ) -> dict:
         # Redact before any other logic so episode state, evidence and source checks agree.
-        user_text = redact_secret_tree(user_text)
-        assistant_text = redact_secret_tree(assistant_text)
-        tool_events = redact_secret_tree(tool_events)
+        # NUL becomes U+FFFD here, as in every new Evidence, so source checks and episode text match the stored rows.
+        user_text = strip_nul(redact_secret_tree(user_text))
+        assistant_text = strip_nul(redact_secret_tree(assistant_text))
+        tool_events = strip_nul(redact_secret_tree(tool_events))
         state = self.writer.read(tenant_id)
         observation_key = None
         if observation_id is not None:
@@ -1503,7 +1504,7 @@ class LearningRuntime:
             if actor == "user" and assistant_text:
                 from mnemosyne.ids import evidence_cid
                 evidence.metadata["reply_cid"] = evidence_cid(
-                    strip_nul(assistant_text), tenant_id=tenant_id, user_id=user_id,
+                    assistant_text, tenant_id=tenant_id, user_id=user_id,
                     source_type="learning_turn", content_pointer=None, modality="text", sensitivity=0,
                     document_segment_id=source_segment_id(tenant_id, user_id, session_id, "assistant"),
                 )
