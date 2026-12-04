@@ -585,13 +585,6 @@ class FastEmbedLocalProvider:
     def embed_query_sensitive(self, text: str) -> list[float]:
         return self.embed_query(text)
 
-    def embed_query(self, query: str) -> list[float]:
-        # fastembed applies the model's own query prompt in query_embed.
-        vecs = list(getattr(self._model, "query_embed", self._model.embed)([query]))
-        if not vecs:
-            return [0.0] * self.dims
-        return _l2_normalize_vec(vecs[0]).tolist()
-
 
 def _is_loopback_url(url: str) -> bool:
     # Validate the original endpoint before urljoin can discard unsafe parts.
