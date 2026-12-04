@@ -1896,6 +1896,9 @@ def _relevant_memory_hits(
     )]
 
 
+_TURN_SOURCE_TYPES = frozenset({"learning_turn", "conversation", "chat", "message"})
+
+
 # Function words only: content words (drink, travel, use...) must stay in the channel query.
 _FUNCTION_WORDS = frozenset(
     "a am an and are as at be been being by did do does for from had has have how i in into is it its me my of on or our "
@@ -4188,6 +4191,10 @@ def run_retrieval_pipeline(
     echo_keys = set() if _history_request(query.lower()) else {
         (h.kind, h.id) for h in support_hits
         if h.kind == "evidence" and is_conversational_request(h.text, h.metadata)
+        # Only a stored turn can echo the question; a skill or document worded as an
+        # instruction ("Inspect the deployment logs") is content, not a copy of the ask.
+        and (h.metadata.get("memory_role") == "conversational_request"
+             or h.metadata.get("source_type") in _TURN_SOURCE_TYPES)
         and (hit_words := _words(h.text))
         and len(hit_words & query_words) / len(hit_words | query_words) >= 0.75
     }

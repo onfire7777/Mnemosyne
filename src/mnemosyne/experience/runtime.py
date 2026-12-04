@@ -611,9 +611,9 @@ class LearningRuntime:
             hits = [hit.to_dict() for hit in retrieval.hits]
             # Coverage abstention fires on most task prompts and is ignored here; low grounding
             # (self-generated, gist-only support) is annotated, never dropped.
-            explain = retrieval.explain or {}
+            explain = getattr(retrieval, "explain", None) or {}
             enumeration = explain.get("enumeration")
-            grounding_note = retrieval.uncertainty_note if (
+            grounding_note = getattr(retrieval, "uncertainty_note", None) if (
                 ((explain.get("standing") or {}).get("abstention_gate") or {}).get("active")
                 or (explain.get("answer_grounding_floor") or {}).get("active")
                 or (explain.get("gist_support") or {}).get("applied")
@@ -1040,8 +1040,8 @@ class LearningRuntime:
                 mode=mode,
                 full_retrieval_performed=full_retrieval_performed,
                 # Recorded so retrieval confidence can later be calibrated on real outcomes.
-                retrieval_confidence=retrieval.confidence if full_retrieval_performed else None,
-                retrieval_abstained=retrieval.abstained if full_retrieval_performed else None,
+                retrieval_confidence=getattr(retrieval, "confidence", None) if full_retrieval_performed else None,
+                retrieval_abstained=getattr(retrieval, "abstained", None) if full_retrieval_performed else None,
                 comparison_sample=bool(comparison_sample),
                 goal_checked=mode == "fast",
                 exploration=chosen_exploration,
