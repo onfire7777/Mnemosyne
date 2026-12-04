@@ -421,3 +421,23 @@ def test_gate_with_no_relevant_cases_names_the_reason():
     assert result.protected_regressions == []
     permissive = PromotionGate(engine, [], noise_margin=-1.0).evaluate("t", candidate, lambda _e, _b: None)
     assert permissive.failed_cases == []
+
+
+def test_forgetting_passes_are_idempotent_and_heal_inflated_salience():
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.consolidation import ConsolidationWorker
+    from mnemosyne.lifecycle import FidelityTier, LifecycleState, demotion_decision
+
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    state = LifecycleState("cid", FidelityTier.VERBATIM, 0.5, 0.5, 0, None, last_outcome_at=now - timedelta(days=30))
+    utilities = []
+    for _ in range(3):
+        state, demoted = demotion_decision(state, now)
+        utilities.append(state.utility)
+        assert not demoted and state.salience == 0.5
+    assert len(set(utilities)) == 1 and state.to_dict()["utility"] == utilities[0]
+    legacy = Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat", content="x", cid="cid")
+    healed = ConsolidationWorker._lifecycle_state(legacy, {"updated_by": "consolidation.forgetter", "salience": 1.0,
+                                                           "last_outcome_at": now.isoformat()})
+    assert healed.salience == 0.5

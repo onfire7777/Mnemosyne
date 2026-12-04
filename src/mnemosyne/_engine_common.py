@@ -1286,7 +1286,10 @@ class _EngineCommonMixin:
             "activation": activation.get("score")
             if isinstance(activation, dict)
             else 0.0,
-            "lifecycle_salience": lifecycle.get("salience", 0.0),
+            # Forgetter rows carry a predicted utility; legacy ones only a pass-inflated salience.
+            "lifecycle_salience": lifecycle.get("utility", 0.0)
+            if lifecycle.get("updated_by") == "consolidation.forgetter"
+            else lifecycle.get("salience", 0.0),
             "birth_groundedness": earned_autonomy.get(
                 "birth_groundedness",
                 hit.metadata.get("birth_groundedness")

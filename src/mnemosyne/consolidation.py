@@ -4616,6 +4616,7 @@ class ConsolidationWorker:
                     "from_tier": state.tier.value,
                     "to_tier": next_state.tier.value,
                     "salience": next_state.salience,
+                    "utility": next_state.utility,
                     "demoted": changed,
                     "rehearsed": rehearsed,
                     "successful_rehearsals": next_state.successful_rehearsals,
@@ -4644,6 +4645,9 @@ class ConsolidationWorker:
         # Rows the pre-fix forgetter wrote have no last_outcome_at; their tier/salience/importance came from 0.1 defaults.
         if data.get("updated_by") == "consolidation.forgetter" and not data.get("last_outcome_at"):
             data = {k: v for k, v in data.items() if k not in {"tier", "salience", "importance", "confabulation_risk"}}
+        # Older forgetter passes wrote utility back into salience, inflating it per pass.
+        if data.get("updated_by") == "consolidation.forgetter" and "utility" not in data:
+            data = {k: v for k, v in data.items() if k != "salience"}
         tier_raw = str(data.get("tier") or FidelityTier.VERBATIM.value)
         try:
             tier = FidelityTier(tier_raw)

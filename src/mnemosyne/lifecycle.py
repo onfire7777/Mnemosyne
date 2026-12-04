@@ -44,6 +44,8 @@ class LifecycleState:
     verbatim_pointer: str | None = None
     outcome_utility: float = 0.0
     last_outcome_at: datetime | None = None
+    # Predicted utility from the last forgetting pass; salience stays the base value so passes are idempotent.
+    utility: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -116,7 +118,7 @@ def demotion_decision(
         updated = LifecycleState(
             item_id=state.item_id,
             tier=state.tier,
-            salience=utility,
+            salience=state.salience,
             importance=state.importance,
             access_count=state.access_count,
             last_accessed=state.last_accessed,
@@ -129,13 +131,14 @@ def demotion_decision(
             verbatim_pointer=state.verbatim_pointer,
             outcome_utility=state.outcome_utility,
             last_outcome_at=state.last_outcome_at,
+            utility=utility,
         )
         return updated, False
     new_tier = next_fidelity_tier(state.tier)
     updated = LifecycleState(
         item_id=state.item_id,
         tier=new_tier,
-        salience=utility,
+        salience=state.salience,
         importance=state.importance,
         access_count=state.access_count,
         last_accessed=state.last_accessed,
@@ -152,6 +155,7 @@ def demotion_decision(
         verbatim_pointer=state.verbatim_pointer or state.item_id,
         outcome_utility=state.outcome_utility,
         last_outcome_at=state.last_outcome_at,
+        utility=utility,
     )
     return updated, True
 
