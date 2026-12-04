@@ -2250,7 +2250,7 @@ def resolve_hierarchical_evidence(
             from mnemosyne.mental_models import MentalModelService
 
             mm_service = MentalModelService(engine)
-            models = mm_service.list(context)
+            models = mm_service.deliverable(context)
         except Exception:
             models = []
         ready_models: list[dict[str, Any]] = []

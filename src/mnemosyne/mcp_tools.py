@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from collections import defaultdict
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -4209,8 +4210,9 @@ class MemoryTools:
             try:
                 from mnemosyne.mental_models import MentalModelService
 
-                raw_models = MentalModelService(engine).list(read_ctx)
+                raw_models = MentalModelService(engine).deliverable(read_ctx)
             except Exception:
+                logging.getLogger(__name__).warning("mental model delivery failed", exc_info=True)
                 raw_models = []
             cand_models: list[dict[str, Any]] = []
             model_texts: list[str] = []
