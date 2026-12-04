@@ -4434,6 +4434,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         a_rows_to_apply: list[tuple[str, Assertion | None, bytes | None, int | None]] = []
         p_rows_to_apply: list[tuple[str, Preference | None, bytes | None, int | None]] = []
         extra_cited_cids: set[str] = set()
+        # Erased or hard-deleted text must not linger as a BM25 stats-cache key.
+        purge_bm25_stats = False
 
         for collection, item_id in relevant:
             if collection == "evidence":
@@ -4442,6 +4444,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (tenant_id, branch, item_id),
                 ).fetchone()
                 key = oracle._evidence_key(tenant_id, branch, item_id)
+                if (row is None or row["erased"] != 0) and key in oracle.evidence:
+                    purge_bm25_stats = True
                 if (
                     row is None
                     or row["erased"] != 0
@@ -4478,6 +4482,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     "SELECT rowid, * FROM assertions WHERE tenant_id = ? AND branch = ? AND id = ?",
                     (tenant_id, branch, item_id),
                 ).fetchone()
+                if (row is None or row["status"] == "retracted") and item_id in oracle.assertions:
+                    purge_bm25_stats = True
                 if (
                     row is None
                     or row["status"] not in ("active", "contested")
@@ -4502,12 +4508,15 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (tenant_id, item_id),
                 ).fetchone()
                 if row is None:
+                    purge_bm25_stats = True
                     p_rows_to_apply.append((item_id, None, None, None))
                 else:
                     rowid = int(row["rowid"])
                     if item_id not in oracle.preferences and rowid <= entry["max_p_rowid"]:
                         return False
                     pref = Preference.from_dict(json.loads(row["record"]))
+                    if pref.status == "retracted":
+                        purge_bm25_stats = True
                     if isinstance(pref.source_evidence_cids, list):
                         pref.source_evidence_cids = intern_cids(pref.source_evidence_cids)
                     p_rows_to_apply.append((item_id, pref, row["embedding"], rowid))
@@ -4573,6 +4582,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         next_item_embs = dict(getattr(oracle, "_item_embeddings", None) or {})
         unpacked = getattr(oracle, "_embeddings_unpacked", False)
         mutated = False
+        bm25_stale = 0
         for key, ev, blob, rowid in ev_rows_to_apply:
             if ev is None:
                 if key in next_ev:
@@ -4580,7 +4590,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     next_blobs.pop(key, None)
                     next_temporal_anchors.pop(key, None)
                     mutated = True
+                    bm25_stale += 1
             else:
+                old_ev = next_ev.get(key)
+                if old_ev is not None and old_ev.content != ev.content:
+                    bm25_stale += 1
                 next_ev[key] = ev
                 next_blobs[key] = blob
                 if key in ev_anchors_to_apply:
@@ -4596,7 +4610,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     next_item_blobs.pop(emb_key, None)
                     next_item_embs.pop(emb_key, None)
                     mutated = True
+                    bm25_stale += 1
             else:
+                old_a = next_assertions.get(item_id)
+                if old_a is not None and not self._assertion_lifecycle_only_equal(
+                    old_a, assertion
+                ):
+                    bm25_stale += 1
                 next_assertions[item_id] = assertion
                 if a_blob is not None:
                     next_item_blobs[emb_key] = a_blob
@@ -4638,6 +4658,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             new_oracle._embeddings_unpacked = unpacked
             new_oracle._packed_dense_cache = {}
             new_oracle._bm25_avgdl_cache = {}
+            # Doc stats are a pure function of the text, so the dict carries across
+            # every patch; drop it once stale keys pile up, or on erasure.
+            stats = getattr(oracle, "_bm25_stats_cache", None)
+            stale = getattr(oracle, "_bm25_stats_stale", 0) + bm25_stale
+            if stats is None or purge_bm25_stats or stale > max(1024, len(stats) // 8):
+                stats, stale = {}, 0
+            new_oracle._bm25_stats_cache = stats
+            new_oracle._bm25_stats_stale = stale
             new_oracle._temporal_anchors_cache().update(next_temporal_anchors)
             new_oracle.evidence.update(next_ev)
             new_oracle.assertions.update(next_assertions)
@@ -4714,6 +4742,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         oracle._embeddings_unpacked = False
         oracle._packed_dense_cache = {}
         oracle._bm25_avgdl_cache = {}
+        oracle._bm25_stats_cache = {}
+        oracle._bm25_stats_stale = 0
         raw_blobs: dict[str, bytes | None] = {}
         item_blobs: dict[tuple[str, str, str, str], bytes | None] = {}
         oracle._item_raw_blobs = item_blobs
@@ -5559,13 +5589,26 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             clauses = text_kernels.bm25_fts_match_clauses(query)
             if clauses:
                 conn = self._connect(tenant_id)
-                allowed_evidence_cids = self._fts_candidate_cids_clauses(
-                    conn, tenant_id, branch, clauses
-                )
+                # Past about a third of rows matched, the prefilter's per-match
+                # content fetch costs more than the full scan it narrows.
+                limit = ev_count // 3
+                with self._lock:
+                    dense = conn.execute(
+                        "SELECT count(*) FROM (SELECT 1 FROM evidence_fts "
+                        "WHERE evidence_fts MATCH ? LIMIT ?)",
+                        (" OR ".join(clauses), limit + 1),
+                    ).fetchone()[0] > limit
+                if not dense:
+                    allowed_evidence_cids = self._fts_candidate_cids_clauses(
+                        conn, tenant_id, branch, clauses
+                    )
+        stats_cache = getattr(oracle, "_bm25_stats_cache", None)
         if allowed_evidence_cids is None:
             scored_templates = templates
             scores = text_kernels.bm25_lexical_scan(
-                query, [lexical_index_text_for_hit(template) for template in templates]
+                query,
+                [lexical_index_text_for_hit(template) for template in templates],
+                stats_cache=stats_cache,
             )
         else:
             scored_templates = [
@@ -5582,7 +5625,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             avg_dl = avgdl_cache.get(id(templates)) if avgdl_cache is not None else None
             if avg_dl is None:
                 avg_dl = text_kernels.bm25_corpus_avg_doc_len(
-                    [lexical_index_text_for_hit(template) for template in templates]
+                    [lexical_index_text_for_hit(template) for template in templates],
+                    stats_cache=stats_cache,
                 )
                 if avgdl_cache is not None:
                     avgdl_cache[id(templates)] = avg_dl
@@ -5591,6 +5635,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 [lexical_index_text_for_hit(template) for template in scored_templates],
                 corpus_size=len(templates),
                 avg_doc_len=avg_dl,
+                stats_cache=stats_cache,
             )
         scored_pairs: list[tuple[float, Hit]] = [
             (score, template)

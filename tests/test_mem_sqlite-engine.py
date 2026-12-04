@@ -11,7 +11,7 @@ import pytest
 
 from mnemosyne.retrieval import HashingEmbeddingProvider
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence
+from mnemosyne.models import Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
 
 TENANT = "tenant-mem-sqlite"
@@ -239,3 +239,58 @@ def test_entity_context_skips_rows_that_name_no_entity_before_reading_evidence()
         engine, source, {"assertions": [row], "evidence": []}, eligible=lambda _ev: True
     )
     assert reads == [] and context["entities"] == {} and context["focus"] == []
+
+
+def test_bm25_stats_cache_is_bit_identical_and_skips_retokenizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mnemosyne import text as text_module
+
+    texts = [f"The helios launch {i} slipped to week {i % 3} after review." for i in range(20)]
+    cache: dict = {}
+    baseline = text_module.bm25_lexical_scan("helios launch review", texts)
+    assert text_module.bm25_lexical_scan("helios launch review", texts, stats_cache=cache) == baseline
+    assert text_module.bm25_corpus_avg_doc_len(texts, stats_cache=cache) == (
+        text_module.bm25_corpus_avg_doc_len(texts)
+    )
+    text_module._bm25_doc_stats.cache_clear()
+    calls = []
+    real = text_module.tokenize
+    monkeypatch.setattr(text_module, "tokenize", lambda t: calls.append(t) or real(t))
+    text_module.bm25_lexical_scan("helios slipped", texts, stats_cache=cache)
+    assert len(calls) == 1  # the query only
+
+
+def test_dense_match_skips_the_fts_prefilter_with_identical_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mnemosyne.sqlite_engine as sqlite_module
+
+    monkeypatch.setattr(sqlite_module, "_FTS5_BYPASS_THRESHOLD", 1)
+    engine = SqliteEngine(tmp_path)
+    local = LocalMemoryEngine()
+    try:
+        for i in range(12):
+            text = f"Note {i}: the helios launch checklist." if i < 9 else f"Note {i}: orchard."
+            engine.append_evidence(_evidence(text))
+            local.append_evidence(_evidence(text))
+        used = []
+        real = SqliteEngine._fts_candidate_cids_clauses
+        monkeypatch.setattr(
+            SqliteEngine, "_fts_candidate_cids_clauses",
+            lambda self, *a: used.append(a) or real(self, *a),
+        )
+        dense = engine.lexical_search("helios checklist", 10, dict(FILT))
+        assert not used and _sig(dense) == _sig(local.lexical_search("helios checklist", 10, dict(FILT)))
+        rare = engine.lexical_search("orchard", 10, dict(FILT))
+        assert used and _sig(rare) == _sig(local.lexical_search("orchard", 10, dict(FILT)))
+        oracle = engine._scan_oracle(dict(FILT))
+        assert any("orchard" in text for text in oracle._bm25_stats_cache)
+        erased_text = rare[0].text
+        assert any(erased_text in text for text in oracle._bm25_stats_cache)
+        engine.forget(TENANT, rare[0].id)
+        engine.lexical_search("orchard", 10, dict(FILT))
+        oracle = engine._scan_oracle(dict(FILT))
+        assert not any(erased_text in text for text in oracle._bm25_stats_cache)
+    finally:
+        engine.close()
