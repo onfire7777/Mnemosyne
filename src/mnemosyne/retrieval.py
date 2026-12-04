@@ -24661,9 +24661,13 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
     match across speakers, sentence boundaries, negation, or subordinate clauses.
     """
     q = tokenize(question.lower())
-    if not q or q[0] not in {"did", "does", "do"}:
+    aux_i = next((i for i, word in enumerate(q[:4]) if word in {"did", "does", "do"}), -1)
+    if aux_i < 0 or (
+        aux_i > 0 and q[0] not in {"what", "when", "where", "why", "how", "who", "whom", "which"}
+    ):
         return False
-    q = q[1:]
+    wh = aux_i > 0
+    q = q[aux_i + 1:]
     positions = [i for i, word in enumerate(q) if normalise_query_term(word) == predicate]
     if len(positions) != 1 or positions[0] == 0:
         return False
@@ -24676,12 +24680,16 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
         if not tokens:
             return True
         return (
-            tokens[0] in {"in", "on", "at", "with", "of"}
+            tokens[0] in _NON_SUBORD_PREPS - {"to"}
             and 2 <= len(tokens) <= 7
             and all(
                 word not in _CLAUSE_AUXILIARIES | _CLAUSE_SUBORDINATORS
+                # "s" and "t" are tokenizer fragments of possessives and contractions.
+                and word not in {"and", "or", "but", "who", "whom", "whose", "which", "where", "when",
+                                 "why", "how", "what", "no", "i", "he", "she", "they", "we", "you", "it", "s", "t"}
                 and not _is_finite_past_tok(word)
-                for word in tokens[1:]
+                and not (_is_3sg_s_verb_tok(word) and prev not in _NP_PP_PREPOSITIONS | _CLAUSE_DETERMINERS)
+                for prev, word in zip(tokens, tokens[1:])
             )
         )
 
@@ -24689,14 +24697,34 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
         for match in re.finditer(r"([^.!?;\n]+)([.!?;\n]|$)", statement):
             if match.group(2) == "?":
                 continue
-            words = tokenize(re.sub(r"^\s*user:\s*", "", match.group(1), flags=re.I).lower())
+            body = re.sub(r"^\s*user:\s*", "", match.group(1), flags=re.I)
+            words = tokenize(body.lower())
             if words[:pivot] != subject or any(w in {"not", "never", "if", "unless", "might", "maybe"} for w in words):
                 continue
+            cased = re.findall(r"[^\W_]+", body)
             for i in range(pivot, min(pivot + 8, len(words))):
                 if predicate not in _normalise_token_variants(words[i]) or not noun_modifier(words[pivot:i]):
                     continue
+                # Reduced relative: "with the team Omar manages" names another subject.
+                # shortcut: skipped when hyphens make the cased split differ from tokenize.
+                if (
+                    len(cased) == len(words)
+                    and i - pivot >= 3
+                    and cased[i - 1][:1].isupper()
+                    and cased[i - 2][:1].islower()
+                    and words[i - 2] not in _NP_PP_PREPOSITIONS | _CLAUSE_DETERMINERS
+                ):
+                    continue
                 rest = words[i + 1:]
                 if rest == tail:
+                    return True
+                # A wh-question takes any continuation (the answer); a yes/no
+                # question only a trailing prepositional adjunct.
+                if (
+                    len(rest) > len(tail)
+                    and rest[: len(tail)] == tail
+                    and (wh or rest[len(tail)] in _CLAUSE_PREPOSITIONS)
+                ):
                     return True
                 # A temporal adjunct can follow an unmentioned direct object.
                 if tail and tail[0] in {"in", "on", "during"} and rest[-len(tail):] == tail:

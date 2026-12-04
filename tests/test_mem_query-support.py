@@ -79,3 +79,40 @@ def test_cached_term_matchers_equal_uncached_and_keep_support_reports_identical(
     retrieval.similar_query_terms.cache_clear()
     retrieval.normalise_query_term.cache_clear()
     assert [retrieval._compute_query_support(q, hits) for q in queries] == warm
+
+
+_PP_CONTEXTS = [("", ""), ("I took some notes today. ", ""), ("", " The weather was nice."),
+                ("I took some notes today. ", " The weather was nice.")]
+
+
+@pytest.mark.parametrize("context", _PP_CONTEXTS)
+@pytest.mark.parametrize(
+    ("query", "evidence"),
+    [
+        ("When does Dana visit?", "Dana from accounting visits on Friday."),
+        ("What does Priya manage?", "Priya on the platform team manages the billing service."),
+        ("Does Leo play the cello?", "Leo from my old team plays the cello."),
+        ("Did Dana move to Denver?", "Dana from sales moved to Denver in March 2024."),
+        ("Which service does Priya run?", "Priya in operations runs the billing service."),
+    ],
+)
+def test_pp_modified_subject_attests_the_predicate(query: str, evidence: str, context: tuple[str, str]) -> None:
+    before, after = context
+    assert query_support(query, [_hit(before + evidence + after)])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "predicate", "evidence"),
+    [
+        ("Does Leo play the cello?", "play", "Leo from my old team doesn't play the cello."),
+        ("What does Priya manage?", "manage", "Priya on the platform team's lead manages the billing service."),
+        ("Does Sam teach chemistry?", "teach", "Sam from the school where Lee teaches chemistry called."),
+        ("What does Priya manage?", "manage", "Priya with the team Omar manages the billing service for is away."),
+        ("When does Dana visit?", "visit", "Dana from accounting thinks the vendor visits on Friday."),
+        ("Did Dana move to Denver?", "move", "Dana from sales moved to Denver Street."),
+    ],
+)
+def test_directly_attested_predicate_rejects_other_clauses(query: str, predicate: str, evidence: str) -> None:
+    from mnemosyne.retrieval import _directly_attested_predicate
+
+    assert not _directly_attested_predicate(query, predicate, [evidence])
