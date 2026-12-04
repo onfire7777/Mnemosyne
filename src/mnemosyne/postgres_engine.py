@@ -48,6 +48,7 @@ from mnemosyne._temporal_anchors import (
     append_temporal_anchor_index_text,
     extract_write_time_temporal_anchors,
     format_temporal_anchor_index_text,
+    lexical_index_text_for_hit,
 )
 from mnemosyne.engine import _candidate_time_metadata, trimmed_calibration
 from mnemosyne._engine_common import (
@@ -178,7 +179,7 @@ from mnemosyne.security import (
 from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
-from mnemosyne.text import cosine, hashing_embedding, lexical_score, tokenize
+from mnemosyne.text import bm25_lexical_scan, bm25_query_tokens, cosine, hashing_embedding, lexical_score, tokenize
 from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
 
 
@@ -5777,6 +5778,39 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     ORDER BY score DESC, cid DESC
                     LIMIT %s
                     """
+        # Rarity-aware recall: up to M rows per query term, unordered, so a row
+        # holding the one rare term is a candidate even when common terms flood
+        # the ts_rank_cd page above. Shared BM25 ranks the union afterwards.
+        ev_term_sql = """
+                    WITH t AS (
+                      SELECT q.query FROM unnest(%s::text[]) AS w,
+                        LATERAL (SELECT plainto_tsquery('english', w) AS query) q
+                      WHERE numnode(q.query) > 0
+                    )
+                    SELECT r.* FROM t CROSS JOIN LATERAL (
+                      SELECT e.cid, e.branch, e.content, e.metadata, e.trust_tier, e.sensitivity, e.access_policy,
+                        e.actor, e.source_type, e.document_segment_id, e.retired_at, e.created_at,
+                        e.metadata->>'_external_user_id' AS user_id,
+                        0::float8 AS score
+                      FROM evidence e
+                      WHERE e.tenant_id = %s AND e.branch = %s AND e.erased = false AND e.retired_at IS NULL
+                        AND e.trust_tier <= %s AND e.sensitivity <= %s
+                        AND (%s OR NOT (e.metadata ? 'quarantine_reason'))
+                        AND NOT (
+                          e.metadata ? 'summary'
+                          AND (
+                            lower(coalesce(e.metadata->'summary'->>'status', '')) IN ('retired', 'superseded', 'stale')
+                            OR COALESCE((e.metadata->'summary') ? 'retired_at', false)
+                            OR COALESCE((e.metadata->'summary') ? 'superseded_by', false)
+                          )
+                        )
+                        AND (
+                          e.lexeme @@ t.query
+                          OR (e.temporal_lexeme IS NOT NULL AND e.temporal_lexeme @@ t.query)
+                        )
+                      LIMIT %s
+                    ) r
+                    """
         as_first_sql = """
                     WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query)
                     SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.status,
@@ -5855,8 +5889,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 # ANY query term matches (as on SQLite and Local): plainto_tsquery
                 # alone ANDs the terms and drops rows that miss one word.
                 ev_hits: list[Hit] = []
-                ev_batch_limit = 2048 if redaction_mode else k
+                ev_batch_limit = 2048 if redaction_mode else max(4 * k, 128)
                 ev_cursor: tuple[float, bytes] | None = None
+                ev_seen: set[str] = set()
                 while True:
                     if ev_cursor is None:
                         self._execute_hot_query(
@@ -5889,8 +5924,28 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             ),
                         )
                     ev_rows = cur.fetchall()
-                    for row in ev_rows:
+                    page_rows = list(ev_rows)
+                    # redaction_mode already enumerates every match exhaustively.
+                    if ev_cursor is None and not redaction_mode:
+                        self._execute_hot_query(
+                            cur,
+                            ev_term_sql,
+                            (
+                                list(dict.fromkeys(bm25_query_tokens(query))),
+                                db_tenant_id,
+                                branch,
+                                max_trust,
+                                max_sensitivity,
+                                include_quarantined,
+                                max(k, 64),
+                            ),
+                        )
+                        page_rows.extend(cur.fetchall())
+                    for row in page_rows:
                         cid = _bytes_to_cid(row["cid"])
+                        if cid in ev_seen:
+                            continue
+                        ev_seen.add(cid)
                         metadata = dict(row["metadata"] or {})
                         if is_retired_summary_metadata(metadata):
                             continue
@@ -6120,6 +6175,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
         if not hits:
             return self._local_rank(query, k, filt, channel="postgres_lexical_fallback")
+        # One ranking function across engines: the shared BM25 that SQLite and
+        # Local use, with corpus statistics from the readable, post-redaction
+        # candidates only (hidden rows must not shift the order of visible ones).
+        bm25_scores = bm25_lexical_scan(
+            query, [lexical_index_text_for_hit(hit) for hit in hits]
+        )
+        scored_hits: list[Hit] = []
+        for hit, score in zip(hits, bm25_scores, strict=True):
+            if score > 0:
+                hit.score = score
+                scored_hits.append(hit)
+        hits = scored_hits
         if redaction_mode:
             ranked = sorted(hits, key=lambda item: (-item.score, item.id))
         else:
