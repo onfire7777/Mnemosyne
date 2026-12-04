@@ -358,3 +358,26 @@ def test_derived_hits_use_their_sources_and_erased_rows_are_never_read() -> None
     assert report["boosted_ids"] == ["fact"]
     assert [h.id for h in lifted] == ["fact", "plain", "erased-src", "signed"]
     assert lifted[0].score == pytest.approx(2.9 * 1.15)
+
+
+# --- eval-dev-failures:2 part C: superlative "most"/"least" ("most recently") are not required query terms.
+# "more"/"less" stay terms: they carry a comparison's direction (test_write_time_temporal_anchors c_less_more traps).
+
+
+@pytest.mark.parametrize(
+    ("question", "memory"),
+    [
+        ("What did I stream most recently?", "I streamed Severance on Apple TV yesterday."),
+        ("What did I watch most recently?", "Yesterday I watched Severance on Apple TV."),
+        ("Which city did I visit most recently?", "I visited Lisbon in October."),
+        ("Who did I call least often?", "I called my aunt Rosa twice this year."),
+    ],
+)
+def test_degree_adverbs_do_not_count_against_an_instance_named_memory(question, memory) -> None:
+    from mnemosyne.models import Hit
+    from mnemosyne.retrieval import QUERY_SUPPORT_THRESHOLD, query_support
+
+    hit = Hit(id="e", kind="evidence", tenant_id="t", branch="main", text=memory, score=1.0, channel="x")
+    report = query_support(question, [hit])
+    assert report["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert not {"most", "least"} & set(report["query_terms"])
