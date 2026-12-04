@@ -40,6 +40,9 @@ def test_future_question_gets_forward_event_window(question: str, start: datetim
         "What's coming up in March?",  # March is behind November: direction is ambiguous
         "What do I have this week?",
         "What do I have on Friday?",
+        "What do I have before next Tuesday?",  # a range around the span, not the span
+        "What do I have after tomorrow?",
+        "What do I have between tomorrow and Friday?",
     ],
 )
 def test_imperatives_and_ambiguous_spans_get_no_forward_window(question: str) -> None:

@@ -4221,6 +4221,10 @@ def _point_time_window(
                 return None
         except (ValueError, OverflowError):
             return None
+        if between_m is not None or re.search(
+            r"\b(?:since|until|till|before|after|by|through|from) $", text[: fwd.start()]
+        ):
+            return None  # "before next Tuesday", "between tomorrow and Friday": a range, not the span.
         return make_window(
             max(start, local), end, fwd.group(0), rest_without(fwd), cased_rest_without(fwd), axis="event"
         )
