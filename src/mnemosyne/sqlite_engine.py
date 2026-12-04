@@ -488,7 +488,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
         anchor_text = format_temporal_anchor_index_text(anchors)
         intervals = extract_write_time_temporal_intervals(
             ev.content,
-            created_at=ev.created_at,
+            created_at=anchor_reference_time(ev.created_at, ev.metadata),
             actor=ev.actor,
             tz=ev.metadata.get("source_timezone"),
         )
@@ -1424,7 +1424,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         intervals_by_row[erow["rowid"]] = json_text(
                             extract_write_time_temporal_intervals(
                                 erow["content"] or "",
-                                created_at=erow["created_at"],
+                                created_at=anchor_reference_time(erow["created_at"], row_meta),
                                 actor=erow["actor"] or "user",
                                 tz=source_tz,
                             )

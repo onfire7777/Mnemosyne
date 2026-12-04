@@ -316,7 +316,9 @@ def _candidate_time_metadata(
             intervals = normalize_temporal_intervals(precomputed_intervals)
         else:
             intervals = (
-                extract_write_time_temporal_intervals(text, created_at=created_at, actor=actor, tz=source_tz)
+                extract_write_time_temporal_intervals(
+                    text, created_at=created_at if redacted else said_at, actor=actor, tz=source_tz
+                )
                 if text
                 else []
             )
@@ -4536,7 +4538,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     self._temporal_intervals_cache()[key] = (
                         extract_write_time_temporal_intervals(
                             stored.content,
-                            created_at=stored.created_at,
+                            created_at=anchor_reference_time(stored.created_at, stored.metadata),
                             actor=stored.actor,
                             tz=stored.metadata.get("source_timezone"),
                         )
@@ -4845,6 +4847,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._item_embedding_spaces[emb_key] = space
         else:
             self._item_embedding_spaces.pop(emb_key, None)
+
     def set_evidence_segment_vectors(
         self,
         tenant_id: str,
@@ -8769,7 +8772,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     precomputed_intervals = (
                         extract_write_time_temporal_intervals(
                             text,
-                            created_at=ev.created_at,
+                            created_at=anchor_reference_time(ev.created_at, ev.metadata),
                             actor=ev.actor,
                             tz=ev.metadata.get("source_timezone"),
                         )
