@@ -75,6 +75,21 @@ def test_owner_supersede_replaces_captured_note_and_guards_trust(tmp_path):
         server.mnemosyne_mcp_facade.close()
 
 
+def test_owner_supersede_keeps_the_old_memory_when_the_replacement_is_not_stored(tmp_path):
+    server = _owner(tmp_path)
+    try:
+        old_cid = _call(server, "capture", {"content": "The user's staging server is kestrel."}).structured_content["cid"]
+        gone = _call(server, "capture", {"content": "The user's staging server is falcon."}).structured_content["cid"]
+        assert not _call(server, "forget", {"cid": gone}).is_error
+        # The forgotten text is blocked as an erased replay, so nothing replaces kestrel.
+        refused = _call(server, "supersede", {"id": old_cid, "content": "The user's staging server is falcon."})
+        assert refused.is_error
+        engine = server.mnemosyne_mcp_facade.engine
+        assert engine.get_evidence(server.identity.tenant_id, old_cid).retired_at is None
+    finally:
+        server.mnemosyne_mcp_facade.close()
+
+
 def test_owner_forget_erases_own_memory_and_refuses_foreign_ids(tmp_path):
     pytest.importorskip("mcp")
     from mnemosyne.owner_mcp import build_owner_sdk_server

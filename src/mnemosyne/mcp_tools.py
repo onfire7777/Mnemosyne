@@ -3215,6 +3215,9 @@ class MemoryTools:
             metadata={"replaces": cid},
             session_identity=session_identity,
         )
+        # An erased-replay block or a self-generation deferral stores nothing; keep the old row live then.
+        if not (captured["created"] or captured["idempotent"]):
+            raise ValueError("the replacement was not stored, so the current memory was kept")
         self.engine.retire_evidence(tenant_id, cid, branch, actor=str(role))
         return {
             "id": captured["cid"],
