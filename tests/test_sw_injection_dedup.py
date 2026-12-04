@@ -119,6 +119,9 @@ def test_only_the_current_version_of_an_unrequired_row_is_held_and_hosts_without
     assert "context_key" not in plain["items"][0] and REFERENCE not in plain["text"]
     held = compile_retrieved_context("billing deploy", hits=[row], in_context=[key])
     assert held["items"] == [] and REFERENCE in held["text"] and DEPLOY[:40] in held["text"]
+    # An entry cut to fit is never recorded as held: a later query may need the part left out.
+    long_row = {**row, "text": " ".join([DEPLOY] * 20)}
+    assert "context_key" not in compile_retrieved_context("billing deploy", hits=[long_row], in_context=[])["items"][0]
 
 
 def test_high_risk_prompt_gets_everything_in_full():
@@ -157,7 +160,9 @@ def test_claude_hook_passes_held_keys_and_forgets_them_on_compaction(tmp_path, m
         return tools.prepare_context("t", "u", **arguments, session_identity=_identity("claude-s", "claude"))
 
     monkeypatch.setattr(hook, "warm_read", warm_read)
-    context = lambda prompt: hook.on_prompt({"prompt": prompt}, "claude-s")["hookSpecificOutput"]["additionalContext"]
+    def context(prompt):
+        return hook.on_prompt({"prompt": prompt}, "claude-s")["hookSpecificOutput"]["additionalContext"]
+
     assert _full(context(PROMPTS[0]), DEPLOY)
     assert _referenced(context(PROMPTS[1]), DEPLOY) and sent[1]
     monkeypatch.setattr(hook.json, "load", lambda _: {"hook_event_name": "PreCompact", "session_id": "s"})

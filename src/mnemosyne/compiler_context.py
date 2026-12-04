@@ -1751,6 +1751,8 @@ def compile_retrieved_context(
                 used = len("\n".join(lines).encode("utf-8"))
                 cap = max(480, (byte_budget - used) // (len(entries) - position) - overhead)
             snippet = _fit_snippet(sanitized, query_words, cap)
+            # A cut entry is not held next turn: another query may need the part left out.
+            complete = text == entry["text"] and snippet == sanitized
             line = f"- {entry['header_tag']} {snippet}{inline_suffix}{cid_suffix}"
             if byte_budget is not None:
                 candidate_bytes = len(("\n".join([*lines, line])).encode("utf-8"))
@@ -1771,6 +1773,7 @@ def compile_retrieved_context(
                             )
                             if short_snip:
                                 line = f"{prefix_str}{short_snip}{suffix_str}"
+                                complete = complete and short_snip == snippet
                                 candidate_bytes = len(
                                     ("\n".join([*lines, line])).encode("utf-8")
                                 )
@@ -1781,6 +1784,8 @@ def compile_retrieved_context(
 
             cid_to_handle = cand_c2h
             handle_to_cid = cand_h2c
+            if not complete:
+                entry.pop("context_key", None)
             entry["citation_handles"] = handles
             entry["citation_handle"] = handles[0] if handles else None
             admitted_entries.append(entry)

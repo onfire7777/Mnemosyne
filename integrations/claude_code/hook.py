@@ -335,8 +335,11 @@ def recover():
     from mnemosyne.hosts.locking import bounded_lock
     deadline, failure = time.monotonic() + 60, None  # each call is <= 55 s; the worker allows 120 s
     for path in STATE.glob("in-context-*.json"):
-        if time.time() - path.stat().st_mtime > 86400:  # an idle session re-sends everything anyway
-            path.unlink(missing_ok=True)
+        try:
+            if time.time() - path.stat().st_mtime > 86400:  # an idle session re-sends everything anyway
+                path.unlink(missing_ok=True)
+        except OSError:  # removed by a SessionStart or PreCompact hook meanwhile
+            pass
     for path in sorted(STATE.glob("session-*.json")):
         try:
             idle = time.time() - path.stat().st_mtime
