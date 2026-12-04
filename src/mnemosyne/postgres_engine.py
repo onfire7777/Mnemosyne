@@ -66,6 +66,7 @@ from mnemosyne._engine_custody import (
     drop_lost_custody_observations,
     erase_manual_knowledge_pages,
     erase_observation_for_sources,
+    erased_metadata,
     filter_knowledge_pages,
     merge_relation_overlap_component as _merge_relation_overlap_component,
     metadata_source_cids as _shared_metadata_source_cids,
@@ -3735,6 +3736,22 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 row = cur.fetchone()
         return bool(row) and bool(row[0])
+
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        """See ``MemoryEngine.has_live_pointer_reference``; RLS forces a per-tenant pass."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM tenants")
+                for (db_tenant_id,) in list(cur.fetchall()):
+                    self._set_tenant(cur, db_tenant_id)
+                    cur.execute(
+                        "SELECT 1 FROM evidence WHERE tenant_id = %s AND content_pointer = %s "
+                        "AND erased = false LIMIT 1",
+                        (db_tenant_id, content_pointer),
+                    )
+                    if cur.fetchone() is not None:
+                        return True
+        return False
 
     def set_evidence_embedding(
         self,
@@ -8419,16 +8436,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
             return result
 
-    def _purge_erased_embedding_cache(self) -> None:
-        purge = getattr(self.adapters.embedding, "purge_cache", None)
-        if purge is not None:
-            try:
-                purge()
-            except Exception:  # Cache cleanup cannot undo durable erasure.
-                logger.warning(
-                    "embedding cache purge failed after source erasure", exc_info=True
-                )
-
     def _forget(
         self,
         tenant_id: str,
@@ -8635,10 +8642,20 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         UPDATE evidence
                         SET content = '', erased = true, embedding = NULL, temporal_lexeme = NULL
                         WHERE tenant_id = %s AND branch = %s AND cid = ANY(%s)
-                        RETURNING cid
+                        RETURNING cid, metadata
                         """,
                         (db_tenant_id, branch, affected_cid_bytes),
                     )
+                    for erased_row in list(cur.fetchall()):
+                        cur.execute(
+                            "UPDATE evidence SET metadata = %s WHERE tenant_id = %s AND branch = %s AND cid = %s",
+                            (
+                                self._jsonb(erased_metadata(erased_row["metadata"])),
+                                db_tenant_id,
+                                branch,
+                                erased_row["cid"],
+                            ),
+                        )
                 self._invalidate_mental_models(cur, db_tenant_id, branch, affected_cids)
                 self._scrub_document_records(cur, db_tenant_id, branch, affected_cids)
                 # Observations (any status) citing an affected source: retract and blank.
@@ -11328,9 +11345,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if row is None:
                     return False
                 version = row["version"] + 1
+                # The vector is a derived copy of the retracted text; the column exists only with pgvector.
+                emb = ", embedding = NULL" if self._column_exists(cur, "observations", "embedding") else ""
                 cur.execute(
-                    """
-                    UPDATE observations SET status = 'retracted', standing = 0.0, version = %s, updated_at = now()
+                    f"""
+                    UPDATE observations SET status = 'retracted', standing = 0.0, version = %s, updated_at = now(){emb}
                     WHERE tenant_id = %s AND branch = %s AND observation_id = %s
                     """,
                     (version, db_tenant_id, branch, observation_id),
@@ -11353,10 +11372,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         cur.execute("SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s FOR UPDATE",
                     (db_tenant_id, branch))
         records = [_row_to_knowledge_page(row).to_dict() for row in cur.fetchall()]
+        emb = ", embedding = NULL" if self._column_exists(cur, "knowledge_pages", "embedding") else ""
         for row in scrub_automatic_pages(records, affected_cids):
             cur.execute("UPDATE knowledge_pages SET title = %s, path = %s, content_markdown = '', "
                         "source_evidence_cids = '{}', source_assertion_ids = '{}', source_observation_ids = '{}', "
-                        "maintenance = %s, version = %s, status = %s, updated_at = now() "
+                        f"maintenance = %s, version = %s, status = %s, updated_at = now(){emb} "
                         "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
                         (row["title"], row["path"], self._jsonb(row["maintenance"]), row["version"],
                          row["status"], db_tenant_id, branch, row["page_id"]))
@@ -11714,8 +11734,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._set_tenant(cur, db_tenant_id)
                 self._ensure_knowledge_pages_schema(cur)
                 new_version = page.version + 1
+                emb = ", embedding = NULL" if self._column_exists(cur, "knowledge_pages", "embedding") else ""
                 cur.execute(
-                    "UPDATE knowledge_pages SET status = 'archived', version = %s, updated_at = now() "
+                    f"UPDATE knowledge_pages SET status = 'archived', version = %s, updated_at = now(){emb} "
                     "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
                     (new_version, db_tenant_id, branch, page.page_id),
                 )

@@ -168,6 +168,7 @@ from mnemosyne._engine_custody import (
     drop_lost_custody_observations,
     erase_manual_knowledge_pages,
     erase_observation_for_sources,
+    erased_metadata,
     filter_knowledge_pages,
     format_unembedded_target,
     merge_relation_overlap_component as _merge_relation_overlap_component_impl,
@@ -1125,6 +1126,13 @@ class MemoryEngine(Protocol):
         in-memory, Postgres/SQLite retain it as ``erased = true`` in the evidence
         table; a hard-deleted (legal) row is gone and returns False.
         """
+        raise NotImplementedError
+
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        """True iff any live (non-erased) evidence row in ANY tenant or branch
+        still points at ``content_pointer``. Deliberately unscoped: object bytes
+        are keyed by plaintext sha256 alone, so identical payloads share one
+        object. Internal shred guard only; never returned to callers."""
         raise NotImplementedError
 
     def export_tenant(self, tenant_id: str, ids: set[str] | None = None) -> dict[str, Any]:
@@ -4621,6 +4629,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
             return bool(ev and ev.erased)
 
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        with self._lock:
+            return any(
+                ev.content_pointer == content_pointer and not ev.erased
+                for ev in self.evidence.values()
+            )
+
     def set_evidence_embedding(
         self,
         tenant_id: str,
@@ -7050,6 +7065,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         with self.source_transaction(tenant_id, branch):
             result = self._forget_scoped(tenant_id, cid, branch, requested_by, erasure_mode)
             if result.get("erased"):
+                self._after_source_commit(self._purge_erased_embedding_cache)
                 from mnemosyne.mental_model_sources import purge_source_snapshot_caches
                 self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
             return result
@@ -7267,6 +7283,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 ev.content = ""
                 ev.erased = True
                 ev.embedding = None
+                ev.metadata = erased_metadata(ev.metadata)
                 self._temporal_anchors_cache().pop(key, None)
                 for derived_cid in derived_cids:
                     dkey = self._evidence_key(tenant_id, branch, derived_cid)
@@ -7275,6 +7292,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         derived.content = ""
                         derived.erased = True
                         derived.embedding = None
+                        derived.metadata = erased_metadata(derived.metadata)
                         self._temporal_anchors_cache().pop(dkey, None)
             for retained_cid, metadata in retained_derived.items():
                 retained = self.evidence.get(

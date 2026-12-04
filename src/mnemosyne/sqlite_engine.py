@@ -129,6 +129,7 @@ from mnemosyne._engine_custody import (
     drop_lost_custody_observations,
     erase_manual_knowledge_pages,
     erase_observation_for_sources,
+    erased_metadata,
     filter_knowledge_pages,
     normalise_privacy_tags as _normalise_privacy_tags,
     normalize_knowledge_page_arg,
@@ -3236,6 +3237,25 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         """
         ev = self._fetch_evidence(tenant_id, cid, branch)
         return bool(ev and ev.erased)
+
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        """See ``MemoryEngine.has_live_pointer_reference``: scans every tenant file."""
+        for path in self._iter_tenant_db_paths():
+            conn, owned = self._borrow_conn(path)
+            try:
+                if conn.execute(
+                    "SELECT 1 FROM evidence WHERE content_pointer = ? AND erased = 0 LIMIT 1",
+                    (content_pointer,),
+                ).fetchone():
+                    return True
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc):
+                    raise
+                # A queue-only file holds no evidence.
+            finally:
+                if owned:
+                    conn.close()
+        return False
 
     def update_evidence_metadata(
         self,
@@ -8343,6 +8363,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 from mnemosyne.experience.runtime import LearningRuntime
                 LearningRuntime(self).erase(tenant_id, cid)
             if result.get("erased"):
+                self._after_source_commit(self._purge_erased_embedding_cache)
                 from mnemosyne.mental_model_sources import purge_source_snapshot_caches
                 self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
 
@@ -8540,10 +8561,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 # Capture original content/user before erasing (needed for the
                 # tombstone journal salted-hash — the UPDATE nulls content).
                 originals: dict[str, tuple[str, str]] = {}
+                original_metadata: dict[str, str] = {}
                 if affected_order:
                     placeholders = ",".join("?" for _ in affected_order)
                     for row in conn.execute(
-                        f"SELECT cid, content, user_id FROM evidence "
+                        f"SELECT cid, content, user_id, metadata FROM evidence "
                         f"WHERE tenant_id = ? AND branch = ? AND cid IN ({placeholders})",
                         (tenant_id, branch, *affected_order),
                     ).fetchall():
@@ -8551,6 +8573,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             row["content"] or "",
                             row["user_id"] or "",
                         )
+                        original_metadata[row["cid"]] = row["metadata"] or "{}"
                 if mode is ErasureMode.HARD_DELETE_LEGAL:
                     for affected_cid in affected_order:
                         conn.execute(
@@ -8560,9 +8583,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 else:
                     for affected_cid in affected_order:
                         conn.execute(
-                            "UPDATE evidence SET content = '', erased = 1, embedding = NULL, temporal_anchors = '' "
-                            "WHERE tenant_id = ? AND branch = ? AND cid = ?",
-                            (tenant_id, branch, affected_cid),
+                            "UPDATE evidence SET content = '', erased = 1, embedding = NULL, temporal_anchors = '', "
+                            "metadata = ? WHERE tenant_id = ? AND branch = ? AND cid = ?",
+                            (
+                                json_text(erased_metadata(json.loads(original_metadata.get(affected_cid, "{}")))),
+                                tenant_id,
+                                branch,
+                                affected_cid,
+                            ),
                         )
                 for retained_cid, metadata in retained_metadata.items():
                     conn.execute(

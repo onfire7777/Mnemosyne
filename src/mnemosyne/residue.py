@@ -18,10 +18,11 @@ from pathlib import Path
 from typing import Any, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
-from mnemosyne._engine_custody import observation_lost_custody
+from mnemosyne._engine_custody import erased_metadata, observation_lost_custody
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observations import compute_independent_source_count
+from mnemosyne.passages import passage_sidecar_files, purge_passage_sidecars
 from mnemosyne.pipeline import is_low_information_turn
 from mnemosyne.project_observations import _named_subject
 from mnemosyne.retrieval import is_retired_summary_metadata
@@ -32,7 +33,7 @@ CATEGORIES = (
     "phatic_turns",  # "ok thanks" turns with no memory_role: tagged phatic so consolidation skips them
     "derived_from_ineligible",  # active assertions / observations resting only on host-generated or phatic turns
     "observation_source_counts",  # active observations whose stored independent_source_count the current rule changes
-    "erased_rows",  # tombstoned evidence that still holds text or a vector: run through forget() again
+    "erased_rows",  # tombstoned evidence that still holds text, a vector or free-text metadata: run through forget() again
     "unscrubbed_erasures",  # beliefs, edges, preferences a past forget retracted but left their text in
     "embedding_cache_rows",  # SQLite write-only mirror of evidence vectors; nothing reads the table
     "finished_jobs",  # complete queue jobs, or their stored result where the queue keeps the row
@@ -40,6 +41,9 @@ CATEGORIES = (
     "cadence_killed_jobs",  # consolidation jobs the old 5-step cadence rail drove to 'dead': queued again
     "sqlite_free_pages",  # may still hold erased text; apply also rebuilds FTS, VACUUMs and truncates the WAL
     "unnamed_prose_claims",  # tool-prose "facts" whose subject is no name ("if the cache", "Do not"): superseded
+    "erased_objects",  # externalized payloads only tombstones reference (older forgets kept them): shredded
+    # Still written, as a cache: an older forget left erased text in it. Deleted; rebuilt on the next query.
+    "passage_sidecars",
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -48,13 +52,15 @@ _PROPAGATED = {"assertions": "retracted_assertions", "relations": "expired_relat
 
 
 def residue_cleanup(
-    engine: Any, runtime_state: Any = None, *, apply: bool = False, skip_compaction: bool = False
+    engine: Any, runtime_state: Any = None, *, apply: bool = False, skip_compaction: bool = False,
+    object_store: Any = None,
 ) -> dict[str, Any]:
-    counts, file_bytes, samples = _run(engine, runtime_state, apply=False)
+    counts, file_bytes, samples = _run(engine, runtime_state, apply=False, object_store=object_store)
     report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "samples": samples, "ok": True}
     if apply:
-        _, report["file_bytes_after"], _ = _run(engine, runtime_state, apply=True, skip_compaction=skip_compaction)
-        report["after"], _, _ = _run(engine, runtime_state, apply=False)
+        _, report["file_bytes_after"], _ = _run(engine, runtime_state, apply=True, skip_compaction=skip_compaction,
+                                                object_store=object_store)
+        report["after"], _, _ = _run(engine, runtime_state, apply=False, object_store=object_store)
         # Without compaction free pages are reported, not fixed.
         report["ok"] = not any(value for key, value in report["after"].items()
                                if not (skip_compaction and key == "sqlite_free_pages"))
@@ -62,7 +68,7 @@ def residue_cleanup(
 
 
 def _run(
-    engine: Any, runtime_state: Any, *, apply: bool, skip_compaction: bool = False
+    engine: Any, runtime_state: Any, *, apply: bool, skip_compaction: bool = False, object_store: Any = None
 ) -> tuple[dict[str, int], dict[str, int], dict[str, list[str]]]:
     counts = dict.fromkeys(CATEGORIES, 0)
     files: dict[str, int] = {}
@@ -78,6 +84,9 @@ def _run(
         _local(engine, counts, apply)
     if runtime_state is not None:
         _runtime_queue(runtime_state, counts, apply)
+    if object_store is not None:
+        _erased_objects(engine, object_store, counts, apply)
+    counts["passage_sidecars"] = purge_passage_sidecars(engine) if apply else len(passage_sidecar_files(engine))
     return counts, files, samples
 
 
@@ -174,6 +183,46 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
             engine.observation_upsert(tenant_id, obs, branch)
 
 
+def _erased_pointers(engine: Any) -> set[str]:
+    """Distinct ``content_pointer`` values on tombstoned evidence, every tenant."""
+    kind = type(engine).__name__
+    found: set[str] = set()
+    if kind == "SqliteEngine":
+        for path in sorted(Path(engine.root_dir).glob("*.db")):
+            conn = sqlite3.connect(path)
+            try:
+                found.update(row[0] for row in conn.execute(
+                    "SELECT DISTINCT content_pointer FROM evidence WHERE erased = 1 AND COALESCE(content_pointer, '') != ''"))
+            except sqlite3.OperationalError:
+                continue  # not a store file
+            finally:
+                conn.close()
+    elif kind == "PostgresEngine":
+        with engine.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM tenants")
+            for (db_tenant_id,) in cur.fetchall():
+                engine._set_tenant(cur, db_tenant_id)
+                cur.execute("SELECT DISTINCT content_pointer FROM evidence WHERE tenant_id = %s AND erased "
+                            "AND COALESCE(content_pointer, '') <> ''", (db_tenant_id,))
+                found.update(row[0] for row in cur.fetchall())
+    else:
+        found.update(ev.content_pointer for ev in engine.evidence.values() if ev.erased and ev.content_pointer)
+    return found
+
+
+def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool) -> None:
+    for pointer in sorted(_erased_pointers(engine)):
+        try:
+            present = object_store.exists(pointer)
+        except ValueError:
+            continue  # not this store's object
+        if not present or engine.has_live_pointer_reference(pointer):
+            continue
+        counts["erased_objects"] += 1
+        if apply:
+            object_store.shred(pointer)
+
+
 def _single_source_gist(metadata: Any) -> bool:
     summary = metadata.get("summary") if isinstance(metadata, dict) else None
     if not isinstance(summary, dict) or is_retired_summary_metadata(metadata):
@@ -188,6 +237,10 @@ def _retired_gist(metadata: dict[str, Any]) -> dict[str, Any]:
 
 def _cadence_killed(kind: str, status: str, last_error: str | None) -> bool:
     return kind == "consolidate_evidence" and status == "dead" and bool(_CADENCE_REFUSAL.fullmatch(last_error or ""))
+
+
+def _unscrubbed_metadata(metadata: Any) -> bool:
+    return (metadata or {}) != erased_metadata(metadata)
 
 
 def _erasure_ids(propagated_rows: Iterable[Any]) -> dict[str, set[str]]:
@@ -284,8 +337,9 @@ def _sqlite_file(
     engine: Any, conn: sqlite3.Connection, path: Path, counts: dict[str, int], files: dict, apply: bool,
     skip_compaction: bool,
 ) -> None:
-    erased = [tuple(row) for row in conn.execute(
-        "SELECT tenant_id, branch, cid FROM evidence WHERE erased = 1 AND (content != '' OR embedding IS NOT NULL)")]
+    erased = [(row["tenant_id"], row["branch"], row["cid"]) for row in conn.execute(
+        "SELECT tenant_id, branch, cid, content, embedding, metadata FROM evidence WHERE erased = 1").fetchall()
+        if row["content"] or row["embedding"] is not None or _unscrubbed_metadata(json.loads(row["metadata"] or "{}"))]
     gists = [
         (row["tenant_id"], row["branch"], row["cid"], metadata)
         for row in conn.execute(
@@ -368,7 +422,8 @@ def _sqlite_bytes(path: Path) -> int:
 
 def _local(engine: Any, counts: dict[str, int], apply: bool) -> None:
     rows = list(engine.evidence.values())
-    erased = [(ev.tenant_id, ev.branch, ev.cid) for ev in rows if ev.erased and (ev.content or ev.embedding is not None)]
+    erased = [(ev.tenant_id, ev.branch, ev.cid) for ev in rows
+              if ev.erased and (ev.content or ev.embedding is not None or _unscrubbed_metadata(ev.metadata))]
     gists = [
         (ev.tenant_id, ev.branch, ev.cid, ev.metadata)
         for ev in rows
@@ -455,9 +510,10 @@ def _postgres(engine: Any, counts: dict[str, int], apply: bool) -> None:
         with engine.connect() as conn, conn.cursor() as cur:
             engine._set_tenant(cur, db_tenant_id)
             cur.execute(
-                "SELECT branch, cid FROM evidence WHERE tenant_id = %s AND erased "
-                "AND (COALESCE(content, '') <> '' OR embedding IS NOT NULL)", (db_tenant_id,))
-            erased = [(tenant_id, branch, _bytes_to_cid(cid)) for branch, cid in cur.fetchall()]
+                "SELECT branch, cid, COALESCE(content, '') <> '' OR embedding IS NOT NULL, metadata "
+                "FROM evidence WHERE tenant_id = %s AND erased", (db_tenant_id,))
+            erased = [(tenant_id, branch, _bytes_to_cid(cid)) for branch, cid, residue, metadata in cur.fetchall()
+                      if residue or _unscrubbed_metadata(metadata)]
             cur.execute(
                 "SELECT branch, cid, metadata FROM evidence WHERE tenant_id = %s AND NOT erased "
                 "AND source_type = 'consolidation-summary' AND retired_at IS NULL", (db_tenant_id,))

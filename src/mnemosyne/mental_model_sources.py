@@ -63,6 +63,9 @@ def purge_source_snapshot_caches(engine: Any, tenant_id: str) -> None:
                     snapshot = snapshot_cache.pop(key, None)
                     if snapshot is not None:
                         snapshot[2][1].clear()
+    from mnemosyne.passages import purge_passage_sidecars
+
+    purge_passage_sidecars(engine)
 
 
 def _json(value: Any) -> str:

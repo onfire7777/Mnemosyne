@@ -102,6 +102,16 @@ instead of being trust_rejected, and forgetting the update that superseded Oslo 
 a supersession-rate rejection, which renumbers some assertion ids. No active fact, query hit
 text, score or abstention changed.
 
+On w4/erasure-residue both were re-dumped once more for one deliberate erasure change (thin/full identical): a tombstone
+keeps only structural metadata (``erased_metadata``), so the erased rows lose their ``lifecycle``,
+``summary`` and ``derived_source_custody`` keys. Nothing else moved.
+
+On int/g2 both were re-dumped once more (thin/full identical) for the union of the two refreshes
+above plus two merged batches that had not re-dumped: w3/trust-provenance adds
+``epistemic_class`` to hit metadata, and w3/erasure-derived adds ``retracted_observations`` /
+``erased_knowledge_pages`` / ``reprojected_sources`` to forget results and reconciles branch
+observations on merge, which opens 6 more contradictions in growth (13 -> 19).
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
