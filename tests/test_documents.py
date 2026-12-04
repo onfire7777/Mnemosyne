@@ -179,8 +179,13 @@ def test_erasing_sources_scrubs_registry_and_leaves_non_recreatable_document(sto
     assert record["deleted"] and not record["segments"] and not record["retired_segments"]
     assert all(receipt["request_hash"] is None for receipt in record["receipts"])
     assert service.get(ctx, "guide") is None
-    with pytest.raises(DocumentConflict, match="deleted"):
-        service.create(ctx, "guide", "A", operation_id="new-identity")
+    # By design the path can be created again (memory-tool delete/create cycle): a fresh
+    # document whose revisions keep counting, with nothing erased coming back.
+    reborn = service.create(ctx, "guide", "C", operation_id="new-identity")
+    assert reborn.revision == record["revision"] + 1 and service.get(ctx, "guide").content == "C"
+    assert old not in json.dumps(manifest(store)) and current not in json.dumps(manifest(store))
+    with pytest.raises(DocumentConflict, match="consumed"):
+        service.create(ctx, "guide", "A", operation_id="create")
 
 
 def test_empty_document_and_exact_noop_have_durable_revisions(store):

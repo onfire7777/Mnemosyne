@@ -701,10 +701,26 @@ _SESSION_OPT_IN_TOOLS = frozenset({"search", "deep_search", "capture"})
 #: Reads that answer lean by default on a server built with ``lean_reads_default``.
 _LEAN_READ_TOOLS = frozenset({"search", "deep_search"})
 
+#: MCP tool annotations: reads that change no memory state, and tools that erase or
+#: retire (the operations MemoryTools authorizes as destructive, plus hard deletes).
+_READ_ONLY_TOOLS = frozenset({
+    "search", "deep_search", "get", "explain", "reflect", "export", "list_intentions", "list_memories",
+    "working_query", "mental_model_get", "mental_model_list", "mental_model_history",
+    "profile_context", "profile_get_relevant", "graph_neighbors", "graph_query",
+    "graph_timeline", "graph_as_of", "procedure_search", "lesson_search", "skill_search",
+    "skill_get", "framework_status", "document_get", "observation_get", "observation_list",
+    "knowledge_page_get", "knowledge_page_list", "knowledge_page_render_markdown",
+    "residency_policy",
+})
+_DESTRUCTIVE_TOOLS = frozenset({
+    "forget", "discard", "working_expire", "profile_retire", "profile_retire_support_strategy",
+    "procedure_rollback", "parametric_rollback", "skill_forget", "mental_model_delete",
+})
+
 #: Tools ``tool_profile="agent"`` lists. Listing only: every tool stays callable by name.
 _AGENT_TOOLS = frozenset({
     "search", "deep_search", "get", "capture", "correct", "supersede", "forget", "reflect", "explain",
-    "schedule_intention", "list_intentions", "cancel_intention", "profile_record_explicit",
+    "schedule_intention", "list_intentions", "cancel_intention", "profile_record_explicit", "list_memories",
 })
 
 #: Left out of the agent listing under ``require_session``: the session binds the first
@@ -726,7 +742,8 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "evaluated_at": "ISO 8601 instant the question is asked at; relative dates resolve against it.",
     "query_timezone": "IANA timezone for relative dates in the query, e.g. America/New_York.",
     "id": "Id or cid of the memory record.",
-    "cid": "Id or cid of the memory to erase.",
+    "cid": ("Evidence cid, or the id of an assertion, relation or preference hit; a hit id erases the source "
+            "memories it came from (other facts from the same source are retracted too)."),
     "source_type": "Where the content came from: conversation, chat, document, tool, ...",
     "content": "The memory to save, self-contained and in plain language.",
     "trust_tier": "Source trust tier (0 = the user said it, 5 = untrusted external); prefer setting actor.",
@@ -765,6 +782,8 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "cancelled_by": "User or agent cancelling it; the session user when omitted.",
     "expected_revision": "Optional revision guard; the call fails if the record changed since.",
     "include_revision": "Include each intention's revision for a later guarded update.",
+    "limit": "Most items per page, default 50.",
+    "cursor": "next_cursor from the previous page.",
 }
 
 #: Server instructions every MCP client receives at initialize.
@@ -926,6 +945,11 @@ def _to_mcp_tool_spec(spec: dict[str, Any]) -> dict[str, Any]:
             "properties": properties,
             "required": required,
             "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": spec["name"] in _READ_ONLY_TOOLS,
+            "destructiveHint": spec["name"] in _DESTRUCTIVE_TOOLS,
+            "openWorldHint": spec["name"] == "reflect",
         },
     }
 

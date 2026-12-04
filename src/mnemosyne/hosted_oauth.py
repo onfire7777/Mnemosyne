@@ -25,7 +25,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, request_response
 
 from mnemosyne.oidc_jwks import load_oidc_jwks, oidc_jwks_loader
-from mnemosyne.owner_mcp import READ_SCOPE, WRITE_SCOPE
+from mnemosyne.owner_mcp import _WRITE_TOOLS, READ_SCOPE, WRITE_SCOPE
 from mnemosyne.security import OidcJwtVerifier, SessionAuthError, SessionIdentity
 from mnemosyne.shared_profile import SharedProfile
 
@@ -237,7 +237,7 @@ class HostedOAuth:
         owner = self.owners[token.subject]
         return SessionIdentity(
             **owner,
-            role="agent" if tool_name == "capture" else "reader",
+            role="agent" if tool_name in _WRITE_TOOLS and WRITE_SCOPE in token.scopes else "reader",
             source_trust_tier=1,
             agent_id=self.clients[token.client_id],
             session_id=token.claims["connection_id"],

@@ -430,13 +430,19 @@ TOOL_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "forget",
-        "description": "Use only when the user asks to erase a memory. Erase evidence content on EVERY branch holding the cid and propagate retraction or provenance trimming. Reports branches_erased; pass all_branches=false to erase only the named branch.",
+        "description": "Use only when the user asks to erase a memory. Erase evidence content on EVERY branch holding the cid and propagate retraction or provenance trimming. Accepts an evidence cid, or the id of an assertion, relation or preference hit; a hit id erases the source memories it came from (other facts from the same source are retracted too). Reports branches_erased; pass all_branches=false to erase only the named branch.",
         "arguments": ["tenant_id", "cid"],
     },
     {
         "name": "export",
         "description": "Export a caller-scoped tenant disclosure view with omissions and redactions reported.",
         "arguments": ["tenant_id", "role", "user_id", "max_sensitivity", "capability_tags", "purpose"],
+    },
+    {
+        "name": "list_memories",
+        "description": "Use when the user asks what you remember or wants to review or prune memories. Lists "
+                       "remembered items, newest first, in pages; each cid can be passed to forget.",
+        "arguments": ["tenant_id"],
     },
     {
         "name": "residency_policy",
@@ -700,6 +706,13 @@ TOOL_SPEC: list[dict[str, Any]] = [
         "name": "document_get",
         "description": "Read the current revision of a private text document with custody and scope validation.",
         "arguments": ["tenant_id", "user_id", "document_id"],
+    },
+    {
+        "name": "memory",
+        "description": "Claude memory tool (memory_20250818) over private documents: view, create, str_replace, "
+                       "insert, delete or rename files under /memories. View /memories first. Delete retires a "
+                       "file from recall and keeps its history.",
+        "arguments": ["tenant_id", "user_id", "command"],
     },
     {
         "name": "observation_upsert",
@@ -2624,6 +2637,37 @@ class MemoryTools:
             "segment_cids": list(view.segment_cids),
         }
 
+    def memory(
+        self,
+        tenant_id: str,
+        user_id: str,
+        command: Literal["view", "create", "str_replace", "insert", "delete", "rename"],
+        path: str | None = None,
+        view_range: list[int] | None = None,
+        file_text: str | None = None,
+        old_str: str | None = None,
+        new_str: str | None = None,
+        insert_line: int | None = None,
+        insert_text: str | None = None,
+        old_path: str | None = None,
+        new_path: str | None = None,
+        branch: str = "main",
+        role: WriteRole = "agent",
+        source_trust_tier: int | None = None,
+        session_identity: SessionIdentity | None = None,
+    ) -> dict[str, Any]:
+        from mnemosyne.memory_tool import MemoryToolAdapter
+
+        context = self._document_context(
+            tenant_id, user_id, branch, role, source_trust_tier, None, None, None, None,
+            None, None, None, session_identity,
+        )
+        args = {"command": command, "path": path, "view_range": view_range, "file_text": file_text,
+                "old_str": old_str, "new_str": new_str, "insert_line": insert_line,
+                "insert_text": insert_text, "old_path": old_path, "new_path": new_path}
+        adapter = MemoryToolAdapter(self._document_service(), context)
+        return {"result": adapter.execute({k: v for k, v in args.items() if v is not None})}
+
     def document_reconcile_branch(
         self,
         tenant_id: str,
@@ -3223,6 +3267,40 @@ class MemoryTools:
         erasure_mode: str = "tombstone_recompute",
         all_branches: bool = True,
     ) -> dict[str, Any]:
+        """Erase an evidence cid, or the source evidence of an assertion, relation or preference hit id."""
+        args = (branch, requested_by, role, source_trust_tier, erasure_mode, all_branches)
+        result = self._forget_cid(tenant_id, cid, *args)
+        if result.get("erased") or result.get("reason") != "evidence_not_found":
+            return result
+        # Not evidence: resolve a search/get hit id to the evidence it came from, so a
+        # delete by hit id is not a quiet no-op. An unknown or already-erased id keeps
+        # its not-erased report (retries of a finished erasure rely on it).
+        try:
+            found = self.get(tenant_id, cid, role=role)
+        except KeyError:
+            return result
+        cids = [c for c in found["record"].get("source_evidence_cids") or [] if c]
+        if found["kind"] not in {"assertion", "relation", "preference"} or not cids:
+            raise ValueError(f"{found['kind']} {cid} has no source evidence to erase; use supersede or correct")
+        reports = {c: self._forget_cid(tenant_id, c, *args) for c in cids}
+        return {
+            "erased": any(r.get("erased") for r in reports.values()),
+            "resolved_from": {"kind": found["kind"], "id": cid},
+            "erased_cids": [c for c, r in reports.items() if r.get("erased")],
+            "evidence_results": reports,
+        }
+
+    def _forget_cid(
+        self,
+        tenant_id: str,
+        cid: str,
+        branch: str = "main",
+        requested_by: str = "user",
+        role: WriteRole = "operator",
+        source_trust_tier: int = int(TrustTier.USER_AUTHORED),
+        erasure_mode: str = "tombstone_recompute",
+        all_branches: bool = True,
+    ) -> dict[str, Any]:
         """Erase ``cid`` and its derived footprint from EVERY branch that holds it.
 
         The engines scope their cascade to a single branch (the shipped
@@ -3359,6 +3437,59 @@ class MemoryTools:
         if not hasattr(self.engine, "export_tenant_filtered"):
             raise NotImplementedError("public export requires engine.export_tenant_filtered")
         return self.engine.export_tenant_filtered(tenant_id, context)
+
+    def list_memories(
+        self,
+        tenant_id: str,
+        user_id: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+        branch: str = "main",
+        role: WriteRole = "reader",
+        max_sensitivity: int | None = None,
+        capability_tags: list[str] | None = None,
+        purpose: str | list[str] | None = None,
+        residency: str | None = None,
+        region: str | None = None,
+        break_glass: bool = False,
+        lawful_basis: str | list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Page the readable evidence rows (the unit forget erases), newest first, with their active facts."""
+        if type(limit) is not int:
+            raise ValueError("limit must be an integer")
+        limit = min(max(limit, 1), 200)
+        context = self._read_context(
+            tenant_id, role=role, user_id=user_id, max_sensitivity=max_sensitivity,
+            capability_tags=capability_tags, purpose=purpose, residency=residency, region=region,
+            break_glass=break_glass, lawful_basis=lawful_basis,
+        )
+        context["branch"] = branch
+        # shortcut: pages a full export_tenant_filtered (O(N) per page, like get/export); add a keyed engine query if stores grow past ~10k rows.
+        exported = self.engine.export_tenant_filtered(tenant_id, context)
+        facts: dict[str, list[str]] = {}
+        for assertion in exported.get("assertions", []):
+            for cid in assertion.get("source_evidence_cids") or []:
+                facts.setdefault(cid, []).append(
+                    f"{assertion.get('subject')} {assertion.get('predicate')} {assertion.get('object')}")
+        rows = sorted(
+            (row for row in exported.get("evidence", []) if not row.get("document_segment_id")),
+            key=lambda row: (str(row.get("created_at") or ""), str(row.get("cid"))), reverse=True,
+        )
+        total = len(rows)
+        if cursor:
+            if type(cursor) is not str or "|" not in cursor:
+                raise ValueError("cursor must be the next_cursor of a previous page")
+            after = tuple(cursor.split("|", 1))
+            rows = [row for row in rows if (str(row.get("created_at") or ""), str(row.get("cid"))) < after]
+        page = rows[:limit]
+        items = [
+            {"cid": row.get("cid"), "text": row.get("content"), "created_at": row.get("created_at"),
+             "actor": row.get("actor"), "source_type": row.get("source_type"), "trust_tier": row.get("trust_tier"),
+             "facts": facts.get(row.get("cid"), [])}
+            for row in page
+        ]
+        next_cursor = f"{page[-1].get('created_at') or ''}|{page[-1].get('cid')}" if len(rows) > limit else None
+        return {"items": items, "next_cursor": next_cursor, "total": total}
 
     def _engine_branch(self, name: str, from_branch: str = "main", kind: str = "scratch", tenant_id: str | None = None) -> None:
         try:
