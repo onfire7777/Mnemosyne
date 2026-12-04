@@ -3176,6 +3176,7 @@ def cmd_search(args: argparse.Namespace) -> None:
             query_mode=args.query_mode,
             evaluated_at=args.evaluated_at,
             query_timezone=getattr(args, "query_timezone", None),
+            multi_hop=getattr(args, "multi_hop", False),
             session_identity=getattr(args, "session_identity", None),
             **_read_context_kwargs(args),
         )
@@ -3192,6 +3193,7 @@ def cmd_deep_search(args: argparse.Namespace) -> None:
             session_id=args.session_id,
             token_budget=args.token_budget,
             lean=args.lean,
+            multi_hop=getattr(args, "multi_hop", False),
             session_identity=getattr(args, "session_identity", None),
             **_read_context_kwargs(args),
         )
@@ -22083,6 +22085,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--query-timezone", type=_query_timezone_arg,
         help="IANA timezone for relative dates, e.g. America/New_York (default: host local zone)",
     )
+    search.add_argument("--multi-hop", action="store_true", help="Follow entity links one hop from the top match")
     _add_read_context_args(search)
     search.set_defaults(func=cmd_search)
 
@@ -22093,6 +22096,7 @@ def build_parser() -> argparse.ArgumentParser:
     deep.add_argument("--session-id", help="Also read this session's working memory; needs --session-token for it")
     deep.add_argument("--token-budget", type=int, help="Cap the returned context at this many tokens")
     deep.add_argument("--lean", action="store_true", help="Return the compact payload without diagnostics")
+    deep.add_argument("--multi-hop", action="store_true", help="Follow entity links one hop from the top match")
     _add_read_context_args(deep)
     deep.set_defaults(func=cmd_deep_search)
 

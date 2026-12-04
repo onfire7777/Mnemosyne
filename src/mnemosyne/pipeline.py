@@ -767,6 +767,23 @@ def _event_time_interval(hit: Hit) -> tuple[datetime, datetime] | None:
     return start, end
 
 
+# A relational question for the entity bridge: a possessive of any case ("my
+# sister's manager", "Ilromisa's manager") or a linking phrase. "What's", "it's",
+# "let's" and the like are contractions of is/us, not possessives.
+_BRIDGE_CUE_RE = re.compile(r"\b(\w+)['’]s\s+\w|\b(?:of the|assigned to|reports to|led by)\b", re.IGNORECASE)
+_BRIDGE_CONTRACTION_HEADS = frozenset({
+    "what", "who", "where", "when", "how", "why", "that", "there", "here", "it", "he", "she",
+    "let", "everyone", "someone", "something", "nothing",
+})
+
+
+def _relational_bridge_cue(query: str) -> bool:
+    return any(
+        match.group(1) is None or match.group(1).casefold() not in _BRIDGE_CONTRACTION_HEADS
+        for match in _BRIDGE_CUE_RE.finditer(query)
+    )
+
+
 _SEQUENCE_ORDER_RE = re.compile(
     r"\b(order of (?:the|all)|from earliest to latest|from latest to earliest|earliest to latest|latest to earliest|earliest first|latest first|which .{1,25} first|which .{1,25} second)\b",
     re.IGNORECASE,
@@ -3001,9 +3018,7 @@ def run_retrieval_pipeline(
         # Expand at most two entities from already authorized, redacted sources.
         # Process flags and source labels never change retrieval semantics.
         explicit_bridge = effective_filter.get("multi_hop") is True
-        relational_query = bool(re.search(
-            r"\b([A-Z]\w*('s|’s)|of the|assigned to|reports to|led by)\b", query
-        ))
+        relational_query = _relational_bridge_cue(query)
         is_phrase_or_agg = bool(re.search(
             r"\b(total|average|how many|how much|sum of|cost of|price of|different|all the|order of|what time|on the day before)\b", query, re.I
         ))
@@ -3080,7 +3095,13 @@ def run_retrieval_pipeline(
             bridge_report = {"applied": bool(bridge_lists), "entity_count": len(bridges),
                              "candidate_count": sum(len(hits) for hits in bridge_lists)}
             if bridge_lists:
-                bridged = interleave_fusion([bridge_seeds, *bridge_lists], k=width)
+                # Bounded: about k//4 per entity and k//2 in all, each followed by a direct match.
+                per_entity, budget = max(1, k // 4), max(1, k // 2)
+                capped_lists: list[list[Hit]] = []
+                for hits in bridge_lists:
+                    capped_lists.append(hits[:min(per_entity, budget)])
+                    budget -= len(capped_lists[-1])
+                bridged = interleave_fusion([bridge_seeds, *capped_lists], k=width)
                 seen_bridged = {h.id for h in bridged}
                 q_proper = {
                     w.lower()
@@ -3092,9 +3113,17 @@ def run_retrieval_pipeline(
                     rest_sources.sort(
                         key=lambda h: 0 if (q_proper & set(tokenize(h.text))) else 1
                     )
+                seed_ids = {h.id for h in bridge_seeds}
+                direct = iter(rest_sources)
+                placed: list[Hit] = []
+                for h in bridged:
+                    placed.append(h)
+                    following = next(direct, None) if h.id not in seed_ids else None
+                    if following is not None:
+                        placed.append(following)
                 sources = [
                     replace(h, score=1.0 / idx, channel=h.channel)
-                    for idx, h in enumerate(bridged + rest_sources, start=1)
+                    for idx, h in enumerate(placed + list(direct), start=1)
                 ][:width]
         # Explicit confidence switches the legacy conformal set to per-example
         # probabilities. Do not feed unbounded BM25 siblings into that path,
@@ -3192,16 +3221,13 @@ def run_retrieval_pipeline(
         source_ranked is None
         and window is None
         and query_mode is None
-        and not deep
         and not effective_filter.get("as_of")
         and passage_graph is None
         and k > 1
         and fused
     ):
         explicit_bridge_p = effective_filter.get("multi_hop") is True
-        relational_query_p = bool(re.search(
-            r"\b([A-Z]\w*('s|’s)|of the|assigned to|reports to|led by)\b", query
-        ))
+        relational_query_p = _relational_bridge_cue(query)
         is_phrase_or_agg_p = bool(re.search(
             r"\b(total|average|how many|how much|sum of|cost of|price of|different|all the|order of|what time|on the day before)\b",
             query,

@@ -2669,6 +2669,7 @@ class MemoryTools:
         query_mode: str | None = None,
         evaluated_at: str | None = None,
         query_timezone: str | None = None,
+        multi_hop: bool = False,
     ) -> dict[str, Any]:
         from mnemosyne.retrieval import resolve_query_timezone
 
@@ -2700,6 +2701,8 @@ class MemoryTools:
             filt["query_mode"] = query_mode
         if query_timezone is not None:
             filt["query_timezone"] = query_timezone
+        if multi_hop:
+            filt["multi_hop"] = True
         if evaluated_at is not None:
             # The instant the question is asked at (ISO 8601): "yesterday" is relative to it.
             if parse_dt(evaluated_at) is None:
@@ -2767,6 +2770,7 @@ class MemoryTools:
         token_budget: int | None = None,
         lean: bool = False,
         session_identity: SessionIdentity | None = None,
+        multi_hop: bool = False,
     ) -> dict[str, Any]:
         start = perf_counter()
         filt = self._read_context(
@@ -2787,6 +2791,8 @@ class MemoryTools:
         )
         if token_budget is not None:
             filt["token_budget"] = token_budget
+        if multi_hop:
+            filt["multi_hop"] = True
         filt.setdefault("include_synthesized", True)
         result = self.engine.deep_search(query=query, tenant_id=tenant_id, branch=branch, filt=filt)
         payload = result.to_dict()

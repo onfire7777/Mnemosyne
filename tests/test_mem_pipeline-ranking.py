@@ -185,3 +185,23 @@ def test_source_only_bridge_caps_hub_neighbours_and_keeps_direct_evidence(hub_si
     assert ids[:2] == [seed, answer]
     assert direct <= set(ids[:8])
     assert result.explain["bridge_expansion"]["candidate_count"] <= 6
+
+
+def test_lowercase_possessive_bridges_and_contractions_do_not():
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine(policy=OperatingPolicy(top_k=5))
+    seed = append(engine, "My landlord Xorvani reports to Ybelmor at the agency.")
+    answer = append(engine, "Ybelmor moved to Zantrevo in March.")
+    for number in range(40):
+        append(engine, f"The weekly market {number} sells bread, cheese and apples.")
+    tools = MemoryTools(engine)
+    result = tools.search("t", "Where does my landlord's manager live now?", user_id="u",
+                          evaluated_at=AT)
+    assert [item["id"] for item in result["hits"][:2]] == [seed, answer]
+    assert result["explain"]["bridge_expansion"]["applied"]
+    plain = tools.search("t", "What's the agency Xorvani works for?", user_id="u", evaluated_at=AT)
+    assert "bridge_expansion" not in plain["explain"]
+    forced = tools.search("t", "What's the agency Xorvani works for?", user_id="u", evaluated_at=AT,
+                          multi_hop=True)
+    assert forced["explain"]["bridge_expansion"]["applied"]
