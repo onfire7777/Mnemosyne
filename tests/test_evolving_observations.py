@@ -302,7 +302,7 @@ def test_observation_lifecycle(engine: Any):
     contradicting_obs = Observation(
         tenant_id=tenant_id,
         observation_id="obs-custody-2",
-        user_id="bob",
+        user_id="alice",
         subject="Mnemosyne",
         topic="Architecture",
         content="Mnemosyne allows cyclic references.",

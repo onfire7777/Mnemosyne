@@ -3835,6 +3835,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     and b == branch
                     and row.get("subject") == obs.subject
                     and row.get("topic") == obs.topic
+                    and row.get("user_id") == obs.user_id
                     and row.get("status") == "active"
                 ):
                     existing_row = row

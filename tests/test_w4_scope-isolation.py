@@ -52,3 +52,35 @@ def test_one_users_preference_never_reaches_another_users_reads(tools) -> None:
         tools.get(TENANT, pid, user_id="bob")
     bob = tools.prepare_context(TENANT, "bob", "s-bob", "which language should you reply to me in?")
     assert "Portuguese" not in str(bob)
+
+
+def test_observation_reconcile_is_keyed_per_owner(tools) -> None:
+    tools.observation_reconcile(TENANT, "alice", "apollo", "hosting", "Apollo is hosted on AWS.")
+    bob = tools.observation_reconcile(TENANT, "bob", "apollo", "hosting", "Apollo is hosted on GCP.")
+    assert bob["is_contradiction"] is False and "AWS" not in str(bob)
+    [alice] = tools.observation_list(TENANT, "alice")
+    assert alice["content"] == "Apollo is hosted on AWS." and alice["status"] == "active"
+    carol = tools.observation_reconcile(TENANT, "carol", "apollo", "hosting", "Apollo is hosted on GCP.")
+    assert carol["observation"]["user_id"] == "carol"
+    assert len(tools.observation_list(TENANT, "bob")) == 1
+
+
+def test_consolidation_gives_a_second_user_their_own_observation(tools) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.consolidation import ConsolidationWorker
+    from mnemosyne.models import Evidence
+
+    engine, start = tools.engine, datetime.now(UTC) - timedelta(minutes=5)
+    worker = ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0)
+    for offset, (user, text) in enumerate((("alice", "Apollo uses PostgreSQL."), ("bob", "Apollo uses SQLite."))):
+        cid = engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id=user, actor="user", source_type="learning_turn", session_id=f"s-{user}",
+            content=text, trust_tier=1, created_at=start + timedelta(seconds=offset),
+        ))
+        worker.run_queue_payload({
+            "tenant_id": TENANT, "user_id": user, "branch": "main", "source_evidence_cids": [cid],
+            "passes": ["extractor", "resolver", "observation_synthesizer"],
+        })
+    assert [o.content for o in engine.observation_list(TENANT, user_id="alice")] == ["Apollo uses PostgreSQL"]
+    assert [o.content for o in engine.observation_list(TENANT, user_id="bob")] == ["Apollo uses SQLite"]

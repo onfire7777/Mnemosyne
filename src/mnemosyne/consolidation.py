@@ -2844,15 +2844,14 @@ class ConsolidationWorker:
 
                 def _inspect_obs_rows(
                     subj_to_check: str, base_prev_conflict_dt: datetime | None
-                ) -> tuple[bool, Observation | None, bool, bool, set[str], datetime | None]:
+                ) -> tuple[bool, Observation | None, bool, set[str], datetime | None]:
                     rows_found = False
                     obs_match: Observation | None = None
-                    other_owner = False
                     restricted = False
                     blocked: set[str] = set()
                     conflict_dt = base_prev_conflict_dt
                     if not callable(list_obs):
-                        return rows_found, obs_match, other_owner, restricted, blocked, conflict_dt
+                        return rows_found, obs_match, restricted, blocked, conflict_dt
                     try:
                         try:
                             rows = list_obs(
@@ -2867,9 +2866,7 @@ class ConsolidationWorker:
                             row_status = str(row.get("status") or "active").strip().lower()
                             row_user = str(row.get("user_id") or "").strip()
                             if row_user not in allowed_owners:
-                                if row_status == "active":
-                                    other_owner = True
-                                continue
+                                continue  # observations are keyed per owner; another user's row is not ours
                             row_cids = [str(c) for c in (row.get("source_evidence_cids") or []) if c]
                             is_conflicting_row = row_status != "active"
                             if row_status == "active":
@@ -2922,28 +2919,26 @@ class ConsolidationWorker:
                                         conflict_dt = rc_dt
                     except Exception:
                         obs_match = None
-                    return rows_found, obs_match, other_owner, restricted, blocked, conflict_dt
+                    return rows_found, obs_match, restricted, blocked, conflict_dt
 
                 (
                     _exact_rows_seen,
                     existing_obs,
-                    other_owner_active,
                     restricted_existing,
                     blocked_prior_cids,
                     prev_conflict_max_dt,
                 ) = _inspect_obs_rows(subject_key, prev_conflict_max_dt)
 
-                if existing_obs is None and not other_owner_active and not restricted_existing:
+                if existing_obs is None and not restricted_existing:
                     for alias_subj in _alias_subject_candidates(subject_key):
                         (
                             _a_rows,
                             a_obs,
-                            a_other_owner,
                             a_restricted,
                             a_blocked,
                             a_conflict_dt,
                         ) = _inspect_obs_rows(alias_subj, prev_conflict_max_dt)
-                        if a_restricted or a_other_owner or a_obs is None:
+                        if a_restricted or a_obs is None:
                             continue
                         existing_obs = a_obs
                         subject_key = str(a_obs.subject or alias_subj).strip() or alias_subj
@@ -2951,7 +2946,7 @@ class ConsolidationWorker:
                         prev_conflict_max_dt = a_conflict_dt
                         break
 
-                if restricted_existing or (existing_obs is None and other_owner_active):
+                if restricted_existing:
                     continue
 
                 read_filt = {"tenant_id": tenant_id, "user_id": owner_id, "principal": owner_id, "role": "reader"}
