@@ -159,3 +159,25 @@ def test_modal_pronoun_and_lead_wh_recasts_stay_supported(query: str) -> None:
 )
 def test_first_word_pinned_negatives_stay_unsupported(query: str, evidence: str) -> None:
     assert query_support(query, [_hit(evidence)])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_facet_backfill_with_memoised_hit_stems_matches_across_engines(tmp_path) -> None:
+    from datetime import UTC, datetime
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    mems = ["I bought a road bike for 900 dollars.", "The guitar lessons cost 40 dollars each.",
+            "I paid 300 dollars for the kayak and the paddle.", "My sister visited in June."]
+    query = "How much did I spend on the bike and the guitar and the kayak?"
+    results = []
+    for eng in (LocalMemoryEngine(), SqliteEngine(tmp_path / "m.sqlite")):
+        for i, m in enumerate(mems):
+            eng.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                         content=m, created_at=datetime(2026, 1, 1 + i, tzinfo=UTC)))
+        results.append([h.text for h in eng.retrieve(query, "t", record_access=False).hits])
+        eng.close()
+    assert results[0] == results[1]
+    for facet in ("bike", "guitar", "kayak"):
+        assert any(facet in text for text in results[0])

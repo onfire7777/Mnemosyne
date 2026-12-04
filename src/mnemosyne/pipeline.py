@@ -3274,14 +3274,20 @@ def run_retrieval_pipeline(
             and not passage_mode
             and window is None
         )
+        # Lazily memoised per hit: hits appended for one facet are checked by the next.
+        hit_stems: dict[tuple[str, str], set[str]] = {}
+
+        def _stems_of(h: Hit) -> set[str]:
+            key = (h.kind, h.id)
+            if key not in hit_stems:
+                hit_stems[key] = {_norm_stem(normalise_query_term(tok)) for tok in tokenize(h.text) if len(tok) > 2}
+            return hit_stems[key]
+
         for f_terms in query_facets:
             if f_terms == {"user_self"}:
                 continue
             f_stems = {_norm_stem(t) for t in f_terms}
-            has_facet = any(
-                f_stems <= {_norm_stem(normalise_query_term(tok)) for tok in tokenize(h.text) if len(tok) > 2}
-                for h in reranked[: max(k, 10)]
-            )
+            has_facet = any(f_stems <= _stems_of(h) for h in reranked[: max(k, 10)])
             if not has_facet:
                 raw_facet_tokens = [
                     tok for tok in raw_query_tokens
