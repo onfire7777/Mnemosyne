@@ -164,3 +164,13 @@ def test_cjk_near_miss_abstains_end_to_end() -> None:
     assert engine.retrieve("我哥哥在哪里工作？", tenant_id="t", record_access=False).abstained
     assert not engine.retrieve("我姐姐在哪里工作？", tenant_id="t", record_access=False).abstained
     engine.close()
+
+
+def test_support_ab_variants_neutralise_exactly_one_family() -> None:
+    from eval.support_ab import FAMILIES, variant_query_support
+
+    assert all(callable(variant_query_support(family)) for family in FAMILIES)
+    query, hits = "Which port does the auth service use?", _pick("billing service", "auth service")
+    assert query_support(query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
+    assert variant_query_support("split_entity_support")(query, hits)["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert variant_query_support("conjunctions")(query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
