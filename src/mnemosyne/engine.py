@@ -147,6 +147,7 @@ from mnemosyne.standing import (
 from mnemosyne.text import SparseCosine, cosine, tokenize
 from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
+    metadata_patch_affects_custody,
     RoutePlan as RoutePlan,
     _EngineCommonMixin,
     _shared_or_copy,
@@ -5119,7 +5120,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     trust_tier=ev.trust_tier,
                     capability_tags=ev.capability_tags,
                 )
-                self._scrub_automatic_knowledge(tenant_id, branch, {cid})
+                if metadata_patch_affects_custody(metadata_patch):
+                    self._scrub_automatic_knowledge(tenant_id, branch, {cid})
                 self._persist_source_change((tenant_id, "evidence", branch, cid))
             return True
 

@@ -109,6 +109,7 @@ from mnemosyne.engine import (
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
+    metadata_patch_affects_custody,
     _EngineCommonMixin,
     _to_utc_opt,
     add_preference_transition,
@@ -3280,7 +3281,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 before_keys = sorted(ev.metadata.keys())
                 ev.metadata = {**ev.metadata, **metadata_patch}
                 self._write_evidence_mutable(conn, ev)
-                self._scrub_automatic_knowledge(conn, tenant_id, branch, {cid})
+                if metadata_patch_affects_custody(metadata_patch):
+                    self._scrub_automatic_knowledge(conn, tenant_id, branch, {cid})
                 # A metadata patch that signals a restriction/hold/quarantine
                 # change (or drops the embedding partition to "none") invalidates
                 # the cached vector for this cid — purge on those paths (R4).

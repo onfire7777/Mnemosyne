@@ -51,6 +51,7 @@ from mnemosyne._temporal_anchors import (
 )
 from mnemosyne.engine import _candidate_time_metadata, trimmed_calibration
 from mnemosyne._engine_common import (
+    metadata_patch_affects_custody,
     _EngineCommonMixin,
     _to_utc_opt,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
@@ -4599,7 +4600,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     """,
                     (self._jsonb(metadata), db_tenant_id, branch, _cid_to_bytes(cid)),
                 )
-                self._scrub_automatic_knowledge(cur, db_tenant_id, branch, {cid})
+                if metadata_patch_affects_custody(metadata_patch):
+                    self._scrub_automatic_knowledge(cur, db_tenant_id, branch, {cid})
                 self._audit(
                     cur,
                     db_tenant_id,

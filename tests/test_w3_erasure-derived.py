@@ -163,3 +163,31 @@ def test_discard_removes_branch_observations_and_pages(engine):
     engine.discard("exp", tenant_id=TENANT)
     assert engine.observation_list(TENANT, branch="exp", status="all") == []
     assert engine.knowledge_page_list(TENANT, branch="exp", status="all") == []
+
+
+def test_bookkeeping_metadata_patches_keep_automatic_pages(engine):
+    from mnemosyne.answering import AnswerReadContext
+    from mnemosyne.knowledge_maintenance import KnowledgeMaintenanceWorker, read_knowledge_context
+    from mnemosyne.models import Assertion
+
+    context = AnswerReadContext(TENANT, user_id="alice", role="agent", source_trust_tier=1)
+    cids = []
+    for text, predicate, value in (("Atlas runs Debian.", "runs", "Debian"),
+                                   ("Atlas hosts our deployment service.", "hosts", "deployment service")):
+        cid = _evidence(engine, text)
+        cids.append(cid)
+        engine.upsert_assertion(Assertion(
+            TENANT, "Atlas", predicate, value, user_id="alice", status="active", source_evidence_cids=[cid],
+            trust_tier=1, calibration={"projection_kind": "direct_user", "epistemic_class": "direct_user",
+                                       "source_spans": [{"cid": cid, "start": 0, "end": len(text), "quote": text}]}))
+    KnowledgeMaintenanceWorker(engine, context).run_once()
+    assert len(read_knowledge_context(engine, context, "Atlas")) == 1
+
+    engine.update_evidence_metadata(TENANT, cids[0], {"retrieval_index_retry": {"attempts": 1, "error": "TimeoutError"}})
+    engine.update_evidence_metadata(TENANT, cids[0], {"lifecycle": {"state": "evaluated"}})
+    assert len(read_knowledge_context(engine, context, "Atlas")) == 1
+    assert engine.knowledge_page_list(TENANT, status="stale") == []
+
+    engine.update_evidence_metadata(TENANT, cids[0], {"some_unknown_key": 1})
+    assert read_knowledge_context(engine, context, "Atlas") == []
+    assert [p.title for p in engine.knowledge_page_list(TENANT, status="stale")] == ["Unavailable topic"]
