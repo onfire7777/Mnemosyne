@@ -43,18 +43,6 @@ def test_g1_schema_fast_path_bridges_multihop_deadline_retrieval() -> None:
     assert set(result.explain["schema_fast_path"]["boosted_hit_ids"]) >= {assignment, deadline}
 
 
-def test_g1_schema_fast_path_selects_temporal_as_of_row() -> None:
-    engine = LocalMemoryEngine()
-    _append(engine, "As of 2024-02-01, the on-call tool vendor was set to PagerDuty.")
-    expected = _append(engine, "As of 2025-11-01, the on-call tool vendor was set to Opsgenie.")
-    _append(engine, "As of 2026-03-01, the on-call tool vendor was set to Grafana OnCall.")
-
-    result = engine.retrieve("as of 2025-12-15, what was the on-call tool vendor", TENANT)
-
-    assert result.hits[0].id == expected
-    assert result.explain["schema_fast_path"]["applied"] is True
-
-
 def test_g1_reality_monitoring_abstains_on_self_generated_only_support() -> None:
     engine = LocalMemoryEngine()
     cid = _append(

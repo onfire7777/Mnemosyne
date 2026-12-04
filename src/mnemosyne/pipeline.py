@@ -38,7 +38,7 @@ import math
 import os
 import re
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
@@ -46,6 +46,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from mnemosyne._temporal_anchors import normalize_temporal_anchors
 from mnemosyne.algorithms import normalized_mmr_context
+from mnemosyne.assertion_semantics import assertion_is_additive
 from mnemosyne.calibration import (
     CalibrationSet,
     calibrate_neural_margin_confidence,
@@ -55,6 +56,7 @@ from mnemosyne.calibration import (
     should_abstain,
 )
 from mnemosyne.cid_lists import shared_or_copy
+from mnemosyne.context_composer import _history_request, _words, is_conversational_request
 from mnemosyne.models import Hit, RetrievalResult, is_passage, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
@@ -830,14 +832,24 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         paragraphs = [hit.text]
 
     q_terms = set(tokenize(query)) - QUERY_SUPPORT_STOPWORDS
-    best_start = 0
-    best_score = -1.0
+    q_norms = {normalise_query_term(t) for t in q_terms}
+    para_norms = [{normalise_query_term(t) for t in tokenize(p)} & q_norms for p in paragraphs]
+    best_start = best_end = 0
+    best_score: tuple[float, float] = (-1.0, -1.0)
     target_tokens = max(80, max_tokens - 20)
 
+    # A window scores the distinct query terms it covers, each weighted by its rarity across this
+    # hit's paragraphs (BM25 IDF), then raw overlap: a window repeating one common term must not
+    # beat the answer, and the rare word locates it.
+    n_par = len(paragraphs)
+    term_weight = {
+        term: math.log((n_par - df + 0.5) / (df + 0.5) + 1.0)
+        for term in q_norms
+        for df in [sum(term in norms for norms in para_norms)]
+    }
     # Sliding window over prefix sums (linear: the cap can be budget // 4, so windows are long).
     # Same lengths as the incremental `(window + "\n\n" + p).strip()` build: a window of 2+
     # paragraphs loses the first one's leading and every later one's trailing whitespace.
-    n_par = len(paragraphs)
     len_sum, trail_sum, overlap_sum = [0], [0], [0]
     for p in paragraphs:
         len_sum.append(len_sum[-1] + len(p))
@@ -849,6 +861,8 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         chars -= len(paragraphs[i]) - len(paragraphs[i].lstrip()) + trail_sum[e] - trail_sum[i + 1]
         return math.ceil(chars / 4) <= target_tokens
 
+    covered: Counter[str] = Counter()
+    lo = hi = 0  # covered counts the norms of paragraphs[lo:hi]
     end = 0
     for i in range(n_par):
         end = max(end, i + 1)
@@ -856,20 +870,27 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
             end -= 1
         while end < n_par and _fits(i, end + 1):
             end += 1
-        current_score = overlap_sum[end] - overlap_sum[i]
+        while hi < end:
+            covered.update(para_norms[hi])
+            hi += 1
+        while hi > end:
+            hi -= 1
+            covered.subtract(para_norms[hi])
+        while lo < i:
+            covered.subtract(para_norms[lo])
+            lo += 1
+        current_score = (
+            sum(term_weight[t] for t, n in covered.items() if n > 0),
+            float(overlap_sum[end] - overlap_sum[i]),
+        )
+        j = end
         if current_score > best_score:
             best_score = current_score
             best_start = i
+            best_end = j
 
-    trimmed_parts: list[str] = []
-    accum_tokens = 0
-    for idx in range(best_start, len(paragraphs)):
-        p = paragraphs[idx]
-        p_cost = approx_tokens(p)
-        if accum_tokens + p_cost > target_tokens and trimmed_parts:
-            break
-        trimmed_parts.append(p)
-        accum_tokens += p_cost
+    # Return exactly the scored window, so the terms that won it stay in the text.
+    trimmed_parts = paragraphs[best_start:best_end]
 
     prefix = "[... truncated for budget ...]\n\n" if best_start > 0 else ""
     suffix = "\n\n[... truncated for budget ...]" if (best_start + len(trimmed_parts)) < len(paragraphs) else ""
@@ -1367,6 +1388,64 @@ def _filter_aux_hits_for_window(
     return scoped
 
 
+def _state_in_force_hits(
+    ops: RetrievalPipelineOps,
+    window: TimeWindow,
+    ranked: list[Hit],
+    *,
+    tenant_id: str,
+    branch: str,
+    k: int,
+) -> tuple[list[Hit], list[Hit]]:
+    """Top topical memories whose stated fact held during ``window`` by assertion validity,
+    and the same-fact statements that held at another time (returned after, never dropped).
+
+    Only non-additive predicates qualify: a state ("I live in Boston") persists, an event
+    ("I adopted a cat") does not.
+    """
+    lookup = getattr(ops, "assertions_citing", None)
+    top_ids = {hit.id for hit in ranked[:k] if hit.kind == "evidence"}
+    if lookup is None or not top_ids:
+        return [], []
+    start, end = window.start.astimezone(timezone.utc), window.end.astimezone(timezone.utc)
+    in_force: dict[str, Any] = {}
+    other: dict[str, Any] = {}
+    for item in lookup(tenant_id, sorted(top_ids), branch):
+        if assertion_is_additive(item.predicate):
+            continue
+        valid_from, valid_to = _parse_utc_dt(item.valid_from), _parse_utc_dt(item.valid_to)
+        if valid_from is None:
+            continue
+        holds = valid_from < end and (valid_to is None or valid_to > start)
+        for cid in item.source_evidence_cids:
+            if holds and cid in top_ids:
+                in_force.setdefault(cid, item)
+            elif not holds:
+                other.setdefault(cid, item)
+    keys = {(str(a.subject).casefold(), str(a.predicate).casefold()) for a in in_force.values()}
+
+    def stamp(hit: Hit, item: Any, fallback: bool, factor: float) -> Hit:
+        valid_to = _parse_utc_dt(item.valid_to)
+        return replace(hit, score=float(hit.score or 0.0) * factor, metadata={
+            **hit.metadata,
+            "temporal_fallback": fallback,
+            "temporal_match": {
+                "axis": "state",
+                "start": _parse_utc_dt(item.valid_from).isoformat(),
+                "end": valid_to.isoformat() if valid_to is not None else None,
+            },
+        })
+
+    holding = [stamp(hit, in_force[hit.id], False, 1.35) for hit in ranked if hit.id in in_force]
+    siblings = [
+        stamp(hit, other[hit.id], True, 0.65)
+        for hit in ranked
+        if hit.id in other and hit.id not in in_force
+        and (str(other[hit.id].subject).casefold(), str(other[hit.id].predicate).casefold()) in keys
+    ]
+    return holding, siblings
+
+
 def _time_window_route(
     ops: RetrievalPipelineOps,
     window: TimeWindow,
@@ -1485,6 +1564,24 @@ def _time_window_route(
     answered = query_support(
         window_support_query(window), [hit for _m, hit in inside[:k]]
     )["score"] >= QUERY_SUPPORT_THRESHOLD
+    ranked_all: list[Hit] | None = None
+    state_siblings: list[Hit] = []
+    if window.axis == "event" and not date_only and not bare_happen and not is_relative_ago and not answered:
+        # A state asserted before the span and still valid during it answers the span.
+        ranked_all = _rank_subset(candidates)
+        holding, state_siblings = _state_in_force_hits(
+            ops, window, ranked_all, tenant_id=tenant_id, branch=branch, k=k
+        )
+        if holding and query_support(window_support_query(window), holding)["score"] >= QUERY_SUPPORT_THRESHOLD:
+            holding_ids = {hit.id for hit in holding}
+            inside = [
+                *((_parse_utc_dt(hit.metadata["temporal_match"]["start"]), hit) for hit in holding),
+                *((m, hit) for m, hit in inside if hit.id not in holding_ids),
+            ]
+            answered = True
+            explain["state_in_force"] = len(holding)
+        else:
+            state_siblings = []
     if not date_only and not bare_happen and (is_relative_ago or not answered):
         # Soft Temporal Fallback / Relative-Ago Proximity Ranking: when 0 hits match the hard window,
         # or when a conversational "X days/weeks ago" query includes a topic, score all non-operational
@@ -1497,7 +1594,7 @@ def _time_window_route(
                 explain["span_unanswered"] = True
         else:
             explain["relative_backfill"] = True
-        ranked = _rank_subset(candidates)
+        ranked = ranked_all if ranked_all is not None else _rank_subset(candidates)
         inside_ids = {hit.id for _m, hit in inside}
         fallback_scored: list[tuple[float, Hit]] = []
         for hit in ranked:
@@ -1543,6 +1640,8 @@ def _time_window_route(
         hits = [hit for _s, hit in fallback_scored]
     else:
         hits = [hit for _moment, hit in inside]
+        returned_ids = {hit.id for hit in hits}
+        hits += [hit for hit in state_siblings if hit.id not in returned_ids]
     if speaker is not None:
         said = [hit for hit in hits if hit.metadata.get("actor") == speaker]
         hits = said + [hit for hit in hits if hit not in said]
@@ -1793,6 +1892,31 @@ def _source_only_local_routes(adapters: RetrievalAdapters, routes: list[list[Hit
             for route in (dense, lexical) for hit in route
         )
     )
+
+
+def _collapse_identical_projections(hits: list[Hit]) -> list[Hit]:
+    """One sentence projected as both an assertion and a relation is one hit.
+
+    Same words from the same sources keep the highest-ranked copy, which names the
+    ids it absorbed. Scores do not add: repetition is not corroboration.
+    """
+    survivors: list[Hit] = []
+    first: dict[tuple[str, frozenset[str]], int] = {}
+    cloned: set[int] = set()
+    for hit in hits:
+        if hit.kind in {"assertion", "relation"}:
+            key = (" ".join(hit.text.split()).casefold(), frozenset(hit.provenance))
+            index = first.get(key)
+            if index is not None:
+                if index not in cloned:
+                    # Never write into a hit another caller may still hold.
+                    survivors[index] = _clone_hit(survivors[index])
+                    cloned.add(index)
+                survivors[index].metadata.setdefault("collapsed_ids", []).append(hit.id)
+                continue
+            first[key] = len(survivors)
+        survivors.append(hit)
+    return survivors
 
 
 def _collapse_session_duplicates(hits: list[Hit]) -> tuple[list[Hit], int]:
@@ -3708,6 +3832,9 @@ def run_retrieval_pipeline(
         or h.metadata.get("memory_type") in {"observation", "knowledge_page"}
         for h in ordered
     )
+    ordered = _collapse_identical_projections(ordered)
+    # Support is judged on full hit text, so trimming for the budget cannot flip abstention.
+    pretrim_text = {(h.kind, h.id): h.text for h in ordered}
     if working_requested and any(_is_priority_working(hit) for hit in ordered):
         priority_candidates = [hit for hit in ordered if _is_priority_working(hit)]
         general_candidates = [hit for hit in ordered if not _is_priority_working(hit)]
@@ -3786,14 +3913,26 @@ def run_retrieval_pipeline(
     use_stripped_window_query = (
         window is not None and (window_explain or {}).get("fallback") != "soft_temporal_proximity"
     )
+    support_hits = [replace(h, text=pretrim_text.get((h.kind, h.id), h.text)) for h in budgeted]
+    support_truncated = any(s.text != h.text for s, h in zip(support_hits, budgeted))
+    # A stored copy of this same question is returned, but cannot support its own answer.
+    query_words = _words(query)
+    echo_keys = set() if _history_request(query.lower()) else {
+        (h.kind, h.id) for h in support_hits
+        if h.kind == "evidence" and is_conversational_request(h.text, h.metadata)
+        and (hit_words := _words(h.text))
+        and len(hit_words & query_words) / len(hit_words | query_words) >= 0.75
+    }
+    support_hits = [h for h in support_hits if (h.kind, h.id) not in echo_keys]
+    unechoed = [h for h in budgeted if (h.kind, h.id) not in echo_keys]
     support_report = query_support(
-        window_support_query(window) if use_stripped_window_query else query, budgeted, linked_facts
+        window_support_query(window) if use_stripped_window_query else query, support_hits, linked_facts
     )
     if (window_explain or {}).get("span_unanswered"):
         # Said on another day: returned, but asserted only when no in-window hit
         # actually answers the query AND the fallback memory itself names the span.
-        fallback_only_hits = [hit for hit in budgeted if hit.metadata.get("temporal_fallback")]
-        in_window_hits = [hit for hit in budgeted if not hit.metadata.get("temporal_fallback")]
+        fallback_only_hits = [hit for hit in support_hits if hit.metadata.get("temporal_fallback")]
+        in_window_hits = [hit for hit in support_hits if not hit.metadata.get("temporal_fallback")]
         in_window_answered = bool(in_window_hits) and (
             query_support(window_support_query(window), in_window_hits, linked_facts)["score"]
             >= QUERY_SUPPORT_THRESHOLD
@@ -3805,6 +3944,8 @@ def run_retrieval_pipeline(
                     query_support(window.label, fallback_only_hits),
                     key=lambda report: report["score"],
                 )
+    support_report["evaluated_on"] = "untrimmed_hit_text"
+    support_report["truncated"] = support_truncated
     support_score = support_report["score"]
     neural_signal = neural_rerank_margin_signal(budgeted)
     nonfinite_rerank = bool(
@@ -3865,7 +4006,7 @@ def run_retrieval_pipeline(
             # 1. Cross-encoder logit / probability rescue (calibrated margin)
             ce_logits: list[float] = []
             ce_sims: list[float] = []
-            for h in budgeted:
+            for h in unechoed:
                 val_ce = resolve_neural_rerank_logit(h.metadata, hit_score=h.score)
                 if val_ce is not None:
                     ce_logits.append(val_ce)
@@ -3886,14 +4027,14 @@ def run_retrieval_pipeline(
                             "content": h.text,
                             "created_at": (h.metadata or {}).get("created_at"),
                         }
-                        for h in budgeted[:5]
+                        for h in unechoed[:5]
                     ]
                     if PremiseConsistencyVerifier().verify(query, evidence_rows=pv_rows).is_consistent:
                         sem_source = "cross_encoder_logit"
                         sem_top = top_logit
                         sem_floor = 3.0
             elif anchor_ok:
-                for h in budgeted[:3]:
+                for h in unechoed[:3]:
                     if not is_neural_rerank_metadata(h.metadata):
                         continue
                     if str((h.metadata or {}).get("rerank_score_kind") or "similarity").strip().lower() == "logit":
@@ -3913,10 +4054,10 @@ def run_retrieval_pipeline(
                 and sem_source is None
                 and not ce_logits
                 and not ce_sims
-                and not any(is_neural_rerank_metadata(h.metadata) for h in budgeted)
+                and not any(is_neural_rerank_metadata(h.metadata) for h in unechoed)
             ):
                 merged_cosines: dict[tuple[str, str], float] = dict(dense_cosines)
-                for h in budgeted:
+                for h in unechoed:
                     key_h = (h.kind, h.id)
                     if key_h in merged_cosines:
                         continue
@@ -3928,7 +4069,7 @@ def run_retrieval_pipeline(
                 if merged_cosines:
                     top_dense_scores = [
                         merged_cosines[(h.kind, h.id)]
-                        for h in budgeted[:3]
+                        for h in unechoed[:3]
                         if (h.kind, h.id) in merged_cosines
                     ]
                     if top_dense_scores:
@@ -3949,10 +4090,10 @@ def run_retrieval_pipeline(
                 }
                 support_score = max(support_score, QUERY_SUPPORT_THRESHOLD)
     insufficient_support = support_score < QUERY_SUPPORT_THRESHOLD
-    confidence = ops._confidence(query, budgeted, support_score=support_score)
+    confidence = ops._confidence(query, unechoed, support_score=support_score)
     isotonic_cal = ops._isotonic_for(tenant_id, "fact") if hasattr(ops, "_isotonic_for") else None
     confidence, neural_cal_info = calibrate_neural_margin_confidence(
-        budgeted,
+        unechoed,
         base_confidence=confidence,
         isotonic_calibrator=isotonic_cal,
     )
@@ -4033,6 +4174,7 @@ def run_retrieval_pipeline(
         "threshold": threshold,
         "source": "conformal" if calibration else "evidence_quality",
         "query_support": support_report,
+        "query_echo_excluded": len(echo_keys),
     }
     if neural_signal["has_neural"]:
         confidence_explain["neural_margin"] = neural_cal_info
