@@ -77,6 +77,7 @@ from mnemosyne.mental_model_storage import (
     MentalModelConflict,
     expected_version as validate_model_version,
     invalidate_record as invalidate_model_record,
+    record_affected as record_affected_model,
     json_copy as copy_model_json,
     model_key,
     prepare_save as prepare_model_save,
@@ -3571,7 +3572,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._scrub_automatic_knowledge(tenant_id, branch, set(removed))
             self.document_records[key] = saved
             for model_id, model in list(self.mental_models.items()):
-                if model_id[:2] == (tenant_id, branch):
+                if model_id[:2] == (tenant_id, branch) and record_affected_model(model, set(removed)):
                     self.mental_models[model_id] = invalidate_model_record(model)
             self._audit(
                 tenant_id,
@@ -7282,7 +7283,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     if scrubbed is not None:
                         self.document_records[document_id] = scrubbed
             for model_key_value, model in list(self.mental_models.items()):
-                if model_key_value[:2] == (tenant_id, branch):
+                if model_key_value[:2] == (tenant_id, branch) and record_affected_model(model, affected_cids):
                     self.mental_models[model_key_value] = invalidate_model_record(model)
             self._scrub_automatic_knowledge(tenant_id, branch, affected_cids)
             retracted_observations: list[str] = []

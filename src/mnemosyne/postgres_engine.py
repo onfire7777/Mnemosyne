@@ -121,6 +121,7 @@ from mnemosyne.mental_model_storage import (
     MentalModelConflict,
     expected_version as validate_model_version,
     invalidate_record as invalidate_model_record,
+    record_affected as record_affected_model,
     json_copy as copy_model_json,
     model_key,
     prepare_save as prepare_model_save,
@@ -2786,7 +2787,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                     if cur.fetchone() is None:
                         raise DocumentConflict("document revision conflict")
-                    self._invalidate_mental_models(cur, db_tenant_id, branch)
+                    self._invalidate_mental_models(cur, db_tenant_id, branch, set(removed))
                     cur.execute(
                         "UPDATE graph_ppr_cache SET relation_fingerprint = '', hits = '[]'::jsonb "
                         "WHERE tenant_id = %s AND branch = %s",
@@ -3543,6 +3544,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             (db_tenant_id, branch),
         )
         for row in cur.fetchall():
+            if not record_affected_model(row["record"], affected_cids):
+                continue
             saved = invalidate_model_record(row["record"])
             cur.execute(
                 "UPDATE mental_models SET version = %s, record = %s WHERE tenant_id = %s AND branch = %s AND model_id = %s",

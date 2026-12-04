@@ -94,3 +94,37 @@ def test_active_listings_hide_rows_whose_sources_were_lost(engine):
             conn.commit()
     assert engine.observation_list(TENANT) == []
     assert engine.knowledge_page_list(TENANT) == []
+
+
+def _model(model_id, cid):
+    return {"tenant_id": TENANT, "branch": "main", "model_id": model_id, "owner_id": "alice",
+            "name": model_id, "question": f"What about {model_id}?", "scope": {},
+            "created_at": "2026-10-22T00:00:00+00:00", "updated_at": "2026-10-22T00:00:00+00:00",
+            "status": "ready", "answer": {"text": f"{model_id} answer", "citations": []},
+            "corpus_fingerprint": "abc", "revisions": [], "source_evidence_cids": [cid]}
+
+
+def test_forget_and_document_save_invalidate_only_dependent_models(engine):
+    first = _evidence(engine, "Launch is in Lisbon.")
+    second = _evidence(engine, "Budget is ten thousand.")
+    engine.save_mental_model_record(TENANT, "launch", _model("launch", first))
+    engine.save_mental_model_record(TENANT, "budget", _model("budget", second))
+
+    engine.forget(TENANT, first)
+    assert engine.get_mental_model_record(TENANT, "launch")["answer"] is None
+    kept = engine.get_mental_model_record(TENANT, "budget")
+    assert kept["answer"] == {"text": "budget answer", "citations": []} and kept["version"] == 1
+
+    # An unrelated document publication retires nothing the model cites.
+    with engine.source_transaction(TENANT):
+        cid = engine.append_evidence(Evidence(
+            TENANT, "alice", "user", "document", "Unrelated handbook line.",
+            document_segment_id="doc/1", session_id="doc-session"))
+        engine.save_document_record(TENANT, "alice", "handbook", {
+            "schema_version": 1, "tenant_id": TENANT, "branch": "main", "owner_id": "alice",
+            "document_id": "handbook", "revision": 1, "created_at": "2024-01-01T00:00:00+00:00",
+            "updated_at": "2024-01-01T00:00:00+00:00", "deleted": False, "settings": {},
+            "segments": [{"segment_id": "doc/1", "cid": cid}], "retired_segments": [],
+            "receipts": [{"operation_id": "op-1", "action": "create", "revision": 1, "request_hash": "1" * 64}],
+        })
+    assert engine.get_mental_model_record(TENANT, "budget")["version"] == 1

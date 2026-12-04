@@ -186,6 +186,7 @@ from mnemosyne.mental_model_storage import (
     MentalModelConflict,
     expected_version as validate_model_version,
     invalidate_record as invalidate_model_record,
+    record_affected as record_affected_model,
     json_copy as copy_model_json,
     model_key,
     prepare_save as prepare_model_save,
@@ -2913,7 +2914,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     json_text(saved),
                 ),
             )
-            self._invalidate_mental_models(conn, tenant_id, branch)
+            self._invalidate_mental_models(conn, tenant_id, branch, set(removed))
             conn.execute(
                 "DELETE FROM graph_ppr_cache WHERE tenant_id = ? AND branch = ?",
                 (tenant_id, branch),
@@ -3071,7 +3072,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             (tenant_id, branch),
         ).fetchall()
         for row in rows:
-            saved = invalidate_model_record(json.loads(row["record"]))
+            record = json.loads(row["record"])
+            if not record_affected_model(record, affected_cids):
+                continue
+            saved = invalidate_model_record(record)
             conn.execute(
                 "UPDATE mental_models SET version = ?, record = ? WHERE tenant_id = ? AND branch = ? AND model_id = ?",
                 (
