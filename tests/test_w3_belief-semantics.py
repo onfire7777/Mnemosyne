@@ -114,3 +114,29 @@ def test_forgetting_a_higher_trust_winner_does_not_promote_a_rejected_claim(engi
     assert _rows(engine)["rej"]["status"] == "superseded"
     engine.forget(TENANT, winner)
     assert _rows(engine)["rej"]["status"] == "superseded"
+
+
+# --- [deeper-consolidation-belief:3] opposite choices of one preference conflict -------
+
+
+def _active_objects(engine, predicate: str) -> set[str]:
+    return {row["object"].casefold() for row in engine.export_tenant(TENANT)["assertions"]
+            if row["predicate"] == predicate and row["status"] == "active"}
+
+
+@pytest.mark.parametrize("first,second,expected", [
+    ("I prefer dark mode.", "I prefer light mode.", {"light mode"}),
+    ("I prefer tabs over spaces.", "I prefer spaces over tabs.", {"spaces over tabs"}),
+    ("I prefer coffee in the morning.", "I prefer tea in the morning.", {"tea in the morning"}),
+    ("I prefer coffee in the morning.", "I prefer coffee in the evening.",
+     {"coffee in the morning", "coffee in the evening"}),
+    ("I prefer tea over coffee.", "I prefer coffee over juice.", {"tea over coffee", "coffee over juice"}),
+    ("I prefer dark chocolate.", "I prefer dark roast.", {"dark chocolate", "dark roast"}),
+    ("I prefer tabs.", "I prefer spaces.", {"tabs", "spaces"}),
+])
+def test_preference_choices_within_one_context_supersede(engine, first, second, expected):
+    from mnemosyne.memory_formation import project_direct_user_memory
+
+    project_direct_user_memory(engine, TENANT, _user_source(engine, first, T1))
+    project_direct_user_memory(engine, TENANT, _user_source(engine, second, T2))
+    assert _active_objects(engine, "prefer") == expected
