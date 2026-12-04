@@ -414,9 +414,11 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
             intention_id = str(uuid5(NAMESPACE_URL, "commitment-intention-v1:" + identifier))
             start = parse_dt(temporal["start"])
             trigger = {"at": temporal["start"]} if temporal["precision"] == "instant" else {"start": temporal["start"], "end": temporal["end"]}
+            existing = {item.intention_id: item for item in engine.list_intentions(source.tenant_id)}
             intention = Intention(
                 intention_id=intention_id, tenant_id=source.tenant_id, user_id=source.user_id,
-                agent_id=agent_id, session_id=None,
+                # A re-projection keeps the first writer's agent, so the idempotent retry digest still matches.
+                agent_id=existing[intention_id].agent_id if intention_id in existing else agent_id, session_id=None,
                 trigger_type="exact_time" if temporal["precision"] == "instant" else "time_window",
                 trigger_expression=trigger, due_at=start, evidence_ids=[source.cid],
                 action={"type": "memory_commitment", "text": change["action"], "commitment_id": commitment_id,
@@ -424,7 +426,6 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
                         "event_time": temporal, "source_spans": [span.to_dict()],
                         "derivation_version": "semantic-memory-v1", "notifications": False},
             )
-            existing = {item.intention_id for item in engine.list_intentions(source.tenant_id)}
             engine.schedule_intention(intention, idempotent=True)
             report["created_count"] += int(intention_id not in existing)
             report["intention_ids"].append(intention_id)

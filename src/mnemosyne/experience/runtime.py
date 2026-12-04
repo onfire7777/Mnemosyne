@@ -1999,6 +1999,7 @@ class LearningRuntime:
                     semantic_proposer=config.get("semantic_proposer") if use_provider else None,
                     semantic_reviewer=config.get("semantic_reviewer") if use_provider else None,
                     timezone=source.metadata.get("source_timezone", config.get("source_timezone")),
+                    agent_id=episode.get("agent_id") or "codex",
                     session_id=episode.get("session_id"),
                     provider_cursor=(provider_cursors or {}).get(source.cid)))
                 if not use_provider and config.get("semantic_proposer") is not None:
