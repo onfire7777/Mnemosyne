@@ -539,7 +539,7 @@ class FastEmbedLocalProvider:
     dims: int
     name: str = "local-fastembed"
     cache_size: int = 4096
-    # Public-partition text only; sensitive text bypasses it like the HTTP provider's caches.
+    # embed/embed_many cache in process memory like HttpEmbeddingProvider's LRU; embed_sensitive bypasses it.
     _cache: OrderedDict = field(default_factory=OrderedDict, compare=False, repr=False)
     _lock: Any = field(default_factory=threading.Lock, compare=False, repr=False)
 
@@ -569,6 +569,11 @@ class FastEmbedLocalProvider:
                 while len(self._cache) > max(0, self.cache_size):
                     self._cache.popitem(last=False)
         return [list(found[text]) for text in texts]
+
+    def purge_cache(self) -> None:
+        """Called after source erasure, as for HttpEmbeddingProvider, so erased text does not linger."""
+        with self._lock:
+            self._cache.clear()
 
     def embed_sensitive(self, text: str) -> list[float]:
         return self._run([text])[0]  # in-process and uncached: nothing leaves or lingers
