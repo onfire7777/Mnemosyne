@@ -10,8 +10,8 @@ import pytest
 import mnemosyne._engine_custody as custody
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.memory_formation import _eligible_user_source
-from mnemosyne.models import Assertion, Evidence
-from mnemosyne.observations import Observation
+from mnemosyne.models import Assertion, Evidence, utc_now
+from mnemosyne.observations import Observation, ProofQuote
 from mnemosyne.residue import residue_cleanup
 from mnemosyne.sqlite_engine import SqliteEngine
 
@@ -75,3 +75,18 @@ def test_residue_cleanup_tags_old_turns_withdraws_derived_rows_and_recounts(tmp_
     assert not any(again["counts"][key] for key in REPAIRED) and len(_audit(engine)) == audit_after
     assert engine.forget("t", host)  # a tagged row still erases
     assert engine.get_evidence("t", host) is None
+
+
+def test_residue_cleanup_recount_skips_observation_that_lost_custody(monkeypatch):
+    engine = LocalMemoryEngine()
+    cids = [engine.append_evidence(_turn("Weekly review: list open tasks.", f"s{i}")) for i in range(3)]
+    with monkeypatch.context() as patch:
+        patch.setattr(custody, "compute_independent_source_count", lambda rows: 3)
+        engine.observation_upsert("t", Observation(tenant_id="t", observation_id="obs-lost", user_id="u", subject="user",
+                                                   topic="review", content="Runs a weekly review.",
+                                                   source_evidence_cids=cids,
+                                                   proof_quotes=[ProofQuote(cid=cids[0], quote="Weekly review")]), "main")
+    next(ev for ev in engine.evidence.values() if ev.cid == cids[0]).retired_at = utc_now()
+    # observation_upsert would refuse the retired quote; the recount must leave it to custody handling.
+    assert residue_cleanup(engine)["counts"]["observation_source_counts"] == 0
+    assert residue_cleanup(engine, apply=True, skip_compaction=True)["ok"]

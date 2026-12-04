@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from mnemosyne._engine_custody import observation_lost_custody
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, utc_now
 from mnemosyne.observations import compute_independent_source_count
@@ -135,9 +136,12 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
 
         recount = []
         for obs in observations:
+            # A missing, erased or retired source is a custody loss: observation_get retracts that row, and
+            # observation_upsert would refuse its proof quotes and abort the whole apply.
+            if obs in withdrawn or observation_lost_custody(obs, source):
+                continue
             rows = [source(cid) for cid in obs.source_evidence_cids]
-            # A missing source is a custody loss: observation_get retracts that row, not this recount.
-            if obs not in withdrawn and None not in rows and obs.independent_source_count != compute_independent_source_count(rows):
+            if obs.independent_source_count != compute_independent_source_count(rows):
                 recount.append(obs)
         found = {
             "host_generated_turns": [cid for cid, patch in patches.items() if patch is _HOST_PATCH],
