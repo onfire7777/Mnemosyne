@@ -133,6 +133,8 @@ ENSURE_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS evidence_erased_idx ON evidence(tenant_id, branch) WHERE erased = 1",
     "CREATE INDEX IF NOT EXISTS evidence_scope_source_idx ON evidence(tenant_id, branch, erased, source_type, trust_tier, sensitivity)",
     "CREATE INDEX IF NOT EXISTS evidence_scope_created_idx ON evidence(tenant_id, branch, erased, source_type, created_at)",
+    # Cross-branch "any live copy of this cid" probe (journal publish and forget).
+    "CREATE INDEX IF NOT EXISTS evidence_tenant_cid_live_idx ON evidence(tenant_id, cid) WHERE erased = 0",
     # assertions — UNIQUE(tenant_id, branch, id); columns mirror the Assertion
     # model (datetimes as dt_to_json TEXT for lexicographic as-of windows).
     """

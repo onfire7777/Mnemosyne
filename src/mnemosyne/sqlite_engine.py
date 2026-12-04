@@ -500,7 +500,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261122
+_SCHEMA_FAST_STAMP = 20261204
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -2619,13 +2619,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             def committed_effects():
                 # A later operation in the same batch may already have erased
                 # this source. Never publish that plaintext after commit.
-                live_copy = conn.execute(
-                    "SELECT 1 FROM evidence WHERE tenant_id = ? AND cid = ? "
-                    "AND erased = 0 LIMIT 1",
-                    (stored.tenant_id, stored.cid),
-                ).fetchone()
-                if live_copy is not None:
-                    self._append_source_journal(stored, journal_append)
+                if self._journal_dir is not None:
+                    live_copy = conn.execute(
+                        "SELECT 1 FROM evidence WHERE tenant_id = ? AND cid = ? "
+                        "AND erased = 0 LIMIT 1",
+                        (stored.tenant_id, stored.cid),
+                    ).fetchone()
+                    if live_copy is not None:
+                        self._append_source_journal(stored, journal_append)
                 self.metrics.increment("sqlite.evidence.durability.appends")
                 self.metrics.increment("sqlite.evidence.durability.loss", 0)
 
