@@ -724,6 +724,9 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
         reviewer=reviewer,
         context={**context, "entities": known, "aliases": aliases},
     )
+    if any(verdict.get("reason") == "review_failed" for verdict in verdicts):
+        # A transient reviewer failure must re-review this window, not skip past it.
+        result.coverage = {"provider_pending": True, "provider_cursor": cursor}
     for (row, span), verdict in zip(valid_proposals, verdicts):
         quote_clean = span.quote.strip().rstrip(".! ")
         owned = (
