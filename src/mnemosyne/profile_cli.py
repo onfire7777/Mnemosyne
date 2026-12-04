@@ -16,6 +16,19 @@ from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner, default_p
 from mnemosyne.storage import _atomic_write_bytes
 
 
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+
+
+def _retrieval(profile: SharedProfile) -> str:
+    from mnemosyne.retrieval import EMBEDDING_SPACE_FILE
+
+    try:
+        space = json.loads((profile.store / EMBEDDING_SPACE_FILE).read_text(encoding="utf-8"))["space_id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "keyword + hashing only; run 'mneme profile embeddings enable' for semantic recall"
+    return f"keyword + semantic ({space})"
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(func=run)
     sub = parser.add_subparsers(dest="profile_command", required=True)
@@ -48,7 +61,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     config.add_argument("--subject", required=True, action="append", help="Authorized OAuth subject, repeatable")
     config.add_argument("--client", required=True, action="append", help="Registered CLIENT_ID=AGENT, repeatable")
     config.add_argument("--out", type=Path, help="Write a new configuration file (default: print JSON)")
-    for child in (init, show, clients, connect, serve, call, doctor, host, config):
+    embeddings = sub.add_parser("embeddings", help="Turn local semantic (embedding) recall on or off")
+    embeddings.add_argument("action", choices=["enable", "disable"])
+    embeddings.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL, help="fastembed text embedding model")
+    embeddings.add_argument("--yes", action="store_true",
+                            help="Consent to the one model download and a re-embed of every memory")
+    for child in (init, show, clients, connect, serve, call, doctor, host, config, embeddings):
         child.add_argument("--profile", type=Path, help="Path to the shared profile file")
 
 
@@ -100,12 +118,28 @@ def _run(args: argparse.Namespace) -> dict | None:
         return install_remote_client(args.client, args.url, name=args.name, path=args.config)
     if command == "init":
         profile = initialize_profile(path, tenant=args.tenant, user=args.user, store=args.profile_store)
-        return {"profile": str(path), **profile.as_dict()}
+        return {"profile": str(path), **profile.as_dict(), "retrieval": _retrieval(profile)}
     if command == "connect" and args.client not in CLIENTS:
         raise ValueError("Choose a local client from 'mneme profile clients' or use --url for a remote client")
     profile = SharedProfile.load(path)
     if command == "show":
-        return {"profile": str(path), **profile.as_dict()}
+        return {"profile": str(path), **profile.as_dict(), "retrieval": _retrieval(profile)}
+    if command == "embeddings":
+        from mnemosyne.shared_profile import disable_semantic_embeddings, enable_semantic_embeddings
+
+        if args.action == "disable":
+            return {"profile": str(path), **disable_semantic_embeddings(profile)}
+        if not args.yes:
+            return {"status": "confirmation_required", "model": args.model,
+                    "message": f"This downloads the {args.model} model once and re-embeds every memory in "
+                               f"{profile.store}. Rerun with --yes to proceed."}
+        try:
+            from mnemosyne.quantized_vectors import load_fastembed_provider
+
+            provider = load_fastembed_provider(args.model, allow_download=True)
+        except ImportError as exc:
+            raise ValueError("Semantic recall needs fastembed in this environment: uv pip install fastembed") from exc
+        return {"profile": str(path), **enable_semantic_embeddings(profile, args.model, provider)}
     if command == "connect":
         agent = args.agent if args.agent is not None else CLIENTS[args.client].agent_id
         profile.session(agent)  # reject unusable provenance before changing settings
@@ -124,7 +158,7 @@ def _run(args: argparse.Namespace) -> dict | None:
         installed = install_client(args.client, executable, argv, name=args.name, path=args.config)
         return {**installed, "profile": str(path), "agent": agent}
     if command == "doctor":
-        return {**asyncio.run(_doctor(path)), "profile": str(path)}
+        return {**asyncio.run(_doctor(path)), "profile": str(path), "retrieval": _retrieval(profile)}
     if command == "host-config":
         from mnemosyne.hosted_oauth import hosted_configuration
 
