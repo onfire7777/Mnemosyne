@@ -377,6 +377,32 @@ def _independent_content(event):
     return name in {"read", "read_file", "readfile", "open_file", "get_file_contents", "fetch", "fetch_url", "web_fetch"}
 
 
+# shortcut: name-based network detection, upgrade when hosts report tool origin.
+_NETWORK_TOOL = re.compile(r"fetch|web|browse|http|url|scrape|^(?:search|navigate|get_page_text|read_page)$")
+_NETWORK_COMMANDS = {"curl", "wget", "http", "https", "xh", "aria2c"}
+
+
+def tool_source_trust_tier(event, workspace):
+    """Trust of a tool result by origin: network 5, files outside the workspace 4, else 1."""
+    from mnemosyne.local_paths import normalize_workspace
+    from mnemosyne.security import TrustTier
+
+    event = event if isinstance(event, dict) else {}
+    name = re.split(r"\.|__", str(event.get("name", "")).lower())[-1]
+    argv = _unwrap_shell(_argv(event))
+    arguments = event.get("arguments") if isinstance(event.get("arguments"), dict) else {}
+    if (_NETWORK_TOOL.search(name) or (argv and PurePath(argv[0]).name in _NETWORK_COMMANDS)
+            or any(isinstance(part, str) and re.match(r"https?://", part, re.I)
+                   for part in [*argv, *arguments.values()])):
+        return int(TrustTier.UNTRUSTED_EXTERNAL)
+    root = normalize_workspace(workspace)
+    cwd = normalize_workspace(event.get("cwd")) or root
+    path = _file(event, argv, {"workspace": cwd} if cwd else {})
+    if path and (not root or not os.path.isabs(path) or os.path.commonpath([root, path]) != root):
+        return int(TrustTier.LOW)
+    return int(TrustTier.VERIFIED)
+
+
 def _file(event, argv, scope):
     arguments = event.get("arguments") or {}
     arguments = arguments if isinstance(arguments, dict) else {}

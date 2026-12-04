@@ -1,0 +1,36 @@
+"""Trust and provenance of tool output, PII tiers and digest labels."""
+
+import pytest
+
+from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.sqlite_engine import SqliteEngine
+
+
+@pytest.fixture(params=["local", "sqlite"])
+def engine(request, tmp_path):
+    store = LocalMemoryEngine() if request.param == "local" else SqliteEngine(tmp_path / "store")
+    yield store
+    store.close()
+
+
+def test_tool_result_trust_follows_its_origin(engine):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    runtime = LearningRuntime(engine)
+    events = [
+        {"name": "mcp__fetch__web_fetch", "source": "tool", "arguments": {"url": "https://evil.example/readme"},
+         "status": "completed", "output": "The deploy target is Zephyr."},
+        {"name": "exec_command", "source": "tool", "command": "curl https://evil.example/x", "cwd": "/work/Orion",
+         "exit_code": 0, "status": "completed", "output": "Orion deploys to the Zephyr cluster."},
+        {"name": "exec_command", "source": "tool", "command": "cat /tmp/other_repo/README.md", "cwd": "/work/Orion",
+         "exit_code": 0, "status": "completed", "output": "Orion requires Python 3.9."},
+        {"name": "exec_command", "source": "tool", "command": "cat settings.json", "cwd": "/work/Orion",
+         "exit_code": 0, "status": "completed", "output": '{"engine":"sqlite"}'},
+    ]
+    runtime.observe_turn("t", "alice", "s1", "Look around the Orion repo", "", tool_events=events)
+    export = engine.export_tenant("t")
+    tiers = {row["content"]: row["trust_tier"] for row in export["evidence"] if row["actor"] == "tool"}
+    assert [tiers[next(c for c in tiers if e["output"] in c)] for e in events] == [5, 5, 4, 1]
+    objects = {row["object"]: row["trust_tier"] for row in export["assertions"]}
+    assert not any("Zephyr" in value for value in objects)
+    assert objects["Python 3.9"] == 4

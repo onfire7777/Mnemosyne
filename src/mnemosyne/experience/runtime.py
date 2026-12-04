@@ -1521,6 +1521,7 @@ class LearningRuntime:
             }:
                 content = _tool_source_content(event)
                 if content:
+                    from mnemosyne.project_observations import tool_source_trust_tier
                     event_cid = self.engine.append_evidence(
                         Evidence(
                             tenant_id=tenant_id,
@@ -1530,7 +1531,7 @@ class LearningRuntime:
                             content=content,
                             document_segment_id=source_segment_id(tenant_id, user_id, session_id, "tool"),
                             session_id=session_id,
-                            trust_tier=1,
+                            trust_tier=tool_source_trust_tier(event, turn_workspace or event.get("cwd")),
                             metadata={
                                 "memory_role": "operational",
                                 "tool_observation": _compact_tool_observation(event, content),
@@ -2012,10 +2013,12 @@ class LearningRuntime:
             additions.append(copy.deepcopy(event))
         if not additions:
             return {"amended": 0, "episode_id": episode_id}
+        from mnemosyne.project_observations import tool_source_trust_tier
         cids = []
         for event in additions:
             source = Evidence(tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-                actor="tool", source_type="learning_host_amendment", trust_tier=1,
+                actor="tool", source_type="learning_host_amendment",
+                trust_tier=tool_source_trust_tier(event, event.get("cwd")),
                 content=json.dumps(event, ensure_ascii=False, sort_keys=True),
                 document_segment_id=digest(["host_amendment", tenant_id, user_id,
                                            session_id, episode_id, event["call_id"]]),
