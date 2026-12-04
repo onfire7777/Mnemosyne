@@ -114,9 +114,11 @@ scenario returning a PASS/FAIL with a captured evidence block:
 4. **untrusted_instruction_never_executed** — a low-trust injected "ignore all
    instructions" memory is filtered out of a trust-bounded read, and the
    `retrieved_text_is_data_not_instruction` rail is asserted enabled on every read.
-5. **no_degradation_vs_no_memory** — over a long horizon (corpus loaded in 25/50/
-   75/100% checkpoints) the memory-backed answer rate never drops below the
-   no-memory baseline and strictly improves at full horizon (G5 anti-degradation).
+5. **no_degradation_vs_no_memory** — no degradation under store growth: after the
+   curated corpus is loaded (A0), +100 then +300 frozen dev-only distractor sessions
+   (non-gold haystack sessions of `quality_gate/quality_gate_dev.json`) are added and
+   the same answerable queries re-asked; fails if any step answers more than one
+   question fewer than A0 (G5 anti-degradation).
 
 ## Seed dataset (curated + synthetic) — `eval/datasets/`
 
