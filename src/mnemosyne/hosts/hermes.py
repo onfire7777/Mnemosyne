@@ -121,7 +121,8 @@ class HermesAdapter:
     def prefetch(self, query, *, session_id=""):
         session = session_id or self.session_id
         with self._lock:
-            if self._shared_profile is not None and not self._shared_authorized:
+            # The facade rejects a blank query; a text-less Hermes turn has nothing to recall.
+            if (self._shared_profile is not None and not self._shared_authorized) or not str(query or "").strip():
                 return ""
             context = self.tools.prepare_context(
                 self.tenant_id, self.user_id, session, query, workspace=self._workspace,

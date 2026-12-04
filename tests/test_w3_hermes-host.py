@@ -103,5 +103,6 @@ def test_hermes_passes_only_a_supplied_workspace_to_recall(tmp_path, monkeypatch
         adapter.initialize("s", hermes_home=tmp_path / "home", user_id="u")
         adapter.prefetch("anything about the repo")
         assert seen["workspace"] is None
+        assert adapter.prefetch("  ") == ""
     finally:
         adapter.shutdown()
