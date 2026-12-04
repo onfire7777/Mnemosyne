@@ -9,7 +9,10 @@ passage-index paths explicitly; do not share a live data directory with another 
 
 For answer evaluation through an existing Codex login, see the
 [LongMemEval-S development guide](longmemeval_s/README.md). It records separate
-reader/judge receipts and does not require an OpenRouter key.
+reader/judge receipts and does not require an OpenRouter key. Its published 93.0% is
+session retrieval plus a reader at about 34K prompt tokens with a fresh store per question;
+the write path, consolidation and context compilation are measured by its `tools` and
+`pipeline` tracks, and store growth by `longmemeval_recall --pooled` (see that guide).
 
 This is the **proof harness** the blueprint calls the "single largest gap between
 'looks done' and 'blueprint-complete'" (§E). Its main `run_eval.py` harness drives **only the public CLI**
