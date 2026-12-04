@@ -3484,6 +3484,7 @@ class AgenticReflectController:
         hierarchy_claims: list[AnswerClaim] = []
         # Only an exact-question mental model may skip the reader; other layers are evidence.
         hierarchy_exact = False
+        exact_claims: list[AnswerClaim] = []
         resolved_layer = "none"
         hops: list[AnswerHop] = []
 
@@ -3528,10 +3529,11 @@ class AgenticReflectController:
                         if m not in matched_models:
                             matched_models.append(m)
                     hierarchy_claims.extend(hier.get("claims") or [])
-                    hierarchy_exact = hierarchy_exact or (
-                        bool(hier.get("exact_question_match"))
-                        and _comparison(clean_q) == _comparison(request.question)
-                    )
+                    if bool(hier.get("exact_question_match")) and _comparison(
+                        clean_q
+                    ) == _comparison(request.question):
+                        hierarchy_exact = True
+                        exact_claims.extend(hier.get("claims") or [])
                     if resolved_layer == "none":
                         resolved_layer = "mental_model"
                     cids_found = sorted(live)
@@ -3815,6 +3817,8 @@ class AgenticReflectController:
                         matched_pages.extend(items_found)
                     hierarchy_claims.extend(hier.get("claims") or [])
                     hierarchy_exact = bool(hier.get("exact_question_match"))
+                    if hierarchy_exact:
+                        exact_claims.extend(hier.get("claims") or [])
                     resolved_layer = layer_name
                     hops.append(
                         AnswerHop(
@@ -3925,8 +3929,9 @@ class AgenticReflectController:
 
         # Synthesize claims if hierarchy didn't already yield verified claims.
         candidate_claims: tuple[AnswerClaim, ...] = ()
-        if hierarchy_claims and hierarchy_exact:
-            candidate_claims = tuple(hierarchy_claims)
+        if exact_claims:
+            # Observation/page claims gathered by other tool calls still need the reader.
+            candidate_claims = tuple(exact_claims)
         else:
             evidence_map = {cid: row["content"] for cid, row in authorized_rows.items()}
             proposal = provider_proposal
