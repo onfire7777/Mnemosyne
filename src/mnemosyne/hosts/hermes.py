@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from pathlib import Path
 
 from mnemosyne.experience.receipts import digest
+from mnemosyne.ids import evidence_cid
+from mnemosyne.models import Evidence
 from mnemosyne.experience.integration import build_learning_runtime, end_learning_session
 from mnemosyne.hosts.codex import CodexAdapter
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.runtime_state import RuntimeState
-from mnemosyne.security import SessionIdentity
+from mnemosyne.security import SessionIdentity, TrustTier
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner
 from mnemosyne.storage import _atomic_write_bytes
+
+_LOG = logging.getLogger(__name__)
 
 
 class HermesAdapter:
@@ -190,7 +195,53 @@ class HermesAdapter:
             self._used_skills.pop(session, None)
             return observed
 
+    def _memory_entry(self, target, content):
+        segment = "hermes-memory:" + digest([self.tenant_id, self.user_id, target])
+        return segment, evidence_cid(content, tenant_id=self.tenant_id, user_id=self.user_id,
+                                     source_type="hermes_memory", content_pointer=None, modality="text",
+                                     sensitivity=0, document_segment_id=segment)
+
+    def on_memory_write(self, action, target, content, metadata=None):
+        # Hermes passes metadata by keyword only when the parameter has this exact name.
+        if target not in {"memory", "user"} or action not in {"add", "replace", "remove"}:
+            return
+        metadata = metadata or {}
+        with self._lock:
+            if not self._writable or (self._shared_profile is not None and not self._shared_authorized):
+                return
+            if action in {"add", "replace"} and content:
+                segment, _ = self._memory_entry(target, content)
+                # Hermes's model wrote this entry (write_origin "assistant_tool"): agent evidence, not user tier.
+                self.runtime.engine.append_evidence(Evidence(
+                    tenant_id=self.tenant_id, user_id=self.user_id, actor="assistant",
+                    source_type="hermes_memory", content=content, session_id=self.session_id or None,
+                    source_identity=f"hermes-memory:{target}:{digest(content)}",
+                    document_segment_id=segment, trust_tier=int(TrustTier.NORMAL),
+                    metadata={"reality_class": "self_generated", "hermes_target": target,
+                              "write_origin": metadata.get("write_origin")},
+                    access_policy={"tenant": self.tenant_id, "allow_principals": [self.user_id]}))
+            if action == "add":
+                return
+            previous = metadata.get("previous_content")
+            if not previous or previous == content:
+                _LOG.debug("Hermes memory %s without a distinct previous entry; nothing retracted", action)
+                return
+            _, old = self._memory_entry(target, previous)
+            # Only an entry this adapter mirrored is retracted; exact identity, never a fuzzy match.
+            source = self.runtime.engine.get_evidence(self.tenant_id, old)
+            if source is None or source.user_id != self.user_id or source.source_type != "hermes_memory":
+                _LOG.debug("Hermes memory %s found no mirrored entry to retract", action)
+                return
+            self.tools.forget(self.tenant_id, old, requested_by="user")
+
     def on_session_switch(self, new_session_id, **kwargs):
+        if kwargs.get("reset") or kwargs.get("rewound"):
+            # An undone or reset turn must not attach its stale receipt to the next turn.
+            with self._lock:
+                self._pending.pop(self.session_id, None)
+                self._used_skills.pop(self.session_id, None)
+                self._pending.pop(new_session_id, None)
+                self._used_skills.pop(new_session_id, None)
         self.session_id = new_session_id
 
     def on_session_end(self, messages):
