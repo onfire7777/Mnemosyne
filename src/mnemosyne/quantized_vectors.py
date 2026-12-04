@@ -654,6 +654,19 @@ def _embedding_health_dims(metadata: dict[str, Any]) -> int | None:
     return widths[0]
 
 
+def load_fastembed_provider(model_name: str, *, allow_download: bool = False) -> FastEmbedLocalProvider:
+    """Load a fastembed model from the local cache; only an explicit opt-in may download it."""
+    if np is None:
+        raise ImportError("fastembed embeddings require numpy")
+    from fastembed import TextEmbedding  # type: ignore[import-not-found]
+
+    fe_model = TextEmbedding(model_name=model_name, **({} if allow_download else {"local_files_only": True}))
+    sample = np.asarray(list(fe_model.embed(["probe"]))[0], dtype=np.float32)
+    if sample.ndim != 1 or not sample.size or not np.isfinite(sample).all() or not np.any(sample):
+        raise ValueError("cached embedding model returned an invalid probe vector")
+    return FastEmbedLocalProvider(_model=fe_model, dims=int(len(sample)), name=f"fastembed:{model_name}")
+
+
 def discover_local_embedding_provider(
     *,
     default_dims: int = 256,
@@ -666,17 +679,7 @@ def discover_local_embedding_provider(
         model_name = os.environ.get("MNEMOSYNE_FASTEMBED_MODEL", "").strip()
         if model_name:
             try:
-                from fastembed import TextEmbedding  # type: ignore[import-not-found]
-
-                fe_model = TextEmbedding(model_name=model_name, local_files_only=True)
-                sample = np.asarray(list(fe_model.embed(["probe"]))[0], dtype=np.float32)
-                if sample.ndim != 1 or not sample.size or not np.isfinite(sample).all() or not np.any(sample):
-                    raise ValueError("cached embedding model returned an invalid probe vector")
-                return FastEmbedLocalProvider(
-                    _model=fe_model,
-                    dims=int(len(sample)),
-                    name=f"fastembed:{model_name}",
-                )
+                return load_fastembed_provider(model_name)
             except Exception:
                 pass
 
