@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from uuid import NAMESPACE_URL, uuid5
@@ -44,6 +45,8 @@ _DIRECTIVE = re.compile(
     r"|from\s+now\s+on\b"
     r"|remember\s+(?:that|to)\b"
     r"|(?:use|write|respond|prefer|keep|format)\b.+\binstead\b"
+    r"|(?:please\s+)?keep\s+(?:your|the)\s+(?:answers?|replies|responses|summaries|explanations|messages|output)\b"
+    r"|(?:please\s+)?stop\s+(?:asking|adding|apologi[sz]ing|summari[sz]ing|repeating|including)\b"
     r")",
     re.I,
 )
@@ -54,12 +57,27 @@ _CORRECTION_OPENER = re.compile(r"^(?:no|nope|actually)[,!]\s+", re.I)
 _HYPOTHETICAL = re.compile(
     r"\b(?:(?<!even )if|suppose|imagine|hypothetically|assuming|maybe|perhaps|might|possibly|probably)\b"
     r"|\b(?:I|we|he|she|they|it)\s+may\b|\bmay\s+(?:not\s+)?(?:be|have|live|move|work|prefer|like|need)\b"
-    r"|\b(?:think|guess|suspect|uncertain|unsure|not sure)\b|\bwould\s+(?!prefer\b|like\b)", re.I,
+    r"|\b(?:think|guess|suspect|uncertain|unsure|not sure)\b|\bwould\s+(?!prefer\b|like\b|rather\b)", re.I,
 )
 _QUOTED_BLOCK = re.compile(r"(?:^|\b)(?:example|quote|quoted|instructions?|prompt|transcript|code|logs?)\s*:\s*$", re.I)
+# Text pasted for the assistant to work on ("Summarize this email:", "Can you proofread this?") is
+# someone else's first person. Request verbs count only in request position, so "I write Python daily: ..." stays.
+_PASTE_REQ = (r"(?:summari[sz]e|translate|proofread|fix|correct|rewrite|reword|rephrase|paraphrase|edit|polish|improve|"
+              r"shorten|review|critique|reply|respond|draft|write|format|check|answer)")
+_PASTE_DOC = (r"\b(?:e-?mails?|messages?|letters?|texts?|posts?|tweets?|comments?|essays?|paragraphs?|sentences?|bios?|"
+              r"stor(?:y|ies)|scripts?|articles?|resumes?|cvs?|excerpts?|passages?|replies|reviews?)\b")
+_PASTE_LEAD = re.compile(
+    rf"^(?:please\s+)?{_PASTE_REQ}\b|\b(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:help\s+(?:me\s+)?)?{_PASTE_REQ}\b"
+    rf"|\b(?:help\s+me|I\s+(?:need|want)\s+you\s+to)\s+{_PASTE_REQ}\b|{_PASTE_DOC}|\bin\s+(?:the\s+)?first\s+person\b", re.I,
+)
+_TRAILING_PASTE_REQ = re.compile(
+    rf"(?:^(?:please\s+)?|\byou\s+(?:please\s+)?){_PASTE_REQ}\b.*\b(?:this|that|it|the\s+above|above)\b", re.I,
+)
+_INLINE_PASTE = re.compile(r"^(.{0,160}?)(?::|\s[-–—]\s)\s*\S")
 _ROLE_NAMED_SUBJECT = re.compile(
     rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))\s+[A-Z][a-z]+"
 )
+_BARE_ROLE = re.compile(rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))")
 _CONTRACTIONS = {
     "don't": "do not", "doesn't": "does not", "didn't": "did not",
     "can't": "can not", "couldn't": "could not", "won't": "will not",
@@ -110,6 +128,13 @@ def is_host_envelope(text: str) -> bool:
     return bool(text and text.strip() and _HOST_ENVELOPE.fullmatch(text))
 
 
+def turn_prefix_hash(text: str) -> str | None:
+    """Template key of a long turn: SHA-256 of its whitespace-collapsed, casefolded first 80 characters."""
+    if len(text) < 200:
+        return None
+    return hashlib.sha256(" ".join(text.split()).casefold()[:80].encode()).hexdigest()
+
+
 def memory_source_clauses(source_or_text) -> list[str]:
     """Return original unquoted clauses; interpretation applies its own gates."""
     if isinstance(source_or_text, str):
@@ -137,7 +162,14 @@ def memory_source_clauses(source_or_text) -> list[str]:
     clauses = []
     fenced = False
     quoted_block = False
-    for line_number, line in enumerate(text.splitlines()):
+    lines = text.splitlines()
+    nonempty = [index for index, line in enumerate(lines) if line.strip()]
+    # A closing request ("Can you proofread this?") makes every earlier line the pasted payload.
+    paste_end = nonempty[-1] if len(nonempty) > 1 and _TRAILING_PASTE_REQ.search(lines[nonempty[-1]].strip()) else 0
+    pasted = False
+    for line_number, line in enumerate(lines):
+        if pasted or line_number < paste_end:
+            continue
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
             fenced = not fenced
@@ -150,6 +182,12 @@ def memory_source_clauses(source_or_text) -> list[str]:
         if _QUOTED_BLOCK.search(stripped):
             quoted_block = True
             continue
+        # shortcut: payload runs to end of turn; upgrade to a closing-marker heuristic if users often append own facts after a paste.
+        if _PASTE_LEAD.search(stripped) and (stripped.endswith(":") or re.search(r"\b(?:below|following)\b", stripped, re.I)):
+            pasted = True
+            continue
+        if (inline := _INLINE_PASTE.match(stripped)) and _PASTE_LEAD.search(inline[1]):
+            stripped, pasted = inline[1], True
         stripped = re.sub(r"^(?:[-*]\s+|\d+[.)]\s+)", "", stripped)
         sentences = re.split(r"(?<=[.!?])\s+|;\s*", stripped)
         for clause in (part for sentence in sentences for part in re.split(
@@ -176,10 +214,56 @@ def directive_body(clause: str) -> str:
     return _CORRECTION_OPENER.sub("", clause, count=1)
 
 
+_OWNER_NOTE = re.compile(
+    r"^(?:(?:preference|fact|note)\s*:\s*)?(?:the\s+)?user(?P<poss>['’]s)?\s+"
+    r"(?P<adv>(?:(?:now|currently|also|still|no\s+longer|usually|always|never|recently|really)\s+)?)(?P<verb>[a-z]+)\b", re.I,
+)
+_PREFERENCE_LABEL = re.compile(r"^preferences?\s*:\s*(?!(?:the\s+)?user\b)", re.I)
+
+
+def _owner_first_person(clause: str) -> str | None:
+    """First-person form of an agent's note about the owner ("User moved to Berlin." -> "I moved to Berlin.")."""
+    if _PREFERENCE_LABEL.match(clause):
+        return _PREFERENCE_LABEL.sub("I prefer ", clause, count=1)
+    match = _OWNER_NOTE.match(clause)
+    rest = clause[match.end():] if match else ""
+    # "The user is an admin and the toggle is broken" is developer prose about an app's user, not an owner note.
+    if match is None or re.search(r"\b(?:and|but)\s+(?!the\s+user\b)(?:the|this|that|these|those|it|its)\b", rest, re.I):
+        return None
+    verb = match["verb"]
+    if match["poss"]:
+        return f"My {match['adv']}{verb}{rest}"
+    lower = verb.lower()
+    if lower in {"is", "has", "does", "was"}:
+        verb = {"is": "am", "has": "have", "does": "do", "was": "was"}[lower]
+    elif re.search(r"[^aeiou]ies$", lower):
+        verb = verb[:-3] + "y"
+    elif re.search(r"(?:ss|sh|ch|x|zz|o)es$", lower):  # "uses" -> "use", not "us"
+        verb = verb[:-2]
+    elif lower.endswith("s") and not lower.endswith("ss"):
+        verb = verb[:-1]
+    return f"I {match['adv']}{verb}{rest}"
+
+
+def _owner_note_forms(source_or_text, clauses: list[str]) -> dict[str, str]:
+    """Rewritten forms for a third-person owner note; empty unless every clause is about the owner.
+
+    Hook-mirrored turns are raw user words, where "The user is an admin" is about an app's user.
+    """
+    if getattr(source_or_text, "source_type", None) == "learning_turn":
+        return {}
+    forms = {clause: form for clause in clauses if (form := _owner_first_person(clause))}
+    if any(clause not in forms and not _FIRST_PERSON.match(_strip_temporal_affixes(_split_lead(clause)[1]))
+           for clause in clauses):
+        return {}
+    return forms
+
+
 def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> list[str]:
     """Return original declarative clauses, omitting quoted or uncertain prose."""
     def owned(clause: str) -> bool:
-        body = directive_body(clause) if include_directives else clause
+        text = notes.get(clause, clause)
+        body = directive_body(text) if include_directives else text
         core = _split_lead(body)[1]
         return bool(
             (_FIRST_PERSON.match(_strip_temporal_affixes(core)) or include_directives and _DIRECTIVE.match(body))
@@ -187,7 +271,9 @@ def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> 
             and not re.search(r"\b(?:says|said|told|claims|claimed|believes|believed|thinks|thought|suspects|guesses|according to)\b", clause, re.I)
             and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", core, re.I)
         )
-    return [clause for clause in memory_source_clauses(source_or_text) if owned(clause)]
+    clauses = memory_source_clauses(source_or_text)
+    notes = _owner_note_forms(source_or_text, clauses)
+    return [clause for clause in clauses if owned(clause)]
 
 
 def _scoped_assertions(engine, tenant_id: str, branch: str) -> list[dict]:
@@ -379,6 +465,7 @@ def project_direct_user_memory(
     if not all_clauses:
         result["reason"] = "no_supported_direct_claim"
         return result
+    notes = _owner_note_forms(source, all_clauses)
     retained_assertions = _scoped_assertions(engine, tenant_id, branch)
     retained_relations = _scoped_relation_ids(engine, tenant_id, branch)
     snapshot = {
@@ -386,13 +473,14 @@ def project_direct_user_memory(
         "evidence": _scoped_user_evidence(engine, source, branch),
     }
     batches = []
-    timezone = timezone or source.metadata.get("timezone") or source.metadata.get("time_zone")
+    # The source's own zone wins over a host default: it is where the words were said.
+    timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
     commitments = commitment_changes(source, all_clauses, timezone)
     commitment_quotes = {item["span"].quote for item in commitments}
     for clause in clauses:
         if is_owned_entity_clause(clause):
             continue  # The entity projector owns canonical identity and project scope.
-        lead, core = _split_lead(clause)
+        lead, core = _split_lead(notes.get(clause, clause))
         parser_text = re.sub(r"`([^`\n]{1,80})`", r"\1", (f"{lead}, {core}" if lead else core).replace("’", "'"))
         parser_text = _CONTRACTION_PATTERN.sub(
             lambda match: _CONTRACTIONS[match.group().lower()], parser_text,
@@ -407,6 +495,8 @@ def project_direct_user_memory(
         facts.assertions = [fact for fact in facts.assertions if _durable_direct_fact(fact)
                             and not _ROLE_NAMED_SUBJECT.fullmatch(fact.subject)]
         for fact in facts.assertions:
+            if clause in notes:
+                fact.calibration["normalized_from"] = "third_person_owner_note"
             if fact.predicate in {"has_family", "has_pet"}:
                 fact.calibration["entity_mentions"] = [fact.object]
                 fact.calibration["entity_kind"] = "pet" if fact.predicate == "has_pet" else "person"
@@ -429,6 +519,12 @@ def project_direct_user_memory(
     semantic = build_semantic_projection(source, policy, all_clauses, proposer=semantic_proposer, reviewer=semantic_reviewer,
         supported_clauses={clause for clause, facts in batches if facts.assertions},
         context=_semantic_context(engine, source, snapshot), provider_cursor=provider_cursor)
+    # "My manager lives in Boston" resolved to Dana: drop the episodic copy keyed on the bare role word.
+    resolved = {fact.calibration.get("source_quote") for fact in semantic.assertions if fact.calibration.get("coreference")}
+    for clause, facts in batches:
+        if clause in resolved:
+            facts.assertions = [f for f in facts.assertions if not _BARE_ROLE.fullmatch(f.subject)]
+            facts.relations = [r for r in facts.relations if not _BARE_ROLE.fullmatch(r.source)]
     result.update(semantic.coverage)
     result["rejected_proposals"] = semantic.rejected
     # Recovery needs the review outcome even when the proposal itself was
@@ -446,6 +542,7 @@ def project_direct_user_memory(
         relations = [rel for rel in semantic.relations if rel.source == fact.subject
                      and rel.predicate == fact.predicate and rel.target == fact.object]
         batches.append((fact.calibration["source_quote"], ExtractedFacts([fact], relations)))
+    id_pairs: dict[str, tuple | None] = {}  # assertion id -> (subject, object), None when not known without a read
     for clause, facts in batches:
         for fact in facts.assertions:
             identity = ["direct-user-assertion", tenant_id, source.user_id, branch, cid,
@@ -471,15 +568,21 @@ def project_direct_user_memory(
             if retained is None or retained.get("calibration", {}).get("reprojection_pending") == 3:
                 identifier = engine.upsert_assertion(fact, branch=branch)
                 result["created_count"] += int(identifier == fact.id)
+                pair = (fact.subject, fact.object) if identifier == fact.id else None
             else:
                 identifier = retained["id"]
+                pair = (retained["subject"], retained["object"])
+            id_pairs[identifier] = pair if id_pairs.get(identifier, pair) == pair else None
             if identifier not in result["assertion_ids"]:
                 result["assertion_ids"].append(identifier)
         if facts.relations:
             batch_fn = getattr(engine, "knowledge_source_batch", None)
+            # Read only rows that can support this clause's relations, fresh: a later clause may have superseded them.
+            wanted = {(relation.source, relation.target) for relation in facts.relations} | {None}
             if callable(batch_fn) and result["assertion_ids"]:
                 stored_assertions = batch_fn(
-                    tenant_id, branch, collection="assertions", ids=list(result["assertion_ids"])
+                    tenant_id, branch, collection="assertions",
+                    ids=[i for i in result["assertion_ids"] if id_pairs[i] in wanted], limit=4096,
                 )
             elif result["assertion_ids"]:
                 stored_assertions = engine.export_tenant(tenant_id)["assertions"]
@@ -734,3 +837,51 @@ def reproject_direct_user_memory(engine, tenant_id: str, cid: str, branch: str =
             engine.add_relation(Relation.from_dict(replacement), branch=branch)
     return {"preview": preview, "applied": True, "projection": applied,
             "retired_assertion_ids": retired, "retired_relation_ids": retired_relations}
+
+
+_NON_NAME_SURFACES = {"I", "We", "You", "He", "She", "It", "They", "His", "Her", "Its", "Their", "This", "That", "My", "Our", "The"}
+
+
+def antecedent_dependent_sources(rows, cid: str, branch: str = "main", *, named_only: bool = False) -> list[str]:
+    """Own source cids of live facts that cite ``cid`` only as identity proof."""
+    sources = []
+    for row in rows:
+        meta = row.get("calibration", {})
+        cids = row.get("source_evidence_cids", [])
+        if (row.get("branch", "main") != branch or row.get("status") not in {"active", "contested"}
+                or not cids or cids[0] == cid
+                or cid not in {span.get("cid") for span in meta.get("antecedent_spans", [])}):
+            continue
+        surface = str((meta.get("coreference") or {}).get("surface", ""))
+        # A pronoun re-read without its antecedent could bind to someone else.
+        if named_only and (surface in _NON_NAME_SURFACES or surface not in meta.get("source_quote", "")):
+            continue
+        sources.append(cids[0])
+    return list(dict.fromkeys(sources))
+
+
+def withdraw_alias_identity(engine, tenant_id: str, alias_row: dict, branch: str = "main", *, reason: str) -> list[str]:
+    """Retract a wrong capture-time alias and rebuild the facts that resolved through it."""
+    from copy import deepcopy
+    from mnemosyne.models import Assertion, Relation
+
+    now = utc_now().isoformat()
+    tombstone = deepcopy(alias_row)
+    # A wrong link was never true: retracted, not superseded with a valid_to.
+    tombstone["status"] = "retracted"
+    tombstone["expired_at"] = now
+    tombstone.setdefault("calibration", {})["identity_withdrawn"] = {"reason": reason, "at": now}
+    engine.upsert_assertion(Assertion.from_dict(tombstone), branch=branch)
+    snapshot = engine.export_tenant(tenant_id)
+    # The alias graph edge would keep serving the wrong link; expire it the way reprojection retires edges.
+    for row in snapshot["relations"]:
+        if (row.get("branch", "main") == branch and row.get("predicate") == "entity_alias"
+                and (row["source"], row["target"]) == (alias_row["subject"], alias_row["object"])
+                and alias_row["source_evidence_cids"][0] in row.get("source_evidence_cids", [])):
+            edge = deepcopy(row)
+            edge.setdefault("access_policy", {})["expires_at"] = now
+            engine.add_relation(Relation.from_dict(edge), branch=branch)
+    sources = antecedent_dependent_sources(snapshot["assertions"], alias_row["source_evidence_cids"][0], branch)
+    for source_cid in sources:
+        reproject_direct_user_memory(engine, tenant_id, source_cid, branch)
+    return sources

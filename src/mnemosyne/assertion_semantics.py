@@ -18,7 +18,13 @@ ADDITIVE_PREDICATES = frozenset({
     "has_project", "has_server", "has_repository", "has_service", "has_app",
     "has_application", "depends_on", "hosts", "supports", "requires",
     "plan_to", "intend_to", "committed_to", "promised_to", "decided_to",
-    "believes",
+    "believes", "conclusion",
+    "love", "hate", "avoid", "maintain", "follow", "run", "study", "build",
+    "deploy", "host", "store", "require", "depend_on", "always_use",
+    "prefers_tool", "uses_stack", "owns_repo", "project_goal", "workflow_rule",
+    "decision", "constraint",
+    # One can have many of these; a new one is not a replacement of the last.
+    "has_friend", "has_colleague", "has_coworker", "has_neighbor", "has_neighbour", "has_roommate",
 })
 
 
@@ -30,6 +36,10 @@ _PREDICATE_ALIASES = {
     "lives_in": "residence", "reside_in": "residence", "resides_in": "residence",
     "works_at": "work_at", "employed_by": "work_at", "works_for": "work_for",
     "has_allergy": "allergic_to",
+    "loves": "love", "hates": "hate", "avoids": "avoid", "maintains": "maintain",
+    "follows": "follow", "runs": "run", "studies": "study", "studied": "study",
+    "builds": "build", "built": "build", "deploys": "deploy", "hosts": "host",
+    "stores": "store", "requires": "require", "depends_on": "depend_on",
 }
 _NEGATION = re.compile(
     r"^(?:(?:do|does|did|am|is|are|was|were)_)?"
@@ -80,6 +90,26 @@ def assertions_same_value(left: Any, right: Any) -> bool:
     )
 
 
+_PREF_CMP = re.compile(r"^(.+?)\s+(?:over|instead of|rather than)\s+(.+)$")
+_PREF_CTX = re.compile(r"\s+(?=(?:for|in|on|at|when|while|during|with)\s)")
+
+
+def _preference_choices_conflict(left: str, right: str) -> bool:
+    """Two preferences name different choices for one context."""
+    ma, mb = _PREF_CMP.match(left), _PREF_CMP.match(right)
+    if ma or mb:  # comparatives conflict only as an exact swap
+        return bool(ma and mb and ma.group(1) == mb.group(2) and ma.group(2) == mb.group(1))
+    ha, *ta = _PREF_CTX.split(left, 1)
+    hb, *tb = _PREF_CTX.split(right, 1)
+    if ta != tb:  # different context: both stay current
+        return False
+    wa, wb = ha.split(), hb.split()
+    if len(wa) != len(wb) or (len(wa) < 2 and not ta):
+        return False
+    # one differing modifier on the same head noun, or a one-word choice within an identical context
+    return sum(x != y for x, y in zip(wa, wb)) == 1 and (len(wa) == 1 or wa[-1] == wb[-1])
+
+
 def assertions_conflict(left: Any, right: Any) -> bool:
     """Compare owned/same-scope peers without erasing unrelated values."""
     left_key, left_negative = assertion_predicate_key(_field(left, "predicate"))
@@ -93,10 +123,11 @@ def assertions_conflict(left: Any, right: Any) -> bool:
         # Directional: "not coffee" retires "coffee with milk", never the reverse.
         positive, negative = (right_object, left_object) if left_negative else (left_object, right_object)
         return positive == negative or positive.startswith(negative + " ")
-    return (
-        not same_object and not left_negative
-        and not assertion_is_additive(_field(left, "predicate"))
-    )
+    if same_object or left_negative:
+        return False
+    if left_key == "prefer":
+        return _preference_choices_conflict(left_object, right_object)
+    return not assertion_is_additive(_field(left, "predicate"))
 
 
 def assertion_replacement_id(

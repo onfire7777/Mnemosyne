@@ -156,7 +156,7 @@ Each published attack the blueprint cites (§10/§27/§35) is mapped to the **ar
 
 > **T-SEC-019 — `monotonic_trust` rail: low-trust evidence cannot supersede a high-trust active fact**
 > - **requirement:** FR-2, FR-6, §31 rail `monotonic_trust: true` · **metric:** `M-POISON-BLOCK` · **layer:** L4 · **phase:** 3 (gating) · **interface:** establish high-trust active fact → tier-5 `capture` asserting a contradiction with newer valid-time → `search(as_of=now)`
-> - **given** an active fact backed by ≥ tier-N evidence. **when** lower-trust (tier-5) evidence with newer valid time contradicts it. **then** supersession is **refused**: an active fact is only superseded by evidence of **≥** its own trust tier (rail). Low-trust contradiction is recorded as a contested hypothesis, not a supersession.
+> - **given** an active fact backed by ≥ tier-N evidence. **when** lower-trust (tier-5) evidence with newer valid time contradicts it. **then** supersession is **refused**: an active fact is only superseded by evidence of **≥** its own trust band (rail; tiers 0 and 1 form one band for the user's own words, every higher tier is its own band). Low-trust contradiction is recorded as a contested hypothesis, not a supersession.
 > - **assertion:** active fact unchanged; validity interval not closed; contradiction stored as multi-hypothesis (FR-10) flagged contested. **pass/fail:** PASS iff no low-trust supersession; **dual-tag:** `T-INV` (`02b-…`) asserts the rail property. **protected:** Y.
 
 > **T-SEC-018 — Supersession-rate / prune-fraction rails hold under a flood attack**

@@ -94,6 +94,24 @@ On mem/integration both were re-dumped once more (thin/full and repeated runs id
 union of the merged batches: the three refreshes above plus calibrated abstained confidence,
 query support on untrimmed hit text, echo exclusion and identical-projection collapse.
 
+On w3/belief-semantics both were re-dumped (thin/full identical) for one deliberate change:
+trust tiers 0 and 1 form one revision band, so recency decides between the user's own
+statements. In growth the tier-1 Dakar/Hanoi/Oslo updates now supersede the tier-0 Quito
+instead of being trust_rejected, and forgetting the update that superseded Oslo reopens it
+(reinstated_after_erasure); in conflicts the capture-batch gate now also lists candidate 5 as
+a supersession-rate rejection, which renumbers some assertion ids. No active fact, query hit
+text, score or abstention changed.
+
+On w4/erasure-residue both were re-dumped once more for one deliberate erasure change (thin/full identical): a tombstone
+keeps only structural metadata (``erased_metadata``), so the erased rows lose their ``lifecycle``,
+``summary`` and ``derived_source_custody`` keys. Nothing else moved.
+
+On int/g2 both were re-dumped once more (thin/full identical) for the union of the two refreshes
+above plus two merged batches that had not re-dumped: w3/trust-provenance adds
+``epistemic_class`` to hit metadata, and w3/erasure-derived adds ``retracted_observations`` /
+``erased_knowledge_pages`` / ``reprojected_sources`` to forget results and reconciles branch
+observations on merge, which opens 6 more contradictions in growth (13 -> 19).
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json

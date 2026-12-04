@@ -6,7 +6,7 @@ import json
 import os
 import sys
 from graphlib import CycleError, TopologicalSorter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -38,11 +38,22 @@ def _identifier(value: object, label: str) -> str:
     return value
 
 
+def _timezone(value: object, where: Path | str) -> str:
+    from mnemosyne.retrieval import resolve_query_timezone
+
+    try:
+        resolve_query_timezone(value)  # type: ignore[arg-type]
+    except ValueError as exc:
+        raise ValueError(f"Invalid timezone for {where}: {exc}") from exc
+    return value  # type: ignore[return-value]
+
+
 @dataclass(frozen=True)
 class SharedProfile:
     tenant_id: str
     user_id: str
     store: Path
+    timezone: str | None = None  # the owner's IANA zone; a mutable setting, not identity
 
     @classmethod
     def load(cls, path: Path) -> SharedProfile:
@@ -55,12 +66,14 @@ class SharedProfile:
         location = data.get("store")
         if not isinstance(location, str) or not Path(location).is_absolute():
             raise ValueError(f"The SQLite store in {path} must be an absolute directory path")
+        zone = data.get("timezone")
         return cls(_identifier(data.get("tenant_id"), "tenant ID"),
-                   _identifier(data.get("user_id"), "owner ID"), Path(location))
+                   _identifier(data.get("user_id"), "owner ID"), Path(location),
+                   None if zone is None else _timezone(zone, path))
 
     def as_dict(self) -> dict:
         return {"version": 1, "tenant_id": self.tenant_id, "user_id": self.user_id,
-                "store": str(self.store)}
+                "store": str(self.store), **({"timezone": self.timezone} if self.timezone else {})}
 
     def session(self, agent: str) -> SessionIdentity:
         agent = _identifier(agent, "agent ID")
@@ -179,9 +192,11 @@ def bind_sqlite_owner(store: Path, tenant_id: str, user_id: str) -> None:
 
 
 def initialize_profile(path: Path, *, tenant: str | None = None, user: str | None = None,
-                       store: Path | None = None) -> SharedProfile:
+                       store: Path | None = None, timezone: str | None = None) -> SharedProfile:
     """Create once, and only reuse an existing descriptor if explicit choices agree."""
     path = path.expanduser().resolve()
+    if timezone is not None:
+        _timezone(timezone, "--timezone")
     requested_store = store.expanduser().resolve() if store is not None else None
     if requested_store == path:
         raise ValueError("The profile file and SQLite directory need separate paths")
@@ -195,11 +210,16 @@ def initialize_profile(path: Path, *, tenant: str | None = None, user: str | Non
                 raise ValueError(f"The existing profile at {path} has a different owner or store. "
                                  "Choose a separate --profile file for another memory space.")
             bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+            if timezone is not None and timezone != profile.timezone:
+                # The owner's zone changes when they move; it never changes who owns the store.
+                profile = replace(profile, timezone=timezone)
+                _atomic_write_bytes(path, (json.dumps(profile.as_dict(), indent=2) + "\n").encode("utf-8"))
             return profile
         profile = SharedProfile(
             _identifier(tenant if tenant is not None else "personal", "tenant ID"),
             _identifier(user if user is not None else "owner", "owner ID"),
             requested_store or path.parent / (path.stem + ".data") / "memory",
+            timezone,
         )
         if profile.store.exists() and not profile.store.is_dir():
             raise ValueError(f"SQLite store must be a directory: {profile.store}")

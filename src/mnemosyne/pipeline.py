@@ -603,6 +603,8 @@ PRIORITY_WORKING_SUB_BUDGET_FRACTION = 0.20
 
 
 def _is_priority_working(hit: Hit) -> bool:
+    if hit.kind == "intention":
+        return True  # a due reminder needs no topical cue either
     if hit.kind != "working" and hit.metadata.get("memory_type") != "working":
         return False
     kind = hit.metadata.get(WORKING_KIND_METADATA_KEY) or hit.metadata.get("working_kind") or hit.metadata.get("kind")
@@ -4188,8 +4190,13 @@ def run_retrieval_pipeline(
     priority_sub_budget = 0
     priority_tokens_used = 0
     priority_items_retained = 0
-    if working_requested and working:
-        priority_in_working = [hit for hit in working if _is_priority_working(hit)]
+    if working_requested and working or prospective:
+        priority_in_working = [
+            # Due reminders, oldest first; the cap bounds flooding (agent-surface:2 must keep required rows).
+            *sorted((hit for hit in prospective if hit.kind == "intention"),
+                    key=lambda hit: str(hit.metadata.get("due_at", "")))[:3],
+            *[hit for hit in working if _is_priority_working(hit)],
+        ]
         if priority_in_working:
             ordered = [*priority_in_working, *[hit for hit in ordered if not _is_priority_working(hit)]]
     observation_dedup_report: dict[str, Any] | None = None
@@ -4201,7 +4208,7 @@ def run_retrieval_pipeline(
     ordered = _collapse_identical_projections(ordered)
     # Support is judged on full hit text, so trimming for the budget cannot flip abstention.
     pretrim_text = {(h.kind, h.id): h.text for h in ordered}
-    if working_requested and any(_is_priority_working(hit) for hit in ordered):
+    if (working_requested or prospective) and any(_is_priority_working(hit) for hit in ordered):
         priority_candidates = [hit for hit in ordered if _is_priority_working(hit)]
         general_candidates = [hit for hit in ordered if not _is_priority_working(hit)]
         reserved_sub_budget = max(1, int(PRIORITY_WORKING_SUB_BUDGET_FRACTION * token_budget))

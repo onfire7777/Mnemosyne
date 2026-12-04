@@ -255,7 +255,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "capture",
-        "description": "Save something worth remembering beyond this session; set actor honestly (user for what the user said, assistant for your inference). Append verbatim evidence to the content-addressed ledger. created=true only when this call inserted a live row; idempotent=true only when that live row was already present. A blocked erased replay or a deferred write sets both to false. tenant_id must not be empty.",
+        "description": "Save something worth remembering beyond this session; set actor honestly (user for what the user said, assistant for your inference). With actor=user, record the user's own words in the first person. Append verbatim evidence to the content-addressed ledger. created=true only when this call inserted a live row; idempotent=true only when that live row was already present. A blocked erased replay or a deferred write sets both to false. tenant_id must not be empty.",
         "arguments": ["tenant_id", "user_id", "actor", "source_type", "content"],
     },
     {
@@ -394,7 +394,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "deep_search",
-        "description": "Use for multi-hop or entity-linked questions that search answers poorly. Expanded retrieval path with graph channel enabled when graph data exists. Takes session_id, token_budget and lean exactly as search does.",
+        "description": "Use for multi-hop or entity-linked questions that search answers poorly. Expanded retrieval path with graph channel enabled when graph data exists. Takes session_id, token_budget, lean and query_timezone exactly as search does.",
         "arguments": ["tenant_id", "query"],
     },
     {
@@ -1144,71 +1144,12 @@ class MemoryTools:
         consolidated_ids: list[str] = []
 
         for item in target_items:
-            if item.kind in {"active_constraint", "constraint"}:
-                pref = Preference(
-                    tenant_id=item.tenant_id,
-                    user_id=item.user_id,
-                    category="constraint",
-                    statement=item.content,
-                    source_evidence_cids=list(item.evidence_ids),
-                    access_policy=dict(item.access_policy),
-                    valid_from=clock,
-                )
-                pref.id = self.engine.add_preference(pref)
-                preferences.append(pref)
+            produced = self._distill_working_item(item, clock=clock, branch=branch, closing=False)
+            assertions.extend(produced[0])
+            preferences.extend(produced[1])
+            relations.extend(produced[2])
+            if any(produced) and item.item_id not in consolidated_ids:
                 consolidated_ids.append(item.item_id)
-            elif item.kind == "intermediate_conclusion":
-                assertion = Assertion(
-                    tenant_id=item.tenant_id,
-                    user_id=item.user_id,
-                    subject=item.task_id,
-                    predicate="conclusion",
-                    object=item.content,
-                    source_evidence_cids=list(item.evidence_ids),
-                    trust_tier=item.trust_tier,
-                    access_policy=dict(item.access_policy),
-                    valid_from=clock,
-                    branch=branch,
-                )
-                self.engine.upsert_assertion(assertion, branch=branch)
-                assertions.append(assertion)
-                consolidated_ids.append(item.item_id)
-            elif item.kind in {"active_goal", "current_plan"}:
-                assertion = Assertion(
-                    tenant_id=item.tenant_id,
-                    user_id=item.user_id,
-                    subject=item.task_id,
-                    predicate=item.kind,
-                    object=item.content,
-                    source_evidence_cids=list(item.evidence_ids),
-                    trust_tier=item.trust_tier,
-                    access_policy=dict(item.access_policy),
-                    valid_from=clock,
-                    branch=branch,
-                )
-                self.engine.upsert_assertion(assertion, branch=branch)
-                assertions.append(assertion)
-                consolidated_ids.append(item.item_id)
-            else:
-                if item.content:
-                    extracted = extract_episodic_facts(
-                        item.content,
-                        tenant_id=item.tenant_id,
-                        user_id=item.user_id,
-                        branch=branch,
-                        evidence_ids=item.evidence_ids,
-                        trust_tier=item.trust_tier,
-                        access_policy=dict(item.access_policy),
-                        created_at=getattr(item, "created_at", None) or clock,
-                    )
-                    for a in extracted.assertions:
-                        self.engine.upsert_assertion(a, branch=branch)
-                        assertions.append(a)
-                    for r in extracted.relations:
-                        self.engine.add_relation(r, branch=branch)
-                        relations.append(r)
-                    if (extracted.assertions or extracted.relations) and item.item_id not in consolidated_ids:
-                        consolidated_ids.append(item.item_id)
 
         return {
             "consolidated_count": len(assertions) + len(preferences) + len(relations),
@@ -1218,6 +1159,64 @@ class MemoryTools:
             "item_ids": consolidated_ids,
             "security": security,
         }
+
+    def _distill_working_item(
+        self, item: Any, *, clock: datetime, branch: str, closing: bool,
+    ) -> tuple[list[Assertion], list[Preference], list[Relation]]:
+        """Durable memory for one working item: (assertions, preferences, relations).
+
+        A constraint, goal or plan belongs to its task: it is stored against the task id,
+        scoped to the task and session, and ends with the item (or when the task closes).
+        Only a constraint marked ``metadata.durable`` becomes a standing preference.
+        """
+        constraint = item.kind in {"active_constraint", "constraint"}
+        if constraint and item.metadata.get("durable") is True:
+            pref = Preference(
+                tenant_id=item.tenant_id,
+                user_id=item.user_id,
+                category="constraint",
+                statement=item.content,
+                source_evidence_cids=list(item.evidence_ids),
+                access_policy=dict(item.access_policy),
+                valid_from=clock,
+            )
+            pref.id = self.engine.add_preference(pref)
+            return [], [pref], []
+        if constraint or item.kind in {"intermediate_conclusion", "active_goal", "current_plan"}:
+            task_bound = item.kind != "intermediate_conclusion"
+            assertion = Assertion(
+                tenant_id=item.tenant_id,
+                user_id=item.user_id,
+                subject=item.task_id,
+                predicate="constraint" if constraint else "conclusion" if not task_bound else item.kind,
+                object=item.content,
+                scope={"task_id": item.task_id, "session_id": item.session_id} if task_bound else {},
+                source_evidence_cids=list(item.evidence_ids),
+                trust_tier=item.trust_tier,
+                access_policy=dict(item.access_policy),
+                valid_from=item.created_at if task_bound else clock,
+                valid_to=(clock if closing else item.expires_at) if task_bound else None,
+                branch=branch,
+            )
+            self.engine.upsert_assertion(assertion, branch=branch)
+            return [assertion], [], []
+        if not item.content:
+            return [], [], []
+        extracted = extract_episodic_facts(
+            item.content,
+            tenant_id=item.tenant_id,
+            user_id=item.user_id,
+            branch=branch,
+            evidence_ids=item.evidence_ids,
+            trust_tier=item.trust_tier,
+            access_policy=dict(item.access_policy),
+            created_at=getattr(item, "created_at", None) or clock,
+        )
+        for a in extracted.assertions:
+            self.engine.upsert_assertion(a, branch=branch)
+        for r in extracted.relations:
+            self.engine.add_relation(r, branch=branch)
+        return list(extracted.assertions), [], list(extracted.relations)
 
     def working_expire(
         self, tenant_id: str, session_id: str, user_id: str, agent_id: str,
@@ -1255,66 +1254,10 @@ class MemoryTools:
             preferences: list[Preference] = []
             relations: list[Relation] = []
             for item in expired:
-                if item.kind in {"active_constraint", "constraint"}:
-                    pref = Preference(
-                        tenant_id=item.tenant_id,
-                        user_id=item.user_id,
-                        category="constraint",
-                        statement=item.content,
-                        source_evidence_cids=list(item.evidence_ids),
-                        access_policy=dict(item.access_policy),
-                        valid_from=clock,
-                    )
-                    pref.id = self.engine.add_preference(pref)
-                    preferences.append(pref)
-                elif item.kind == "intermediate_conclusion":
-                    assertion = Assertion(
-                        tenant_id=item.tenant_id,
-                        user_id=item.user_id,
-                        subject=item.task_id,
-                        predicate="conclusion",
-                        object=item.content,
-                        source_evidence_cids=list(item.evidence_ids),
-                        trust_tier=item.trust_tier,
-                        access_policy=dict(item.access_policy),
-                        valid_from=clock,
-                        branch=branch,
-                    )
-                    self.engine.upsert_assertion(assertion, branch=branch)
-                    assertions.append(assertion)
-                elif item.kind in {"active_goal", "current_plan"}:
-                    assertion = Assertion(
-                        tenant_id=item.tenant_id,
-                        user_id=item.user_id,
-                        subject=item.task_id,
-                        predicate=item.kind,
-                        object=item.content,
-                        source_evidence_cids=list(item.evidence_ids),
-                        trust_tier=item.trust_tier,
-                        access_policy=dict(item.access_policy),
-                        valid_from=clock,
-                        branch=branch,
-                    )
-                    self.engine.upsert_assertion(assertion, branch=branch)
-                    assertions.append(assertion)
-                else:
-                    if item.content:
-                        extracted = extract_episodic_facts(
-                            item.content,
-                            tenant_id=item.tenant_id,
-                            user_id=item.user_id,
-                            branch=branch,
-                            evidence_ids=item.evidence_ids,
-                            trust_tier=item.trust_tier,
-                            access_policy=dict(item.access_policy),
-                            created_at=getattr(item, "created_at", None) or clock,
-                        )
-                        for a in extracted.assertions:
-                            self.engine.upsert_assertion(a, branch=branch)
-                            assertions.append(a)
-                        for r in extracted.relations:
-                            self.engine.add_relation(r, branch=branch)
-                            relations.append(r)
+                produced = self._distill_working_item(item, clock=clock, branch=branch, closing=True)
+                assertions.extend(produced[0])
+                preferences.extend(produced[1])
+                relations.extend(produced[2])
             res["consolidated"] = {
                 "assertions": [a.to_dict() for a in assertions],
                 "preferences": [p.to_dict() for p in preferences],
@@ -2788,7 +2731,11 @@ class MemoryTools:
         lean: bool = False,
         session_identity: SessionIdentity | None = None,
         multi_hop: bool = False,
+        query_timezone: str | None = None,
     ) -> dict[str, Any]:
+        from mnemosyne.retrieval import resolve_query_timezone
+
+        resolve_query_timezone(query_timezone)
         start = perf_counter()
         filt = self._read_context(
             tenant_id,
@@ -2810,6 +2757,8 @@ class MemoryTools:
             filt["token_budget"] = token_budget
         if multi_hop:
             filt["multi_hop"] = True
+        if query_timezone is not None:
+            filt["query_timezone"] = query_timezone
         filt.setdefault("include_synthesized", True)
         result = self.engine.deep_search(query=query, tenant_id=tenant_id, branch=branch, filt=filt)
         payload = result.to_dict()
@@ -3040,6 +2989,9 @@ class MemoryTools:
         proposal_branch = branch or self._find_candidate_branch(id, tenant_id)
         report = self._engine_merge(proposal_branch, into, tenant_id=tenant_id)
         confirmed_id = self._resolve_confirmed_id(id, report)
+        # A proposal branch copies the whole store (SQLite/PG); once merged it only adds storage and forget fan-out.
+        if proposal_branch.startswith("proposal-"):
+            self._engine_discard(proposal_branch, tenant_id=tenant_id)
         return {
             # Preserve the submitted id for backward compatibility, and ADD the
             # explicit source/confirmed identity resolved from the merge's
@@ -3198,7 +3150,7 @@ class MemoryTools:
             for name in registry:
                 add(name)
         try:
-            exported = self.engine.export_tenant(tenant_id)
+            exported = self.engine.export_tenant(tenant_id, {cid})
         except Exception:  # pragma: no cover - a backend without export_tenant
             exported = {}
         for collection in ("evidence", "assertions", "relations"):
@@ -3250,6 +3202,16 @@ class MemoryTools:
         # been approved; shredding on the first success would delete bytes a
         # later branch can still refuse to erase (min_corroboration_for_delete).
         live_pointers: dict[str, str | None] = {}
+        from mnemosyne.memory_formation import antecedent_dependent_sources, reproject_direct_user_memory
+
+        # A fact naming its subject in the user's own words cites an erased
+        # introduction or rename only as identity proof; it is rebuilt below.
+        user_sourced = any((ev := self.engine.get_evidence(tenant_id, cid, target)) is not None and ev.actor == "user"
+                           for target in targets)
+        # Keyed read (w3/erasure-derived): only facts citing cid, never a whole-store export.
+        dependents = {target: antecedent_dependent_sources(
+            [{**item.to_dict(), "branch": target} for item in self.engine.assertions_citing(tenant_id, [cid], target)],
+            cid, target, named_only=True) if user_sourced else [] for target in targets}
         # The facade owns the branch-wide decision. Defer this call's native
         # profile callback so it neither retracts a still-supported entry nor
         # consumes the changed IDs before the final report is assembled.
@@ -3271,22 +3233,34 @@ class MemoryTools:
                 per_branch[target] = outcome
         finally:
             _DEFERRED_PROFILE_ERASURE.reset(token)
+        reprojected_sources = []
+        for target in erased_branches:
+            for source_cid in dependents[target]:
+                if self.engine.get_evidence(tenant_id, source_cid, target) is not None:
+                    reproject_direct_user_memory(self.engine, tenant_id, source_cid, target)
+                    reprojected_sources.append(source_cid)
         passage_graph = getattr(getattr(self.engine, "adapters", None), "passage_graph", None)
         if passage_graph is not None and erased_branches:
             # The passage index holds triples and vectors derived from this passage's text.
             per_branch[erased_branches[0]]["passage_index_purge"] = passage_graph.purge(tenant_id, [cid])
-        if (
-            mode is ErasureMode.HARD_DELETE_LEGAL
-            and live_pointers
-            and all(per_branch[name].get("erased") for name in live_pointers)
-        ):
+        # Every erasure mode shreds: a tombstone blanks the inline text, so leaving
+        # an externalized payload readable would make forgetting depend on size.
+        if live_pointers and all(per_branch[name].get("erased") for name in live_pointers):
             shred_reports: dict[str, Any] = {}
             for name, pointer in live_pointers.items():
                 if not pointer:
                     continue
                 report = shred_reports.get(pointer)
                 if report is None:
-                    report = self.ingestion.object_store.shred(pointer, tenant_id=tenant_id)
+                    # Objects are keyed by plaintext sha256 alone, so another live row
+                    # (any tenant, branch or cid) may still need the same bytes.
+                    if self.engine.has_live_pointer_reference(pointer):
+                        report = {"shredded": False, "reason": "shared_live_reference"}
+                    else:
+                        try:
+                            report = self.ingestion.object_store.shred(pointer, tenant_id=tenant_id)
+                        except ValueError:  # a caller-supplied pointer this store does not own
+                            report = {"shredded": False, "reason": "not_an_object_store_pointer"}
                     shred_reports[pointer] = report
                 per_branch[name]["object_shred"] = report
         primary = per_branch[branch]
@@ -3326,6 +3300,7 @@ class MemoryTools:
         result["branch"] = branch
         result["branches_searched"] = list(targets)
         result["branches_erased"] = erased_branches
+        result["reprojected_sources"] = reprojected_sources
         result["branch_results"] = per_branch
         result["security"] = decision
         return result
@@ -4310,6 +4285,8 @@ class MemoryTools:
                                      session_id=session_id, session_identity=session_identity)
             read_scope["agent_id"] = session_identity.agent_id
             read_scope["prospective_owner"] = {"user_id": user_id, "agent_id": session_identity.agent_id}
+        if query_timezone is not None:
+            read_scope["query_timezone"] = query_timezone  # the retrieval window uses the digest's calendar
         scope = {"session_id": session_id}
         if workspace:
             scope["workspace"] = workspace
@@ -4387,7 +4364,7 @@ class MemoryTools:
                     "retracted_profile_entries": []}
         if engine is not None and any(
             item.get("cid") == cid and item.get("branch", "main") != "main" and not item.get("erased")
-            for item in engine.export_tenant(tenant_id).get("evidence", [])
+            for item in engine.export_tenant(tenant_id, {cid}).get("evidence", [])
         ):
             # Export lists live copies without opening a different branch's
             # source operation inside the active main-branch transaction.
@@ -4500,11 +4477,14 @@ class MemoryTools:
         durable_pref_re = re.compile(
             r"(?:i (?:would )?prefer|from now on|always\b|never\b|"
             r"i (?:really )?(?:like|love|hate|dislike)\b|"
-            r"my preferred\b|default to\b|i switched to\b)",
+            r"my preferred\b|default to\b|i switched to\b|"
+            r"i(?:['’]d| would) rather\s+(?:you|use|have|see|get|keep|write|work)\b|"
+            r"(?:please\s+)?stop\s+(?:asking|adding|apologi[sz]ing|summari[sz]ing|repeating|including)\b)",
             re.IGNORECASE,
         )
         session_pref_re = re.compile(
             r"(?:please (?:use|keep|respond|avoid|format)\b|"
+            r"keep\s+(?:your|the)\s+(?:answers?|replies|responses|summaries|explanations|messages|output)\b|"
             r"(?:use|write|respond)\b.{0,100}\binstead\b|"
             r"(?:don't|do not|avoid)\s+(?:use|include|add|write|put|modify|touch)\b)",
             re.IGNORECASE,

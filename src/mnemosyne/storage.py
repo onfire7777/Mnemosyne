@@ -117,12 +117,12 @@ class LocalObjectStore:
         return self._object_exists(self._cid_from_uri(uri))
 
     def shred(self, uri: str, *, tenant_id: str | None = None) -> dict[str, Any]:
-        self._cid_from_uri(uri)
-        return {
-            "shredded": False,
-            "crypto_shredded": False,
-            "reason": "unencrypted_object_store_has_no_key",
-        }
+        cid = self._cid_from_uri(uri)
+        if not self._object_exists(cid):
+            return {"shredded": False, "crypto_shredded": False, "reason": "object_not_found", "cid": cid}
+        # No key to destroy, so delete the plaintext; callers shred only once no live row references it.
+        self._delete_object_bytes(cid)
+        return {"shredded": True, "crypto_shredded": False, "reason": "object_deleted", "cid": cid}
 
     # -- byte-backend seams -------------------------------------------------
     # These four methods are the ONLY places the store touches its physical

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -20,10 +21,12 @@ from mnemosyne.access_policy import (
 )
 from mnemosyne.algorithms import fit_budget, rrf_fuse, u_curve_order
 from mnemosyne.assertion_semantics import (
+    assertion_predicate_key,
     assertion_replacement_id,
     assertions_conflict,
     assertions_same_value,
 )
+from mnemosyne.canary_overlay import _relation_group_keys
 from mnemosyne.calibration import (
     CalibrationSet,
     IsotonicCalibrator,
@@ -40,8 +43,10 @@ from mnemosyne.models import (
     Evidence,
     Hit,
     Preference,
+    Relation,
     RetrievalResult,
     dt_to_json,
+    parse_dt,
     utc_now,
 )
 from mnemosyne.pipeline import run_retrieval_pipeline
@@ -63,11 +68,13 @@ from mnemosyne.security import (
     assemble_system_prompt as assemble_guarded_system_prompt,
     is_write_tainted,
     more_trusted,
+    revision_rank,
     sanitize_retrieved_text,
     trust_weight,
 )
 from mnemosyne.standing import standing, standing_abstention_report, standing_observability_record
 
+logger = logging.getLogger(__name__)
 
 def _to_utc_opt(dt: datetime | None) -> datetime | None:
     if dt is None:
@@ -171,6 +178,14 @@ def route(query: str, ctx: dict[str, Any] | None = None) -> RoutePlan:
     return RoutePlan("fast", "current-truth fast path; no deep signals", signals)
 
 
+_NON_CUSTODY_METADATA_KEYS = frozenset({"retrieval_index_retry", "lifecycle"})
+
+
+def metadata_patch_affects_custody(patch: Mapping[str, Any]) -> bool:
+    # Unknown keys scrub, so a new revoking key can never leave plaintext pages behind.
+    return not patch or not set(map(str, patch)) <= _NON_CUSTODY_METADATA_KEYS
+
+
 def graph_ppr_seed_hash(seed_set: set[str]) -> str:
     payload = json.dumps(
         sorted(seed_set), sort_keys=True, separators=(",", ":")
@@ -238,6 +253,16 @@ def apply_retrieval_access_marks(
         ev.metadata = metadata
         touched_evidence += 1
     return {"assertions": touched_assertions, "evidence": touched_evidence}
+
+
+def assertion_epistemic_metadata(scope: object, calibration: object) -> dict[str, Any]:
+    """Hit metadata naming how an assertion is known (observed_tool, reported_belief, ...)."""
+    scope = scope if isinstance(scope, Mapping) else {}
+    calibration = calibration if isinstance(calibration, Mapping) else {}
+    qualifiers = calibration.get("qualifiers")
+    value = (scope.get("epistemic_class") or calibration.get("epistemic_class")
+             or (qualifiers.get("epistemic_class") if isinstance(qualifiers, Mapping) else None))
+    return {"epistemic_class": value} if value else {}
 
 
 def normalise_reality_class(value: object) -> str | None:
@@ -533,6 +558,47 @@ def register_entity_transition(
     return canonical, row, audit_diff
 
 
+def reinstate_after_erasure(retracted_ids: Collection[str], assertions: Sequence[Assertion]) -> list[Assertion]:
+    """Superseded predecessors to reopen because the update that replaced them was erased.
+
+    Only a row closed exactly when its erased successor began (an ordinary supersede)
+    qualifies, so a trust-rejected row (no ``valid_to``) or one with its own stated end
+    stays closed. One row per slot, the newest, and none where a conflicting value is
+    still current.
+    """
+    by_id = {item.id: item for item in assertions}
+
+    def slot(item: Assertion) -> tuple[Any, ...]:
+        return (item.user_id, item.subject, assertion_predicate_key(item.predicate)[0],
+                json.dumps(item.scope, sort_keys=True))
+
+    newest: dict[tuple[Any, ...], Assertion] = {}
+    for item in assertions:
+        successor = by_id.get(item.superseded_by or "")
+        if (item.status != "superseded" or item.id in retracted_ids or successor is None
+                or successor.id not in retracted_ids or item.valid_to is None
+                or _to_utc_opt(item.valid_to) != _to_utc_opt(successor.valid_from)):
+            continue
+        key = slot(item)
+        if key not in newest or item.valid_from > newest[key].valid_from:
+            newest[key] = item
+    current = [item for item in assertions if item.status in {"active", "contested"}]
+    return [item for key, item in newest.items()
+            if not any(slot(peer) == key and assertions_conflict(peer, item) for peer in current)]
+
+
+def relation_closed_with(item: Assertion, closed_at: datetime | None, relation: Relation) -> bool:
+    """Was ``relation`` closed when ``item`` was superseded at ``closed_at``?"""
+    return (
+        relation.valid_to is not None
+        and _to_utc_opt(relation.valid_to) == _to_utc_opt(closed_at)
+        and (relation.source.strip().lower(), relation.predicate.strip().lower())
+        in _relation_group_keys(item.subject, item.predicate)
+        and relation.target.strip().lower() == item.object.strip().lower()
+        and (item.user_id is None or bool(set(item.source_evidence_cids) & set(relation.source_evidence_cids)))
+    )
+
+
 def _rebalance_contested(items: list[Assertion]) -> None:
     total = sum(max(item.confidence, 0.01) for item in items)
     for item in items:
@@ -592,15 +658,15 @@ def upsert_assertion_transition(
     if conflicts:
         current = min(
             conflicts,
-            key=lambda item: (item.trust_tier, -item.valid_from.timestamp()),
+            key=lambda item: (revision_rank(item.trust_tier), -item.valid_from.timestamp()),
         )
         inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC)
         cur_vf = _to_utc_opt(current.valid_from) or datetime.min.replace(tzinfo=UTC)
-        if incoming.trust_tier < current.trust_tier:
+        if revision_rank(incoming.trust_tier) < revision_rank(current.trust_tier):
             incoming.version = current.version + 1
             incoming.justification_id = new_id()
             op = "upsert_assertion.trust_supersede"
-        elif incoming.trust_tier > current.trust_tier:
+        elif revision_rank(incoming.trust_tier) > revision_rank(current.trust_tier):
             incoming.status = "superseded"
             incoming.superseded_by = current.id
             op = "upsert_assertion.trust_rejected"
@@ -683,6 +749,7 @@ def upsert_assertion_transition(
             tenant_id=winner.tenant_id,
         )
         winner.confidence = max(winner.confidence, incoming.confidence)
+        confirms = bool(set(incoming.source_evidence_cids) - set(winner.source_evidence_cids))
         # A newer, equally trusted restatement keeps the user's latest spelling.
         if (winner.object != incoming.object and incoming.trust_tier <= winner.trust_tier
                 and (_to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC))
@@ -702,6 +769,42 @@ def upsert_assertion_transition(
         winner.trust_tier = more_trusted(winner.trust_tier, incoming.trust_tier)
         winner.last_accessed = utc_now() if now is None else now
         apply_reality_monitoring(winner)
+        fast_path = winner.calibration.get("schema_fast_path")
+        if (winner.status == "contested" and isinstance(fast_path, dict)
+                and fast_path.get("reason") == "uncorroborated_but_congruent"):
+            # Re-run the gate over the merged sources; it re-contests if support is still thin.
+            winner.status = "active"
+            apply_schema_fast_path(winner, "active")
+        inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC)
+        if confirms:
+            last = _to_utc_opt(parse_dt(winner.calibration.get("last_confirmed_at")))
+            winner.calibration = {**winner.calibration,
+                                  "last_confirmed_at": max(inc_vf, last or inc_vf).isoformat()}
+        rivals = [item for item in peers if item.status == "contested" and item is not winner
+                  and not assertions_same_value(item, winner) and assertions_conflict(item, winner)]
+        # A later, independently sourced mention of one side settles a contest it is trusted to settle.
+        if (rivals and confirms and incoming.status != "contested"
+                and revision_rank(incoming.trust_tier) <= min(revision_rank(item.trust_tier) for item in rivals)
+                and all(inc_vf > (_to_utc_opt(item.valid_from) or inc_vf) for item in rivals)):
+            winner.status = "active"
+            winner.calibration = {key: value for key, value in winner.calibration.items() if key != "hypothesis_prob"}
+            for rival in rivals:
+                rival.status, rival.superseded_by, rival.valid_to = "superseded", winner.id, incoming.valid_from
+                sync_relations(
+                    rival.subject,
+                    rival.predicate,
+                    rival.object,
+                    rival.valid_to,
+                    rival.source_evidence_cids if rival.user_id is not None else None,
+                )
+            if audit:
+                emitted_audits.append((
+                    "upsert_assertion.contest_resolved",
+                    winner.id,
+                    {"resolved_by": incoming.id, "superseded": [item.id for item in rivals],
+                     "source_evidence_cids": incoming.source_evidence_cids},
+                    incoming.trust_tier,
+                ))
         if audit:
             after = (
                 row_snapshot(winner)
@@ -742,6 +845,16 @@ class _EngineCommonMixin:
     """Shared retrieval, calibration, reality-monitoring, and convenience methods."""
 
     _rrf_annotate_channel_scores: bool = False
+
+    def _purge_erased_embedding_cache(self: Any) -> None:
+        purge = getattr(self.adapters.embedding, "purge_cache", None)
+        if purge is not None:
+            try:
+                purge()
+            except Exception:  # Cache cleanup cannot undo durable erasure.
+                logger.warning(
+                    "embedding cache purge failed after source erasure", exc_info=True
+                )
 
     def __enter__(self: Any) -> Any:
         return self

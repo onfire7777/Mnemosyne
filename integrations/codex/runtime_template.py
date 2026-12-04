@@ -28,6 +28,7 @@ if Path(__file__).resolve().parent == (ROOT / 'codex').resolve():
             raise RuntimeError('Installed memory release is invalid')
         sys.path.insert(0, str(release_root))
 
+from mnemosyne.commitment_memory import default_source_timezone  # noqa: E402
 from mnemosyne.mcp_server import MnemosyneMcpServer, build_sdk_server, _serve_sdk_stdio  # noqa: E402
 from mnemosyne.security import SessionIdentity, SessionTokenVerifier, TrustTier  # noqa: E402
 from mnemosyne.providers.extractive_decomposer import extract_hop_zero_anchor  # noqa: E402
@@ -600,7 +601,7 @@ def open_facade():
         defer_semantic_review=True,
         semantic_reviewer=_LazySemanticReviewer(),
         project_observation_proposer=lambda payload: _shared_provider().propose_memory(payload),
-        source_timezone=os.environ.get('MNEMOSYNE_TIMEZONE', 'America/Los_Angeles'),
+        source_timezone=default_source_timezone(),
         semantic_contract_proposer=lambda **payload: _shared_provider().propose_task_contract(payload),
         experiment_proposer=lambda **payload: _shared_provider().propose_experiment(payload),
         environment_experiment_proposer=lambda **payload: _shared_provider().propose_environment_experiment(payload))

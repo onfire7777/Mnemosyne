@@ -627,6 +627,13 @@ def reparse_retained_events(events):
     return result
 
 
+def _same_prompt(state: dict, prompt: str) -> bool:
+    """Compare with the stored prompt, or with its digest once the turn was observed."""
+    if "prompt" in state:
+        return state.get("prompt") == prompt
+    return state.get("prompt_sha256") == hashlib.sha256(prompt.encode()).hexdigest()
+
+
 def _merge_events(previous, incoming):
     result = list(previous)
     for event in incoming:
@@ -1310,6 +1317,8 @@ class CodexAdapter:
             state.setdefault("completed_memory_uses", {})[turn_id] = completed_usage
         if state.get("turn_id") == turn_id:
             state["tool_events"] = []
+            # The text now lives in the store, where forget can reach it; keep only a digest here.
+            state["prompt_sha256"] = hashlib.sha256(state.pop("prompt", "").encode()).hexdigest()
         self._save(path, state)
 
     @staticmethod
@@ -1508,7 +1517,9 @@ class CodexAdapter:
                         raise ValueError("Codex hook state belongs to another session")
                     state["session_id"] = session
                     self._drain_spool(path, state)
-                    if isinstance(spool_entry.get("tool_event"), dict) and state.get("prompt"):
+                    if isinstance(spool_entry.get("tool_event"), dict) and (
+                        state.get("prompt") or state.get("prompt_sha256")
+                    ):
                         if (
                             spool_entry["tool_event"].get("runner") == "pytest"
                             and spool_entry["tool_event"].get("failed", 0) > 0
@@ -1578,12 +1589,12 @@ class CodexAdapter:
                 prompt = redact(payload.get("prompt", "")) or "Continue the current task"
                 turn_id = payload.get("turn_id") or (
                     state.get("turn_id")
-                    if state.get("prompt") == prompt
+                    if _same_prompt(state, prompt)
                     and state.get("observed_turn") != state.get("turn_id")
                     and state.get("turn_id") not in state.get("observed_turns", {})
                     else uuid4().hex
                 )
-                if state.get("turn_id") != turn_id or state.get("prompt") != prompt:
+                if state.get("turn_id") != turn_id or not _same_prompt(state, prompt):
                     if state.get("turn_id") and state.get("tool_events"):
                         pending_events = state.setdefault("pending_tool_events", {})
                         previous = state["turn_id"]
@@ -1593,6 +1604,7 @@ class CodexAdapter:
                         turn_id=turn_id, prompt=prompt, tool_events=[], used_skills=[],
                         used_lessons=[], used_items=[], verification_reports=[],
                     )
+                    state.pop("prompt_sha256", None)
                     for key in ("receipt_id", "assistant_text", "complete", "ended_at", "correlation_id", "capabilities_refresh"):
                         state.pop(key, None)
                 manifest = _tool_manifest(payload)

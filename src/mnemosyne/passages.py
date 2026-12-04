@@ -700,6 +700,41 @@ def _stem_fn_native_cls(native_cls: Any) -> Any:
     return native_cls if "stem_fn" in signature else None
 
 
+def _sidecar_base_dir(owner: object) -> Path | None:
+    """Directory holding ``owner``'s passage sidecars (same rule as ``_owner_sidecar_info``)."""
+    root_dir = getattr(owner, "root_dir", None)
+    store_path = getattr(owner, "store_path", None)
+    if root_dir is not None:
+        base_dir = Path(root_dir)
+    elif store_path is not None:
+        base_dir = Path(store_path).parent
+    else:
+        return None
+    return base_dir if base_dir.is_dir() else None
+
+
+def passage_sidecar_files(owner: object) -> list[Path]:
+    """On-disk passage BM25 caches, crashed ``.tmp`` writes included."""
+    base_dir = _sidecar_base_dir(owner)
+    return sorted(base_dir.glob(".passage_bm25_*.mnpb*")) if base_dir is not None else []
+
+
+def purge_passage_sidecars(owner: object) -> int:
+    """Unlink every passage BM25 sidecar: it holds verbatim passage text and rebuilds on the next query.
+
+    The scope tag is a one-way hash, so the files a revoked tenant or branch fed
+    cannot be picked out; they are only caches, so all of them go.
+    """
+    removed = 0
+    for path in passage_sidecar_files(owner):
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass  # erasure is already committed; housekeeping must not fail it
+    return removed
+
+
 def _load_passage_sidecar(
     sidecar_path: Path,
     expected_rev: int,

@@ -156,7 +156,11 @@ def prospective_memory_hits(
     for intention in ops.list_intentions(tenant_id):
         if _plane_value(intention, "user_id") != user_id:
             continue
-        if _plane_value(intention, "agent_id") != agent_id:
+        # A commitment the user stated is theirs, whichever client heard it; an
+        # agent's own scheduled follow-up stays with that agent.
+        if _plane_value(intention, "agent_id") != agent_id and (
+            _plane_value(intention, "action", {}) or {}
+        ).get("type") != "memory_commitment":
             continue
         due_at = _plane_value(intention, "due_at")
         if not isinstance(due_at, datetime) or due_at.tzinfo is None:
@@ -168,6 +172,23 @@ def prospective_memory_hits(
             continue
         raw_id = str(_plane_value(intention, "intention_id"))
         action = _plane_value(intention, "action", {})
+        trigger_type = _plane_value(intention, "trigger_type")
+        # due_at is only the earliest moment an event, condition or dependency can
+        # count; such a reminder is delivered once evaluate_intentions fires it.
+        if trigger_type not in {"exact_time", "time_window"}:
+            continue
+        # A closed one-off window is stale; a commitment stays shown as [overdue].
+        # shortcut: recurring windows are never dropped because nothing advances them yet; roll forward virtually once a lifecycle step exists.
+        if (
+            trigger_type == "time_window"
+            and not (isinstance(action, dict) and action.get("type") == "memory_commitment")
+            and (_plane_value(intention, "recurrence_policy", {}) or {}).get("type", "none") == "none"
+        ):
+            from mnemosyne._engine_prospective import _parse_aware_iso
+
+            end = (_plane_value(intention, "trigger_expression", {}) or {}).get("end")
+            if end is not None and as_of >= _parse_aware_iso(end, field="trigger_expression.end"):
+                continue
         text = json.dumps(action, sort_keys=True, separators=(",", ":"), default=str)
         provenance = [str(cid) for cid in _plane_value(intention, "evidence_ids", [])]
         # A source this reader sees redacted still delivers the reminder: the
@@ -241,6 +262,8 @@ def prospective_memory_hits(
                     "due_at": due_at.astimezone(UTC).isoformat(),
                     "capability_tags": sorted(capability_tags),
                     "privacy": privacy,
+                    # A due reminder needs no topical cue; the score only orders it.
+                    "required": True,
                 },
             )
         )
@@ -47812,26 +47835,31 @@ def _run_json_command(
     timeout_seconds: float,
     role: str,
 ) -> Mapping[str, Any]:
+    from mnemosyne.providers.bounded_command import CommandOutputLimitError, run_bounded_command
+
     try:
-        completed = subprocess.run(
+        completed = run_bounded_command(
             list(command),
-            input=json.dumps(payload),
-            check=True,
-            text=True,
-            capture_output=True,
-            timeout=timeout_seconds,
+            json.dumps(payload).encode("utf-8"),
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=1_048_576,
+            max_stderr_bytes=1_048_576,
         )
     except subprocess.TimeoutExpired as exc:
         raise ValueError(f"{role} command timed out") from exc
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "").strip()[:512]
+    except CommandOutputLimitError as exc:
+        raise ValueError(f"{role} command response exceeded 1 MiB") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).decode("utf-8", "replace").strip()[:512]
         suffix = f": {detail}" if detail else ""
-        raise ValueError(f"{role} command failed{suffix}") from exc
-    output = completed.stdout.strip()
+        raise ValueError(f"{role} command failed{suffix}") from subprocess.CalledProcessError(
+            completed.returncode, list(command), completed.stdout, completed.stderr)
+    try:
+        output = completed.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{role} command response must be valid JSON") from exc
     if not output:
         raise ValueError(f"{role} command returned no JSON")
-    if len(output.encode("utf-8")) > 1_048_576:
-        raise ValueError(f"{role} command response exceeded 1 MiB")
     try:
         parsed = json.loads(output)
     except json.JSONDecodeError as exc:
@@ -48742,27 +48770,30 @@ class CommandMediaEmbeddingProvider:
                 "modality": modality,
                 "metadata": metadata or {},
             }
+            from mnemosyne.providers.bounded_command import CommandOutputLimitError, run_bounded_command
+
             try:
-                completed = subprocess.run(
+                completed = run_bounded_command(
                     [*self.command, tmp.name],
-                    input=json.dumps(request),
-                    check=True,
-                    text=True,
-                    capture_output=True,
-                    timeout=self.timeout_seconds,
+                    json.dumps(request).encode("utf-8"),
+                    timeout_seconds=self.timeout_seconds,
+                    max_stdout_bytes=1_048_576,
+                    max_stderr_bytes=1_048_576,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise ValueError("media embedding command timed out") from exc
-            except subprocess.CalledProcessError as exc:
-                detail = (exc.stderr or exc.stdout or "").strip()[:512]
+            except CommandOutputLimitError as exc:
+                raise ValueError("media embedding response exceeded 1 MiB") from exc
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout).decode("utf-8", "replace").strip()[:512]
                 suffix = f": {detail}" if detail else ""
-                raise ValueError(f"media embedding command failed{suffix}") from exc
-        output = completed.stdout.strip()
-        if not output:
+                raise ValueError(f"media embedding command failed{suffix}") from subprocess.CalledProcessError(
+                    completed.returncode, [*self.command, tmp.name], completed.stdout, completed.stderr)
+        if not completed.stdout.strip():
             raise ValueError("media embedding command returned no JSON")
         try:
-            parsed = json.loads(output)
-        except json.JSONDecodeError as exc:
+            parsed = json.loads(completed.stdout)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("media embedding response must be valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ValueError("media embedding response must be a JSON object")
@@ -51309,6 +51340,8 @@ def working_memory_hits(
         task_weight = 0.0
         content_weight = 0.0
 
+    from mnemosyne.pipeline import PRIORITY_WORKING_KINDS  # pipeline imports this module
+
     ranked: list[Hit] = []
     for row in candidates:
         task_relevance = min(1.0, float(row["task_raw"]) / max(max_task, 1.0))
@@ -51353,6 +51386,11 @@ def working_memory_hits(
         metadata["retrieved_text"] = sanitize_retrieved_text(
             row["content"], row["trust_tier"]
         )
+        # A live goal or constraint the user or agent set is shown without a topical
+        # cue; stored metadata never grants that, and tool- or web-derived items never do.
+        metadata.pop("required", None)
+        if row["kind"] in PRIORITY_WORKING_KINDS and row["trust_tier"] <= 1:
+            metadata["required"] = True
         ranked.append(
             Hit(
                 id=row["item_id"],

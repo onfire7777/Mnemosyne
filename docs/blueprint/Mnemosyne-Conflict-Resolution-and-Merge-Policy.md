@@ -63,7 +63,8 @@ When the predicate fires, the winner is chosen by a **strict lexicographic total
 
 ```
 E0  ERASURE / LEGAL HOLD      (privacy lane, §10.5/§17.3) — short-circuit, see §7
-E1  TRUST TIER                lower tier number wins            (primary; "human always wins")
+E1  TRUST BAND                lower band wins                   (primary; "human always wins";
+                              tiers 0 and 1 form one band, the user's own words)
 E2  EXPLICIT > INFERRED       within same tier, a hard/explicit user item (§24)
                               outranks an inferred/latent one
 E3  VALID-TIME RECENCY        later valid_from wins             (the SUPERSEDE signal, B.2)
@@ -73,7 +74,7 @@ E6  TRANSACTION-TIME RECENCY  later txn_time (known-to-system) wins
 E7  DETERMINISTIC TIE-BREAK   lexicographically smallest cid (content hash) wins
 ```
 
-**Why this order (and not recency-first).** "Human always wins" is a structural invariant of the system (§6.3, §17.7, §24), so **trust must dominate recency**: a fresh tier-5 scrape cannot silently overwrite a tier-0 human fact. Recency is decisive **only within a trust tier** — which is exactly the §6.3 / B.2 behaviour (SUPERSEDE keys on `valid_time` among like-trust facts). Confidence (E4) sits **below** recency, not above it, because a stale-but-confident belief should still yield to a newer same-trust observation; confidence only separates items that are otherwise indistinguishable in authority and time. E7 (content hash) makes the order **total**, which is what gives determinism and merge-commutativity (§6, §8).
+**Why this order (and not recency-first).** "Human always wins" is a structural invariant of the system (§6.3, §17.7, §24), so **trust must dominate recency**: a fresh tier-5 scrape cannot silently overwrite a tier-0 human fact. Recency is decisive **only within a trust band** — tiers 0 and 1 are one band, because both record the user's own words through different paths (an explicit correction or capture versus a host-captured turn), so a later restatement revises an earlier correction and a late-arriving older statement is filed as history instead of overwriting the newer one; every higher tier is its own band. That is exactly the §6.3 / B.2 behaviour (SUPERSEDE keys on `valid_time` among like-trust facts). Confidence (E4) sits **below** recency, not above it, because a stale-but-confident belief should still yield to a newer same-trust observation; confidence only separates items that are otherwise indistinguishable in authority and time. E7 (content hash) makes the order **total**, which is what gives determinism and merge-commutativity (§6, §8).
 
 **Cross-tier conflicts do not auto-overwrite — they `CONTEST`.** When the *lower-entrenched* item is newer (the classic "stale human fact vs. fresh external correction"), the engine does **not** let trust silently bury a possibly-true update. The higher-trust item **remains active** (E1 wins), and the lower-trust newer item is stored as a **competing hypothesis** (`CONTEST`, I8 multi-hypothesis) with a contradiction flag handed to lifecycle/consolidation for re-examination or user confirmation (§5, §9.A). This is how "trust wins" and "contradictions are never silently dropped" (§10.3) coexist.
 

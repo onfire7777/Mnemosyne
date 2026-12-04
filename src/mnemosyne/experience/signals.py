@@ -418,6 +418,11 @@ def _append_host_evidence(episode: dict, amendment_cids: list[str], source_looku
     """Accept only retained, append-only observations owned by this exact episode."""
     import json
 
+    from mnemosyne.project_observations import tool_source_trust_tier
+
+    def _tool_tier(event):
+        return tool_source_trust_tier(event, event.get("cwd") if isinstance(event, dict) else None)
+
     if source_lookup is None or episode.get("status") not in {"open", "resolved", "unknown"}:
         raise ValueError("late evidence requires a live owned episode and source lookup")
     updated = deepcopy(episode)
@@ -431,7 +436,8 @@ def _append_host_evidence(episode: dict, amendment_cids: list[str], source_looku
         source = source_lookup(cid)
         if (source is None or source.erased or source.retired_at is not None
                 or source.actor != "tool" or source.source_type != "learning_host_amendment"
-                or source.trust_tier > 1 or source.tenant_id != episode["tenant_id"]
+                or source.trust_tier != _tool_tier(source.metadata.get("tool_observation"))
+                or source.tenant_id != episode["tenant_id"]
                 or source.user_id != episode["user_id"] or source.session_id != episode["session_id"]
                 or source.metadata.get("source_episode_id") != episode["id"]):
             raise ValueError("late tool evidence does not belong to this live episode")

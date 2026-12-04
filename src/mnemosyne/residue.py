@@ -2,6 +2,9 @@
 
 Every category is something the current code no longer writes. The scan changes nothing;
 ``apply=True`` fixes what it found (data only, no schema change), so a second run reports zeros.
+Steps run in a fixed order: tag old turns the way ``observe_turn`` tags them today, withdraw rows
+derived only from such turns, recount observation sources, then the erasure and job categories,
+then compaction (skippable: it locks a large SQLite store). Reports hold counts and ids, never text.
 """
 
 from __future__ import annotations
@@ -10,16 +13,28 @@ import json
 import re
 import sqlite3
 import time
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
+from uuid import NAMESPACE_URL, uuid5
 
-from mnemosyne.models import Preference
+from mnemosyne._engine_custody import erased_metadata, observation_lost_custody
+from mnemosyne.memory_formation import is_host_envelope
+from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
+from mnemosyne.observations import compute_independent_source_count
+from mnemosyne.passages import passage_sidecar_files, purge_passage_sidecars
+from mnemosyne.pipeline import is_low_information_turn
+from mnemosyne.project_observations import _named_subject
 from mnemosyne.retrieval import is_retired_summary_metadata
 from mnemosyne.sqlite_schema import configure_connection, json_text
 
 CATEGORIES = (
-    "erased_rows",  # tombstoned evidence that still holds text or a vector: run through forget() again
+    "host_generated_turns",  # wholly marked-up user turns stored as the user's words: tagged as observe_turn tags them
+    "phatic_turns",  # "ok thanks" turns with no memory_role: tagged phatic so consolidation skips them
+    "derived_from_ineligible",  # active assertions / observations resting only on host-generated or phatic turns
+    "observation_source_counts",  # active observations whose stored independent_source_count the current rule changes
+    "erased_rows",  # tombstoned evidence that still holds text, a vector or free-text metadata: run through forget() again
     "unscrubbed_erasures",  # beliefs, edges, preferences a past forget retracted but left their text in
     "embedding_cache_rows",  # SQLite write-only mirror of evidence vectors; nothing reads the table
     "finished_jobs",  # complete queue jobs, or their stored result where the queue keeps the row
@@ -27,6 +42,10 @@ CATEGORIES = (
     "cadence_killed_jobs",  # consolidation jobs the old 5-step cadence rail drove to 'dead': queued again
     "sqlite_free_pages",  # may still hold erased text; apply also rebuilds FTS, VACUUMs and truncates the WAL
     "stale_temp_files",  # runtime-state / passage-index copies a killed save left; forget never reaches them
+    "unnamed_prose_claims",  # tool-prose "facts" whose subject is no name ("if the cache", "Do not"): superseded
+    "erased_objects",  # externalized payloads only tombstones reference (older forgets kept them): shredded
+    # Still written, as a cache: an older forget left erased text in it. Deleted; rebuilt on the next query.
+    "passage_sidecars",
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -34,22 +53,33 @@ _SCRUBBED_CALIBRATION = {"dependency_erased": True}
 _PROPAGATED = {"assertions": "retracted_assertions", "relations": "expired_relations", "preferences": "retracted_preferences"}
 
 
-def residue_cleanup(engine: Any, runtime_state: Any = None, *, apply: bool = False) -> dict[str, Any]:
-    counts, file_bytes = _run(engine, runtime_state, apply=False)
-    report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "ok": True}
+def residue_cleanup(
+    engine: Any, runtime_state: Any = None, *, apply: bool = False, skip_compaction: bool = False,
+    object_store: Any = None,
+) -> dict[str, Any]:
+    counts, file_bytes, samples = _run(engine, runtime_state, apply=False, object_store=object_store)
+    report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "samples": samples, "ok": True}
     if apply:
-        _, report["file_bytes_after"] = _run(engine, runtime_state, apply=True)
-        report["after"], _ = _run(engine, runtime_state, apply=False)
-        report["ok"] = not any(report["after"].values())
+        _, report["file_bytes_after"], _ = _run(engine, runtime_state, apply=True, skip_compaction=skip_compaction,
+                                                object_store=object_store)
+        report["after"], _, _ = _run(engine, runtime_state, apply=False, object_store=object_store)
+        # Without compaction free pages are reported, not fixed.
+        report["ok"] = not any(value for key, value in report["after"].items()
+                               if not (skip_compaction and key == "sqlite_free_pages"))
     return report
 
 
-def _run(engine: Any, runtime_state: Any, *, apply: bool) -> tuple[dict[str, int], dict[str, int]]:
+def _run(
+    engine: Any, runtime_state: Any, *, apply: bool, skip_compaction: bool = False, object_store: Any = None
+) -> tuple[dict[str, int], dict[str, int], dict[str, list[str]]]:
     counts = dict.fromkeys(CATEGORIES, 0)
     files: dict[str, int] = {}
+    samples: dict[str, list[str]] = {}
     kind = type(engine).__name__
+    for tenant_id in _tenants(engine, kind):  # first: the erasure categories and compaction run after it
+        _repair(engine, tenant_id, counts, samples, apply)
     if kind == "SqliteEngine":
-        _sqlite(engine, counts, files, apply)
+        _sqlite(engine, counts, files, apply, skip_compaction)
     elif kind == "PostgresEngine":
         _postgres(engine, counts, apply)
     else:
@@ -57,7 +87,143 @@ def _run(engine: Any, runtime_state: Any, *, apply: bool) -> tuple[dict[str, int
     if runtime_state is not None:
         _runtime_queue(runtime_state, counts, apply)
     _stale_temp_files(engine, runtime_state, counts, files, apply)
-    return counts, files
+    if object_store is not None:
+        _erased_objects(engine, object_store, counts, apply)
+    counts["passage_sidecars"] = purge_passage_sidecars(engine) if apply else len(passage_sidecar_files(engine))
+    return counts, files, samples
+
+
+def _tenants(engine: Any, kind: str) -> list[str]:
+    if kind == "SqliteEngine":
+        return engine._all_tenant_ids()
+    if kind == "PostgresEngine":
+        with engine.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT name FROM tenants ORDER BY name")
+            return [row[0] for row in cur.fetchall()]
+    return sorted({ev.tenant_id for ev in engine.evidence.values()})
+
+
+_HOST_PATCH = {"reality_class": "externally_suggested", "memory_role": "host_generated"}
+_PHATIC_PATCH = {"memory_role": "phatic"}
+_INELIGIBLE_ROLES = {"host_generated", "phatic"}
+
+
+def _turn_patch(row: dict[str, Any]) -> dict[str, str] | None:
+    """The tags observe_turn writes today. trust_tier stays as stored: it is a column a metadata patch cannot move."""
+    role = (row.get("metadata") or {}).get("memory_role")
+    if row["actor"] == "user" and role != "host_generated" and is_host_envelope(row["content"]):
+        return _HOST_PATCH
+    if role is None and is_low_information_turn(row["content"]):
+        return _PHATIC_PATCH
+    return None
+
+
+def _scan(engine: Any, tenant_id: str, branch: str, collection: str) -> Iterable[dict[str, Any]]:
+    key, after = ("cid" if collection == "evidence" else "id"), ""
+    while batch := engine.knowledge_source_batch(tenant_id, branch, collection=collection, after=after, limit=512):
+        after = batch[-1][key]
+        yield from (row for row in batch if row.get("branch", "main") == branch)
+
+
+def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[str, list[str]], apply: bool) -> None:
+    """Classify turns, withdraw what rests only on them, recount observations; engine APIs only, so every engine agrees."""
+    for branch in sorted({"main", *engine.list_branches(tenant_id)}):
+        patches: dict[str, dict[str, str]] = {}
+        ineligible: set[str] = set()
+        for row in _scan(engine, tenant_id, branch, "evidence"):
+            if row["source_type"] != "learning_turn" or row.get("erased") or row.get("retired_at"):
+                continue
+            if patch := _turn_patch(row):
+                patches[row["cid"]] = patch
+            if {**(row.get("metadata") or {}), **(patch or {})}.get("memory_role") in _INELIGIBLE_ROLES:
+                ineligible.add(row["cid"])
+        assertions = [
+            Assertion.from_dict(row) for row in _scan(engine, tenant_id, branch, "assertions")
+            if row["status"] in {"active", "contested"} and row["source_evidence_cids"]
+            and set(row["source_evidence_cids"]) <= ineligible
+        ]
+        observations = engine.observation_list(tenant_id, branch, limit=2**62)
+        withdrawn = [obs for obs in observations if obs.source_evidence_cids and set(obs.source_evidence_cids) <= ineligible]
+
+        def source(cid: str) -> Any:
+            row = engine.get_evidence(tenant_id, cid, branch=branch)
+            return replace(row, metadata={**row.metadata, **patches[cid]}) if row is not None and cid in patches else row
+
+        recount = []
+        for obs in observations:
+            # A missing, erased or retired source is a custody loss: observation_get retracts that row, and
+            # observation_upsert would refuse its proof quotes and abort the whole apply.
+            if obs in withdrawn or observation_lost_custody(obs, source):
+                continue
+            rows = [source(cid) for cid in obs.source_evidence_cids]
+            if obs.independent_source_count != compute_independent_source_count(rows):
+                recount.append(obs)
+        found = {
+            "host_generated_turns": [cid for cid, patch in patches.items() if patch is _HOST_PATCH],
+            "phatic_turns": [cid for cid, patch in patches.items() if patch is _PHATIC_PATCH],
+            "derived_from_ineligible": [item.id for item in assertions] + [obs.observation_id for obs in withdrawn],
+            "observation_source_counts": [obs.observation_id for obs in recount],
+        }
+        for category, ids in found.items():
+            counts[category] += len(ids)
+            if ids:  # ids only, never text: the owner inspects a sample before --apply
+                samples.setdefault(category, []).extend(ids[:5 - len(samples.get(category, []))])
+        if not apply:
+            continue
+        for cid, patch in patches.items():
+            engine.update_evidence_metadata(tenant_id, cid, patch, branch=branch, actor="consolidation", source=REQUESTED_BY)
+        for item in assertions:  # kept with its sources, as reprojection retires a stale automatic row
+            item.status, item.expired_at = "retracted", utc_now()
+            item.calibration = {**item.calibration, "withdrawn_reason": "ineligible_sources"}
+            engine.upsert_assertion(item, branch=branch)
+            engine.record_audit_event(
+                tenant_id, "consolidation", "withdraw_assertion", item.id,
+                {"branch": branch, "reason": "ineligible_sources", "source_evidence_cids": item.source_evidence_cids},
+                source=REQUESTED_BY, trust_tier=item.trust_tier)
+        for obs in withdrawn:
+            engine.observation_retract(tenant_id, obs.observation_id, branch, reason="ineligible_sources", actor=REQUESTED_BY)
+        for obs in recount:  # observation_upsert recomputes the count and standing from the stored sources
+            engine.observation_upsert(tenant_id, obs, branch)
+
+
+def _erased_pointers(engine: Any) -> set[str]:
+    """Distinct ``content_pointer`` values on tombstoned evidence, every tenant."""
+    kind = type(engine).__name__
+    found: set[str] = set()
+    if kind == "SqliteEngine":
+        for path in sorted(Path(engine.root_dir).glob("*.db")):
+            conn = sqlite3.connect(path)
+            try:
+                found.update(row[0] for row in conn.execute(
+                    "SELECT DISTINCT content_pointer FROM evidence WHERE erased = 1 AND COALESCE(content_pointer, '') != ''"))
+            except sqlite3.OperationalError:
+                continue  # not a store file
+            finally:
+                conn.close()
+    elif kind == "PostgresEngine":
+        with engine.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM tenants")
+            for (db_tenant_id,) in cur.fetchall():
+                engine._set_tenant(cur, db_tenant_id)
+                cur.execute("SELECT DISTINCT content_pointer FROM evidence WHERE tenant_id = %s AND erased "
+                            "AND COALESCE(content_pointer, '') <> ''", (db_tenant_id,))
+                found.update(row[0] for row in cur.fetchall())
+    else:
+        found.update(ev.content_pointer for ev in engine.evidence.values() if ev.erased and ev.content_pointer)
+    return found
+
+
+def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool) -> None:
+    for pointer in sorted(_erased_pointers(engine)):
+        try:
+            present = object_store.exists(pointer)
+        except ValueError:
+            continue  # not this store's object
+        if not present or engine.has_live_pointer_reference(pointer):
+            continue
+        counts["erased_objects"] += 1
+        if apply:
+            object_store.shred(pointer)
 
 
 def _stale_temp_files(engine: Any, runtime_state: Any, counts: dict[str, int], files: dict, apply: bool) -> None:
@@ -99,6 +265,10 @@ def _cadence_killed(kind: str, status: str, last_error: str | None) -> bool:
     return kind == "consolidate_evidence" and status == "dead" and bool(_CADENCE_REFUSAL.fullmatch(last_error or ""))
 
 
+def _unscrubbed_metadata(metadata: Any) -> bool:
+    return (metadata or {}) != erased_metadata(metadata)
+
+
 def _erasure_ids(propagated_rows: Iterable[Any]) -> dict[str, set[str]]:
     """Ids a past forget retracted; older versions emptied their sources, so only the log links them."""
     ids: dict[str, set[str]] = {table: set() for table in _PROPAGATED}
@@ -107,6 +277,32 @@ def _erasure_ids(propagated_rows: Iterable[Any]) -> dict[str, set[str]]:
             for table, key in _PROPAGATED.items():
                 ids[table].update(str(item) for item in propagated.get(key) or [])
     return ids
+
+
+def _unnamed_prose_claim(row: dict[str, Any]) -> bool:
+    calibration = row.get("calibration") or {}
+    return (row.get("status") in {"active", "contested"} and calibration.get("projection_kind") == "project_observation"
+            and calibration.get("observation_kind") == "reported_fact" and not _named_subject(row.get("subject") or ""))
+
+
+def _scan_prose_claims(engine: Any, tenant_id: str, branch: str, ids: list[str]) -> list[tuple[str, str, dict[str, Any]]]:
+    rows = [row for start in range(0, len(ids), 4096)
+            for row in engine.knowledge_source_batch(tenant_id, branch, ids=ids[start:start + 4096], limit=4096)]
+    return [(tenant_id, branch, row) for row in rows if _unnamed_prose_claim(row)]
+
+
+def _withdraw_prose_claims(engine: Any, rows: Iterable[tuple[str, str, dict[str, Any]]]) -> None:
+    """Supersede the claim and close its edge, as project observation reconciliation does; history stays."""
+    now = datetime.now(UTC)
+    for tenant_id, branch, row in rows:
+        valid_from = parse_dt(row["valid_from"])
+        valid_to = max(now, valid_from + timedelta(microseconds=1))
+        engine.upsert_assertion(Assertion.from_dict({**row, "status": "superseded", "valid_to": valid_to.isoformat(),
+                                                     "superseded_by": f"{REQUESTED_BY}:prose-subject"}), branch=branch)
+        engine.add_relation(Relation(tenant_id, row["subject"], row["predicate"], row["object"], branch=branch,
+            valid_from=valid_from, valid_to=valid_to, source_evidence_cids=row["source_evidence_cids"],
+            access_policy=row["access_policy"], id=str(uuid5(NAMESPACE_URL, "project-observation-relation:" + row["id"]))),
+            branch=branch)
 
 
 def _forget_again(engine: Any, rows: Iterable[tuple[str, str, str]]) -> None:
@@ -150,7 +346,7 @@ _SQLITE_SCRUB = {
 }
 
 
-def _sqlite(engine: Any, counts: dict[str, int], files: dict, apply: bool) -> None:
+def _sqlite(engine: Any, counts: dict[str, int], files: dict, apply: bool, skip_compaction: bool) -> None:
     for path in sorted(Path(engine.root_dir).glob("*.db")):
         conn = sqlite3.connect(path, isolation_level=None)
         try:
@@ -158,14 +354,18 @@ def _sqlite(engine: Any, counts: dict[str, int], files: dict, apply: bool) -> No
             configure_connection(conn)
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence'").fetchone() is None:
                 continue  # not a store file
-            _sqlite_file(engine, conn, path, counts, files, apply)
+            _sqlite_file(engine, conn, path, counts, files, apply, skip_compaction)
         finally:
             conn.close()
 
 
-def _sqlite_file(engine: Any, conn: sqlite3.Connection, path: Path, counts: dict[str, int], files: dict, apply: bool) -> None:
-    erased = [tuple(row) for row in conn.execute(
-        "SELECT tenant_id, branch, cid FROM evidence WHERE erased = 1 AND (content != '' OR embedding IS NOT NULL)")]
+def _sqlite_file(
+    engine: Any, conn: sqlite3.Connection, path: Path, counts: dict[str, int], files: dict, apply: bool,
+    skip_compaction: bool,
+) -> None:
+    erased = [(row["tenant_id"], row["branch"], row["cid"]) for row in conn.execute(
+        "SELECT tenant_id, branch, cid, content, embedding, metadata FROM evidence WHERE erased = 1").fetchall()
+        if row["content"] or row["embedding"] is not None or _unscrubbed_metadata(json.loads(row["metadata"] or "{}"))]
     gists = [
         (row["tenant_id"], row["branch"], row["cid"], metadata)
         for row in conn.execute(
@@ -190,6 +390,16 @@ def _sqlite_file(engine: Any, conn: sqlite3.Connection, path: Path, counts: dict
     killed = [row["id"] for row in conn.execute(
         "SELECT id, kind, status, last_error FROM runtime_jobs WHERE status = 'dead'").fetchall()
         if _cadence_killed(row["kind"], row["status"], row["last_error"])]
+    candidates: dict[tuple[str, str], list[str]] = {}
+    for row in conn.execute(
+            "SELECT tenant_id, branch, id, subject FROM assertions WHERE status IN ('active', 'contested') "
+            "AND json_extract(calibration, '$.projection_kind') = 'project_observation' "
+            "AND json_extract(calibration, '$.observation_kind') = 'reported_fact'"):
+        if not _named_subject(row["subject"]):
+            candidates.setdefault((row["tenant_id"], row["branch"]), []).append(row["id"])
+    prose = [item for (tenant_id, branch), ids in candidates.items()
+             for item in _scan_prose_claims(engine, tenant_id, branch, ids)]
+    counts["unnamed_prose_claims"] += len(prose)
     counts["erased_rows"] += len(erased)
     counts["single_source_gists"] += len(gists)
     counts["unscrubbed_erasures"] += sum(map(len, unscrubbed.values())) + len(preferences)
@@ -203,6 +413,7 @@ def _sqlite_file(engine: Any, conn: sqlite3.Connection, path: Path, counts: dict
         return
     _forget_again(engine, erased)
     _retire_gists(engine, gists)
+    _withdraw_prose_claims(engine, prose)
     conn.execute("BEGIN IMMEDIATE")
     try:
         for table, rowids in unscrubbed.items():
@@ -219,6 +430,8 @@ def _sqlite_file(engine: Any, conn: sqlite3.Connection, path: Path, counts: dict
     except BaseException:
         conn.execute("ROLLBACK")
         raise
+    if skip_compaction:
+        return
     # Deleted FTS terms and freed pages keep the old text until rewritten; the WAL keeps the old frames.
     conn.execute("INSERT INTO evidence_fts(evidence_fts) VALUES('rebuild')")
     conn.execute("VACUUM")
@@ -235,7 +448,8 @@ def _sqlite_bytes(path: Path) -> int:
 
 def _local(engine: Any, counts: dict[str, int], apply: bool) -> None:
     rows = list(engine.evidence.values())
-    erased = [(ev.tenant_id, ev.branch, ev.cid) for ev in rows if ev.erased and (ev.content or ev.embedding is not None)]
+    erased = [(ev.tenant_id, ev.branch, ev.cid) for ev in rows
+              if ev.erased and (ev.content or ev.embedding is not None or _unscrubbed_metadata(ev.metadata))]
     gists = [
         (ev.tenant_id, ev.branch, ev.cid, ev.metadata)
         for ev in rows
@@ -262,10 +476,14 @@ def _local(engine: Any, counts: dict[str, int], apply: bool) -> None:
     counts["erased_rows"] += len(erased)
     counts["single_source_gists"] += len(gists)
     counts["unscrubbed_erasures"] += len(assertions) + len(relations) + len(preferences)
+    prose = [(item.tenant_id, item.branch, row) for item in list(engine.assertions.values())
+             if _unnamed_prose_claim(row := item.to_dict())]
+    counts["unnamed_prose_claims"] += len(prose)
     if not apply:
         return
     _forget_again(engine, erased)
     _retire_gists(engine, gists)
+    _withdraw_prose_claims(engine, prose)
     if not (assertions or relations or preferences):
         return
     with engine._lock:
@@ -318,9 +536,10 @@ def _postgres(engine: Any, counts: dict[str, int], apply: bool) -> None:
         with engine.connect() as conn, conn.cursor() as cur:
             engine._set_tenant(cur, db_tenant_id)
             cur.execute(
-                "SELECT branch, cid FROM evidence WHERE tenant_id = %s AND erased "
-                "AND (COALESCE(content, '') <> '' OR embedding IS NOT NULL)", (db_tenant_id,))
-            erased = [(tenant_id, branch, _bytes_to_cid(cid)) for branch, cid in cur.fetchall()]
+                "SELECT branch, cid, COALESCE(content, '') <> '' OR embedding IS NOT NULL, metadata "
+                "FROM evidence WHERE tenant_id = %s AND erased", (db_tenant_id,))
+            erased = [(tenant_id, branch, _bytes_to_cid(cid)) for branch, cid, residue, metadata in cur.fetchall()
+                      if residue or _unscrubbed_metadata(metadata)]
             cur.execute(
                 "SELECT branch, cid, metadata FROM evidence WHERE tenant_id = %s AND NOT erased "
                 "AND source_type = 'consolidation-summary' AND retired_at IS NULL", (db_tenant_id,))
@@ -342,6 +561,14 @@ def _postgres(engine: Any, counts: dict[str, int], apply: bool) -> None:
             cur.execute("SELECT id, kind, status, last_error FROM runtime_jobs WHERE tenant_id = %s AND status = 'dead'",
                         (db_tenant_id,))
             killed = [row[0] for row in cur.fetchall() if _cadence_killed(*row[1:])]
+            cur.execute(
+                "SELECT branch, id::text, subject FROM assertions WHERE tenant_id = %s AND status IN ('active', 'contested') "
+                "AND calibration->>'projection_kind' = 'project_observation' "
+                "AND calibration->>'observation_kind' = 'reported_fact'", (db_tenant_id,))
+            candidates: dict[str, list[str]] = {}
+            for branch, assertion_id, subject in cur.fetchall():
+                if not _named_subject(subject):
+                    candidates.setdefault(branch, []).append(assertion_id)
             if apply:
                 cur.execute("DELETE FROM runtime_jobs WHERE tenant_id = %s AND status = 'complete'", (db_tenant_id,))
                 cur.execute("UPDATE runtime_jobs SET result = NULL WHERE tenant_id = %s AND result IS NOT NULL",
@@ -351,6 +578,9 @@ def _postgres(engine: Any, counts: dict[str, int], apply: bool) -> None:
         counts["erased_rows"] += len(erased)
         counts["single_source_gists"] += len(gists)
         counts["cadence_killed_jobs"] += len(killed)
+        prose = [item for branch, ids in candidates.items() for item in _scan_prose_claims(engine, tenant_id, branch, ids)]
+        counts["unnamed_prose_claims"] += len(prose)
         if apply:
             _forget_again(engine, erased)
             _retire_gists(engine, gists)
+            _withdraw_prose_claims(engine, prose)

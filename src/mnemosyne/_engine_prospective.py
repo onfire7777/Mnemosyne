@@ -651,7 +651,10 @@ def _authorize_intention_update(
 ) -> None:
     if type(session_id) is not str or not session_id.strip():
         raise ValueError("session_id must be a non-empty string")
-    if user_id != current.user_id or agent_id != current.agent_id:
+    # Any agent session of the owner may update a commitment the user stated.
+    if user_id != current.user_id or (
+        agent_id != current.agent_id and current.action.get("type") != "memory_commitment"
+    ):
         raise PermissionError("only the owning user and agent may update an intention")
     if current.session_id is not None and session_id != current.session_id:
         raise PermissionError("intention session does not match authenticated session")

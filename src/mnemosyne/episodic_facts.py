@@ -591,11 +591,17 @@ def build_episodic_user_digest(
     )
 
     _RESIDENCE_PREDS = {"residence", "lives_in", "lived_in", "resides_in", "moved_to"}
+    now = utc_now()
+
+    def _open_now(a: Assertion) -> bool:
+        # A stated end still ahead (a temporary state) is current until it passes.
+        return a.valid_to is None or _to_utc(a.valid_to) > now
+
     latest_single_value: dict[tuple[str, str], Assertion] = {}
     for a in sorted_assertions:
         cat_key = a.predicate.lower()
         if cat_key in _RESIDENCE_PREDS:
-            if getattr(a, "status", "active") not in _INACTIVE_ASSERTION_STATUSES:
+            if getattr(a, "status", "active") not in _INACTIVE_ASSERTION_STATUSES and _open_now(a):
                 latest_single_value[(a.subject.lower(), "residence")] = a
 
     _NEVER_VALID_AS_OF = {"retracted", "quarantined", "contested"}
@@ -644,12 +650,12 @@ def build_episodic_user_digest(
             is_curr = (
                 (a is latest)
                 and (getattr(a, "status", "active") not in _INACTIVE_ASSERTION_STATUSES)
-                and (a.valid_to is None)
+                and _open_now(a)
             )
         else:
             is_curr = (
                 getattr(a, "status", "active") not in _INACTIVE_ASSERTION_STATUSES
-            ) and (a.valid_to is None)
+            ) and _open_now(a)
 
         if pred_low in _RESIDENCE_PREDS:
             cat = "residence"
@@ -755,7 +761,9 @@ def _clean_location(loc: str) -> str:
     cleaned = loc.strip().strip(",.;!? ")
     # Strip trailing "in 2024" or "now" or "today" or "recently"
     cleaned = re.sub(
-        r"(?i)\s+(?:in\s+\d{4}|now|today|recently|currently|with\s+.*|and\s+.*)$",
+        r"(?i)\s+(?:in\s+\d{4}|now|today|recently|currently|with\s+.*|and\s+.*|"
+        r"for\s+the\s+next\s+.*|for\s+(?:a|an|\d+|one|two|three|four|five|six)\s+(?:day|week|month|year)s?\b.*|"
+        r"until\s+.*|till\s+.*|through\s+.*|while\s+.*|this\s+(?:week|month)|temporarily|for\s+now)$",
         "",
         cleaned,
     )
@@ -2418,6 +2426,78 @@ def _historical_state_window(text: str, reference_time: datetime):
     return start, end + timedelta(seconds=1) if end is not None else None, precision
 
 
+_STATE_WINDOW_PREDICATES = frozenset({"residence", "work_at", "work_for", "is_a", "name", "like", "prefer", "own", "speak"})
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _bounded_present_window(text: str, reference_time: datetime) -> datetime | None:
+    """End of a present state the text bounds ("for the next two weeks", "until May 3", "this week")."""
+    if _historical_state_window(text, reference_time) is not None:
+        return None
+    ref = _to_utc(reference_time)
+    end: datetime | None = None
+    span = re.search(
+        r"(?i)\bfor\s+(?:the\s+next\s+)?(a|an|\d+|" + "|".join(WORD_TO_NUM) + r")\s+(day|week|month|year)s?\b", text,
+    )
+    until = re.search(r"(?i)\b(?:until|till|through|thru)\s+([^,.;!?]+)", text)
+    this = re.search(r"(?i)\bthis\s+(week|month)\b", text)
+    if span and "next" not in span.group(0).lower() and re.search(r"(?i)\b(?:have|has|had)\b|'ve\b", text):
+        span = None  # "I've lived here for two years" measures the past, it bounds nothing ahead
+    if span:
+        count, unit = _parse_number_token(span.group(1)), span.group(2).lower()
+        if unit in {"day", "week"}:
+            end = ref + timedelta(days=count * (7 if unit == "week" else 1))
+        else:
+            months = count * (12 if unit == "year" else 1)
+            year, month = ref.year + (ref.month - 1 + months) // 12, (ref.month - 1 + months) % 12 + 1
+            end = ref.replace(year=year, month=month, day=min(ref.day, calendar.monthrange(year, month)[1]))
+    elif until:
+        phrase = until.group(1).strip().lower()
+        day = parse_explicit_date(phrase)
+        yearless = re.match(r"(" + "|".join(MONTH_MAP) + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b", phrase)
+        weekday = phrase.split()[0] if phrase.split() and phrase.split()[0] in _WEEKDAYS else None
+        if day is None and yearless:
+            try:
+                day = datetime(ref.year, MONTH_MAP[yearless.group(1)], int(yearless.group(2)), tzinfo=UTC)
+            except ValueError:
+                day = None
+            if day is not None and day.date() < ref.date():
+                day = day.replace(year=ref.year + 1)
+        elif day is None and weekday:
+            day = ref + timedelta(days=(_WEEKDAYS.index(weekday) - ref.weekday()) % 7 or 7)
+        if day is not None:
+            end = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=UTC)
+    elif this:
+        if this.group(1).lower() == "month":
+            end = _end_of_month_dt(ref.year, ref.month)
+        else:
+            sunday = ref + timedelta(days=6 - ref.weekday())
+            end = datetime(sunday.year, sunday.month, sunday.day, 23, 59, 59, tzinfo=UTC)
+    return end if end is not None and end > ref else None
+
+
+def _apply_bounded_present_window(
+    text: str, assertions: list[Assertion], relations: list[Relation], reference_time: datetime,
+) -> None:
+    """Give a temporary present state its stated end, in its own scope so it never retires the lasting value."""
+    from mnemosyne.assertion_semantics import assertion_predicate_key
+
+    end = _bounded_present_window(text, reference_time)
+    if end is None:
+        return
+    temporary = [a for a in assertions if assertion_predicate_key(a.predicate)[0] in _STATE_WINDOW_PREDICATES]
+    for assertion in temporary:
+        assertion.valid_to = end
+        assertion.scope["temporal_context"] = "temporary"
+        assertion.qualifiers.update(
+            {"temporal_context": "temporary", "validity_semantics": "stated_interval", "end_known": True}
+        )
+    keys = {(a.subject, a.object) for a in temporary}
+    for relation in relations:
+        if (relation.source, relation.target) in keys:
+            relation.valid_to = end
+
+
 def _apply_historical_state_window(
     text: str, assertions: list[Assertion], relations: list[Relation], reference_time: datetime,
 ) -> None:
@@ -2427,8 +2507,7 @@ def _apply_historical_state_window(
     if window is None:
         return
     past_start, past_end, precision = window
-    state_predicates = {"residence", "work_at", "work_for", "is_a", "name", "like", "prefer", "own", "speak"}
-    historical = [a for a in assertions if assertion_predicate_key(a.predicate)[0] in state_predicates]
+    historical = [a for a in assertions if assertion_predicate_key(a.predicate)[0] in _STATE_WINDOW_PREDICATES]
     for assertion in historical:
         assertion.scope["temporal_context"] = "historical"
         assertion.qualifiers.update({
@@ -4092,6 +4171,7 @@ def extract_open_domain_facts(
 
                 newest_relations = [relations[-1]]
                 _apply_historical_state_window(sentence, [a], newest_relations, ref_time)
+                _apply_bounded_present_window(sentence, [a], newest_relations, ref_time)
                 if not newest_relations:
                     relations.pop()
 
@@ -4276,6 +4356,9 @@ def extract_episodic_facts(
 
         # Check explicit date and relative/prose occurrence interval in this sentence
         sentence_date = parse_explicit_date(s_clean)
+        # Kinship/pet facts start at the sentence date only when the clause states their onset (birth/adoption) and it is not in the future.
+        identity_vf = sentence_date if (sentence_date is not None and sentence_date <= base_valid_from and re.search(
+            r"(?i)\b(?:was|were)\s+born\b|\badopt(?:ed|ion)\b", s_clean)) else None
         occ_start, occ_end, precision = parse_relative_or_prose_date(
             s_clean, reference_time=ref_time
         )
@@ -4419,11 +4502,11 @@ def extract_episodic_facts(
                 effective_subject,
                 "has_family",
                 name,
-                vf=sentence_date,
+                vf=identity_vf,
                 scope={"relation": role},
             )
-            add_relation(effective_subject, "has_family", name, vf=sentence_date)
-            add_relation(effective_subject, f"has_{role}", name, vf=sentence_date)
+            add_relation(effective_subject, "has_family", name, vf=identity_vf)
+            add_relation(effective_subject, f"has_{role}", name, vf=identity_vf)
 
         # Family named: "I have a daughter named Mira", "I have a son named Lucas"
         for m_fam_named in re.finditer(
@@ -4436,11 +4519,11 @@ def extract_episodic_facts(
                 effective_subject,
                 "has_family",
                 name,
-                vf=sentence_date,
+                vf=identity_vf,
                 scope={"relation": role},
             )
-            add_relation(effective_subject, "has_family", name, vf=sentence_date)
-            add_relation(effective_subject, f"has_{role}", name, vf=sentence_date)
+            add_relation(effective_subject, "has_family", name, vf=identity_vf)
+            add_relation(effective_subject, f"has_{role}", name, vf=identity_vf)
 
         # Pets: "My dog Pepper", "My cat Miso", "My pet dog Pepper", "My pet rabbit Coco"
         for m_pet in re.finditer(
@@ -4453,12 +4536,12 @@ def extract_episodic_facts(
                 effective_subject,
                 "has_pet",
                 name,
-                vf=sentence_date,
+                vf=identity_vf,
                 scope={"species": species},
             )
-            add_relation(effective_subject, "has_pet", name, vf=sentence_date)
-            add_relation(effective_subject, f"has_{species}", name, vf=sentence_date)
-            add_relation(name, "is_a", species, vf=sentence_date)
+            add_relation(effective_subject, "has_pet", name, vf=identity_vf)
+            add_relation(effective_subject, f"has_{species}", name, vf=identity_vf)
+            add_relation(name, "is_a", species, vf=identity_vf)
 
         # Pets named: "I have a dog named Pepper", "I have a pet cat named Miso"
         for m_pet_named in re.finditer(
@@ -4471,12 +4554,12 @@ def extract_episodic_facts(
                 effective_subject,
                 "has_pet",
                 name,
-                vf=sentence_date,
+                vf=identity_vf,
                 scope={"species": species},
             )
-            add_relation(effective_subject, "has_pet", name, vf=sentence_date)
-            add_relation(effective_subject, f"has_{species}", name, vf=sentence_date)
-            add_relation(name, "is_a", species, vf=sentence_date)
+            add_relation(effective_subject, "has_pet", name, vf=identity_vf)
+            add_relation(effective_subject, f"has_{species}", name, vf=identity_vf)
+            add_relation(name, "is_a", species, vf=identity_vf)
 
         # Pet breed / attribute: "My dog Pepper is a Beagle", "Pepper is a Beagle"
         m_breed = re.search(
@@ -4490,8 +4573,8 @@ def extract_episodic_facts(
             if any(
                 a.predicate == "has_pet" and a.object == pet_name for a in assertions
             ):
-                add_assertion(pet_name, "breed", breed_str, vf=sentence_date)
-                add_relation(pet_name, "breed", breed_str, vf=sentence_date)
+                add_assertion(pet_name, "breed", breed_str)
+                add_relation(pet_name, "breed", breed_str)
 
         # ----------------------------------------------------------------------
         # 3. Expenses & Counts
@@ -4741,6 +4824,7 @@ def extract_episodic_facts(
         new_assertions = assertions[before_count:]
         new_relations = relations[before_relation_count:]
         _apply_historical_state_window(s_clean, new_assertions, new_relations, ref_time)
+        _apply_bounded_present_window(s_clean, new_assertions, new_relations, ref_time)
         relations[before_relation_count:] = new_relations
 
     return ExtractedFacts(assertions=assertions, relations=relations)

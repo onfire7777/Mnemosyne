@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import selectors
+import signal
 import struct
 import subprocess
 import sys
@@ -287,6 +288,14 @@ class BoundedCommandResult:
     stderr: bytes
 
 
+def _kill_group(process: subprocess.Popen[bytes]) -> None:
+    # shortcut: a descendant that calls setsid() itself escapes; Windows Job Objects are stronger.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _run_posix_bounded_command(
     argv: Sequence[str],
     payload: bytes,
@@ -300,7 +309,7 @@ def _run_posix_bounded_command(
         stdin.write(payload)
         stdin.seek(0)
         process = subprocess.Popen(  # noqa: S603 - argv is intentionally shell-free.
-            list(argv), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            list(argv), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
         )
         assert process.stdout is not None and process.stderr is not None
         selector = selectors.DefaultSelector()
@@ -325,16 +334,21 @@ def _run_posix_bounded_command(
                     if len(chunk) > available:
                         raise CommandOutputLimitError("provider output limit exceeded")
                     streams[stream].extend(chunk)
+                if process.returncode is None and process.poll() is not None:
+                    # The leader's answer is final: descendants holding its pipes must not stall it.
+                    _kill_group(process)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(list(argv), timeout_seconds)
             returncode = process.wait(timeout=remaining)
+            _kill_group(process)
             return BoundedCommandResult(
                 returncode,
                 bytes(streams[process.stdout]),
                 bytes(streams[process.stderr]),
             )
         except BaseException:
+            _kill_group(process)
             process.kill()
             process.wait()
             raise

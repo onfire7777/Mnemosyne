@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, time, timedelta
 import calendar
 import hashlib
 import json
+import os
 import re
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -27,8 +28,38 @@ _DAY_WORD = (r"(?:the day after tomorrow|tomorrow|today|yesterday|in " + _NUMBER
              r"(?:next|this|on|coming) (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|"
              r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{4}-\d{2}-\d{2}|"
              + _MONTH + r"\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+" + _MONTH + r"(?:\s+\d{4})?)")
-_TEMPORAL = re.compile(r"(?:\b(?:by|until|to|on)\s+)?\b" + _DAY_WORD + r"\b(?:\s+at\s+(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?", re.I)
-_UNCERTAIN = re.compile(r"\b(?:if|maybe|perhaps|might|could|would|may|probably|think|guess|suppose|imagine)\b", re.I)
+_TEMPORAL = re.compile(r"(?:\b(?:by|until|to|on|before)\s+)?\b" + _DAY_WORD + r"\b(?:\s+at\s+(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?"
+                       # A clock time alone ("at 5pm") needs a meridiem or minutes to be a time at all.
+                       r"|\bat\s+(?:noon|midnight|\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))\b", re.I)
+_UNCERTAIN = re.compile(r"\b(?:if|maybe|perhaps|might|could|would|may|probably|think|guess|suppose|imagine"
+                        r"|thinking|considering|hoping|wondering)\b", re.I)
+_CONTRACTIONS = {"m": "am", "ll": "will", "ve": "have", "re": "are"}
+# "I need to ..." / "We must ...": an obligation, never a past "-ed" verb. "must have left" is a past guess.
+_OBLIGATION = re.compile(r"(?:I|We)\s+(?:(?:need|have|have got|got)\s+to|gotta|must|should|(?:am|are) supposed to)"
+                         r"\s+(?!(?:have|been|be)\b)(.+)", re.I)
+_UTC_ZONES = {"UTC", "Etc/UTC", "Etc/Universal", "Universal", "Etc/Zulu", "Zulu", "GMT", "Etc/GMT"}
+
+
+def default_source_timezone() -> str | None:
+    """The owner's IANA zone on this machine: MNEMOSYNE_TIMEZONE, else TZ, else /etc/localtime.
+
+    Never a fixed offset (it would be wrong across DST), and None when unknown.
+    """
+    configured = os.environ.get("MNEMOSYNE_TIMEZONE")
+    if configured:
+        from mnemosyne.retrieval import resolve_query_timezone
+        resolve_query_timezone(configured)  # an explicit but invalid zone fails loudly
+        return configured
+    tz = os.environ.get("TZ")
+    name = tz.lstrip(":") if tz is not None else os.path.realpath("/etc/localtime").partition("zoneinfo/")[2]
+    # shortcut: a UTC machine is assumed to be a server, not the user's zone; upgrade to a per-owner profile timezone setting
+    if not name or name in _UTC_ZONES:
+        return None
+    try:
+        ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+    return name
 
 
 def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | None = None) -> dict:
@@ -78,6 +109,8 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
             day = today
         elif "yesterday" in wording:
             day = today - timedelta(days=1)
+        elif wording.startswith("at "):
+            day = today  # a clock time alone means its next occurrence, moved below if passed
         elif offset := re.search(r"in (" + _NUMBER + r") (minute|hour|day|week|month|year)s?", wording):
             amount = int(offset[1]) if offset[1].isdigit() else sum(_NUMBER_WORDS[word] for word in re.split(r"[- ]", offset[1]))
             if amount > 36525:
@@ -138,6 +171,10 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
         if clock[3]:
             hour = hour % 12 + (12 if clock[3] == "pm" else 0)
         start = datetime.combine(day, time(hour, minute), zone)
+        if wording.startswith("at ") and start < observed_at:
+            day += timedelta(days=1)
+            start = datetime.combine(day, time(hour, minute), zone)
+            result["date"] = day.isoformat()
         if start.replace(fold=0).utcoffset() != start.replace(fold=1).utcoffset() or start.astimezone(UTC).astimezone(zone).replace(tzinfo=None) != start.replace(tzinfo=None):
             result.update(status="ambiguous", reason="daylight_saving_transition")
             return result
@@ -191,18 +228,25 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
     changes = []
     for span in source_spans(source, clauses):
         text = span.quote.strip().rstrip(".! ")
-        text = re.sub(r"\b(I|We)['’]ve\b", r"\1 have", text, flags=re.I)
+        text = re.sub(r"\b(I|We)['’](m|ll|ve|re)\b", lambda m: m[1] + " " + _CONTRACTIONS[m[2].lower()], text, flags=re.I)
+        # "I promised Maria I would X" is a promise to X, not a hedge on "would".
+        text = re.sub(r"^(I|We) promised [A-Z][\w-]*(?: that)? (?:(?:I|we) (?:would|will)|(?:I|we)['’]d) ", r"\1 promised to ", text)
         if _UNCERTAIN.search(_TEMPORAL.sub("", text)):  # the month "May" is not the modal "may"
             continue
         kind, action = "pending", None
-        if m := re.fullmatch(r"(?:I|We)\s+(?:cancel(?:led|ed)?|called off|no longer plan to)\s+(.+)", text, re.I):
+        if m := _OBLIGATION.fullmatch(text):
+            if not _TEMPORAL.search(m[1]):
+                continue  # an undated need ("I need to stop eating sugar") is not a reminder
+            action = m[1]
+        elif m := re.fullmatch(r"(?:I|We)\s+(?:cancel(?:led|ed)?|called off|no longer plan to)\s+(.+)", text, re.I):
             kind, action = "cancelled", m[1]
         elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(?:completed|finished)\s+(.+)", text, re.I):
             kind, action = "completed", m[1]
-        elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(" + "|".join(_PAST_VERBS) + r"|[a-z]+ed)\s+(.+)", text, re.I):
+        elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(" + "|".join(_PAST_VERBS) + r"|(?!(?:need|feed|proceed|exceed|succeed)\b)[a-z]+ed)\s+(.+)", text, re.I):
             # Rescheduling/cancellation is handled as a transition below.
             if (m[1].lower() in {"rescheduled", "postponed", "moved", "cancelled", "canceled", "decided", "promised", "committed"}
-                    or m[1].lower() in {"read", "set", "put"} and not re.search(r"\b(?:have|had|already|just|yesterday)\b", text, re.I)):
+                    or m[1].lower() in {"read", "set", "put"} and not re.search(r"\b(?:have|had|already|just|yesterday)\b", text, re.I)
+                    or m[1].lower() == "got" and re.match(r"(?:I|We)\s+have\s+got\b", text, re.I)):  # possession
                 m = None
             else:
                 kind, action = "completed", m[1] + " " + m[2]
@@ -220,16 +264,31 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
             action = m[1]
         elif m := re.fullmatch(r"(?:Remind me to)\s+(.+)", text, re.I):
             action = m[1]
+        elif m := (re.fullmatch(r"Remind me\s+(" + _TEMPORAL.pattern + r")\s*,?\s+to\s+(.+)", text, re.I)
+                   or re.fullmatch(r"(" + _TEMPORAL.pattern + r")\s*,?\s*remind me to\s+(.+)", text, re.I)):
+            action = m[2] + " " + m[1]  # the date is resolved and stripped from the action below
         elif m := re.fullmatch(r"(?:(?:I|We)\s+)?((?:meet|call|visit|pay|submit|finish|launch)\s+.+)", text, re.I):
             if _TEMPORAL.search(m[1]):
                 action = m[1]
-        elif m := re.fullmatch(r"(?:I|We)\s+have\s+(?:a\s+)?((?:meeting|call|appointment)\s+.+)", text, re.I):
+        elif m := re.fullmatch(r"(?:I|We)\s+have\s+(?:got\s+)?(?:an?\s+)?((?:[\w-]+\s+)?(?:meeting|call|appointment|interview|exam"
+                               r"|flight|class|session|deadline|reservation|presentation)\b.+)", text, re.I):
             if _TEMPORAL.search(m[1]):
+                action = m[1]
+        elif m := re.fullmatch(r"(?:I|We)\s+(?:am|are)\s+((?!(?:feeling|being|having|getting)\b)[a-z]+ing\s+.+)", text, re.I):
+            if _TEMPORAL.search(m[1]):  # "I'm meeting Sam on <date>" is a plan
                 action = m[1]
         if action is None:
             continue
         temporal_matches = list(_TEMPORAL.finditer(action))
         temporal_text = action
+        dated = [m for m in temporal_matches if not m[0].lower().startswith("at ")]
+        if dated and len(dated) < len(temporal_matches):
+            # A lone clock ("at 3pm tomorrow") is the time of the date beside it, not a second date.
+            clocks = [m[0] for m in temporal_matches if m[0].lower().startswith("at ")]
+            if len(dated) == 1 and len(clocks) == 1 and " at " not in dated[0][0].lower():
+                temporal_text, temporal_matches = f"{dated[0][0]} {clocks[0]}", dated
+            elif kind == "rescheduled":
+                temporal_matches = dated
         previous_temporal = None
         if kind == "rescheduled" and len(temporal_matches) > 1:
             # "from tomorrow to Friday" describes two dates; never schedule
@@ -239,6 +298,8 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
         temporal = resolve_commitment_time(temporal_text, source.created_at, timezone)
         if kind != "rescheduled" and len(temporal_matches) > 1:
             temporal.update(status="ambiguous", reason="multiple_event_dates")
+        if kind == "pending" and temporal["status"] == "resolved" and parse_dt(temporal["end"]) < source.created_at:
+            continue  # "I have to say it went well yesterday" is not a reminder
         action = _TEMPORAL.sub("", action).strip(" ,.;")
         action = re.sub(r"\s+from\s*$", "", action).strip()
         # A statement of an undated decision is retained by the semantic fact
@@ -300,7 +361,7 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
         # Prospective storage currently has no branch column. Do not leak
         # speculative branch commitments into the live main schedule.
         return report
-    timezone = timezone or source.metadata.get("timezone") or source.metadata.get("time_zone")
+    timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
     changes = commitment_changes(source, clauses, timezone)
 
     def cancel_predecessor(previous, identifier):
@@ -314,21 +375,21 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
                                     expected_revision=intention_revision(old),
                                     idempotency_key="commitment:" + identifier)
 
+    # One scan per capture; each write refreshes only the rows it can touch (same commitment scope).
+    by_id = {row["id"]: row for row in _scoped_main_assertions(engine, source.tenant_id)} if changes else {}
     for change in changes:
         span = change["span"]
         identifier = str(uuid5(NAMESPACE_URL, json.dumps(["commitment-state-v1", source.tenant_id, source.user_id, source.cid, span.start, change["state"]])))
-        assertions = _scoped_main_assertions(engine, source.tenant_id)
-        prior = next((row for row in assertions if row["id"] == identifier), None)
+        prior = by_id.get(identifier)
         if prior is not None:
-            previous_id = prior.get("calibration", {}).get("previous_assertion_id")
-            previous = next((row for row in assertions if row["id"] == previous_id), None)
+            previous = by_id.get(prior.get("calibration", {}).get("previous_assertion_id"))
             # A retry completes an interrupted state-write/cancel sequence.
             cancel_predecessor(previous, identifier)
             report["assertion_ids"].append(identifier)
             if prior.get("calibration", {}).get("intention_id"):
                 report["intention_ids"].append(prior["calibration"]["intention_id"])
             continue
-        candidates = [row for row in assertions if row.get("user_id") == source.user_id
+        candidates = [row for row in by_id.values() if row.get("user_id") == source.user_id
                       and row.get("branch", "main") == "main" and row["status"] == "active"
                       and row["predicate"] == "commitment_state"
                       and row.get("calibration", {}).get("commitment_state") == "pending"
@@ -381,6 +442,11 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
                          valid_from=source.created_at, source_evidence_cids=[source.cid],
                          status="active", trust_tier=source.trust_tier, access_policy=dict(policy), id=identifier)
         engine.upsert_assertion(fact)
+        batch_fn = getattr(engine, "knowledge_source_batch", None)
+        touched = [identifier] + [rid for rid, row in by_id.items() if row.get("scope", {}).get("commitment_id") == commitment_id]
+        by_id.update((row["id"], row) for row in (
+            batch_fn(source.tenant_id, "main", collection="assertions", ids=touched, limit=4096) if callable(batch_fn)
+            else _scoped_main_assertions(engine, source.tenant_id)))
         report["created_count"] += 1
         report["assertion_ids"].append(identifier)
         cancel_predecessor(previous, identifier)

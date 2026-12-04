@@ -54,14 +54,22 @@ from mnemosyne._temporal_anchors import (
 )
 from mnemosyne.engine import _candidate_time_metadata, trimmed_calibration
 from mnemosyne._engine_common import (
+    metadata_patch_affects_custody,
     _EngineCommonMixin,
+    assertion_epistemic_metadata,
     _to_utc_opt,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
+    reinstate_after_erasure,
+    relation_closed_with,
 )
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
     derived_evidence_forget_plan_bytes,
+    drop_lost_custody_observations,
+    erase_manual_knowledge_pages,
+    erase_observation_for_sources,
+    erased_metadata,
     filter_knowledge_pages,
     merge_relation_overlap_component as _merge_relation_overlap_component,
     metadata_source_cids as _shared_metadata_source_cids,
@@ -122,6 +130,7 @@ from mnemosyne.mental_model_storage import (
     MentalModelConflict,
     expected_version as validate_model_version,
     invalidate_record as invalidate_model_record,
+    record_affected as record_affected_model,
     json_copy as copy_model_json,
     model_key,
     prepare_save as prepare_model_save,
@@ -179,6 +188,7 @@ from mnemosyne.retrieval import (
 from mnemosyne.security import (
     TrustTier,
     is_write_tainted,
+    revision_rank,
     trust_weight,
 )
 from mnemosyne.standing import (
@@ -2788,7 +2798,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                     if cur.fetchone() is None:
                         raise DocumentConflict("document revision conflict")
-                    self._invalidate_mental_models(cur, db_tenant_id, branch)
+                    self._invalidate_mental_models(cur, db_tenant_id, branch, set(removed))
                     cur.execute(
                         "UPDATE graph_ppr_cache SET relation_fingerprint = '', hits = '[]'::jsonb "
                         "WHERE tenant_id = %s AND branch = %s",
@@ -3553,6 +3563,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             (db_tenant_id, branch),
         )
         for row in cur.fetchall():
+            if not record_affected_model(row["record"], affected_cids):
+                continue
             saved = invalidate_model_record(row["record"])
             cur.execute(
                 "UPDATE mental_models SET version = %s, record = %s WHERE tenant_id = %s AND branch = %s AND model_id = %s",
@@ -3737,6 +3749,22 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 row = cur.fetchone()
         return bool(row) and bool(row[0])
+
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        """See ``MemoryEngine.has_live_pointer_reference``; RLS forces a per-tenant pass."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM tenants")
+                for (db_tenant_id,) in list(cur.fetchall()):
+                    self._set_tenant(cur, db_tenant_id)
+                    cur.execute(
+                        "SELECT 1 FROM evidence WHERE tenant_id = %s AND content_pointer = %s "
+                        "AND erased = false LIMIT 1",
+                        (db_tenant_id, content_pointer),
+                    )
+                    if cur.fetchone() is not None:
+                        return True
+        return False
 
     def set_evidence_embedding(
         self,
@@ -4610,7 +4638,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     """,
                     (self._jsonb(metadata), db_tenant_id, branch, _cid_to_bytes(cid)),
                 )
-                self._scrub_automatic_knowledge(cur, db_tenant_id, branch, {cid})
+                if metadata_patch_affects_custody(metadata_patch):
+                    self._scrub_automatic_knowledge(cur, db_tenant_id, branch, {cid})
                 self._audit(
                     cur,
                     db_tenant_id,
@@ -4957,17 +4986,20 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ]
                 successor_id = str(same[0]["id"]) if same else incoming.id
                 if conflicts:
-                    current = conflicts[0]
+                    current = min(conflicts, key=lambda row: (
+                        revision_rank(int(row["trust_tier"])),
+                        -(parse_dt(row["valid_from"]) or utc_now()).timestamp(),
+                    ))
                     current_valid_from = parse_dt(current["valid_from"]) or utc_now()
-                    current_trust_tier = int(current["trust_tier"])
+                    current_trust_tier = revision_rank(int(current["trust_tier"]))
                     inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(
                         tzinfo=UTC
                     )
                     cur_vf = _to_utc_opt(current_valid_from) or datetime.min.replace(
                         tzinfo=UTC
                     )
-                    if incoming.trust_tier < current_trust_tier or (
-                        incoming.trust_tier == current_trust_tier and inc_vf > cur_vf
+                    if revision_rank(incoming.trust_tier) < current_trust_tier or (
+                        revision_rank(incoming.trust_tier) == current_trust_tier and inc_vf > cur_vf
                     ):
                         incoming.version = int(current["version"]) + 1
                         incoming.status = "active"
@@ -4993,7 +5025,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 source_evidence_cids=_bytes_list_to_cids(loser["source_evidence_cids"]) if db_user_id is not None else None,
                                 cur=cur,
                             )
-                    elif incoming.trust_tier > current_trust_tier:
+                    elif revision_rank(incoming.trust_tier) > current_trust_tier:
                         incoming.status = "superseded"
                         incoming.superseded_by = str(current["id"])
                     elif inc_vf == cur_vf:
@@ -5025,6 +5057,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     merged_confidence = max(
                         float(winner["confidence"]), incoming.confidence
                     )
+                    confirms = bool(set(incoming.source_evidence_cids)
+                                    - set(_bytes_list_to_cids(winner["source_evidence_cids"])))
                     merged_sources = sorted(
                         set(
                             _bytes_list_to_cids(winner["source_evidence_cids"])
@@ -5043,6 +5077,56 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     merged_calibration["reality_class"] = merged_monitoring[
                         "reality_class"
                     ]
+                    # Mirrors the reinforce branch of _engine_common.upsert_assertion_transition.
+                    winner_status = str(winner["status"])
+                    fast_path = merged_calibration.get("schema_fast_path")
+                    if (winner_status == "contested" and isinstance(fast_path, dict)
+                            and fast_path.get("reason") == "uncorroborated_but_congruent"):
+                        probe = Assertion.from_dict({**incoming.to_dict(), "status": "active",
+                                                     "calibration": merged_calibration,
+                                                     "source_evidence_cids": merged_sources})
+                        self._apply_schema_fast_path_projection_status(
+                            probe, requested_status="active", cur=cur, db_tenant_id=db_tenant_id,
+                        )
+                        winner_status, merged_calibration = probe.status, dict(probe.calibration)
+                    inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC)
+                    if confirms:
+                        last = _to_utc_opt(parse_dt(merged_calibration.get("last_confirmed_at")))
+                        merged_calibration["last_confirmed_at"] = max(inc_vf, last or inc_vf).isoformat()
+                    rivals = [row for row in peers if row["status"] == "contested" and row["id"] != winner["id"]
+                              and not assertions_same_value(row, winner) and assertions_conflict(row, winner)]
+                    if (rivals and confirms and incoming.status != "contested"
+                            and revision_rank(incoming.trust_tier)
+                            <= min(revision_rank(int(row["trust_tier"])) for row in rivals)
+                            and all(inc_vf > (_to_utc_opt(row["valid_from"]) or inc_vf) for row in rivals)):
+                        winner_status = "active"
+                        merged_calibration.pop("hypothesis_prob", None)
+                        for rival in rivals:
+                            cur.execute(
+                                "UPDATE assertions SET status = 'superseded', superseded_by = %s, valid_to = %s WHERE id = %s",
+                                (str(winner["id"]), incoming.valid_from, rival["id"]),
+                            )
+                            self._sync_relation_supersession(
+                                tenant_id=incoming.tenant_id,
+                                branch=branch,
+                                subject=str(rival["subject"]),
+                                predicate=str(rival["predicate"]),
+                                obj=str(rival["object"]),
+                                valid_to=incoming.valid_from,
+                                source_evidence_cids=_bytes_list_to_cids(rival["source_evidence_cids"]) if db_user_id is not None else None,
+                                cur=cur,
+                            )
+                        self._audit(
+                            cur,
+                            db_tenant_id,
+                            "engine",
+                            "upsert_assertion.contest_resolved",
+                            str(winner["id"]),
+                            {"resolved_by": incoming.id, "superseded": [str(row["id"]) for row in rivals],
+                             "source_evidence_cids": incoming.source_evidence_cids},
+                            source="assertion",
+                            trust_tier=incoming.trust_tier,
+                        )
                     # A newer, equally trusted restatement keeps the user's latest spelling.
                     winner_from = _to_utc_opt(winner["valid_from"]) or datetime.min.replace(tzinfo=UTC)
                     adopted_object = (
@@ -5055,7 +5139,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         """
                         UPDATE assertions
                         SET confidence = %s, calibration = %s, source_evidence_cids = %s, trust_tier = LEAST(trust_tier, %s),
-                            access_policy = %s, object = %s, last_accessed = now(), access_count = access_count + 1
+                            access_policy = %s, object = %s, last_accessed = now(), access_count = access_count + 1,
+                            status = %s
                         WHERE id = %s
                         """,
                         (
@@ -5065,6 +5150,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             incoming.trust_tier,
                             self._jsonb(merged_access_policy),
                             adopted_object,
+                            winner_status,
                             winner["id"],
                         ),
                     )
@@ -5879,7 +5965,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     """
         as_first_sql = """
                     WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query)
-                    SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.status,
+                    SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.scope, a.status,
                       a.source_evidence_cids, a.trust_tier, a.sensitivity, a.access_policy, a.last_accessed, a.access_count,
                       a.transaction_time,
                       ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query)::float8 AS score,
@@ -5897,7 +5983,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         as_next_sql = """
                     WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query),
                     ranked AS (
-                      SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.status,
+                      SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.scope, a.status,
                         a.source_evidence_cids, a.trust_tier, a.sensitivity, a.access_policy, a.last_accessed, a.access_count,
                         a.transaction_time,
                         ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query)::float8 AS score,
@@ -6205,6 +6291,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                     "confidence": float(row["confidence"]),
                                     "reality_class": reality_monitoring["reality_class"],
                                     "reality_monitoring": reality_monitoring,
+                                    **assertion_epistemic_metadata(row.get("scope"), row["calibration"]),
                                     "created_at": iso_utc(row.get("transaction_time")),
                                     "backend": self.adapters.lexical_backend,
                                     "last_accessed": row["last_accessed"].isoformat()
@@ -6288,7 +6375,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._execute_hot_query(
                     cur,
                     """
-                    SELECT id, branch, subject, predicate, object, confidence, calibration, status,
+                    SELECT id, branch, subject, predicate, object, confidence, calibration, scope, status,
                       source_evidence_cids, trust_tier, sensitivity, access_policy, last_accessed, access_count,
                       transaction_time, embedding_partition, 1.0 - (embedding <=> %s::vector) AS score
                     FROM assertions
@@ -6368,6 +6455,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 "confidence": float(row["confidence"]),
                                 "reality_class": reality_monitoring["reality_class"],
                                 "reality_monitoring": reality_monitoring,
+                                **assertion_epistemic_metadata(row.get("scope"), row["calibration"]),
                                 "created_at": iso_utc(row.get("transaction_time")),
                                 "backend": self.adapters.embedding.name,
                                 "embedding_dims": self.adapters.embedding.dims,
@@ -8472,16 +8560,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
             return result
 
-    def _purge_erased_embedding_cache(self) -> None:
-        purge = getattr(self.adapters.embedding, "purge_cache", None)
-        if purge is not None:
-            try:
-                purge()
-            except Exception:  # Cache cleanup cannot undo durable erasure.
-                logger.warning(
-                    "embedding cache purge failed after source erasure", exc_info=True
-                )
-
     def _forget(
         self,
         tenant_id: str,
@@ -8508,6 +8586,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             "erased_derived_evidence": [],
             "retained_derived_evidence": [],
             "trimmed_derived_evidence": [],
+            "retracted_observations": [],
+            "erased_knowledge_pages": [],
         }
         with self._source_connection(tenant_id, branch) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
@@ -8686,12 +8766,60 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         UPDATE evidence
                         SET content = '', erased = true, embedding = NULL, temporal_lexeme = NULL
                         WHERE tenant_id = %s AND branch = %s AND cid = ANY(%s)
-                        RETURNING cid
+                        RETURNING cid, metadata
                         """,
                         (db_tenant_id, branch, affected_cid_bytes),
                     )
+                    for erased_row in list(cur.fetchall()):
+                        cur.execute(
+                            "UPDATE evidence SET metadata = %s WHERE tenant_id = %s AND branch = %s AND cid = %s",
+                            (
+                                self._jsonb(erased_metadata(erased_row["metadata"])),
+                                db_tenant_id,
+                                branch,
+                                erased_row["cid"],
+                            ),
+                        )
                 self._invalidate_mental_models(cur, db_tenant_id, branch, affected_cids)
                 self._scrub_document_records(cur, db_tenant_id, branch, affected_cids)
+                # Observations (any status) citing an affected source: retract and blank.
+                self._ensure_observations_schema(cur)
+                cur.execute(
+                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s FOR UPDATE",
+                    (db_tenant_id, branch),
+                )
+                obs_embedding = ", embedding = NULL" if self._column_exists(cur, "observations", "embedding") else ""
+                for row in cur.fetchall():
+                    obs = _row_to_observation(row, tenant_id)
+                    if not erase_observation_for_sources(obs, affected_cids):
+                        continue
+                    cur.execute(
+                        "UPDATE observations SET status = 'retracted', standing = 0.0, content = %s, "
+                        "proof_quotes = '[]'::jsonb, contradiction_history = '[]'::jsonb, "
+                        f"source_evidence_cids = '{{}}', version = %s, updated_at = now(){obs_embedding} "
+                        "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
+                        (obs.content, obs.version, db_tenant_id, branch, obs.observation_id),
+                    )
+                    propagated["retracted_observations"].append(obs.observation_id)
+                # Hand-made knowledge pages citing an affected source or retracted observation.
+                self._ensure_knowledge_pages_schema(cur)
+                cur.execute(
+                    "SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s FOR UPDATE",
+                    (db_tenant_id, branch),
+                )
+                page_embedding = ", embedding = NULL" if self._column_exists(cur, "knowledge_pages", "embedding") else ""
+                for page in erase_manual_knowledge_pages(
+                    [_row_to_knowledge_page(row, tenant_id).to_dict() for row in cur.fetchall()],
+                    affected_cids, set(propagated["retracted_observations"]),
+                ):
+                    cur.execute(
+                        "UPDATE knowledge_pages SET title = %s, content_markdown = '', maintenance = '{}'::jsonb, "
+                        "source_evidence_cids = %s, source_observation_ids = %s, version = %s, status = %s, "
+                        f"updated_at = now(){page_embedding} WHERE tenant_id = %s AND branch = %s AND page_id = %s",
+                        (page["title"], page["source_evidence_cids"], page["source_observation_ids"],
+                         page["version"], page["status"], db_tenant_id, branch, page["page_id"]),
+                    )
+                    propagated["erased_knowledge_pages"].append(page["page_id"])
                 for retained_bytes, metadata in retained_metadata.items():
                     cur.execute(
                         """
@@ -8803,6 +8931,28 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             (_cid_list_to_bytes([]), row["id"]),
                         )
                         propagated["expired_relations"].append(str(row["id"]))
+                propagated["reinstated_assertions"] = []
+                retracted_ids = set(propagated["retracted_assertions"])
+                if retracted_ids:  # only an erased update can leave a predecessor to reopen
+                    cur.execute("SELECT * FROM assertions WHERE tenant_id = %s AND branch = %s", (db_tenant_id, branch))
+                branch_assertions = [_row_to_assertion(row) for row in cur.fetchall()] if retracted_ids else []
+                for assertion in reinstate_after_erasure(retracted_ids, branch_assertions):
+                    closed_at = assertion.valid_to
+                    cur.execute(
+                        "UPDATE assertions SET status = 'active', valid_to = NULL, superseded_by = NULL WHERE id = %s",
+                        (assertion.id,),
+                    )
+                    cur.execute(
+                        "SELECT * FROM relations WHERE tenant_id = %s AND branch = %s AND valid_to IS NOT NULL",
+                        (db_tenant_id, branch),
+                    )
+                    for row in cur.fetchall():
+                        if relation_closed_with(assertion, closed_at, _row_to_relation(row, tenant_id)):
+                            cur.execute("UPDATE relations SET valid_to = NULL WHERE id = %s", (row["id"],))
+                    propagated["reinstated_assertions"].append(assertion.id)
+                    self._audit(cur, db_tenant_id, "engine", "upsert_assertion.reinstated_after_erasure", assertion.id,
+                                {"source_evidence_cids": list(assertion.source_evidence_cids)},
+                                source="assertion", trust_tier=assertion.trust_tier)
                 self._ensure_entity_registry_schema(cur)
                 cur.execute(
                     """
@@ -8847,6 +8997,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 audit_targets = {identifier for name in (
                     "retracted_assertions", "trimmed_assertions", "expired_relations", "trimmed_relations",
                     "retracted_preferences", "trimmed_preferences",
+                    "retracted_observations", "erased_knowledge_pages",
                 ) for identifier in propagated[name]}
                 # An erasure's own record is its custody report (ids, never
                 # source text); a forget on another branch must not wipe it.
@@ -9651,6 +9802,16 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     "DELETE FROM mental_models WHERE tenant_id = %s AND branch = %s",
                     (db_tenant_id, branch),
                 )
+                self._ensure_observations_schema(cur)
+                self._ensure_knowledge_pages_schema(cur)
+                cur.execute(
+                    "DELETE FROM observations WHERE tenant_id = %s AND branch = %s",
+                    (db_tenant_id, branch),
+                )
+                cur.execute(
+                    "DELETE FROM knowledge_pages WHERE tenant_id = %s AND branch = %s",
+                    (db_tenant_id, branch),
+                )
                 cur.execute(
                     "DELETE FROM assertions WHERE tenant_id = %s AND branch = %s",
                     (db_tenant_id, branch),
@@ -9830,7 +9991,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                 cur.execute(
                     """
-                    SELECT id, tenant_id, branch, subject, predicate, object, confidence, calibration, status,
+                    SELECT id, tenant_id, branch, subject, predicate, object, confidence, calibration, scope, status,
                       source_evidence_cids, trust_tier, sensitivity, access_policy, last_accessed, access_count,
                       transaction_time
                     FROM assertions
@@ -9897,6 +10058,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                         "reality_class"
                                     ],
                                     "reality_monitoring": reality_monitoring,
+                                    **assertion_epistemic_metadata(row.get("scope"), row["calibration"]),
                                     "created_at": iso_utc(row.get("transaction_time")),
                                     "last_accessed": row["last_accessed"].isoformat()
                                     if row["last_accessed"]
@@ -11224,7 +11386,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 query += " ORDER BY created_at DESC LIMIT %s"
                 params.append(limit)
                 cur.execute(query, tuple(params))
-                return [_row_to_observation(r, tenant_id) for r in cur.fetchall()]
+                items = [_row_to_observation(r, tenant_id) for r in cur.fetchall()]
+        return drop_lost_custody_observations(self, tenant_id, branch, items, status)
 
     def observation_reconcile(
         self,
@@ -11318,9 +11481,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if row is None:
                     return False
                 version = row["version"] + 1
+                # The vector is a derived copy of the retracted text; the column exists only with pgvector.
+                emb = ", embedding = NULL" if self._column_exists(cur, "observations", "embedding") else ""
                 cur.execute(
-                    """
-                    UPDATE observations SET status = 'retracted', standing = 0.0, version = %s, updated_at = now()
+                    f"""
+                    UPDATE observations SET status = 'retracted', standing = 0.0, version = %s, updated_at = now(){emb}
                     WHERE tenant_id = %s AND branch = %s AND observation_id = %s
                     """,
                     (version, db_tenant_id, branch, observation_id),
@@ -11343,10 +11508,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         cur.execute("SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s FOR UPDATE",
                     (db_tenant_id, branch))
         records = [_row_to_knowledge_page(row).to_dict() for row in cur.fetchall()]
+        emb = ", embedding = NULL" if self._column_exists(cur, "knowledge_pages", "embedding") else ""
         for row in scrub_automatic_pages(records, affected_cids):
             cur.execute("UPDATE knowledge_pages SET title = %s, path = %s, content_markdown = '', "
                         "source_evidence_cids = '{}', source_assertion_ids = '{}', source_observation_ids = '{}', "
-                        "maintenance = %s, version = %s, status = %s, updated_at = now() "
+                        f"maintenance = %s, version = %s, status = %s, updated_at = now(){emb} "
                         "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
                         (row["title"], row["path"], self._jsonb(row["maintenance"]), row["version"],
                          row["status"], db_tenant_id, branch, row["page_id"]))
@@ -11740,8 +11906,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._set_tenant(cur, db_tenant_id)
                 self._ensure_knowledge_pages_schema(cur)
                 new_version = page.version + 1
+                emb = ", embedding = NULL" if self._column_exists(cur, "knowledge_pages", "embedding") else ""
                 cur.execute(
-                    "UPDATE knowledge_pages SET status = 'archived', version = %s, updated_at = now() "
+                    f"UPDATE knowledge_pages SET status = 'archived', version = %s, updated_at = now(){emb} "
                     "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
                     (new_version, db_tenant_id, branch, page.page_id),
                 )

@@ -27,6 +27,8 @@ mneme profile init --store "/path/to/existing/sqlite-directory" --tenant persona
 mneme profile show
 ```
 
+Dated reminders such as "remind me to call the bank tomorrow" resolve in the owner's timezone. The local server uses this computer's zone. To fix one, for example on a hosted server, run `mneme profile init --timezone Europe/Lisbon`; running it again with another zone updates it.
+
 Initializing reserves the selected tenant for that owner. Setup checks existing owner-bearing records and rejects a conflicting owner. Legacy writers to that tenant must use the same owner. Give each person and each separate data space a dedicated tenant or store. For another profile, pass `--profile "/absolute/path/work.json"` to init and to its subsequent commands.
 
 Shared-profile retrieval computes its text similarities locally so clients can search a store populated by an earlier embedding model. Existing vectors stay on disk for the hosts that created them. A host running provider-backed consolidation on a claimed tenant should use this version of Mnemosyne so its new system-generated records carry the tenant owner's ID. Existing proposals with verifiable owner sources keep their original IDs and authorship.
@@ -90,7 +92,7 @@ For a desktop or command-line app with MCP stdio support, print a generic regist
 mneme profile connect generic --agent my-agent --preview
 ```
 
-The local MCP connection provides `capture`, `search`, `deep_search`, `get` and `reflect`. Capture accepts content and an optional actor. The server fills in the owner and writer. Hosted MCP also supports the search-and-fetch citation format. Reflection requires a configured grounded-answer provider. Dedicated native integrations can forward completed turns and tool outcomes through the learning APIs.
+The local MCP connection provides `capture`, `search`, `deep_search`, `get`, `reflect` and `list_intentions`, which lists the dated reminders and commitments formed from what the user said. Capture accepts content and an optional actor. The server fills in the owner and writer. Hosted MCP also supports the search-and-fetch citation format. Reflection requires a configured grounded-answer provider. Dedicated native integrations can forward completed turns and tool outcomes through the learning APIs.
 
 An agent that can launch a process can call those same local tools by passing a UTF-8 JSON object on standard input. Standard output contains the JSON result. The process exits nonzero and writes diagnostics to standard error on failure. For example, run `mneme profile call capture --agent my-agent` with the following input.
 

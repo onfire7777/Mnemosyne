@@ -965,12 +965,18 @@ def load_tools(
         media_embedding_provider=load_media_embedding_provider(args),
         max_ingest_bytes=max_ingest_bytes(args),
     )
-    return MemoryTools(
+    tools = MemoryTools(
         engine,
         ingestion=ingestion,
         runtime_state=resolved_runtime_state,
         parametric=load_parametric_tier(args),
     )
+    from mnemosyne.commitment_memory import default_source_timezone
+    from mnemosyne.experience.integration import configure_learning
+
+    # The CLI runs on the owner's machine: dated commitments resolve in its zone.
+    configure_learning(engine, source_timezone=default_source_timezone())
+    return tools
 
 
 def gate_case_id(signature: str, query: str, expected_substring: str) -> str:
@@ -3198,6 +3204,7 @@ def cmd_deep_search(args: argparse.Namespace) -> None:
             lean=args.lean,
             multi_hop=getattr(args, "multi_hop", False),
             session_identity=getattr(args, "session_identity", None),
+            query_timezone=getattr(args, "query_timezone", None),
             **_read_context_kwargs(args),
         )
     )
@@ -3732,7 +3739,10 @@ def cmd_vector_backfill_apply(args: argparse.Namespace) -> None:
 def cmd_residue_cleanup(args: argparse.Namespace) -> None:
     from mnemosyne.residue import residue_cleanup
 
-    report = residue_cleanup(load_engine(args), load_runtime_state(args), apply=bool(args.apply))
+    report = residue_cleanup(
+        load_engine(args), load_runtime_state(args), apply=bool(args.apply),
+        skip_compaction=bool(args.skip_compaction), object_store=load_object_store(args),
+    )
     emit(report)
     if not report["ok"]:
         raise SystemExit(1)
@@ -21773,6 +21783,7 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     deep.add_argument("--token-budget", type=int, help="Cap the returned context at this many tokens")
     deep.add_argument("--lean", action="store_true", help="Return the compact payload without diagnostics")
     deep.add_argument("--multi-hop", action="store_true", help="Follow entity links one hop from the top match")
+    deep.add_argument("--query-timezone", type=_query_timezone_arg, help="IANA timezone for relative dates in the query")
     _add_read_context_args(deep)
     deep.set_defaults(func=cmd_deep_search)
 
@@ -21927,6 +21938,9 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
         "residue-cleanup", help="Count leftovers older versions wrote to this store; --apply removes them"
     )
     residue_cleanup.add_argument("--apply", action="store_true", help="Change the store (default: count only)")
+    residue_cleanup.add_argument(
+        "--skip-compaction", action="store_true",
+        help="With --apply, skip the SQLite FTS rebuild, VACUUM and WAL truncate (free pages stay reported)")
     residue_cleanup.set_defaults(func=cmd_residue_cleanup)
 
     privacy_ops_check = sub.add_parser("privacy-ops-check")

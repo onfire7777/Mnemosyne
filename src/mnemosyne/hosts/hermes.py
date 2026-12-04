@@ -8,8 +8,9 @@ import time
 from pathlib import Path
 
 from mnemosyne.experience.receipts import digest
+from mnemosyne.commitment_memory import default_source_timezone
 from mnemosyne.experience.integration import (
-    build_learning_runtime, end_learning_session, observe_completed_turn,
+    build_learning_runtime, configure_learning, end_learning_session, observe_completed_turn,
 )
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner
@@ -85,6 +86,9 @@ class HermesAdapter:
 
                     engine = SqliteEngine(profile.store)
                     configure_runtime_retrieval(engine, fresh_local_embeddings=True)
+                    # Only a local CLI session runs in the owner's own zone; a hosted one never guesses.
+                    configure_learning(engine, source_timezone=profile.timezone or (
+                        default_source_timezone() if kwargs.get("platform") == "cli" else None))
                     self.runtime = build_learning_runtime(engine)
                 self._shared_authorized = True
             elif self.runtime is None:

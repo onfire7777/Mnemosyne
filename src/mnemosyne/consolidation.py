@@ -7642,24 +7642,27 @@ def _run_json_command_raw(
     timeout_seconds: float,
     provider_name: str,
 ) -> dict[str, Any]:
+    from mnemosyne.providers.bounded_command import CommandOutputLimitError, run_bounded_command
+
     try:
-        completed = subprocess.run(
+        completed = run_bounded_command(
             list(command),
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-            timeout=timeout_seconds,
-            check=False,
+            json.dumps(payload).encode("utf-8"),
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=1_048_576,
+            max_stderr_bytes=1_048_576,
         )
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"{provider_name} timed out") from exc
+    except CommandOutputLimitError as exc:
+        raise ValueError(f"{provider_name} response exceeded 1 MiB") from exc
     if completed.returncode != 0:
-        detail = completed.stderr.strip()[:512]
+        detail = completed.stderr.decode("utf-8", "replace").strip()[:512]
         suffix = f": {detail}" if detail else ""
         raise ValueError(f"{provider_name} failed{suffix}")
     try:
-        parsed = json.loads(completed.stdout or "{}")
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(completed.stdout.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{provider_name} response must be valid JSON") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"{provider_name} response must be a JSON object")
@@ -7857,7 +7860,22 @@ def engine_unmerge_entity(
 
     persisted_row = _load_persisted_entity(engine, tenant_id, target_id)
     if persisted_row is None:
-        raise _MergeNotFoundError(f"Merged entity {target_id!r} not found for tenant {tenant_id!r}")
+        # Capture-time renames and nicknames live as entity_alias assertions.
+        from mnemosyne.memory_formation import withdraw_alias_identity
+
+        alias_rows = [
+            row for row in engine.export_tenant(tenant_id)["assertions"]
+            if row.get("predicate") == "entity_alias" and row.get("status") == "active"
+            and row.get("branch", "main") == branch
+            and _entity_key(target_id) in {_entity_key(row["subject"]), _entity_key(row["object"])}
+            and (split_canonical_key is None or _entity_key(row["object"]) == _entity_key(split_canonical_key))
+        ]
+        if not alias_rows:
+            raise _MergeNotFoundError(f"Merged entity {target_id!r} not found for tenant {tenant_id!r}")
+        reprojected = [cid for row in alias_rows
+                       for cid in withdraw_alias_identity(engine, tenant_id, row, branch, reason="entity_unmerge")]
+        return {"merged_entity_id": target_id, "withdrawn_alias_ids": [row["id"] for row in alias_rows],
+                "reprojected_cids": reprojected, "tenant_id": tenant_id, "branch": branch}
 
     aliases = [str(a) for a in (persisted_row.get("aliases") or []) if str(a).strip()]
     cids = [str(c) for c in (persisted_row.get("source_evidence_cids") or []) if str(c).strip()]
