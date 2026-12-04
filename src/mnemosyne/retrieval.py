@@ -5487,7 +5487,8 @@ def _hit_query_anchor_matches(
         if raw_anchors and not allow_assistant:
             lines = hit.text.splitlines()
             if any(line.strip().lower().startswith(("user:", "assistant:")) for line in lines):
-                created_val = hit.metadata.get("_candidate_created_at") or hit.metadata.get("created_at")
+                created_val = (hit.metadata.get("mentioned_at") or hit.metadata.get("_candidate_created_at")
+                               or hit.metadata.get("created_at"))
                 if created_val is not None:
                     raw_anchors = extract_write_time_temporal_anchors(
                         user_hit_texts[idx],
@@ -47325,8 +47326,10 @@ def hit_recency_for_unit(
     """
     occ_start = hit.metadata.get("event_start") or hit.metadata.get("occurred_start")
     occ_end = hit.metadata.get("event_end") or hit.metadata.get("occurred_end")
-    created_at = hit.metadata.get("_candidate_created_at") or hit.metadata.get(
-        "created_at"
+    created_at = (
+        hit.metadata.get("mentioned_at")
+        or hit.metadata.get("_candidate_created_at")
+        or hit.metadata.get("created_at")
     )
 
     def _safe_dt(val: Any) -> datetime | None:
@@ -47431,6 +47434,7 @@ def spread_temporal_buckets(
         for key in (
             "event_start",
             "occurred_start",
+            "mentioned_at",
             "_candidate_created_at",
             "created_at",
         ):
@@ -47698,7 +47702,8 @@ def _current_currency_hit_id(query: str, hits: Sequence[Hit]) -> str | None:
     dts: dict[str, datetime] = {}
     for h in hits:
         val = (
-            h.metadata.get("_candidate_created_at")
+            h.metadata.get("mentioned_at")
+            or h.metadata.get("_candidate_created_at")
             or h.metadata.get("created_at")
             or h.metadata.get("event_start")
         )
@@ -50694,7 +50699,8 @@ def apply_activation_scores(
         outcome_count = _bounded_int(hit.metadata.get("demand_outcome_count", 0))
         demand_count = min(demand_count, outcome_count)
         # Ledger time first (evidence carries only that here), as every other reader does.
-        created = hit.metadata.get("_candidate_created_at") or hit.metadata.get("created_at") or None
+        created = (hit.metadata.get("mentioned_at") or hit.metadata.get("_candidate_created_at")
+                   or hit.metadata.get("created_at") or None)
         demand_time = hit.metadata.get("demand_last_at") if demand_count else created
         temporal_precision = str(
             hit.metadata.get("temporal_precision")
@@ -51912,6 +51918,7 @@ def build_event_timeline(
         val = (
             h.metadata.get("event_start")
             or h.metadata.get("occurred_start")
+            or h.metadata.get("mentioned_at")
             or h.metadata.get("_candidate_created_at")
             or h.metadata.get("created_at")
         )

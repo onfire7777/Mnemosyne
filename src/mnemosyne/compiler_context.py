@@ -1304,13 +1304,16 @@ def annotate_hit_temporal_epistemic(
         or _coerce_utc_datetime(row.get("valid_from"))
         or _coerce_utc_datetime(row.get("updated_at"))
     )
+    # Backfilled history is dated, and its relative words resolved, by when it was said.
+    mentioned_dt = _coerce_utc_datetime(meta.get("mentioned_at"))
+    dated_dt = mentioned_dt or created_dt
     created_date: str | None = None
     delta_days: int | None = None
     delta_months: int | None = None
     elapsed_label: str | None = None
     inline_dates: list[dict[str, Any]] = []
-    if created_dt is not None:
-        created_wall = _wall_clock(created_dt, tz)
+    if dated_dt is not None:
+        created_wall = _wall_clock(dated_dt, tz)
         anchor_d = created_wall.date()
         created_date = _format_date_with_wd(anchor_d)
         cal_delta = compute_calendar_delta(eval_wall, created_wall)
@@ -1403,6 +1406,7 @@ def annotate_hit_temporal_epistemic(
         "kind": kind,
         "epistemic_tag": epistemic_tag,
         "created_at": created_dt.isoformat() if created_dt is not None else None,
+        "mentioned_at": mentioned_dt.isoformat() if mentioned_dt is not None else None,
         "created_date": created_date,
         "calendar_delta_days": delta_days,
         "calendar_delta_months": delta_months,
@@ -1674,7 +1678,7 @@ def compile_retrieved_context(
         undated = [e for e in entries if not e["created_at"]]
         # Current-state questions read the newest fact first, so it survives the byte budget and host head-truncation.
         newest_first = bool(_STATE_UPDATE_CUE_RE.search(query or "")) and not _ORDERED_SPAN_CUE_RE.search(query or "")
-        dated.sort(key=lambda e: str(e["created_at"]), reverse=newest_first)
+        dated.sort(key=lambda e: str(e.get("mentioned_at") or e["created_at"]), reverse=newest_first)
         entries = dated + undated
 
     cid_to_handle: dict[str, str] = {}

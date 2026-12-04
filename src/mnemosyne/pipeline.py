@@ -44,7 +44,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from mnemosyne._temporal_anchors import normalize_temporal_anchors
+from mnemosyne._temporal_anchors import anchor_reference_time, normalize_temporal_anchors
 from mnemosyne.algorithms import normalized_mmr_context
 from mnemosyne.assertion_semantics import assertion_is_additive
 from mnemosyne.calibration import (
@@ -1295,12 +1295,16 @@ def _resolve_candidate_times(
     tenant_id: str,
     branch: str,
 ) -> dict[str, datetime]:
-    """Reuse ``_candidate_created_at`` / ``created_at`` before querying SQLite."""
+    """Reuse ``mentioned_at`` / ``_candidate_created_at`` / ``created_at`` before querying SQLite.
+
+    A backfilled source is dated by when it was said (``mentioned_at``), not when it was imported.
+    """
     times: dict[str, datetime] = {}
     missing_ev: list[str] = []
     missing_prov: dict[str, list[str]] = {}
     for hit in hits:
-        dt = _parse_utc_dt(hit.metadata.get("_candidate_created_at")) or _parse_utc_dt(hit.metadata.get("created_at"))
+        dt = (_parse_utc_dt(hit.metadata.get("mentioned_at")) or _parse_utc_dt(hit.metadata.get("_candidate_created_at"))
+              or _parse_utc_dt(hit.metadata.get("created_at")))
         if dt is None and hit.kind == "working":
             wm = hit.metadata.get("working_memory")
             if isinstance(wm, Mapping):
@@ -1803,7 +1807,9 @@ def _time_window_route(
             else:
                 cand_time = times.get(hit.id)
             if cand_time is None and (window.axis != "event" or not bare_happen):
-                cand_time = _parse_utc_dt(hit.metadata.get("_candidate_created_at")) or _parse_utc_dt(hit.metadata.get("created_at"))
+                cand_time = (_parse_utc_dt(hit.metadata.get("mentioned_at"))
+                             or _parse_utc_dt(hit.metadata.get("_candidate_created_at"))
+                             or _parse_utc_dt(hit.metadata.get("created_at")))
             if cand_time is not None:
                 if cand_time.tzinfo is None:
                     cand_time = cand_time.replace(tzinfo=timezone.utc)
@@ -3080,7 +3086,9 @@ def _order_restated_statements(
             continue
         for earlier, erow, eterms in cands:
             # A less-trusted (higher tier) statement never demotes a more-trusted one.
-            if (earlier.id != later.id and erow.created_at < lrow.created_at
+            if (earlier.id != later.id
+                    and anchor_reference_time(erow.created_at, erow.metadata)
+                    < anchor_reference_time(lrow.created_at, lrow.metadata)
                     and erow.user_id == lrow.user_id and eterms & lterms
                     and int(getattr(lrow, "trust_tier", 0) or 0) <= int(getattr(erow, "trust_tier", 0) or 0)):
                 earlier_of.setdefault(earlier.id, []).append(later.id)
@@ -4307,7 +4315,8 @@ def run_retrieval_pipeline(
                 elif anchor_dates := _hit_temporal_anchor_dates(h):
                     val = datetime(anchor_dates[0].year, anchor_dates[0].month, anchor_dates[0].day, tzinfo=timezone.utc)
             if val is None:
-                val = times_map.get(h.id) or h.metadata.get("_candidate_created_at") or h.metadata.get("created_at")
+                val = (h.metadata.get("mentioned_at") or times_map.get(h.id)
+                       or h.metadata.get("_candidate_created_at") or h.metadata.get("created_at"))
             if isinstance(val, datetime):
                 return val.astimezone(timezone.utc) if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
             if isinstance(val, str):

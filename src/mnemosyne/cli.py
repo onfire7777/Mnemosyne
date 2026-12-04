@@ -1748,6 +1748,7 @@ def cmd_capture(args: argparse.Namespace) -> None:
             trust_tier=args.trust_tier,
             mirror_turn=getattr(args, "mirror_turn", False),
             session_identity=getattr(args, "session_identity", None),
+            mentioned_at=getattr(args, "mentioned_at", None),
         )
     )
 
@@ -1859,7 +1860,7 @@ def cmd_capture_batch(args: argparse.Namespace) -> None:
 
     allowed = {
         "tenant", "user", "actor", "source_type", "source_identity", "session_id",
-        "turn_index", "content", "branch", "trust_tier",
+        "turn_index", "content", "branch", "trust_tier", "mentioned_at",
     }
     required = {"tenant", "user", "source_type", "content"}
     rows: list[dict[str, Any]] = []
@@ -1895,7 +1896,7 @@ def cmd_capture_batch(args: argparse.Namespace) -> None:
             trust_tier = row.get("trust_tier", 0)
             if not isinstance(trust_tier, int) or isinstance(trust_tier, bool):
                 raise ValueError(f"capture batch line {line_number} has invalid trust tier")
-            for key in ("branch", "source_identity"):
+            for key in ("branch", "source_identity", "mentioned_at"):
                 if key in row and (not isinstance(row[key], str) or not row[key]):
                     raise ValueError(f"capture batch line {line_number} has invalid {key}")
             episode_fields = {"session_id", "turn_index"} & set(row)
@@ -1967,6 +1968,7 @@ def cmd_capture_batch(args: argparse.Namespace) -> None:
                     content=row["content"],
                     branch=row.get("branch", "main"),
                     trust_tier=row.get("trust_tier", 0),
+                    mentioned_at=row.get("mentioned_at"),
                 )
                 for row in rows
             ]
@@ -2467,6 +2469,7 @@ def cmd_ingest(args: argparse.Namespace) -> None:
         signed_provenance=load_signed_provenance(args),
         capability_tags=args.capability_tag,
         sensitivity=args.sensitivity,
+        mentioned_at=args.mentioned_at,
     )
     if args.run_consolidation_once:
         if ingestion_queue is None:
@@ -20636,6 +20639,7 @@ def cmd_observe_turn(args: argparse.Namespace) -> None:
         observation_id=getattr(args, "observation_id", None),
         role=args.role,
         source_trust_tier=args.source_trust_tier,
+        mentioned_at=args.mentioned_at,
     ))
 
 def cmd_record_signal(args: argparse.Namespace) -> None:
@@ -21499,6 +21503,7 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     capture.add_argument("--trust-tier", type=int, default=0)
     capture.add_argument("--metadata", help="JSON object stored as the evidence metadata")
     capture.add_argument("--mirror-turn", action="store_true", default=False, help="Mirror captured turn to working memory")
+    capture.add_argument("--mentioned-at", help="ISO 8601 time with offset when backfilled content was originally said")
     capture.set_defaults(func=cmd_capture)
 
     def add_working_scope(command: argparse.ArgumentParser) -> None:
@@ -21652,6 +21657,7 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     ingest.add_argument("--trust-tier", type=int)
     ingest.add_argument("--capability-tag", action="append", default=[])
     ingest.add_argument("--sensitivity", type=int, default=0)
+    ingest.add_argument("--mentioned-at", help="ISO 8601 time with offset when backfilled content was originally written")
     ingest.add_argument("--no-enqueue-consolidation", action="store_true")
     ingest.add_argument("--run-consolidation-once", action="store_true")
     ingest.set_defaults(func=cmd_ingest)

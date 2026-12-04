@@ -16,6 +16,7 @@ import re
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from mnemosyne._temporal_anchors import anchor_reference_time
 from mnemosyne.models import Assertion, parse_dt
 from mnemosyne.semantic_memory import semantic_metadata, source_spans
 
@@ -226,6 +227,7 @@ def _action_key(action: str) -> str:
 
 def commitment_changes(source, clauses: list[str], timezone: str | None = None) -> list[dict]:
     changes = []
+    said_at = anchor_reference_time(source.created_at, source.metadata)
     for span in source_spans(source, clauses):
         text = span.quote.strip().rstrip(".! ")
         text = re.sub(r"\b(I|We)['’](m|ll|ve|re)\b", lambda m: m[1] + " " + _CONTRACTIONS[m[2].lower()], text, flags=re.I)
@@ -293,9 +295,9 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
         if kind == "rescheduled" and len(temporal_matches) > 1:
             # "from tomorrow to Friday" describes two dates; never schedule
             # the replacement on the old date simply because it came first.
-            previous_temporal = resolve_commitment_time(temporal_matches[0][0], source.created_at, timezone)
+            previous_temporal = resolve_commitment_time(temporal_matches[0][0], said_at, timezone)
             temporal_text = temporal_matches[-1][0]
-        temporal = resolve_commitment_time(temporal_text, source.created_at, timezone)
+        temporal = resolve_commitment_time(temporal_text, said_at, timezone)
         if kind != "rescheduled" and len(temporal_matches) > 1:
             temporal.update(status="ambiguous", reason="multiple_event_dates")
         if kind == "pending" and temporal["status"] == "resolved" and parse_dt(temporal["end"]) < source.created_at:
@@ -363,6 +365,8 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
         return report
     timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
     changes = commitment_changes(source, clauses, timezone)
+    # An imported older statement can neither change nor date a commitment made after it was said.
+    said_at = anchor_reference_time(source.created_at, source.metadata)
 
     def cancel_predecessor(previous, identifier):
         if previous is None:
@@ -394,7 +398,7 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
                       and row["predicate"] == "commitment_state"
                       and row.get("calibration", {}).get("commitment_state") == "pending"
                       and _action_key(row.get("calibration", {}).get("action", "")) == change["action_key"]
-                      and (parse_dt(row.get("valid_from")) or source.created_at) <= source.created_at
+                      and (parse_dt(row.get("valid_from")) or said_at) <= said_at
                       and _commitment_readable(engine, source, row)]
         is_change = change["state"] != "pending"
         selector = change["previous_event_time"] if change["state"] == "rescheduled" else change["event_time"]
@@ -439,7 +443,7 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
         fact = Assertion(tenant_id=source.tenant_id, user_id=source.user_id, branch="main",
                          subject="user", predicate="commitment_state", object=obj,
                          scope={"commitment_id": commitment_id}, calibration=metadata,
-                         valid_from=source.created_at, source_evidence_cids=[source.cid],
+                         valid_from=said_at, source_evidence_cids=[source.cid],
                          status="active", trust_tier=source.trust_tier, access_policy=dict(policy), id=identifier)
         engine.upsert_assertion(fact)
         batch_fn = getattr(engine, "knowledge_source_batch", None)

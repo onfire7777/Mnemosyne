@@ -13,6 +13,7 @@ from mnemosyne.episodic_facts import (
 )
 from mnemosyne.ids import evidence_cid
 from mnemosyne.assertion_semantics import assertion_predicate_key
+from mnemosyne._temporal_anchors import anchor_reference_time
 from mnemosyne.models import utc_now
 from mnemosyne.retrieval import projection_sources_readable
 from mnemosyne.security import is_write_tainted
@@ -527,7 +528,8 @@ def project_direct_user_memory(
         parser_text = _FINAL_STATE_ADVERB.sub(r"\1", _PREVERBAL_STATE_ADVERB.sub(r"\1 ", _CONCESSIVE_TAIL.sub("", parser_text)))
         facts = extract_episodic_facts(
             parser_text, tenant_id=tenant_id, user_id=source.user_id, branch=branch,
-            source_evidence_cids=[cid], created_at=source.created_at,
+            # Valid from when the words were said, so backfilled history becomes history, not current state.
+            source_evidence_cids=[cid], created_at=anchor_reference_time(source.created_at, source.metadata),
             trust_tier=source.trust_tier, access_policy=policy, speaker_role="user",
         )
         for fact in facts.assertions:

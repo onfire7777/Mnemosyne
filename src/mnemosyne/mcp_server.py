@@ -767,8 +767,11 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "trust_tier": "Source trust tier (0 = the user said it, 5 = untrusted external); prefer setting actor.",
     "source_identity": "Optional identifier of the source, such as a URL, file or message id.",
     "session_id": "Optional conversation session this belongs to; none when omitted.",
-    "metadata": "Optional key/value metadata stored with the memory.",
+    "metadata": ("Optional key/value metadata stored with the memory; event_start/event_end (ISO 8601) "
+                 "date the event it describes."),
     "mirror_turn": "Also mirror this content into the session's working memory.",
+    "mentioned_at": ("ISO 8601 time with offset when imported or backfilled content was originally said or "
+                     "written; relative dates in it resolve against this. Now when omitted; never in the future."),
     "subject": "Who or what the corrected fact is about.",
     "predicate": "The attribute or relation being corrected.",
     "object_value": "The correct value.",
