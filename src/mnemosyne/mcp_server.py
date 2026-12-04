@@ -718,6 +718,7 @@ _AGENT_HIDDEN_ARGUMENTS = frozenset({
 
 _AGENT_ARGUMENT_DESCRIPTIONS = {
     "query": "What to recall, in plain language.",
+    "user_id": "The person whose memory to read or write; without it their first-person memories are invisible.",
     "question": "The question to answer from memory.",
     "branch": "Memory branch; keep the default unless working on a proposal branch.",
     "min_trust_tier": "Least-trusted source tier to admit (0 = the user said it, 5 = untrusted external).",

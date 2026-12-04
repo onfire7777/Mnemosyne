@@ -125,7 +125,7 @@ uv run --locked mneme --store .mnemosyne/demo.json capture \
   --content "Aurora is a beginner workshop lasting 90 minutes." --trust-tier 0
 
 uv run --locked mneme --store .mnemosyne/demo.json search \
-  --tenant demo --query "How long is the Aurora workshop?"
+  --tenant demo --user demo-user --query "How long is the Aurora workshop?"
 ```
 
 The search output should include the saved workshop context. This demonstrates persistent
@@ -175,13 +175,13 @@ exposing a server to other machines.
 ```bash
 # Local SQLite
 uv run --locked mneme --backend sqlite --store .mnemosyne/sqlite search \
-  --tenant demo --query "workshop"
+  --tenant demo --user demo-user --query "workshop"
 
 # PostgreSQL development service
 uv sync --locked --extra mcp --extra postgres --group dev
 docker compose up -d postgres
 export MNEMOSYNE_POSTGRES_DSN=postgresql://mnemosyne:mnemosyne-local-dev@127.0.0.1:54329/mnemosyne
-uv run --locked mneme --backend postgres search --tenant demo --query "workshop"
+uv run --locked mneme --backend postgres search --tenant demo --user demo-user --query "workshop"
 ```
 
 Each example selects its own storage backend; data is not automatically copied between them.

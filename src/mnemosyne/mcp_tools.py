@@ -1393,7 +1393,7 @@ class MemoryTools:
         created = not existed_before and stored and same_cid
         idempotent = existed_before and stored and same_cid
         if created:
-            self._index_later(tenant_id, branch)
+            self._index_later(tenant_id, branch, user_id)
 
         formation = None
         if (stored and same_cid and
@@ -2740,24 +2740,28 @@ class MemoryTools:
         branch: str = "main",
         workers: int = 8,
         progress: Any = None,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
-        """Build the passage graph for every passage a reader of ``tenant_id`` may see."""
+        """Build the passage graph for every passage a reader of ``tenant_id`` (as ``user_id``) may see."""
         passage_graph = getattr(self.engine.adapters, "passage_graph", None)
         if passage_graph is None:
             return {"configured": False, "reason": "no passage index is configured (--passage-index)"}
         report = passage_graph.index(
-            tenant_id, self._reader_passages(tenant_id, branch), self.engine.adapters.embedding,
+            tenant_id, self._reader_passages(tenant_id, branch, user_id), self.engine.adapters.embedding,
             workers=workers, progress=progress,
         )
         return {"configured": True, **report}
 
-    def _reader_passages(self, tenant_id: str, branch: str) -> list[Any]:
-        """The passages a reader of ``tenant_id`` may see: what the passage graph indexes."""
-        filt = self._read_context(tenant_id, role="reader")
+    def _reader_passages(self, tenant_id: str, branch: str, user_id: str | None = None) -> list[Any]:
+        """The passages a reader of ``tenant_id`` may see: what the passage graph indexes.
+
+        Indexing more than one owner's passages exposes nothing: ranking only ever draws on
+        the caller's own readable candidates."""
+        filt = self._read_context(tenant_id, role="reader", user_id=user_id)
         filt.update({"branch": branch, "query_mode": "passages"})
         return self.engine.passage_candidates(filt)
 
-    def _index_later(self, tenant_id: str, branch: str) -> None:
+    def _index_later(self, tenant_id: str, branch: str, user_id: str | None = None) -> None:
         """Queue the tenant's new passages for the live passage index (no-op unless a server
         turned live indexing on). Never raises: a capture must not fail over the index."""
         passage_graph = getattr(getattr(self.engine, "adapters", None), "passage_graph", None)
@@ -2765,7 +2769,8 @@ class MemoryTools:
             return
         try:
             passage_graph.schedule(
-                tenant_id, lambda: self._reader_passages(tenant_id, branch), self.engine.adapters.embedding
+                tenant_id, lambda: self._reader_passages(tenant_id, branch, user_id),
+                self.engine.adapters.embedding, owner=user_id,
             )
         except Exception:  # noqa: BLE001 - indexing is best effort; the batch command catches up
             return
