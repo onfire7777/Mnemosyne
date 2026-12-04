@@ -225,6 +225,7 @@ from mnemosyne.observability import MetricsRegistry
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.projections import ProjectionRegistry, ProjectionSpec
+from mnemosyne.retrieval_maintenance import _embed_text_for_partition, embed_missing
 from mnemosyne.retrieval import (
     derived_evidence_readable,
     evidence_current_for_context,
@@ -521,6 +522,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
+_PENDING_EMBEDDING: Any = object()  # sentinel: queued for one batched on-read embed
 _SCHEMA_FAST_STAMP = 20261208
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
@@ -5558,8 +5560,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         *,
         oracle: LocalMemoryEngine,
         raw_blobs: dict[str, bytes | None],
+        pending: list[tuple[str, str]] | None = None,
     ) -> tuple[bytes | None, bool]:
-        """Like :meth:`_packed_embedding_for_hit` without mutating ``template``."""
+        """Like :meth:`_packed_embedding_for_hit` without mutating ``template``.
+
+        With ``pending``, an on-read miss is queued there as ``(text, partition)`` for
+        one batched :func:`embed_missing` call and ``_PENDING_EMBEDDING`` is returned.
+        """
         embedder = self.adapters.embedding
         is_hashing = type(embedder) is HashingEmbeddingProvider
         item_blobs = getattr(oracle, "_item_raw_blobs", None) or {}
@@ -5712,6 +5719,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
         if partition == "none" or not self.adapters.embed_missing_on_read:
             return None, False
+        if pending is not None:
+            pending.append((template.text, partition))
+            return _PENDING_EMBEDDING, False
+        if partition != VECTOR_PARTITION_PUBLIC:
+            # Private text never enters the provider's shared caches (Postgres parity).
+            vec = _embed_text_for_partition(self.adapters.embedding, template.text, partition)
+            return (None, False) if vec is None else (array.array("d", vec).tobytes(), False)
         return array.array("d", self._embed_text(template.text)).tobytes(), False
 
     def _packed_embedding_for_hit(
@@ -5839,18 +5853,36 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 active_stored: list[bool] = []
                 heterogeneous = False
                 expected_bytes = dims * 8
+                pending: list[tuple[str, str]] = []
                 for idx, template in enumerate(templates):
                     chunk, stored_used = self._packed_embedding_for_template(
-                        template, filt, oracle=oracle, raw_blobs=raw_blobs
+                        template, filt, oracle=oracle, raw_blobs=raw_blobs, pending=pending
                     )
                     if chunk is None:
                         continue
-                    if len(chunk) != expected_bytes:
+                    if chunk is not _PENDING_EMBEDDING and len(chunk) != expected_bytes:
                         heterogeneous = True
                         break
                     active_indices.append(idx)
                     active_chunks.append(chunk)
                     active_stored.append(stored_used)
+                if pending and not heterogeneous:
+                    # Every on-read miss of this query in one provider batch, in template order.
+                    embedded = iter(embed_missing(self.adapters.embedding, pending))
+                    kept = []
+                    for idx, chunk, stored_used in zip(active_indices, active_chunks, active_stored):
+                        if chunk is _PENDING_EMBEDDING:
+                            vec = next(embedded)
+                            if vec is None:
+                                continue
+                            chunk = array.array("d", vec).tobytes()
+                            if len(chunk) != expected_bytes:
+                                heterogeneous = True
+                                break
+                        kept.append((idx, chunk, stored_used))
+                    active_indices = [idx for idx, _, _ in kept]
+                    active_chunks = [chunk for _, chunk, _ in kept]
+                    active_stored = [stored_used for _, _, stored_used in kept]
                 if heterogeneous:
                     packed_entry = ("heterogeneous",)
                 else:
@@ -5892,7 +5924,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if packed_entry[0] == "heterogeneous":
                 self._ensure_oracle_embeddings_unpacked(oracle, raw_blobs)
                 candidates = oracle._candidate_hits(filt)
-                vectors = [oracle._embedding_for_hit(hit, filt) for hit in candidates]
+                vectors = oracle._embeddings_for_hits(candidates, filt)
                 scores = text_kernels.NATIVE.dense_scan(query_vec, vectors)
                 for hit, hit_vec, score in zip(
                     candidates, vectors, scores, strict=True
@@ -5926,8 +5958,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         else:
             self._ensure_oracle_embeddings_unpacked(oracle, raw_blobs)
             candidates = oracle._candidate_hits(filt)
-            for hit in candidates:
-                hit_vec = oracle._embedding_for_hit(hit, filt)
+            for hit, hit_vec in zip(candidates, oracle._embeddings_for_hits(candidates, filt)):
                 if hit_vec is None:
                     continue
                 score = cosine(query_vec, hit_vec)

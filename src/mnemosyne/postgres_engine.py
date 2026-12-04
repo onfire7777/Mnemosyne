@@ -178,6 +178,7 @@ from mnemosyne.postgres_security import (
     postgres_safe_role_required,
 )
 from mnemosyne.privacy import ErasureMode
+from mnemosyne.retrieval_maintenance import embed_missing
 from mnemosyne.retrieval import (
     derived_evidence_readable,
     projection_sources_readable,
@@ -6850,6 +6851,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     null_embedding_rows = null_embedding_rows[
                         :null_embedding_fallback_limit
                     ]
+                # On-read misses are scored after ONE batched embed (embed_missing).
+                pending: list[tuple[Hit, str, str]] = []
                 for row in null_embedding_rows:
                     text = evidence_hit_text(
                         row["content"], row["content_pointer"], row["modality"], row["metadata"] or {}
@@ -6904,16 +6907,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         fallback_text = text
                     else:
                         fallback_text = text
-                    score = cosine(
-                        query_vec,
-                        _partition_embed(
-                            self.adapters.embedding,
-                            fallback_text,
-                            str(row["embedding_partition"] or ""),
-                        ),
-                    )
-                    if score <= 0:
-                        continue
                     hit_metadata = {
                         "source_type": row["source_type"],
                         "actor": row["actor"],
@@ -6960,7 +6953,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             tenant_id=tenant_id,
                             branch=row["branch"],
                             text=text,
-                            score=score,
+                            score=0.0,
                             channel="postgres_dense_fallback",
                             provenance=[cid],
                             trust_tier=row["trust_tier"],
@@ -6968,6 +6961,17 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             metadata=hit_metadata,
                         )
                     )
+                    pending.append((hits[-1], fallback_text, str(row["embedding_partition"] or "")))
+                if pending:
+                    vectors = embed_missing(
+                        self.adapters.embedding, [(text, part) for _, text, part in pending]
+                    )
+                    unscored = set()
+                    for (hit, _, _), vec in zip(pending, vectors, strict=True):
+                        hit.score = cosine(query_vec, vec) if vec is not None else 0.0
+                        if hit.score <= 0:
+                            unscored.add(id(hit))
+                    hits = [hit for hit in hits if id(hit) not in unscored]
                 if bool(filt.get("include_synthesized", False)):
                     hits.extend(
                         self._synthesized_vector_hits(
@@ -7181,6 +7185,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         filt: dict[str, Any],
     ) -> list[Hit]:
         hits: list[Hit] = []
+        # On-read misses are scored after ONE batched embed (embed_missing).
+        pending: list[tuple[Hit, str, str]] = []
         if self._table_exists(cur, "observations"):
             has_obs_emb = self._column_exists(cur, "observations", "embedding")
             emb_expr = (
@@ -7253,14 +7259,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ):
                     vec = stored_vec
                     used_stored = True
-                elif self.adapters.embed_missing_on_read and may_embed_item(
+                deferred = bool(self.adapters.embed_missing_on_read) and may_embed_item(
                     sensitivity=obs_sens, access_policy=obs_policy, status=status
-                ):
-                    vec = _partition_embed(self.adapters.embedding, text, partition)
-                if vec is None:
+                ) and not used_stored
+                if vec is None and not deferred:
                     continue
-                score = cosine(query_vec, vec)
-                if score <= 0:
+                score = cosine(query_vec, vec) if vec is not None else 0.0
+                if score <= 0 and not deferred:
                     continue
                 contradiction_history = row.get("contradiction_history") or []
                 if isinstance(contradiction_history, str):
@@ -7299,6 +7304,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         },
                     )
                 )
+                if deferred:
+                    pending.append((hits[-1], text, partition))
         if self._table_exists(cur, "knowledge_pages"):
             has_kp_emb = self._column_exists(cur, "knowledge_pages", "embedding")
             emb_expr = (
@@ -7381,14 +7388,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ):
                     vec = stored_vec
                     used_stored = True
-                elif self.adapters.embed_missing_on_read and may_embed_item(
+                deferred = bool(self.adapters.embed_missing_on_read) and may_embed_item(
                     sensitivity=kp_sens, access_policy=kp_policy, status=status
-                ):
-                    vec = _partition_embed(self.adapters.embedding, text, partition)
-                if vec is None:
+                ) and not used_stored
+                if vec is None and not deferred:
                     continue
-                score = cosine(query_vec, vec)
-                if score <= 0:
+                score = cosine(query_vec, vec) if vec is not None else 0.0
+                if score <= 0 and not deferred:
                     continue
                 tags = row.get("tags") or []
                 if isinstance(tags, str):
@@ -7427,6 +7433,16 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         },
                     )
                 )
+                if deferred:
+                    pending.append((hits[-1], text, partition))
+        if pending:
+            vectors = embed_missing(self.adapters.embedding, [(text, part) for _, text, part in pending])
+            unscored = set()
+            for (hit, _, _), vec in zip(pending, vectors, strict=True):
+                hit.score = cosine(query_vec, vec) if vec is not None else 0.0
+                if hit.score <= 0:
+                    unscored.add(id(hit))
+            hits = [hit for hit in hits if id(hit) not in unscored]
         return hits
 
     def graph_ppr(

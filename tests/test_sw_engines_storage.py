@@ -214,3 +214,58 @@ def test_postgres_store_with_tenant_wide_page_path_index_migrates() -> None:
         }
     assert "knowledge_pages_tenant_branch_user_path_unique" in found
     assert "knowledge_pages_tenant_branch_path_unique" not in found
+
+
+class _CountingProvider:
+    """A non-hashing provider that records which texts reach which entry point."""
+
+    name = "counting"
+
+    def __init__(self, dims: int) -> None:
+        self.dims = dims
+        self.embedded: list[str] = []
+        self.batches: list[list[str]] = []
+        self.sensitive: list[str] = []
+
+    def _vec(self, text: str) -> list[float]:
+        from mnemosyne.text import hashing_embedding
+
+        return hashing_embedding(text, dims=self.dims)
+
+    def embed(self, text: str) -> list[float]:
+        self.embedded.append(text)
+        return self._vec(text)
+
+    def embed_many(self, texts: list[str]) -> list[list[float]]:
+        self.batches.append(list(texts))
+        return [self._vec(text) for text in texts]
+
+    def embed_sensitive(self, text: str) -> list[float]:
+        self.sensitive.append(text)
+        return self._vec(text)
+
+
+def test_on_read_embedding_is_one_batch_and_private_text_bypasses_shared_caches(
+    engine_tenant: tuple[Any, str], tmp_path: Path
+) -> None:
+    from mnemosyne.retrieval import RetrievalAdapters
+
+    engine, tenant = engine_tenant
+    provider = _CountingProvider(dims=1024 if type(engine).__name__ == "PostgresEngine" else 16)
+    engine.adapters = RetrievalAdapters(embedding=provider)
+    public = [f"public garden note number {i} about tomatoes" for i in range(6)]
+    private = "private garden diary about tomatoes"
+    for text in public:
+        engine.append_evidence(Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=text))
+    engine.append_evidence(
+        Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=private, sensitivity=2)
+    )
+    provider.embedded.clear()
+    filt = {"tenant_id": tenant, "user_id": "u", "principal": "u", "role": "agent"}
+    hits = engine.vector_search("tomatoes garden", 10, filt)
+    assert private not in provider.embedded and all(private not in batch for batch in provider.batches)
+    assert provider.sensitive.count(private) == 1
+    assert any(hit.text == private for hit in hits)
+    # Every on-read miss went out in one batch; the only plain embed is the query.
+    assert len(provider.batches) <= 1
+    assert all(text not in provider.embedded for text in public)
