@@ -159,3 +159,37 @@ def test_ranking_only_filter_keys_share_the_candidate_memo(
     recorder = _RecordingFilter(FILT)
     real(oracle, recorder)
     assert not recorder.read & _CANDIDATE_CONTEXT_IGNORED
+
+
+def _dense_engine(root: Path) -> SqliteEngine:
+    from dataclasses import replace
+
+    engine = SqliteEngine(root)
+    engine.adapters = replace(
+        engine.adapters, embedding=HashingEmbeddingProvider(dims=64), embed_missing_on_read=False
+    )
+    return engine
+
+
+def test_filter_variants_share_one_packed_dense_buffer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemosyne import text as text_kernels
+
+    if text_kernels.NATIVE is None:
+        pytest.skip("packed dense cache is native-only")
+    engine = _dense_engine(tmp_path)
+    _seed(engine, 30)
+    variants = [dict(FILT), {**FILT, "session_id": "s1"}, {**FILT, "session_id": "s2"},
+                {**FILT, "agent_id": "x"}]
+    got = [_sig(engine.vector_search("helios checklist topic2", 10, f)) for f in variants]
+    oracle = engine._scan_oracle(dict(FILT))
+    buffers = {id(v[3]) for v in oracle._packed_dense_cache.values() if v[0] == "packed"}
+    assert len(oracle._packed_dense_cache) == len(variants) and len(buffers) == 1
+    engine.close()
+    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
+    fresh = _dense_engine(tmp_path)
+    try:
+        assert got == [_sig(fresh.vector_search("helios checklist topic2", 10, f)) for f in variants]
+    finally:
+        fresh.close()

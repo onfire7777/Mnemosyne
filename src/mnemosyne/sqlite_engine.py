@@ -5384,14 +5384,34 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if heterogeneous:
                     packed_entry = ("heterogeneous",)
                 else:
-                    rows_bytes = b"".join(active_chunks)
-                    row_mask = b"\x01" * len(active_chunks)
+                    # Filter variants that read the same rows (session, agent, ...)
+                    # share one buffer instead of another N x dims x 8 copy. Only
+                    # stored chunks are retained: they are raw_blobs' own objects.
+                    shared = None
+                    if cache_dict is not None and _candidate_memo_enabled():
+                        with self._lock:
+                            shared = next(
+                                (
+                                    other
+                                    for other in cache_dict.values()
+                                    if other[0] == "packed"
+                                    and other[5] is not None
+                                    and other[5] == active_chunks
+                                ),
+                                None,
+                            )
+                    if shared is not None:
+                        rows_bytes, row_mask = shared[3], shared[4]
+                    else:
+                        rows_bytes = b"".join(active_chunks)
+                        row_mask = b"\x01" * len(active_chunks)
                     packed_entry = (
                         "packed",
                         active_indices,
                         active_stored,
                         rows_bytes,
                         row_mask,
+                        active_chunks if all(active_stored) else None,
                     )
                 if cache_dict is not None and _candidate_memo_enabled():
                     with self._lock:
@@ -5413,7 +5433,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         self._apply_dense_channel(hit, score)
                         hits.append(hit)
             else:
-                _, active_indices, active_stored, rows_bytes, row_mask = packed_entry
+                _, active_indices, active_stored, rows_bytes, row_mask, _chunks = packed_entry
                 if active_indices:
                     query_bytes = array.array("d", query_vec).tobytes()
                     scores = text_kernels.NATIVE.dense_scan_packed(
