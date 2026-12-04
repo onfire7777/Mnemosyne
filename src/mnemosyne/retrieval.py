@@ -36,6 +36,7 @@ from mnemosyne._temporal_anchors import (
     extract_write_time_temporal_anchors,
     lexical_index_text_for_hit,
     normalize_temporal_anchors,
+    to_english_day_words,
     to_iso_numeric_dates,
 )
 
@@ -4446,6 +4447,8 @@ def query_time_window(
     "before Friday") names no past span and gets no window."""
     # "20.11.2026", "2026/11/20", "20/11/2026", "2026年11月20日" -> ISO, which the parser below knows.
     query = to_iso_numeric_dates(query)
+    # "ayer", "gestern", "昨天" -> "yesterday"; "11月20日" -> the latest such ISO day.
+    query = to_english_day_words(query, now.astimezone(resolve_query_timezone(query_timezone)).date())
     raw_toks = list(re.finditer(r"[a-z0-9'-]+", query.replace("\u2019", "'").lower()))
     toks = [m.group(0) for m in raw_toks]
     text = " ".join(toks)
