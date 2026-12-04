@@ -6,6 +6,7 @@ Exposure alone and an assistant's confidence never create utility.
 
 from __future__ import annotations
 
+import math
 import os
 import shlex
 
@@ -179,6 +180,22 @@ def applied_target(episode, kind, target):
     return False
 
 
+def pooled_randomized_counts(state, kind, target, revision, propensity):
+    """Randomized arm counts for one target, summed over resolved task classes.
+
+    Only class rows randomized at this one propensity are pooled: raw arm
+    counts from different withholding rates are not comparable.
+    """
+    totals = dict.fromkeys(("served_n", "served_successes", "control_n", "control_successes"), 0)
+    classes = {row["task_class"] for row in state["episodes"].values() if row.get("status") == "resolved"}
+    for task in sorted(classes):  # Fixed order keeps the guard's float recount exact.
+        row = state["stats"].get(digest([kind, target, revision, task]))
+        if row and row.get("randomized_propensity") == propensity:
+            for field in totals:
+                totals[field] += row.get("randomized_" + field, 0)
+    return totals
+
+
 def selection_utility(state, kind, target, revision, task, *, user_id=None):
     """Ignore legacy ungrounded credit while retaining immutable history.
 
@@ -264,3 +281,43 @@ def randomized_opportunity(episode, receipts, kind, target, revision):
         return None
     return {"served": bool(served), "propensity": probability,
             "inverse_propensity": 1 / (probability if served else 1 - probability)}
+
+
+def shadow_replay(state):
+    """Development replay over stored receipts; it changes no weights.
+
+    Compares nDCG of the items an episode later cited under the frozen
+    retrieval order and under the utility-weighted order recorded at serve
+    time, and keeps a shadow per-class route ledger of cited-and-verified
+    versus served-but-uncited items. Routes have no randomized control, so
+    this ledger is correlational until replay shows it helps.
+    """
+    def ndcg(order, cited):
+        ideal = sum(1 / math.log2(rank + 2) for rank in range(min(len(cited), len(order))))
+        return sum(1 / math.log2(rank + 2) for rank, item in enumerate(order) if item in cited) / ideal
+
+    frozen, weighted, routes = [], [], {}
+    for episode in state["episodes"].values():
+        if episode.get("status") != "resolved":
+            continue
+        cited = set(episode.get("cited_cids", []))
+        passed = {key for key, row in episode.get("target_outcomes", {}).items() if row.get("value", 0) > 0}
+        verified = any(row.get("kind") in {"verifier", "tests"} for row in episode.get("signals", []))
+        for receipt_id in episode.get("receipt_ids", []):
+            receipt = state["receipts"].get(receipt_id, {})
+            exposed = [row for row in receipt.get("selection_exposures", []) if row.get("kind") == "item"]
+            if cited & {row["item_id"] for row in exposed}:
+                for orders, weight in ((frozen, lambda row: 1.0), (weighted, lambda row: row.get("utility", 1.0))):
+                    ranked = sorted(exposed, key=lambda row: -row.get("selection_score", 0) * weight(row))
+                    orders.append(ndcg([row["item_id"] for row in ranked], cited))
+            for item in receipt.get("items", []) if verified else []:
+                if item.get("kind") != "item" or (item["item_id"] in cited) != (item["item_id"] in passed):
+                    continue
+                field = "cited_verified" if item["item_id"] in cited else "uncited"
+                for route in item.get("routes", []):
+                    ledger = routes.setdefault(episode["task_class"], {}).setdefault(
+                        route, {"cited_verified": 0, "uncited": 0})
+                    ledger[field] += 1
+    return {"receipts": len(frozen), "routes": routes,
+            "frozen_ndcg": sum(frozen) / len(frozen) if frozen else None,
+            "utility_ndcg": sum(weighted) / len(weighted) if weighted else None}

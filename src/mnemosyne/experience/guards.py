@@ -316,8 +316,16 @@ def _validate_credit(
                 require(target_result.get("value", 0) < 0 and row.get("delta", 0) < 0
                         and row.get("step", 0) <= 0,
                         "X3", "harmful contingency can only reduce utility after verified target failure")
+            if row.get("evidence_version", 0) >= 5:
+                require(row.get("contingency_scope") in {"class", "pooled"}, "X3", "invalid contingency scope")
             if credit_id not in before["credit"]:
-                stats = after["stats"].get(_target_key(row), {})
+                if row.get("contingency_scope") == "pooled":
+                    from .utility import pooled_randomized_counts
+                    pooled = pooled_randomized_counts(after, row["target_kind"], row["target_id"],
+                                                      row["revision"], row.get("propensity"))
+                    stats = {"randomized_" + field: value for field, value in pooled.items()}
+                else:
+                    stats = after["stats"].get(_target_key(row), {})
                 require(all(row[arm + field] == stats.get("randomized_" + arm + field, 0)
                             for arm in ("served", "control") for field in ("_n", "_successes")),
                         "X3", "credit counts do not match the randomized outcome ledger")

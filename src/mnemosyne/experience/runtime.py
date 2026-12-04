@@ -2035,7 +2035,7 @@ class LearningRuntime:
             )
 
     def _credit(self, state: dict, episode: dict, *, rebuild: bool = False) -> None:
-        from .utility import applied_target, randomized_opportunity
+        from .utility import applied_target, pooled_randomized_counts, randomized_opportunity
         task, outcome = episode["task_class"], episode["reward"]
         probability = (outcome + 1) / 2
         receipts = [state["receipts"][key] for key in episode["receipt_ids"]]
@@ -2094,6 +2094,11 @@ class LearningRuntime:
             row[prefix + "_successes"] += target_probability
             if comparable:
                 if opportunity:
+                    # Cross-class pooling needs rows randomized at one propensity.
+                    fresh = not (row.get("randomized_served_n") or row.get("randomized_control_n"))
+                    row["randomized_propensity"] = (
+                        opportunity["propensity"]
+                        if fresh or row.get("randomized_propensity") == opportunity["propensity"] else None)
                     row["randomized_" + prefix + "_n"] = row.get("randomized_" + prefix + "_n", 0) + 1
                     row["randomized_" + prefix + "_successes"] = row.get("randomized_" + prefix + "_successes", 0.0) + target_probability
                     row[prefix + "_ipw_n"] = row.get(prefix + "_ipw_n", 0.0) + opportunity["inverse_propensity"]
@@ -2117,11 +2122,19 @@ class LearningRuntime:
                 row.update(posterior.to_dict())
             comparison_prefix = "randomized_"
             minimum = max(8, getattr(self.engine.policy, "learning_contingency_min_samples", 8))
+            ledger, scope = row, "class"
+            if (kind == "item" and applied and comparable and not rebuild
+                    and min(row.get("randomized_served_n", 0), row.get("randomized_control_n", 0)) < minimum):
+                # Too few randomized trials in this exact class: pool the same
+                # item across classes, at this episode's propensity only.
+                ledger = {"randomized_" + field: value for field, value in pooled_randomized_counts(
+                    state, kind, target, revision, opportunity["propensity"]).items()}
+                scope = "pooled"
             lower = contingency_lower_bound(
-                row.get(comparison_prefix + "served_successes", 0),
-                row.get(comparison_prefix + "served_n", 0),
-                row.get(comparison_prefix + "control_successes", 0),
-                row.get(comparison_prefix + "control_n", 0),
+                ledger.get(comparison_prefix + "served_successes", 0),
+                ledger.get(comparison_prefix + "served_n", 0),
+                ledger.get(comparison_prefix + "control_successes", 0),
+                ledger.get(comparison_prefix + "control_n", 0),
                 minimum=minimum,
             )
             direction = "beneficial"
@@ -2130,10 +2143,10 @@ class LearningRuntime:
                 # Requiring prior benefit before reducing utility otherwise
                 # leaves a consistently harmful memory permanently neutral.
                 harmful = contingency_lower_bound(
-                    row.get(comparison_prefix + "control_successes", 0),
-                    row.get(comparison_prefix + "control_n", 0),
-                    row.get(comparison_prefix + "served_successes", 0),
-                    row.get(comparison_prefix + "served_n", 0), minimum=minimum)
+                    ledger.get(comparison_prefix + "control_successes", 0),
+                    ledger.get(comparison_prefix + "control_n", 0),
+                    ledger.get(comparison_prefix + "served_successes", 0),
+                    ledger.get(comparison_prefix + "served_n", 0), minimum=minimum)
                 if harmful is not None and harmful > 0:
                     lower, direction = harmful, "harmful"
             if rebuild or not applied or not comparable or lower is None or lower <= 0:
@@ -2249,11 +2262,12 @@ class LearningRuntime:
                 "step": row["utility"] - old_utility,
                 "contingency_lb": lower,
                 "contingency_direction": direction,
-                "served_n": row.get(comparison_prefix + "served_n", 0),
-                "control_n": row.get(comparison_prefix + "control_n", 0),
-                "served_successes": row.get(comparison_prefix + "served_successes", 0),
-                "control_successes": row.get(comparison_prefix + "control_successes", 0),
-                "evidence_version": 4,
+                "served_n": ledger.get(comparison_prefix + "served_n", 0),
+                "control_n": ledger.get(comparison_prefix + "control_n", 0),
+                "served_successes": ledger.get(comparison_prefix + "served_successes", 0),
+                "control_successes": ledger.get(comparison_prefix + "control_successes", 0),
+                "evidence_version": 5,
+                "contingency_scope": scope,
                 "propensity": opportunity["propensity"] if opportunity else None,
             }
             artifact = state["artifacts"].get(target)
@@ -2917,12 +2931,18 @@ class LearningRuntime:
                     credit["task_class"],
                 )
                 row = state["stats"].get(key)
+                ledger = row
+                if credit.get("contingency_scope") == "pooled":
+                    from .utility import pooled_randomized_counts
+                    ledger = {"randomized_" + field: value for field, value in pooled_randomized_counts(
+                        state, credit["target_kind"], credit["target_id"], credit["revision"],
+                        credit.get("propensity")).items()}
                 # Same randomized counts and direction as _credit; the row keeps its issue-time fields.
                 arms = ("control", "served") if credit.get("contingency_direction") == "harmful" else ("served", "control")
                 bound = (
-                    contingency_lower_bound(*(row.get("randomized_" + arm + field, 0)
+                    contingency_lower_bound(*(ledger.get("randomized_" + arm + field, 0)
                                               for arm in arms for field in ("_successes", "_n")))
-                    if row
+                    if ledger
                     else None
                 )
                 if bound is None or bound <= 0:
