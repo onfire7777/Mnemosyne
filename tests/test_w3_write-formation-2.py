@@ -79,6 +79,17 @@ def test_third_person_owner_note_forms_facts(engine, text, predicate):
     assert active(engine, predicate)
 
 
+@pytest.mark.parametrize("note,form", [
+    ("User uses Neovim.", "I use Neovim."), ("User chooses tabs.", "I choose tabs."),
+    ("User misses Paris.", "I miss Paris."), ("User watches anime.", "I watch anime."),
+    ("User goes running.", "I go running."), ("User studies law.", "I study law."),
+])
+def test_owner_note_verb_takes_its_first_person_form(note, form):
+    from mnemosyne.memory_formation import _owner_first_person
+
+    assert _owner_first_person(note) == form
+
+
 @pytest.mark.parametrize("text,kwargs", [
     ("Sam lives in Denver.", {}),
     ("Users are admins.", {}),

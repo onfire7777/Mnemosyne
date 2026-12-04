@@ -237,7 +237,7 @@ def _owner_first_person(clause: str) -> str | None:
         verb = {"is": "am", "has": "have", "does": "do", "was": "was"}[lower]
     elif re.search(r"[^aeiou]ies$", lower):
         verb = verb[:-3] + "y"
-    elif re.search(r"(?:s|sh|ch|x|z|o)es$", lower):
+    elif re.search(r"(?:ss|sh|ch|x|zz|o)es$", lower):  # "uses" -> "use", not "us"
         verb = verb[:-2]
     elif lower.endswith("s") and not lower.endswith("ss"):
         verb = verb[:-1]
