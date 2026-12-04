@@ -81,3 +81,36 @@ def test_passages_sharing_only_function_words_are_not_returned(monkeypatch, nati
     assert ids("When were we in the UK for the conference?") == ["uk"]
     # No content/filler split in the query: nothing is filtered.
     assert len(ids("Is it the one for the")) > 3
+
+
+def test_passage_graph_cache_survives_noop_index_and_other_scopes(tmp_path) -> None:
+    pytest.importorskip("numpy")
+    from tests.test_passage_graph import TENANT, BagEmbedder, _setup
+
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.models import Evidence
+
+    engine, graph, _chat, _cids = _setup(tmp_path)
+    tools = MemoryTools(engine)
+    tools.index_passages(TENANT)
+    embedder = BagEmbedder()
+    hits = tools._reader_passages(TENANT, "main")
+    assert len(hits) == 5
+    first = graph._graph(TENANT, hits, embedder)
+    tools.index_passages(TENANT)  # nothing new: the built graph stays cached
+    assert graph._graph(TENANT, hits, embedder) is first
+    # A subset (time-window route) and another scope do not evict the full graph.
+    graph._graph(TENANT, hits[:2], embedder)
+    graph._graph("other-scope", hits, embedder)
+    assert graph._graph(TENANT, hits, embedder) is first
+    # Indexing a new passage makes the scope's graphs stale; the passage is then indexed.
+    engine.append_evidence(
+        Evidence(
+            tenant_id=TENANT, user_id="u", actor="user", source_type="document",
+            content="Late note\nThe archive of Lotharingia reopened.", access_policy={"tenant": TENANT},
+        )
+    )
+    tools.index_passages(TENANT)
+    assert graph._graph(TENANT, hits, embedder) is not first
+    graph.purge(TENANT, [hits[0].id])
+    assert not graph._cache

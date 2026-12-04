@@ -28,7 +28,7 @@ import threading
 import time
 import unicodedata
 from array import array
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2149,14 +2149,21 @@ class PassageIndexStore:
                 )
         return rows
 
-    def register(self, scope: str, shas: Mapping[str, str]) -> None:
+    def register(self, scope: str, shas: Mapping[str, str]) -> int:
         """Record that ``scope`` holds these passages (evidence CID -> text sha256).
 
         A passage carried over from the first layout is still keyed by its CID; it is re-keyed
-        to its text hash here, so what was extracted and embedded for it is kept.
+        to its text hash here, so what was extracted and embedded for it is kept. Returns how
+        many registrations are new or changed.
         """
+        changed = 0
         with self._lock, self._conn:
             for cid, sha in shas.items():
+                known = self._conn.execute(
+                    "SELECT sha FROM passages WHERE scope = ? AND cid = ?", (scope, cid)
+                ).fetchone()
+                if known is None or known[0] != sha:
+                    changed += 1
                 if (
                     self._conn.execute(
                         "SELECT 1 FROM passages WHERE sha = ? LIMIT 1", (cid,)
@@ -2181,6 +2188,7 @@ class PassageIndexStore:
                     "INSERT OR REPLACE INTO passages (scope, cid, sha) VALUES (?, ?, ?)",
                     (scope, cid, sha),
                 )
+        return changed
 
     def openie(
         self,
@@ -2564,7 +2572,11 @@ class PassageGraphIndex:
     #: Index new memories in a background thread (a long-running server turns this on).
     live_index: bool = False
     live_debounce_seconds: float = 1.0
-    _cache: tuple[tuple[Any, ...], _Graph] | None = field(default=None, repr=False)
+    #: Small LRU of built graphs (None = empty): several scopes and readers stay warm.
+    _cache: OrderedDict[tuple[Any, ...], _Graph] | None = field(default=None, repr=False)
+    _cache_size: int = field(default=4, repr=False)
+    #: Bumped per scope when indexing wrote something; part of the graph cache key.
+    _generations: dict[str, int] = field(default_factory=dict, repr=False)
     _query_vectors: dict[str, Any] = field(default_factory=dict, repr=False)
     _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _erased: set[str] = field(default_factory=set, repr=False)
@@ -2654,7 +2666,7 @@ class PassageGraphIndex:
         cids_by_sha: dict[str, list[str]] = defaultdict(list)
         for cid, sha in shas.items():
             cids_by_sha[sha].append(cid)
-        self.store.register(scope, shas)
+        registered = self.store.register(scope, shas)
         extracted = (
             {} if self.embeddings_only else self.store.openie(scope, model, texts)
         )
@@ -2735,7 +2747,10 @@ class PassageGraphIndex:
         if raced:
             # Forgotten while this run was extracting it: drop what the run wrote back.
             self.store.purge(scope, raced)
-        self._cache = None
+        if registered or len(todo) > len(failures) or any(embedded.values()) or raced:
+            # Only a run that changed what the scope's graph reads makes its graphs stale.
+            with self._cache_lock:
+                self._generations[scope] = self._generations.get(scope, 0) + 1
         return {
             "scope": scope,
             "passages": len(texts),
@@ -2754,7 +2769,8 @@ class PassageGraphIndex:
     def purge(self, scope: str, passage_cids: Iterable[str]) -> dict[str, int]:
         passage_cids = list(passage_cids)
         self._erased.update(passage_cids)
-        self._cache = None
+        with self._cache_lock:
+            self._cache = None
         if self.store.read_only:
             return {"passages": 0, "derived_vectors": 0}
         return self.store.purge(scope, passage_cids)
@@ -2870,10 +2886,20 @@ class PassageGraphIndex:
         readable = tuple(
             (hit.id, text_sha(hit.text), self.disclosable(hit)) for hit in passages
         )
-        key = (scope, self.openie_model, _embedding_model_key(embedder), readable)
         with self._cache_lock:
-            if self._cache is not None and self._cache[0] == key:
-                return self._cache[1]
+            key = (
+                scope,
+                self.openie_model,
+                _embedding_model_key(embedder),
+                self._generations.get(scope, 0),
+                readable,
+            )
+            if self._cache is None:
+                self._cache = OrderedDict()
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached
             started = time.perf_counter()
             dims = int(embedder.dims)
             embed_model = _embedding_model_key(embedder)
@@ -2947,9 +2973,11 @@ class PassageGraphIndex:
                 sims = entity_vectors[start : start + 1024] @ entity_vectors.T
                 for offset in range(sims.shape[0]):
                     sims[offset, start + offset] = -1.0
-                rows, cols = np.nonzero(sims >= self.synonym_threshold)
+                # Row-max prefilter: nonzero over the few rows with any synonym, not the block.
+                hot = np.flatnonzero(sims.max(axis=1) >= self.synonym_threshold)
+                hot_rows, cols = np.nonzero(sims[hot] >= self.synonym_threshold)
                 per_row: dict[int, list[int]] = defaultdict(list)
-                for r, c in zip(rows.tolist(), cols.tolist()):
+                for r, c in zip(hot[hot_rows].tolist(), cols.tolist()):
                     per_row[r].append(c)
                 for r, cols_of_row in per_row.items():
                     if len(cols_of_row) > self.synonym_top_k:
@@ -3147,7 +3175,9 @@ class PassageGraphIndex:
                     "build_seconds": round(time.perf_counter() - started, 3),
                 },
             )
-            self._cache = (key, graph)
+            self._cache[key] = graph
+            while len(self._cache) > max(1, self._cache_size):
+                self._cache.popitem(last=False)
             return graph
 
     def _ppr(self, graph: _Graph, reset: Any) -> Any:
