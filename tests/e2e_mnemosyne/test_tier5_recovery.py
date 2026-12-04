@@ -110,22 +110,3 @@ def test_recalled_quantity_stays_in_the_named_exchange(dialogue, supported):
     hit = Hit(id="panels", kind="evidence", tenant_id="tenant", branch="main", text=dialogue, score=1.0, channel="lexical")
     result = query_support("In our previous chat about the north greenhouse, how many panels did you recommend?", [hit])
     assert (result["score"] >= result["threshold"]) == supported
-
-
-def test_chronological_list_requires_a_dated_affirmative_statement_for_every_event():
-    from dataclasses import replace
-
-    from mnemosyne.retrieval import _attested_event_list
-
-    question = ("Which events happened from first to last: the day I repaired the tall fence, "
-                "the day I installed the oak desk, and the day I planted the pear tree?")
-    sources = [
-        Hit(id=str(i), kind="evidence", tenant_id="tenant", branch="main", text="User: I just " + action + ".",
-            score=1.0, channel="lexical", metadata={"created_at": f"2026-04-0{i}T12:00:00Z"})
-        for i, action in enumerate(("repaired the tall fence", "installed the oak desk", "planted the pear tree"), 1)
-    ]
-    assert _attested_event_list(question, sources)
-    for altered in (replace(sources[-1], text="User: I might have planted the pear tree."),
-                    replace(sources[-1], text="Assistant: I just planted the pear tree."),
-                    replace(sources[-1], metadata={}), replace(sources[-1], metadata=sources[0].metadata)):
-        assert not _attested_event_list(question, [*sources[:-1], altered])

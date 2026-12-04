@@ -24596,51 +24596,6 @@ def _scoped_conversation_count(query: str, texts: Sequence[str]) -> bool | None:
     return False
 
 
-def _attested_event_list(query: str, hits: Sequence[Hit]) -> bool:
-    """Allow separate dated sources to support an explicitly enumerated chronology."""
-    frame, separator, listing = query.partition(":")
-    if not separator or not re.search(r"\b(?:chronological order|first to last|earliest to latest)\b", frame, re.I):
-        return False
-    clauses = re.split(r"\s*[,;]\s*(?:and\s+)?(?=the (?:day|time) I\b)", listing.strip(), flags=re.I)
-    if not 2 <= len(clauses) <= 8:
-        return False
-
-    def event_words(text: str) -> list[str]:
-        return [word for word in tokenize(text) if word not in {"a", "an", "the", "some", "just"}]
-
-    events = []
-    for clause in clauses:
-        statement = re.fullmatch(r"the (?:day|time) (I\b[^?;:]{3,300})\??", clause.strip(), re.I)
-        if statement is None:
-            return False
-        events.append(event_words(statement[1]))
-
-    dates: list[set[date]] = [set() for _ in events]
-    for hit in hits[:5]:
-        if hit.kind != "evidence" or hit.metadata.get("actor") == "assistant":
-            continue
-        raw_time = hit.metadata.get("event_start") or hit.metadata.get("created_at")
-        if not isinstance(raw_time, (str, date)):
-            continue
-        try:
-            timestamp = parse_dt(raw_time)
-        except (ValueError, TypeError):
-            continue
-        if timestamp is None:
-            continue
-        for match in re.finditer(r"([^.!?;\n]+)([.!?;\n]|$)", _extract_user_grounding_text(hit.text, require_user=True)):
-            sentence = match[1]
-            if match[2] == "?" or re.search(r"\b(?:if|unless|not|never|might|would|could)\b|n['’]t\b", sentence, re.I):
-                continue
-            if not hit.metadata.get("event_start") and not re.search(r"\b(?:just|today)\b", sentence, re.I):
-                continue
-            words = event_words(sentence)
-            for i, event in enumerate(events):
-                if any(words[j:j + len(event)] == event for j in range(len(words) - len(event) + 1)):
-                    dates[i].add(timestamp.date())
-    return all(len(days) == 1 for days in dates) and len(set.union(*dates)) == len(events)
-
-
 def _attested_wh_subject(question: str, statements: Sequence[str]) -> bool:
     """Recognize a subject question repeated in a single affirmative statement."""
     words = tokenize(question.casefold())
@@ -46909,7 +46864,7 @@ def _compute_query_support(
                 )
                 best_single_cov = max(best_single_cov, covered_w / max(_eff_domain_w, 0.001))
             req_cov = 0.55 if single_conv_ref else 0.45
-            if best_single_cov < req_cov and not _attested_event_list(query, hits):
+            if best_single_cov < req_cov:
                 missing_arguments.append(
                     f"topical_coherence({best_single_cov:.2f}<{req_cov:.2f})"
                 )
