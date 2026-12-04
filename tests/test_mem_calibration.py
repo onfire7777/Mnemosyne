@@ -85,3 +85,24 @@ def test_prepare_context_receipt_records_retrieval_confidence() -> None:
     assert receipt["full_retrieval_performed"] is True
     assert isinstance(receipt["retrieval_confidence"], float)
     assert receipt["retrieval_abstained"] is True
+
+
+@pytest.mark.parametrize(("auroc", "verdict"), [
+    (None, "UNVERIFIED"),
+    ({"point": 0.5, "ci_low": 0.3, "ci_high": 0.7}, "NOT DISCRIMINATIVE"),
+    ({"point": 0.9, "ci_low": 0.8, "ci_high": 0.97}, "PASS"),
+])
+def test_markdown_calibration_pass_requires_discrimination(auroc, verdict) -> None:
+    import json
+
+    from eval import run_quality_gate as gate
+    from eval.tests import test_quality_gate as contract
+
+    report = json.loads(contract.BASELINE_PATH.read_text(encoding="utf-8"))
+    report["summary"]["ece"] = 0.01  # a constant near the base rate scores this well
+    report["summary"].pop("confidence_auroc", None)
+    if auroc is not None:
+        report["summary"]["confidence_auroc"] = auroc
+    markdown = gate._build_markdown_summary(report, report["meta"]["dataset_manifest"])
+    row = next(line for line in markdown.splitlines() if "Expected Calibration Error (ECE) |" in line)
+    assert f"**{verdict}**" in row
