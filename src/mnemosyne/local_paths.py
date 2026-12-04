@@ -19,3 +19,13 @@ def normalize_workspace(value):
     if '\0' in value or not os.path.isabs(value):
         return None
     return os.path.normpath(value)
+
+
+def same_workspace(a, b):
+    """True when two normalized workspaces are equal or one contains the other (a cwd subdirectory)."""
+    if not a or not b:
+        return False
+    try:
+        return os.path.commonpath([a, b]) in {a, b}
+    except ValueError:
+        return False

@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import random
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
@@ -618,10 +619,14 @@ class LearningRuntime:
                 or (explain.get("answer_grounding_floor") or {}).get("active")
                 or (explain.get("gist_support") or {}).get("applied")
             ) else None
+            from mnemosyne.local_paths import normalize_workspace, same_workspace
+
+            ws = normalize_workspace(workspace)
+            demoted = False
             unhydrated = [
                 hit for hit in hits
                 if hit.get("kind") == "evidence"
-                and "memory_role" not in (hit.get("metadata") or {})
+                and (ws or "memory_role" not in (hit.get("metadata") or {}))
             ]
             if unhydrated:
                 meta_many = getattr(self.engine, "evidence_metadata_many", None)
@@ -651,6 +656,16 @@ class LearningRuntime:
                             hit_meta = {}
                             hit["metadata"] = hit_meta
                         hit_meta["memory_role"] = role
+                    src_ws = normalize_workspace(meta.get("workspace")) if ws and isinstance(meta, dict) else None
+                    if src_ws and not same_workspace(src_ws, ws):
+                        # Another project's turn: demote and label it, never drop it.
+                        if not isinstance(hit.get("metadata"), dict):
+                            hit["metadata"] = {}
+                        hit["metadata"]["other_project"] = os.path.basename(src_ws) or src_ws
+                        hit["score"] = float(hit.get("score", 0)) * self.engine.policy.workspace_mismatch_factor
+                        demoted = True
+            if demoted:
+                hits.sort(key=lambda hit: float(hit.get("score", 0)), reverse=True)
             if exclude_recent_session_turns > 0:
                 from mnemosyne.context_composer import _history_request
 

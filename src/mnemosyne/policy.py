@@ -115,6 +115,8 @@ class OperatingPolicy:
     deep_top_k: int = 24
     token_budget: int = 4096
     delivery_byte_budget: int = 16384
+    # Score multiplier for recalled turns captured in another workspace; 1.0 turns it off.
+    workspace_mismatch_factor: float = 0.6
     rrf_k: int = 60
     rerank_width: int = 32
     mmr_lambda: float = 0.72
@@ -271,6 +273,7 @@ class OperatingPolicy:
             "learning_interleave_fraction": (0, 1),
             "learning_homeostasis_budget": (0, .2),
             "learning_goal_check_comparison_rate": (.05, 1),
+            "workspace_mismatch_factor": (0, 1),
         }
         for name, (minimum, maximum) in bounds.items():
             value = getattr(self, name)

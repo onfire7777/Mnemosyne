@@ -1069,6 +1069,8 @@ def _salience(row, section, text):
             base = 2.2
     else:
         base = 2.0
+    if section == "hits" and isinstance(row.get("metadata"), dict) and row["metadata"].get("other_project"):
+        base -= 1.0  # Another project's turn ranks below this project's and global memory.
     utility = row.get("learning_utility", 1.0)
     if not isinstance(utility, (int, float)) or isinstance(utility, bool) or not math.isfinite(utility):
         utility = 1.0
@@ -1091,7 +1093,7 @@ def _compact(row, section):
         metadata = row.get("metadata")
         if isinstance(metadata, dict):
             result["metadata"] = {k: metadata[k] for k in (
-                "memory_type", "memory_role", "created_at", "valid_from", "valid_to", "epistemic_class", "due_at", "required", "source_spans", "reality_class") if k in metadata}
+                "memory_type", "memory_role", "created_at", "valid_from", "valid_to", "epistemic_class", "due_at", "required", "source_spans", "reality_class", "other_project") if k in metadata}
             if not result["metadata"]:
                 result.pop("metadata")
     return result
