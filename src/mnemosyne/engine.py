@@ -365,6 +365,26 @@ _ROW_MISSING = _RowSecurity()  # a CID that resolves to no row: never readable
 # Retrieval-filter keys the access predicate never reads (verified against access_policy.py):
 # they must not split the relation-security memo, or no canary could reuse another's result.
 _SECURITY_CONTEXT_IGNORED = frozenset({"branch", "_retrieval_deep"})
+# Filter keys that steer ranking, budgeting or the working-memory route but are never
+# read by the candidate projection: they must not split the candidate/packed/quantized memos.
+_CANDIDATE_CONTEXT_IGNORED = frozenset(
+    {
+        "evaluated_at",
+        "working_evaluated_at",
+        "token_budget",
+        "query_timezone",
+        "assembly",
+        "_retrieval_deep",
+        "working_session_id",
+        "working_user_id",
+        "working_agent_id",
+        "_learning_policy_overrides",
+    }
+)
+
+
+def _candidate_context_key(filt: Mapping[str, Any]) -> str:
+    return repr(sorted((k, v) for k, v in filt.items() if k not in _CANDIDATE_CONTEXT_IGNORED))
 
 
 def _no_json(value: Any) -> Any:
@@ -5540,7 +5560,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 len(item_embs) if item_embs is not None else 0,
                 q_dims,
                 id(self.adapters.embedding),
-                repr(sorted(filt.items())),
+                _candidate_context_key(filt),
             )
             now_q = utc_now()
             cached_q = q_memo.get(q_memo_key) if q_memo is not None else None
@@ -8033,9 +8053,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             int(self.policy.max_trust_tier),
             int(self.policy.max_sensitivity),
             # Access-context fingerprint: may_read_item / redactions read
-            # arbitrary filt keys, so the whole mapping participates. Distinct
+            # arbitrary filt keys, so the whole mapping (minus the ranking-only
+            # _CANDIDATE_CONTEXT_IGNORED keys) participates. Distinct
             # reprs of equal contexts only cost a miss, never a wrong hit.
-            repr(sorted(filt.items())),
+            _candidate_context_key(filt),
         )
         now = utc_now()
         cached: list[Hit] | None = None

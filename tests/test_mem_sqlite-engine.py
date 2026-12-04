@@ -110,3 +110,52 @@ def test_contended_read_neither_stalls_nor_loses_access_marks(
         assert {row[0] for row in conn.execute("SELECT embedding FROM evidence")} == {blob}
     finally:
         engine.close()
+
+
+class _RecordingFilter(dict):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.read: set[str] = set()
+
+    def get(self, key, default=None):
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self.read.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key) -> bool:
+        self.read.add(key)
+        return super().__contains__(key)
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_ranking_only_filter_keys_share_the_candidate_memo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    from mnemosyne.engine import _CANDIDATE_CONTEXT_IGNORED
+
+    engine = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path)
+    _seed(engine, 4)
+    oracle = engine if kind == "local" else engine._scan_oracle(dict(FILT))
+    scans = []
+    real = LocalMemoryEngine._candidate_hits_uncached
+
+    def counting(self, filt, **kwargs):
+        scans.append(filt)
+        return real(self, filt, **kwargs)
+
+    monkeypatch.setattr(LocalMemoryEngine, "_candidate_hits_uncached", counting)
+    base = oracle._candidate_templates(dict(FILT))
+    for key in sorted(_CANDIDATE_CONTEXT_IGNORED):
+        assert oracle._candidate_templates({**FILT, key: "variant"}) is base, key
+    assert len(scans) == 1
+    for key, value in [("role", "admin"), ("user_id", "u2"), ("max_sensitivity", 0),
+                       ("include_quarantined", True), ("query_mode", "passages"),
+                       ("include_synthesized", True), ("_exclude_operational_evidence", True)]:
+        oracle._candidate_templates({**FILT, key: value})
+    assert len(scans) == 8
+    recorder = _RecordingFilter(FILT)
+    real(oracle, recorder)
+    assert not recorder.read & _CANDIDATE_CONTEXT_IGNORED

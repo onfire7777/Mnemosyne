@@ -101,6 +101,7 @@ from mnemosyne.engine import (
     _CANDIDATE_MEMO_SIZE,
     _clone_candidate_hit,
     LocalMemoryEngine,
+    _candidate_context_key,
     _candidate_memo_enabled,
     _merge_relation_overlap_component,
     reality_monitoring_report,
@@ -5356,7 +5357,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 dims,
                 embed_on_read,
                 id(self.adapters.embedding) if embed_on_read else 0,
-                repr(sorted(filt.items())),
+                _candidate_context_key(filt),
             )
             packed_entry = None
             if cache_dict is not None and _candidate_memo_enabled():
