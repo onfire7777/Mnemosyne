@@ -67,10 +67,12 @@ def benchmark_timestamp(value: object, field: str) -> datetime:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
-def _session_evidence(tenant: str, document: dict, created_at: datetime) -> Evidence:
+def _session_evidence(
+    tenant: str, document: dict, created_at: datetime, source_type: str = "longmemeval:session"
+) -> Evidence:
     """Session ids carry labels ("answer_" marks gold); the engine only sees their hash."""
     return Evidence(
-        tenant_id=tenant, user_id="longmemeval", actor="user", source_type="longmemeval:session",
+        tenant_id=tenant, user_id="longmemeval", actor="user", source_type=source_type,
         source_identity=_opaque(document["session_id"]), content=document["content"],
         created_at=created_at, access_policy={"tenant": tenant},
     )
@@ -253,7 +255,11 @@ def main() -> None:
         session_of: dict[str, list[str]] = defaultdict(list)
         cid_to_idx: dict[str, int] = {}
         for pos_idx, (document, created_at) in enumerate(zip(by_question[qid], session_dates[qid], strict=True)):
-            cid = engine.append_evidence(_session_evidence(tenant, document, created_at))
+            # A per-session source type keeps each session its own record (and date), as before ids
+            # were hashed, so the fresh-store baseline is unchanged; only --pooled merges identical content.
+            cid = engine.append_evidence(_session_evidence(
+                tenant, document, created_at, f"longmemeval:{_opaque(document['session_id'])}"
+            ))
             session_of[cid].append(document["session_id"])
             cid_to_idx.setdefault(cid, pos_idx)
         question_date = question_dates[qid].isoformat()

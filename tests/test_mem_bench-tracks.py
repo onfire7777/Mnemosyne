@@ -293,3 +293,13 @@ def test_pooled_replay_is_chronological_opaque_deduplicated_and_reproducible(tmp
 def test_pooled_replay_refuses_anything_but_the_development_split(tmp_path, monkeypatch, split):
     with pytest.raises(SystemExit):
         _run_recall(tmp_path, monkeypatch, _pooled_questions(), "--split", split, "--pooled")
+
+
+def test_fresh_store_keeps_identical_sessions_as_separate_records(tmp_path, monkeypatch):
+    questions = _pooled_questions()
+    questions[0]["haystack_sessions"][1] = questions[0]["haystack_sessions"][0]  # filler_a repeats answer_cat
+    report = _run_recall(tmp_path, monkeypatch, questions, "--split", "dev", "--modes", "passages", "--pooled")
+    fresh = {row["question_id"]: row for row in report["rows"]}
+    assert fresh["qa"]["sessions"] == 2  # the fresh-store baseline is unchanged by id hashing
+    pooled = {row["question_id"]: row for row in report["pooled"]["rows"]}
+    assert pooled["qa"]["store_size"] == 1  # only the pooled replay merges identical content
