@@ -74,3 +74,14 @@ def test_explain_decision_score_mirrors_abstention() -> None:
         conf = res.explain["confidence"]
         expected = 1.0 - res.confidence if res.abstained else res.confidence
         assert conf["answer_score"] == res.confidence and conf["decision_score"] == expected
+
+
+def test_prepare_context_receipt_records_retrieval_confidence() -> None:
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    runtime = LearningRuntime(LocalMemoryEngine())
+    context = runtime.prepare_context("t", "u", "s", "find release")
+    receipt = runtime.writer.read("t")["receipts"][context["receipt_id"]]
+    assert receipt["full_retrieval_performed"] is True
+    assert isinstance(receipt["retrieval_confidence"], float)
+    assert receipt["retrieval_abstained"] is True

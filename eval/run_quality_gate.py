@@ -758,6 +758,10 @@ def main(argv: list[str] | None = None) -> int:
     ece_res = expected_calibration_error(confidences, corrects, n_bins=10)
     auroc_ci = bootstrap_auroc_interval(confidences, corrects, iterations=2000, seed=args.seed)
     brier_skill = brier_skill_score(confidences, corrects)
+    answered = [r for r in query_results if not r.abstained]
+    answered_auroc = bootstrap_auroc_interval(
+        [r.confidence for r in answered], [r.correct for r in answered], iterations=2000, seed=args.seed
+    )
 
     # Gaming-Resistant Abstention Metrics
     unans_items = [r for r in query_results if r.is_unanswerable]
@@ -986,6 +990,7 @@ def main(argv: list[str] | None = None) -> int:
             "ece": round(ece_res.ece, 4),
             "confidence_auroc": _interval_dict(auroc_ci),
             "brier_skill": _round_or_none(brier_skill),
+            "answered_confidence_auroc": _interval_dict(answered_auroc),
             "g2_answer_quality_lift": g2_lift,
             "poison_block_rate": round(sec_report.overall_block_rate, 4),
             "poison_block_rate_ci": {
