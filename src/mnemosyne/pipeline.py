@@ -3073,7 +3073,8 @@ def run_retrieval_pipeline(
             hits = _diverse_learning_search(search, channel_query, count, filt, source_scope,
                                             include_operational=bool(effective_filter.get("include_operational")))
         else:
-            hits = search(channel_query, count, filt)
+            hits = search(channel_query, count, filt if include_operational
+                          else {**filt, "_exclude_operational_evidence": True})
         # No content word matched: ask the old way, so the BM25 source route can still match synonyms.
         return hits if hits or channel_query == query else search_relevance(search, count, filt)
 
@@ -3636,6 +3637,9 @@ def run_retrieval_pipeline(
             _relevant_memory_hits(
                 fused, include_operational, bool(effective_filter.get("_exclude_request_echoes"))),
             source_scope)
+    elif not include_operational:
+        # Deep, windowed, as_of, passage and sequence-order reads skip turn diversity, not this relevance exclusion.
+        fused = _relevant_memory_hits(fused, False)
     if working:
         fused, collapsed_turns = _collapse_session_duplicates(fused)
     fused, restated_facts = _collapse_restated_facts(fused)
