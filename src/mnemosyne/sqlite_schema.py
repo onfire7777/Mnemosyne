@@ -616,6 +616,41 @@ ENSURE_STATEMENTS: list[str] = [
         WHERE new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND new.erased = 0;
     END
     """,
+    # evidence_segment_vectors — derived per-segment vectors of long embedded
+    # evidence (char spans of its content), never exported or cited on their own.
+    # They live exactly as long as the row's text and own vector: the triggers
+    # below drop them on erasure, deletion, or any change to either, whichever
+    # path makes it. AUTOINCREMENT keeps ``seq`` rising, so (count, max seq)
+    # moves on every write and keys the engine's in-memory copy.
+    """
+    CREATE TABLE IF NOT EXISTS evidence_segment_vectors (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        cid TEXT NOT NULL,
+        segment_index INTEGER NOT NULL,
+        char_start INTEGER NOT NULL,
+        char_end INTEGER NOT NULL,
+        embedding BLOB NOT NULL,
+        UNIQUE (tenant_id, branch, cid, segment_index)
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS evidence_segment_vectors_au
+    AFTER UPDATE OF embedding, content, erased ON evidence
+    WHEN OLD.embedding IS NOT NEW.embedding OR OLD.content IS NOT NEW.content OR NEW.erased != 0
+    BEGIN
+        DELETE FROM evidence_segment_vectors
+        WHERE tenant_id = OLD.tenant_id AND branch = OLD.branch AND cid = OLD.cid;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS evidence_segment_vectors_ad AFTER DELETE ON evidence
+    BEGIN
+        DELETE FROM evidence_segment_vectors
+        WHERE tenant_id = OLD.tenant_id AND branch = OLD.branch AND cid = OLD.cid;
+    END
+    """,
 ]
 
 

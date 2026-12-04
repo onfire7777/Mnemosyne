@@ -115,6 +115,7 @@ from mnemosyne._engine_common import (
     _to_utc_opt,
     add_preference_transition,
     apply_retrieval_access_marks,
+    evidence_segments_storable,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
     independent_corroboration_report_from_evidence,
@@ -223,6 +224,7 @@ from mnemosyne.knowledge_pages import (
     verify_knowledge_page_acyclic_custody,
 )
 from mnemosyne.observability import MetricsRegistry
+from mnemosyne.passages import SEGMENT_MIN_CHARS
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.projections import ProjectionRegistry, ProjectionSpec
@@ -925,6 +927,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         self._graph_oracle_memo: OrderedDict[
             tuple[Any, ...], Any
         ] = OrderedDict()
+        self._segment_vector_memo: dict[tuple[str, str], tuple[tuple[Any, ...], dict[Any, Any]]] = {}
         self._validated_owners: dict[str, tuple[str, int]] = {}
         # Opt-in background worker for MNEMOSYNE_ASYNC_ACCESS_TRACKING=1 (default off/sync).
         self._async_access_queue: queue.Queue[list[Hit] | threading.Event | None] | None = None
@@ -3549,6 +3552,77 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
             return True
 
+    def set_evidence_segment_vectors(
+        self,
+        tenant_id: str,
+        cid: str,
+        segments: Sequence[tuple[int, int, list[float]]],
+        branch: str = "main",
+        *,
+        actor: str = "consolidation",
+        source: str = "embedder",
+    ) -> bool:
+        """Replace an embedded row's per-segment vectors: ``(char_start, char_end, vector)``."""
+        with self._lock, ExitStack() as scope:
+            if self._embedding_batch_connection is None:
+                scope.enter_context(self.source_transaction(tenant_id, branch))
+            scope.enter_context(self._source_operation(tenant_id, branch))
+            conn = self._connect(tenant_id)
+            ev = self._fetch_evidence(tenant_id, cid, branch)
+            if not evidence_segments_storable(ev, segments):
+                return False
+            with self._embedding_write(conn, source=True):
+                conn.execute(
+                    "DELETE FROM evidence_segment_vectors WHERE tenant_id = ? AND branch = ? AND cid = ?",
+                    (tenant_id, branch, cid),
+                )
+                conn.executemany(
+                    "INSERT INTO evidence_segment_vectors "
+                    "(tenant_id, branch, cid, segment_index, char_start, char_end, embedding) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (tenant_id, branch, cid, index, int(start), int(end), pack_embedding(vector))
+                        for index, (start, end, vector) in enumerate(segments)
+                    ],
+                )
+                self._audit_row(
+                    conn,
+                    tenant_id,
+                    actor,
+                    "set_evidence_segment_vectors",
+                    cid,
+                    {"branch": branch, "segments": len(segments), "embedding_dims": len(ev.embedding)},
+                    source=source,
+                    trust_tier=ev.trust_tier,
+                    capability_tags=ev.capability_tags,
+                )
+            return True
+
+    def _segment_vector_map(
+        self, tenant_id: str, branch: str
+    ) -> dict[tuple[str, str, str], list[tuple[int, int, int, list[float]]]]:
+        """The branch's segment vectors, re-read only when the table changed (count, max seq)."""
+        conn = self._connect(tenant_id)
+        with self._lock:
+            fingerprint = tuple(conn.execute(
+                "SELECT count(*), max(seq) FROM evidence_segment_vectors WHERE tenant_id = ? AND branch = ?",
+                (tenant_id, branch),
+            ).fetchone())
+            cached = self._segment_vector_memo.get((tenant_id, branch))
+            if cached is not None and cached[0] == fingerprint:
+                return cached[1]
+            segments: dict[tuple[str, str, str], list[tuple[int, int, int, list[float]]]] = {}
+            for row in conn.execute(
+                "SELECT cid, segment_index, char_start, char_end, embedding FROM evidence_segment_vectors "
+                "WHERE tenant_id = ? AND branch = ? ORDER BY cid, segment_index",
+                (tenant_id, branch),
+            ):
+                segments.setdefault((tenant_id, branch, row[0]), []).append(
+                    (row[1], row[2], row[3], unpack_embedding(row[4]) or [])
+                )
+            self._segment_vector_memo[(tenant_id, branch)] = (fingerprint, segments)
+            return segments
+
     def _sources_allow_embedding_sql(
         self,
         conn: sqlite3.Connection,
@@ -3888,6 +3962,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         if cap == 0:
             return {
                 "evidence": [],
+                "evidence_segments": [],
                 "assertions": [],
                 "observations": [],
                 "preferences": [],
@@ -3924,6 +3999,30 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         "sensitivity": sens,
                         "access_policy": policy_dict,
                     }
+                )
+
+            seg_targets: list[dict[str, Any]] = []
+            for row in conn.execute(
+                "SELECT cid, user_id, source_type, sensitivity, access_policy, metadata "
+                "FROM evidence e WHERE tenant_id = ? AND branch = ? AND erased = 0 "
+                "AND retired_at IS NULL AND embedding IS NOT NULL AND modality = 'text' "
+                f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} "
+                # CASE, not AND: rows already segmented never load their (long) text each tick.
+                "AND CASE WHEN EXISTS (SELECT 1 FROM evidence_segment_vectors s WHERE s.tenant_id = e.tenant_id "
+                "AND s.branch = e.branch AND s.cid = e.cid) THEN 0 ELSE length(content) >= ? END "
+                "ORDER BY cid < ?, cid",
+                (tenant_id, branch, SEGMENT_MIN_CHARS, start),
+            ):
+                if len(seg_targets) >= cap:
+                    break
+                if is_retired_summary_metadata(json.loads(row["metadata"] or "{}")) or not may_embed_item(
+                    sensitivity=int(row["sensitivity"]),
+                    access_policy=json.loads(row["access_policy"] or "{}"),
+                    erased=False,
+                ):
+                    continue
+                seg_targets.append(
+                    {"cid": row["cid"], "user_id": row["user_id"], "source_type": row["source_type"]}
                 )
 
             as_targets: list[dict[str, Any]] = []
@@ -4070,6 +4169,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
             return {
                 "evidence": ev_targets,
+                "evidence_segments": seg_targets,
                 "assertions": as_targets,
                 "observations": obs_targets,
                 "preferences": pref_targets,
@@ -5872,7 +5972,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 hit.metadata["stored_embedding_used"] = stored_used
                 self._apply_dense_channel(hit, score)
                 hits.append(hit)
-            return self._mark_retrieved_text_as_data(hits)
+            hits = self._with_dense_segments(oracle, query_vec, hits, filt, templates)
+            return self._mark_retrieved_text_as_data(
+                sorted(hits, key=lambda item: item.score, reverse=True)[:k]
+            )
 
         if text_kernels.NATIVE is not None:
             cache_dict = getattr(oracle, "_packed_dense_cache", None)
@@ -5998,6 +6101,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if score > 0:
                     self._apply_dense_channel(hit, score)
                     hits.append(hit)
+        hits = self._with_dense_segments(oracle, query_vec, hits, filt, templates)
         if not self.adapters.embed_missing_on_read:
             from .dense_projection import expand_source_vectors
 
@@ -6012,6 +6116,20 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             for hit in kept:
                 hit.metadata.update(bg)
         return self._mark_retrieved_text_as_data(kept)
+
+    def _with_dense_segments(
+        self,
+        oracle: LocalMemoryEngine,
+        query_vec: list[float],
+        hits: list[Hit],
+        filt: dict[str, Any],
+        templates: Sequence[Hit],
+    ) -> list[Hit]:
+        tenant_id = str(filt.get("tenant_id") or "")
+        if not tenant_id:
+            return hits
+        segments = self._segment_vector_map(tenant_id, str(filt.get("branch") or "main"))
+        return oracle._merge_dense_segments(query_vec, hits, filt, segments, templates)
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
         """Every source passage ``filt`` may read, as memoized read-only rows - clone to change."""

@@ -14,6 +14,7 @@ from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -60,7 +61,9 @@ from mnemosyne._engine_common import (
     _EngineCommonMixin,
     assertion_epistemic_metadata,
     _to_utc_opt,
+    dense_segment_metadata,
     evidence_hit_text,
+    evidence_segments_storable,
     is_textless_media_without_vector,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
@@ -172,6 +175,7 @@ from mnemosyne.knowledge_pages import (
     validate_knowledge_page_path,
     verify_knowledge_page_acyclic_custody,
 )
+from mnemosyne.passages import SEGMENT_MIN_CHARS
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.postgres_security import (
     assert_postgres_safe_role,
@@ -1508,6 +1512,69 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return
         cur.execute(
             "ALTER TABLE preferences ADD COLUMN IF NOT EXISTS access_policy JSONB NOT NULL DEFAULT '{}'::jsonb"
+        )
+
+    @classmethod
+    def _ensure_segment_vector_schema(cls, cur: Any) -> None:
+        """Create the derived segment-vector table with its RLS and erasure trigger (schema.sql)."""
+        if cls._table_exists(cur, "evidence_segment_vectors"):
+            return
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS evidence_segment_vectors (
+              tenant_id UUID NOT NULL,
+              branch TEXT NOT NULL,
+              cid BYTEA NOT NULL,
+              segment_index INTEGER NOT NULL CHECK (segment_index >= 0),
+              char_start INTEGER NOT NULL CHECK (char_start >= 0),
+              char_end INTEGER NOT NULL CHECK (char_end > char_start),
+              embedding VECTOR(1024) NOT NULL,
+              PRIMARY KEY (tenant_id, branch, cid, segment_index),
+              FOREIGN KEY (tenant_id, branch, cid) REFERENCES evidence(tenant_id, branch, cid) ON DELETE CASCADE
+            )
+            """
+        )
+        cur.execute("ALTER TABLE evidence_segment_vectors ENABLE ROW LEVEL SECURITY")
+        cur.execute("ALTER TABLE evidence_segment_vectors FORCE ROW LEVEL SECURITY")
+        cur.execute(
+            "DROP POLICY IF EXISTS evidence_segment_vectors_tenant_isolation ON evidence_segment_vectors"
+        )
+        cur.execute(
+            """
+            CREATE POLICY evidence_segment_vectors_tenant_isolation ON evidence_segment_vectors
+              USING (tenant_id = mnemosyne_current_tenant())
+              WITH CHECK (tenant_id = mnemosyne_current_tenant())
+            """
+        )
+        cur.execute(
+            """
+            CREATE OR REPLACE FUNCTION mnemosyne_drop_evidence_segment_vectors()
+            RETURNS trigger
+            LANGUAGE plpgsql
+            AS $$
+            BEGIN
+              DELETE FROM evidence_segment_vectors
+              WHERE tenant_id = OLD.tenant_id AND branch = OLD.branch AND cid = OLD.cid;
+              RETURN NULL;
+            END;
+            $$
+            """
+        )
+        cur.execute("DROP TRIGGER IF EXISTS evidence_segment_vectors_drop ON evidence")
+        cur.execute(
+            """
+            CREATE TRIGGER evidence_segment_vectors_drop
+              AFTER UPDATE OF embedding, content, erased ON evidence
+              FOR EACH ROW
+              WHEN (OLD.embedding IS DISTINCT FROM NEW.embedding OR OLD.content IS DISTINCT FROM NEW.content OR NEW.erased)
+              EXECUTE FUNCTION mnemosyne_drop_evidence_segment_vectors()
+            """
+        )
+        cls._apply_optional_ddl(
+            cur,
+            "CREATE INDEX IF NOT EXISTS evidence_segment_vectors_hnsw "
+            "ON evidence_segment_vectors USING hnsw (embedding vector_cosine_ops)",
+            description="index evidence_segment_vectors_hnsw (segment vector acceleration)",
         )
 
     @staticmethod
@@ -3901,6 +3968,69 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
         return True
 
+    def set_evidence_segment_vectors(
+        self,
+        tenant_id: str,
+        cid: str,
+        segments: Sequence[tuple[int, int, list[float]]],
+        branch: str = "main",
+        *,
+        actor: str = "consolidation",
+        source: str = "embedder",
+    ) -> bool:
+        """Replace an embedded row's per-segment vectors: ``(char_start, char_end, vector)``."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self.connect() as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                self._acquire_tenant_source_write_lock(cur, db_tenant_id)
+                self._ensure_segment_vector_schema(cur)
+                cur.execute(
+                    """
+                    SELECT source_type, trust_tier, capability_tags, sensitivity, access_policy,
+                      content, modality, erased, embedding::text AS embedding
+                    FROM evidence
+                    WHERE tenant_id = %s AND branch = %s AND cid = %s
+                    FOR UPDATE
+                    """,
+                    (db_tenant_id, branch, _cid_to_bytes(cid)),
+                )
+                row = cur.fetchone()
+                parent = (
+                    SimpleNamespace(**{**row, "embedding": _vector_from_literal(row["embedding"])})
+                    if row is not None
+                    else None
+                )
+                if not evidence_segments_storable(parent, segments):
+                    return False
+                cur.execute(
+                    "DELETE FROM evidence_segment_vectors WHERE tenant_id = %s AND branch = %s AND cid = %s",
+                    (db_tenant_id, branch, _cid_to_bytes(cid)),
+                )
+                cur.executemany(
+                    """
+                    INSERT INTO evidence_segment_vectors
+                      (tenant_id, branch, cid, segment_index, char_start, char_end, embedding)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
+                    """,
+                    [
+                        (db_tenant_id, branch, _cid_to_bytes(cid), index, int(start), int(end), _vector_literal(vector))
+                        for index, (start, end, vector) in enumerate(segments)
+                    ],
+                )
+                self._audit(
+                    cur,
+                    db_tenant_id,
+                    actor,
+                    "set_evidence_segment_vectors",
+                    cid,
+                    {"branch": branch, "segments": len(segments), "embedding_dims": len(parent.embedding)},
+                    source=source,
+                    trust_tier=row["trust_tier"],
+                    capability_tags=list(row["capability_tags"] or []),
+                )
+        return True
+
     def _sources_allow_embedding_pg(
         self,
         cur: Any,
@@ -4399,6 +4529,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         cap = max(0, int(limit))
         empty: dict[str, list[dict[str, Any]]] = {
             "evidence": [],
+            "evidence_segments": [],
             "assertions": [],
             "observations": [],
             "preferences": [],
@@ -4462,6 +4593,45 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             "source_type": str(row["source_type"]),
                             "sensitivity": sens,
                             "access_policy": policy_dict,
+                        }
+                    )
+
+                seg_targets: list[dict[str, Any]] = []
+                self._ensure_segment_vector_schema(cur)
+                cur.execute(
+                    f"""
+                    SELECT cid, metadata->>'_external_user_id' AS user_id, source_type,
+                           sensitivity, access_policy, metadata
+                    FROM evidence e
+                    WHERE tenant_id = %s AND branch = %s AND erased = false
+                      AND retired_at IS NULL AND embedding IS NOT NULL AND modality = 'text'
+                      AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
+                      -- octet_length reads the TOAST header only; CASE keeps char_length (a
+                      -- detoast) off rows already segmented, so a tick does not reread them.
+                      AND octet_length(content) >= %s
+                      AND CASE WHEN EXISTS (
+                        SELECT 1 FROM evidence_segment_vectors s
+                        WHERE s.tenant_id = e.tenant_id AND s.branch = e.branch AND s.cid = e.cid
+                      ) THEN false ELSE char_length(content) >= %s END
+                    ORDER BY encode(cid, 'hex') < %s, cid ASC
+                    LIMIT %s
+                    """,
+                    (db_tenant_id, branch, SEGMENT_MIN_CHARS, SEGMENT_MIN_CHARS, start, cap * 2),
+                )
+                for row in cur.fetchall():
+                    if len(seg_targets) >= cap:
+                        break
+                    if is_retired_summary_metadata(dict(row["metadata"] or {})) or not may_embed_item(
+                        sensitivity=int(row["sensitivity"]),
+                        access_policy=dict(row["access_policy"] or {}),
+                        erased=False,
+                    ):
+                        continue
+                    seg_targets.append(
+                        {
+                            "cid": _bytes_to_cid(row["cid"]),
+                            "user_id": str(row.get("user_id") or ""),
+                            "source_type": str(row["source_type"]),
                         }
                     )
 
@@ -4646,6 +4816,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
         return {
             "evidence": ev_targets,
+            "evidence_segments": seg_targets,
             "assertions": as_targets,
             "observations": obs_targets,
             "preferences": pref_targets,
@@ -6626,12 +6797,24 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         k,
                     ),
                 )
-                for row in cur.fetchall():
+                evidence_rows = self._with_segment_rows(
+                    cur,
+                    list(cur.fetchall()),
+                    query_literal,
+                    db_tenant_id=db_tenant_id,
+                    branch=branch,
+                    max_trust=max_trust,
+                    max_sensitivity=max_sensitivity,
+                    include_quarantined=include_quarantined,
+                    k=k,
+                )
+                for row in evidence_rows:
                     text = evidence_hit_text(
                         row["content"], row["content_pointer"], row["modality"], row["metadata"] or {}
                     )
                     score = float(row["score"] or 0.0)
-                    if score <= 0:
+                    segment_score = float(row.get("segment_score") or 0.0)
+                    if max(score, segment_score) <= 0:
                         continue
                     cid = _bytes_to_cid(row["cid"])
                     metadata = dict(row["metadata"] or {})
@@ -6668,6 +6851,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         access_policy=dict(row["access_policy"] or {}),
                         embedding_partition=str(row["embedding_partition"] or ""),
                     ):
+                        continue
+                    # Like Local: a segment never ranks a row its reader sees redacted.
+                    segment = (
+                        dense_segment_metadata(
+                            row["segment_index"], row["segment_char_start"], row["segment_char_end"], segment_score
+                        )
+                        if row.get("segment_index") is not None and segment_score > 0 and not decision.redacted
+                        else None
+                    )
+                    if segment is not None:
+                        score = max(score, segment_score)
+                    if score <= 0:
                         continue
                     text, privacy_metadata = apply_text_redactions(
                         text, dict(row["access_policy"] or {}), decision
@@ -6716,6 +6911,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         ]
                     if "document_id" in metadata:
                         hit_metadata["document_id"] = metadata["document_id"]
+                    if segment is not None:
+                        hit_metadata["dense_segment"] = segment
                     hits.append(
                         Hit(
                             id=cid,
@@ -6938,6 +7135,84 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         for hit in kept:
             hit.metadata.update(bg)
         return self._mark_retrieved_text_as_data(kept)
+
+    def _with_segment_rows(
+        self,
+        cur: Any,
+        rows: list[dict[str, Any]],
+        query_literal: str,
+        *,
+        db_tenant_id: Any,
+        branch: str,
+        max_trust: int,
+        max_sensitivity: int,
+        include_quarantined: bool,
+        k: int,
+    ) -> list[dict[str, Any]]:
+        """Add each dense evidence row's best segment, plus rows found only through a segment.
+
+        The segment's parent passes the same row filters as the query above; the caller
+        applies the same custody checks, so a segment can only rank a row it may rank.
+        """
+        if not self._table_exists(cur, "evidence_segment_vectors"):
+            return rows
+        self._execute_hot_query(
+            cur,
+            """
+            SELECT e.cid, e.branch, e.content, e.content_pointer, e.modality, e.metadata,
+              e.trust_tier, e.sensitivity, e.access_policy, e.actor, e.source_type,
+              e.document_segment_id, e.retired_at, e.created_at, e.metadata->>'_external_user_id' AS user_id,
+              e.embedding_partition, 1.0 - (e.embedding <=> %s::vector) AS score,
+              s.segment_index, s.char_start AS segment_char_start, s.char_end AS segment_char_end,
+              s.segment_score
+            FROM (
+              SELECT DISTINCT ON (cid) cid, segment_index, char_start, char_end, segment_score
+              FROM (
+                SELECT cid, segment_index, char_start, char_end,
+                  1.0 - (embedding <=> %s::vector) AS segment_score
+                FROM evidence_segment_vectors
+                WHERE tenant_id = %s AND branch = %s
+                ORDER BY embedding <=> %s::vector
+                LIMIT %s
+              ) nearest
+              ORDER BY cid, segment_score DESC, segment_index
+            ) s
+            JOIN evidence e ON e.tenant_id = %s AND e.branch = %s AND e.cid = s.cid
+            WHERE e.erased = false AND e.retired_at IS NULL
+              AND e.trust_tier <= %s AND e.sensitivity <= %s
+              AND (%s OR NOT (e.metadata ? 'quarantine_reason'))
+              AND NOT (
+                e.metadata ? 'summary'
+                AND (
+                  lower(coalesce(e.metadata->'summary'->>'status', '')) IN ('retired', 'superseded', 'stale')
+                  OR COALESCE((e.metadata->'summary') ? 'retired_at', false)
+                  OR COALESCE((e.metadata->'summary') ? 'superseded_by', false)
+                )
+              )
+              AND e.embedding IS NOT NULL
+              AND e.embedding_partition <> 'none'
+            """,
+            (
+                query_literal,
+                query_literal,
+                db_tenant_id,
+                branch,
+                query_literal,
+                max(1, k) * 4,
+                db_tenant_id,
+                branch,
+                max_trust,
+                max_sensitivity,
+                include_quarantined,
+            ),
+        )
+        merged = {bytes(row["cid"]): dict(row) for row in rows}
+        for row in cur.fetchall():
+            current = merged.setdefault(bytes(row["cid"]), dict(row))
+            current.update(
+                {key: row[key] for key in ("segment_index", "segment_char_start", "segment_char_end", "segment_score")}
+            )
+        return list(merged.values())
 
     def _synthesized_lexical_hits(
         self,

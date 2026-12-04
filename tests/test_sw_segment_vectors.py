@@ -1,0 +1,205 @@
+"""Per-segment child vectors for long evidence rows, on the Local, SQLite and Postgres engines.
+
+A long row that covers several topics gets one averaged vector, so a fact buried in it is
+out-ranked by short notes that merely share a word. Maintenance now also stores a vector per
+segment (char span) of such rows; the dense channel scores the row as max(own vector, best
+segment), still returning the row itself. Segments die with the row's text or vector.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import uuid
+from dataclasses import replace
+
+import pytest
+
+from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.models import Evidence, Hit
+from mnemosyne.passages import SEGMENT_MAX_CHARS, SEGMENT_MAX_COUNT, SEGMENT_MIN_CHARS, segment_spans
+from mnemosyne.pipeline import _trim_hit_window
+from mnemosyne.retrieval import HashingEmbeddingProvider, LocalSimilarityReranker, RetrievalAdapters
+from mnemosyne.retrieval_maintenance import maintain_retrieval_index
+from mnemosyne.sqlite_engine import SqliteEngine
+from mnemosyne.text import cosine
+
+TARGET = "Garage router admin password: written inside the blue notebook."
+QUERY = "garage router admin password notebook"
+TOPICS = [
+    ["sourdough", "starter", "flour", "hydration", "oven", "crumb", "proofing", "dough", "knead", "loaf"],
+    ["trail", "summit", "backpack", "boots", "ridge", "campsite", "elevation", "compass", "switchback", "tent"],
+    ["budget", "invoice", "mortgage", "savings", "dividend", "portfolio", "taxes", "ledger", "expense", "payroll"],
+]
+EMBEDDER = HashingEmbeddingProvider(dims=1024)  # Postgres stores VECTOR(1024); all engines share it here
+
+
+def _long_row(topic: int) -> str:
+    """Three topics, four paragraphs each (~12k chars); the fact sits inside topic ``topic``."""
+    rng = random.Random(topic)
+    paragraphs = []
+    for index, words in enumerate(TOPICS):
+        vocab = [f"{word}{n}" for word in words for n in range(8)]
+        for part in range(4):
+            paragraph = " ".join(" ".join(rng.sample(vocab, 6)) + "." for _ in range(20))
+            paragraphs.append(paragraph + (" " + TARGET if index == topic and part == 2 else ""))
+    return "\n\n".join(paragraphs)
+
+
+def _adapters() -> RetrievalAdapters:
+    return RetrievalAdapters(embedding=EMBEDDER, reranker=LocalSimilarityReranker(embedding_provider=EMBEDDER))
+
+
+@pytest.fixture(params=["local", "sqlite", "postgres"])
+def engine_and_tenant(request, tmp_path):
+    if request.param == "local":
+        yield LocalMemoryEngine(adapters=_adapters()), "t"
+    elif request.param == "sqlite":
+        engine = SqliteEngine(tmp_path / "store", adapters=_adapters())
+        yield engine, "t"
+        engine.close()
+    else:
+        pytest.importorskip("psycopg")
+        dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+        if not dsn:
+            pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+        from mnemosyne.postgres_engine import PostgresEngine
+
+        yield PostgresEngine(dsn), f"seg-{uuid.uuid4().hex[:10]}"
+
+
+def _segment_rows(engine, tenant: str, cid: str) -> int:
+    if isinstance(engine, LocalMemoryEngine):
+        return len(engine._segment_vectors.get((tenant, "main", cid), []))
+    if isinstance(engine, SqliteEngine):
+        return engine._connect(tenant).execute(
+            "SELECT count(*) FROM evidence_segment_vectors WHERE tenant_id = ? AND cid = ?", (tenant, cid)
+        ).fetchone()[0]
+    from mnemosyne.postgres_engine import _cid_to_bytes, _stable_uuid
+
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, _stable_uuid("tenant", tenant))
+        cur.execute("SELECT count(*) FROM evidence_segment_vectors WHERE cid = %s", (_cid_to_bytes(cid),))
+        return cur.fetchone()[0]
+
+
+def _seed(engine, tenant: str, content: str, **row) -> str:
+    distractors = ["garage", "router", "admin", "password", "notebook"]
+    for i in range(80):
+        engine.append_evidence(Evidence(
+            tenant_id=tenant, user_id="u", actor="user", source_type="chat",
+            content=f"Reminder {i}: the {distractors[i % 5]} needs a look on day {i}.",
+        ))
+    return engine.append_evidence(Evidence(
+        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=content, **row,
+    ))
+
+
+def _filt(tenant: str) -> dict:
+    return {"tenant_id": tenant, "user_id": "u", "principal": "u", "branch": "main", "role": "reader"}
+
+
+def _maintain(engine, tenant: str) -> dict:
+    report = maintain_retrieval_index(engine, tenant, "u", limit=100)
+    again = maintain_retrieval_index(engine, tenant, "u", limit=100)
+    assert again["segments_indexed"] == 0  # nothing left to segment: rows are not re-listed
+    return report
+
+
+def test_segment_spans_keep_rounds_split_logs_and_cap_count():
+    assert segment_spans("x" * (SEGMENT_MIN_CHARS - 1)) == []
+    dialogue = "\n".join(
+        f"User: what about topic {i}? {'detail ' * 20}\nAssistant: answer {i}. {'reply. ' * 50}" for i in range(12)
+    )
+    spans = segment_spans(dialogue)
+    assert [dialogue[s:e].startswith("User: what about topic") for s, e in spans] == [True] * 12
+    assert all(f"answer {i}." in dialogue[s:e] for i, (s, e) in enumerate(spans))  # question stays with answer
+    log = "\n".join(f"2026-01-01 12:00:{i % 60:02d} ERROR worker {i} failed to connect" for i in range(400))
+    for text in (dialogue, log, "word " * 100_000, "y" * 9000):
+        spans = segment_spans(text)
+        assert spans == sorted(spans) and all(0 <= s < e <= len(text) for s, e in spans)
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+        assert len(spans) <= SEGMENT_MAX_COUNT and len(spans) >= 2
+        covered = {i for s, e in spans for i in range(s, e)}
+        assert all(i in covered for i, ch in enumerate(text) if not ch.isspace())
+    assert max(e - s for s, e in segment_spans(log)) <= SEGMENT_MAX_CHARS
+
+
+@pytest.mark.parametrize("topic", [0, 1, 2])
+def test_long_row_ranks_by_its_best_segment_on_every_engine(engine_and_tenant, topic):
+    engine, tenant = engine_and_tenant
+    content = _long_row(topic)
+    cid = _seed(engine, tenant, content)
+    assert _maintain(engine, tenant)["segments_indexed"] == 1
+    assert _segment_rows(engine, tenant, cid) >= 2
+
+    hits = engine.vector_search(QUERY, 20, _filt(tenant))
+    assert hits[0].id == cid and hits[0].kind == "evidence"  # the row is the hit, never a segment
+    segment = hits[0].metadata["dense_segment"]
+    assert TARGET in content[segment["char_start"]:segment["char_end"]]
+    assert hits[0].score == pytest.approx(segment["score"])
+    # Its own vector alone is out-ranked by every one-word reminder.
+    query_vec = EMBEDDER.embed(QUERY)
+    assert cosine(query_vec, EMBEDDER.embed(content)) < min(hit.score for hit in hits[1:6])
+    assert engine.get_evidence(tenant, cid).content == content
+
+
+def test_erasure_and_vector_changes_drop_segments(engine_and_tenant):
+    engine, tenant = engine_and_tenant
+    cid = _seed(engine, tenant, _long_row(1))
+    _maintain(engine, tenant)
+    assert _segment_rows(engine, tenant, cid) >= 2
+    export = json.dumps(engine.export_tenant(tenant), default=str)
+    assert "segment_index" not in export and "dense_segment" not in export  # derived, never exported
+
+    # A new vector for the row (another model) invalidates its segments; maintenance rebuilds them.
+    assert engine.set_evidence_embedding(tenant, cid, EMBEDDER.embed("replacement vector"))
+    assert _segment_rows(engine, tenant, cid) == 0
+    assert maintain_retrieval_index(engine, tenant, "u", limit=100)["segments_indexed"] == 1
+
+    engine.forget(tenant, cid)
+    assert _segment_rows(engine, tenant, cid) == 0
+    assert cid not in [hit.id for hit in engine.vector_search(QUERY, 20, _filt(tenant))]
+
+
+def test_privacy_backfill_that_clears_the_vector_drops_segments(engine_and_tenant):
+    engine, tenant = engine_and_tenant
+    cid = _seed(engine, tenant, _long_row(2))
+    _maintain(engine, tenant)
+    assert _segment_rows(engine, tenant, cid) >= 2
+    assert engine.backfill_evidence_privacy(tenant, cid, ["email"], pii_sensitivity=4)
+    assert _segment_rows(engine, tenant, cid) == 0
+    assert maintain_retrieval_index(engine, tenant, "u", limit=100)["segments_indexed"] == 0
+
+
+def test_rows_that_may_not_be_embedded_get_no_segments(engine_and_tenant):
+    engine, tenant = engine_and_tenant
+    cid = _seed(engine, tenant, _long_row(0), access_policy={"embed_ok": False})
+    maintain_retrieval_index(engine, tenant, "u", limit=100)
+    assert _segment_rows(engine, tenant, cid) == 0
+    assert not engine.set_evidence_segment_vectors(tenant, cid, [(0, 10, EMBEDDER.embed("x"))])
+
+
+def test_segment_spans_must_fit_the_row_and_its_vector_width():
+    engine = LocalMemoryEngine(adapters=_adapters())
+    content = _long_row(0)
+    cid = _seed(engine, "t", content)
+    assert engine.set_evidence_embedding("t", cid, EMBEDDER.embed(content))
+    assert not engine.set_evidence_segment_vectors("t", cid, [(0, len(content) + 1, EMBEDDER.embed("x"))])
+    assert not engine.set_evidence_segment_vectors("t", cid, [(0, 10, [1.0, 0.0])])
+    assert engine.set_evidence_segment_vectors("t", cid, [(0, 10, EMBEDDER.embed(content[:10]))])
+
+
+def test_trim_window_centres_on_the_dense_segment():
+    paragraphs = [f"Paragraph {i} " + " ".join(f"filler{i}x{j}" for j in range(120)) for i in range(8)]
+    text = "\n\n".join(paragraphs)
+    start = text.index("Paragraph 5")
+    hit = Hit(id="c", kind="evidence", tenant_id="t", branch="main", text=text, score=1.0, channel="dense")
+    plain = _trim_hit_window(hit, "unrelated words", max_tokens=200)
+    assert "Paragraph 0" in plain.text  # no term overlap anywhere: the first window wins
+    segment = {"index": 5, "char_start": start, "char_end": start + len(paragraphs[5]), "score": 0.9}
+    located = _trim_hit_window(replace(hit, metadata={"dense_segment": segment}), "unrelated words", max_tokens=200)
+    assert "Paragraph 5" in located.text and located.id == "c"
+    window = located.metadata["text_window"]
+    assert window["char_start"] <= start < window["char_end"]

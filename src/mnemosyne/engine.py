@@ -113,6 +113,7 @@ from mnemosyne.knowledge_pages import (
     validate_knowledge_page_path,
     verify_knowledge_page_acyclic_custody,
 )
+from mnemosyne.passages import SEGMENT_MIN_CHARS
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
@@ -166,7 +167,9 @@ from mnemosyne._engine_common import (
     restated_relation_fold_key,
     apply_retrieval_access_marks,
     assertion_epistemic_metadata,
+    dense_segment_metadata,
     evidence_hit_text,
+    evidence_segments_storable,
     is_textless_media_without_vector,
     register_entity_transition,
     reinstate_after_erasure,
@@ -1880,6 +1883,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self._item_embeddings: dict[tuple[str, str, str, str], list[float]] = {}
         # The vector space each item embedding was written in (embedding_space_id); absent: unstamped.
         self._item_embedding_spaces: dict[tuple[str, str, str, str], str] = {}
+        # Derived per-segment vectors of long embedded evidence, keyed by (tenant_id, branch,
+        # cid): [(index, char_start, char_end, vector)]. Not persisted; maintenance rebuilds them.
+        self._segment_vectors: dict[tuple[str, str, str], list[tuple[int, int, int, list[float]]]] = {}
         self._graph_ppr_auth_memo: OrderedDict[
             tuple[Any, ...], tuple[Any, ...]
         ] = OrderedDict()
@@ -3316,6 +3322,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self.evidence = {
             self._evidence_key(ev.tenant_id, ev.branch, ev.cid or ""): ev
             for ev in (Evidence.from_dict(item) for item in data.get("evidence", []))
+        }
+        # Another process may have erased a row or cleared its vector: its segments go too.
+        self._segment_vectors = {
+            key: rows
+            for key, rows in self._segment_vectors.items()
+            if evidence_segments_storable(
+                self.evidence.get(self._evidence_key(*key)),
+                [(start, end, vector) for _, start, end, vector in rows],
+            )
         }
         self.assertions = {
             self._branch_key(item.tenant_id, item.branch, item.id): _share_sources(item)
@@ -4755,6 +4770,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
                 self._persist_source_change((tenant_id, "evidence", branch, cid))
                 return False
+            if ev.embedding != list(embedding):
+                # A new vector may be another model's: its segments go, as the SQL triggers do.
+                self._segment_vectors.pop((tenant_id, branch, cid), None)
             ev.embedding = list(embedding)
             ev.metadata = dict(ev.metadata)
             ev.metadata["embedding_partition"] = vector_partition_for_item(
@@ -4798,6 +4816,37 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._item_embedding_spaces[emb_key] = space
         else:
             self._item_embedding_spaces.pop(emb_key, None)
+    def set_evidence_segment_vectors(
+        self,
+        tenant_id: str,
+        cid: str,
+        segments: Sequence[tuple[int, int, list[float]]],
+        branch: str = "main",
+        *,
+        actor: str = "consolidation",
+        source: str = "embedder",
+    ) -> bool:
+        """Replace an embedded row's per-segment vectors: ``(char_start, char_end, vector)``."""
+        with self._source_operation(tenant_id, branch):
+            ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
+            if not evidence_segments_storable(ev, segments):
+                return False
+            self._segment_vectors[(tenant_id, branch, cid)] = [
+                (index, int(start), int(end), [float(v) for v in vector])
+                for index, (start, end, vector) in enumerate(segments)
+            ]
+            self._audit(
+                tenant_id,
+                actor,
+                "set_evidence_segment_vectors",
+                cid,
+                {"branch": branch, "segments": len(segments), "embedding_dims": len(ev.embedding)},
+                source=source,
+                trust_tier=ev.trust_tier,
+                capability_tags=ev.capability_tags,
+            )
+            self._persist_source_change((tenant_id, "evidence", branch, cid))
+            return True
 
     def _sources_allow_embedding(
         self, tenant_id: str, branch: str, source_cids: list[str]
@@ -5089,6 +5138,38 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     )
                 )
 
+            seg_targets: list[dict[str, Any]] = []
+            for ev in sorted(
+                self.evidence.in_branch(tenant_id, branch).values(),
+                key=lambda item: ((item.cid or "") < start, item.cid or ""),
+            ):
+                if len(seg_targets) >= cap:
+                    break
+                if (
+                    ev.tenant_id != tenant_id
+                    or ev.branch != branch
+                    or ev.erased
+                    or ev.retired_at is not None
+                    or not ev.embedding
+                    or ev.modality != "text"
+                    or ev.source_type in OPERATIONAL_SOURCE_TYPES
+                    or is_retired_summary_metadata(ev.metadata)
+                    or len(ev.content or "") < SEGMENT_MIN_CHARS
+                    or (tenant_id, branch, ev.cid) in self._segment_vectors
+                    or not may_embed_item(
+                        sensitivity=int(ev.sensitivity),
+                        access_policy=ev.access_policy,
+                        erased=ev.erased,
+                    )
+                ):
+                    continue
+                seg_targets.append(
+                    format_unembedded_target(
+                        "evidence",
+                        {"cid": ev.cid, "user_id": ev.user_id, "source_type": ev.source_type},
+                    )
+                )
+
             as_targets: list[dict[str, Any]] = []
             for assertion in sorted(
                 self.assertions.in_branch(tenant_id, branch).values(),
@@ -5204,6 +5285,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
             return {
                 "evidence": ev_targets,
+                "evidence_segments": seg_targets,
                 "assertions": as_targets,
                 "observations": obs_targets,
                 "preferences": pref_targets,
@@ -5332,6 +5414,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             ev.metadata = plan.metadata
             if plan.clear_embedding:
                 ev.embedding = None
+                self._segment_vectors.pop((tenant_id, branch, cid), None)
             self._audit(
                 tenant_id,
                 actor,
@@ -5841,7 +5924,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     hit.metadata["quantized_prefilter"] = q_mode
                     hit.metadata.update(bg)
                     hits.append(hit)
-                return self._mark_retrieved_text_as_data(hits[:k])
+                hits = self._merge_dense_segments(query_vec, hits, filt, self._segment_vectors)
+                return self._mark_retrieved_text_as_data(
+                    sorted(hits, key=lambda item: item.score, reverse=True)[:k]
+                )
         if text_kernels.NATIVE is not None and not hashing_provider:
             # Batched fast path: embedding acquisition stays per-hit in Python
             # (same security-gated _embedding_for_hit call, same metadata side
@@ -5914,6 +6000,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             kind=hit.kind, base_channel=base
                         )
                         hits.append(hit)
+                hits = self._merge_dense_segments(
+                    query_vec, hits, filt, self._segment_vectors, templates
+                )
                 if not self.adapters.embed_missing_on_read:
                     from .dense_projection import expand_source_vectors
                     hits = self._dedup_expanded_hits(
@@ -5941,6 +6030,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         kind=hit.kind, base_channel=base
                     )
                     hits.append(hit)
+        hits = self._merge_dense_segments(query_vec, hits, filt, self._segment_vectors)
         if not self.adapters.embed_missing_on_read:
             from .dense_projection import expand_source_vectors
             hits = self._dedup_expanded_hits(
@@ -5951,6 +6041,83 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         for hit in kept:
             hit.metadata.update(bg)
         return self._mark_retrieved_text_as_data(kept)
+
+    def _merge_dense_segments(
+        self,
+        query_vec: list[float],
+        hits: list[Hit],
+        filt: dict[str, Any],
+        segments: Mapping[tuple[str, str, str], list[tuple[int, int, int, list[float]]]],
+        templates: Sequence[Hit] | None = None,
+    ) -> list[Hit]:
+        """Score each long evidence row as max(its own vector, its best segment vector).
+
+        The row stays the hit (segments are never cited or returned on their own), and
+        ``metadata["dense_segment"]`` says where its best segment sits.
+        """
+        if not segments or not self.adapters.reuse_stored_embeddings:
+            return hits
+        templates = self._candidate_templates(filt) if templates is None else templates
+        finish = getattr(templates, "finish", None)
+        scored: list[tuple[Hit, tuple[int, int, int, list[float]]]] = []
+        for template in templates:
+            rows = (
+                segments.get((template.tenant_id, template.branch, template.id))
+                if template.kind == "evidence"
+                else None
+            )
+            if rows and self._segment_vectors_usable(template, filt):
+                scored.extend((template, row) for row in rows if len(row[3]) == len(query_vec))
+        if not scored:
+            return hits
+        vectors = [row[3] for _, row in scored]
+        scores = (
+            text_kernels.NATIVE.dense_scan(query_vec, vectors)
+            if text_kernels.NATIVE is not None
+            else [cosine(query_vec, vector) for vector in vectors]
+        )
+        best: dict[tuple[str, str, str], tuple[float, Hit, tuple[int, int, int, list[float]]]] = {}
+        for (template, row), score in zip(scored, scores, strict=True):
+            key = (template.tenant_id, template.branch, template.id)
+            if score > 0 and score > best.get(key, (0.0,))[0]:
+                best[key] = (score, template, row)
+        kept = {(hit.tenant_id, hit.branch, hit.id): hit for hit in hits if hit.kind == "evidence"}
+        merged = list(hits)
+        for key, (score, template, (index, start, end, _)) in best.items():
+            hit = kept.get(key)
+            if hit is None:
+                hit = _clone_candidate_hit(template)
+                if finish is not None:
+                    hit = finish(hit, template)
+                hit.metadata["stored_embedding_used"] = True
+                hit.score = 0.0
+                hit.channel = scored_channel_for_hit(kind=hit.kind, base_channel="dense_hash")
+                merged.append(hit)
+            hit.score = max(hit.score, score)
+            hit.metadata["dense_segment"] = dense_segment_metadata(index, start, end, score)
+        return merged
+
+    def _segment_vectors_usable(self, hit: Hit, filt: dict[str, Any]) -> bool:
+        """Segment vectors rank only where the row's own stored vector may, and never for a
+        caller who reads the row redacted (a segment would point at the hidden text)."""
+        ev = self._evidence_row(hit.tenant_id, hit.branch, hit.id)
+        if not (ev and ev.embedding and evidence_current_for_context(ev, filt)):
+            return False
+        decision = may_read_item(
+            item_tenant_id=ev.tenant_id,
+            sensitivity=int(ev.sensitivity),
+            access_policy=ev.access_policy,
+            context=filt,
+            policy_max_sensitivity=self.policy.max_sensitivity,
+            status="active",
+            erased=ev.erased,
+        )
+        return not decision.redacted and may_use_stored_embedding(
+            decision=decision,
+            sensitivity=int(ev.sensitivity),
+            access_policy=ev.access_policy,
+            embedding_partition=ev.metadata.get("embedding_partition"),
+        )
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
         """Every source passage ``filt`` may read, as memoized read-only rows - clone to change."""
@@ -7505,6 +7672,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         derived.embedding = None
                         derived.metadata = erased_metadata(derived.metadata)
                         self._temporal_anchors_cache().pop(dkey, None)
+            for erased_cid in (cid, *derived_cids):
+                self._segment_vectors.pop((tenant_id, branch, erased_cid), None)
             for retained_cid, metadata in retained_derived.items():
                 retained = self.evidence.get(
                     self._evidence_key(tenant_id, branch, retained_cid)

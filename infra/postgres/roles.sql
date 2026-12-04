@@ -85,6 +85,9 @@ GRANT DELETE ON entity_aliases TO mnemosyne_app;
 -- runtime_jobs is an operational queue, not memory: a worker on the app role
 -- deletes each job it finishes, so job results never outlive a forget.
 GRANT DELETE ON runtime_jobs TO mnemosyne_app;
+-- Segment vectors are derived from evidence and die with it: the evidence FK
+-- cascade and the erasure trigger delete them as this group. Not evidence itself.
+GRANT DELETE ON evidence_segment_vectors TO mnemosyne_app;
 -- Audit rows are append-only even for write-capable runtime roles; schema.sql
 -- installs the BEFORE UPDATE/DELETE trigger that enforces this at execution.
 REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM mnemosyne_app, mnemosyne_consolidator;
