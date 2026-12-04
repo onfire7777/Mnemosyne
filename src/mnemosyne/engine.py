@@ -155,6 +155,7 @@ from mnemosyne._engine_common import (
     register_entity_transition,
     route as route,
     upsert_assertion_transition,
+    writer_metadata,
 )
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
@@ -6260,6 +6261,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         "reality_class": self._classify_evidence_reality(ev),
                         "graph_lifted_from_relation": rel.id,
                         "privacy": ev_privacy,
+                        **writer_metadata(ev.metadata),
                         **_candidate_time_metadata(
                             ev.created_at,
                             ev.metadata,
@@ -8286,6 +8288,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     access_policy=ev.access_policy,
                 ),
                 "privacy": privacy_metadata,
+                **writer_metadata(ev.metadata),
                 **_candidate_time_metadata(
                     ev.created_at,
                     ev.metadata,

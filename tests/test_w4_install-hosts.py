@@ -87,3 +87,37 @@ def test_connect_updates_its_own_moved_launcher_and_keeps_policy_and_agent(tmp_p
         with pytest.raises(ValueError, match="already has a different configuration"):
             install_client(client, executable, args, path=cfg)
     assert cfg.read_bytes() == before
+
+
+def test_search_hits_name_the_writer_and_sessions_cannot_spoof_it(tmp_path):
+    pytest.importorskip("mcp")
+    import asyncio
+
+    from mcp_types import CallToolRequestParams
+
+    from mnemosyne.mcp_server import MnemosyneMcpServer
+    from mnemosyne.owner_mcp import build_owner_sdk_server
+    from mnemosyne.security import SessionIdentity
+
+    profile = initialize_profile(tmp_path / "profile.json", user="lee")
+
+    def call(agent, name, arguments):
+        identity = profile.session(agent)
+        server = build_owner_sdk_server(lambda _ctx, _name: identity, backend="sqlite", store_path=profile.store)
+        try:
+            result = asyncio.run(server.mnemosyne_call_tool(None, CallToolRequestParams(name=name, arguments=arguments)))
+            assert not result.is_error, result.content
+            return result.structured_content
+        finally:
+            server.mnemosyne_mcp_facade.close()
+
+    call("claude-code", "capture", {"content": "The Juniper kiln fires on Tuesdays.", "actor": "user"})
+    for lean in (True, False):
+        hits = call("codex", "search", {"query": "Juniper kiln", "lean": lean})["hits"]
+        assert hits and hits[0]["metadata"]["agent_id"] == "claude-code"
+
+    server = object.__new__(MnemosyneMcpServer)
+    session = SessionIdentity("t", "lee", "agent", 1, agent_id="codex", session_id="s")
+    assert server._bind_session_identity("capture", {"metadata": {}}, session)["metadata"]["agent_id"] == "codex"
+    with pytest.raises(PermissionError, match="agent mismatch"):
+        server._bind_session_identity("capture", {"metadata": {"agent_id": "claude-code"}}, session)

@@ -68,7 +68,8 @@ def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_p
                 recalled = (await peer.call_tool("get", {"id": cid})).structured_content["record"]
                 assert (recalled["content"], recalled["user_id"], recalled["source_identity"]) == (fact, "lee", writer)
                 hits = (await peer.call_tool("search", {"query": query, "lean": True})).structured_content["hits"]
-                assert any(hit["id"] == cid and cid in hit["provenance"] for hit in hits)
+                assert any(hit["id"] == cid and cid in hit["provenance"] and hit["metadata"]["agent_id"] == writer
+                           for hit in hits)
             wrong_owner = await sessions[0].call_tool("capture", {"content": "blocked", "user_id": "other"})
             assert wrong_owner.is_error
             repeated = await sessions[0].call_tool("capture", {"content": facts[0], "actor": "user"})

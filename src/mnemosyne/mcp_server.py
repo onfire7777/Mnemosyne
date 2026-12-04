@@ -608,6 +608,9 @@ class MnemosyneMcpServer:
             if not identity.agent_id:
                 raise PermissionError("session agent identity required")
             self._bind_string_claim(arguments, "agent_id", identity.agent_id, "agent")
+        if name in ("capture", "ingest") and identity.agent_id and isinstance(arguments.get("metadata"), dict):
+            # Search hits show metadata.agent_id as the writer, so a session may only record its own.
+            self._bind_string_claim(arguments["metadata"], "agent_id", identity.agent_id, "agent")
         if "session_id" in parameter_names and not (
             name in _SESSION_OPT_IN_TOOLS and arguments.get("session_id") in (None, "")
         ):

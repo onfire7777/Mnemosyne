@@ -55,6 +55,7 @@ from mnemosyne._engine_common import (
     _to_utc_opt,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
+    writer_metadata,
 )
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
@@ -5962,6 +5963,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 row, metadata
                             ),
                             "privacy": privacy_metadata,
+                            **writer_metadata(metadata),
                             **time_meta,
                         }
                         if isinstance(metadata.get("summary"), dict):
@@ -6354,6 +6356,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             row, metadata
                         ),
                         "privacy": privacy_metadata,
+                        **writer_metadata(metadata),
                         **_candidate_time_metadata(
                             row.get("created_at"),
                             metadata,
@@ -6519,6 +6522,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             row, metadata
                         ),
                         "privacy": privacy_metadata,
+                        **writer_metadata(metadata),
                         **_candidate_time_metadata(
                             row.get("created_at"),
                             metadata,
@@ -9674,6 +9678,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 row, metadata
                             ),
                             "privacy": privacy_metadata,
+                            **writer_metadata(metadata),
                             **time_meta,
                         }
                         if isinstance(metadata.get("summary"), dict):
