@@ -266,7 +266,18 @@ def supervise(payload, *, local_only=False):
     payload = {**payload, "_hook_diagnostic_id": uuid4().hex}
     command = [sys.executable, str(Path(__file__).resolve()), "--child"]
     event = payload.get("hook_event_name")
-    deadline = 1.8 if event == "SessionEnd" else 8.0
+    if event == "SessionEnd":
+        # The host uses no SessionEnd reply and kills slow hooks: finish capture and
+        # end_session in a detached child; the worker's recovery retries any failure.
+        import subprocess
+        environment = dict(os.environ, MNEMOSYNE_INTERACTIVE_READ="1", MNEMOSYNE_PROVIDER_TIMEOUT="2.5")
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, env=environment, start_new_session=True)
+        payload.pop("_hook_diagnostic_id")
+        child.stdin.write(json.dumps(payload).encode())
+        child.stdin.close()
+        return {}
+    deadline = 8.0
     if local_only and event in {"UserPromptSubmit", "HostCapabilities"}:
         response, execution = _run_local_fallback(command, payload)
     else:

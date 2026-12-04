@@ -56,3 +56,45 @@ def test_stop_between_steering_messages_adds_only_the_new_exchange(tmp_path):
     host.event("Stop", transcript_path=str(_steered_transcript(tmp_path, [*second, ("final", "bumped")])))
     assert len(host.episodes()) == 2
     assert any("bump the version" in text for text in _user_texts(host))
+
+
+def test_worker_finishes_a_session_end_that_the_hook_could_not(tmp_path):
+    import os
+
+    host = LocalHost(tmp_path)
+    transcript = _steered_transcript(tmp_path, [("user", "ship it"), ("final", "shipped")])
+    host.event("Stop", transcript_path=str(transcript))
+    path = next((tmp_path / "state").glob("session-*.json"))
+    state = json.loads(path.read_text())
+    path.write_text(json.dumps({**state, "end_requested": True}))  # the killed SessionEnd hook
+    host.adapter.recover_completed()
+    assert json.loads(path.read_text()).get("ended_at")
+    os.utime(path, (0, 0))
+    assert host.adapter.recover_completed()["gc_sessions"] == 1
+
+
+def test_session_end_hook_detaches_its_child(tmp_path, monkeypatch):
+    import importlib.util
+    import subprocess
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "runtime", SimpleNamespace(
+        STATE=tmp_path, TENANT="t", USER="u", invoke=None, locked=None, open_facade=None))
+    source = Path(__file__).resolve().parents[1] / "integrations/codex/hook.py"
+    spec = importlib.util.spec_from_file_location("isolated_codex_hook_w3", source)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    started = []
+
+    class Child:
+        def __init__(self, command, **kwargs):
+            self.stdin = SimpleNamespace(write=lambda data: started.append((kwargs, json.loads(data))),
+                                         close=lambda: None)
+
+    monkeypatch.setattr(subprocess, "Popen", Child)
+    assert hook.supervise({"hook_event_name": "SessionEnd", "session_id": "session"}) == {}
+    kwargs, payload = started[0]
+    assert kwargs["start_new_session"] and payload == {"hook_event_name": "SessionEnd", "session_id": "session"}
+    assert not (tmp_path / "host-attempts.jsonl").exists()

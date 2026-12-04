@@ -1436,7 +1436,8 @@ class CodexAdapter:
                 observed = set(state.get("observed_turns", {}))
                 skipped = set(state.get("skipped_legacy_turns", {}))
                 has_unobserved = any(turn["turn_id"] not in observed | skipped for turn in turns)
-                if not late and not state.get("pending_observations") and not has_unobserved:
+                end_unfinished = state.get("end_requested") and not state.get("ended_at")
+                if not late and not state.get("pending_observations") and not has_unobserved and not end_unfinished:
                     if (
                         max_age_seconds is not None
                         and report["gc_sessions"] < 64
