@@ -71,6 +71,13 @@ contradictions, and two growth questions retrieve direct supporting evidence
 that the interrupted baseline missed. The write-gating receipt also lists the
 observation synthesizer among the skipped passes for data-only sources.
 
+synthetic-growth and synthetic-conflicts were refreshed on 4 Dec 2026 for the deliberate
+ranking changes of mem/pipeline-ranking, after exact thin/full agreement. Only query
+retrieval output moved (no decision, state, open relation or abstention): the local
+reranker scores its lexical half with candidate-pool BM25, evidence activation reads its
+ledger time on a 60-day recency scale, and relations restating an assertion fold into it
+(``fact_restatements_collapsed``).
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
