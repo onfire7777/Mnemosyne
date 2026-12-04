@@ -1260,15 +1260,21 @@ class GroundedAnswerOrchestrator:
                     )
                 raw = self.engine.get_evidence(context.tenant_id, cid, context.branch)
                 if (
+                    raw is not None
+                    and raw.cid == cid
+                    and context.as_of is not None
+                    and raw.created_at > context.as_of
+                ):
+                    continue  # written after as_of: outside the historical read, not drift
+                if (
                     raw is None
                     or raw.cid != cid
                     or raw.tenant_id != context.tenant_id
                     or raw.branch != context.branch
                     or raw.erased
-                    or (context.as_of is not None and raw.created_at > context.as_of)
                 ):
                     if referenced is None:
-                        continue  # whole-scope scan: a row outside as_of is skipped, not drift
+                        continue
                     raise LookupError("authorized evidence is no longer active")
                 authorized = dict(row)
                 start, end = 0, len(content)

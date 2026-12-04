@@ -147,3 +147,21 @@ def test_role_llm_reader_drops_unplaceable_quotes_only(monkeypatch):
     ]})
     assert role_llm.grounded_reader(payload)["claims"] == [
         {"spans": [{"cid": "cid-1", "quote": "Launch is on Friday."}]}]
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_reflect_as_of_skips_memories_written_later(kind, tmp_path):
+    from datetime import UTC, datetime
+
+    engine = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path / "s")
+    _seed(engine, "Ada owns project Zephyr.", created_at=datetime(2026, 1, 1, tzinfo=UTC))
+    _seed(engine, "Project Zephyr launches Friday.", created_at=datetime(2026, 1, 2, tzinfo=UTC))
+    later = _seed(engine, "Project Zephyr launches Monday after the slip.",
+                  created_at=datetime(2026, 6, 1, tzinfo=UTC))
+    tools = MemoryTools(engine, grounded_provider_factory=FixtureProvider)
+    question = "When does Ada's project launch?"
+    assert tools.reflect("t", question, user_id="u")["answer"] == "Friday"
+    past = tools.reflect("t", question, user_id="u", as_of="2026-03-01T00:00:00+00:00")
+    assert past["abstained"] is False and past["answer"] == "Friday"
+    assert all(later not in hop["retrieved_cids"] for hop in past["hops"])
+    assert tools.reflect("t", question, user_id="u", as_of="2025-12-01T00:00:00+00:00")["abstained"] is True
