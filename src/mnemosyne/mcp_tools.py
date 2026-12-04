@@ -55,7 +55,9 @@ from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.security import SecurityPolicy, SessionIdentity, TrustTier, WriteRole
 from mnemosyne.source_truth import apply_markdown_git_source
 from mnemosyne.text import tokenize
-from mnemosyne.user_model import UserMemoryKind, UserMistakeEvent, UserModel, UserModelEntry, correction_kind
+from mnemosyne.user_model import (
+    _INTERNAL_SCOPE_KEYS, UserMemoryKind, UserMistakeEvent, UserModel, UserModelEntry, correction_kind,
+)
 
 
 _DEFERRED_PROFILE_ERASURE: ContextVar[Any] = ContextVar("deferred_profile_erasure", default=None)
@@ -3538,6 +3540,7 @@ class MemoryTools:
         source_evidence_cids: list[str] | None = None,
         role: WriteRole = "agent",
         source_trust_tier: int | None = None,
+        session_identity: SessionIdentity | None = None,
     ) -> dict[str, Any]:
         confidence = _require_unit_interval(confidence, field="confidence")
         memory_kind = UserMemoryKind(kind)
@@ -3565,6 +3568,11 @@ class MemoryTools:
                 role=role,
                 source_trust_tier=source_trust_tier if source_trust_tier is not None else int(TrustTier.NORMAL),
             )
+        # Corroboration counters are server-side state: a caller cannot claim sessions it never had.
+        scope = {key: value for key, value in (scope or {}).items()
+                 if key.startswith("_") or key not in _INTERNAL_SCOPE_KEYS}
+        if session_identity is not None and session_identity.session_id:
+            scope["independent_sessions"] = [session_identity.session_id]
         self._refresh_user_model()
         entry_id = self.user_model.add_entry(
             UserModelEntry(
@@ -3572,7 +3580,7 @@ class MemoryTools:
                 user_id=user_id,
                 kind=memory_kind,
                 statement=statement,
-                scope=scope or {},
+                scope=scope,
                 confidence=confidence,
                 exceptions=exceptions or {},
                 source_evidence_cids=source_evidence_cids or [],
@@ -3648,6 +3656,7 @@ class MemoryTools:
             source_evidence_cids=source_evidence_cids,
             role=session_identity.role if session_identity else "agent",
             source_trust_tier=session_identity.source_trust_tier if session_identity else int(TrustTier.USER_AUTHORED),
+            session_identity=session_identity,
         )
 
     def profile_correct(

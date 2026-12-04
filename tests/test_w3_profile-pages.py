@@ -142,3 +142,36 @@ def test_knowledge_page_list_filters_tags_and_prefix_before_limit(engine):
     assert [p.page_id for p in pages] == ["kp-08", "kp-09", "kp-10"]
     assert [p.page_id for p in engine.knowledge_page_list("t", path_prefix="b", status="all", limit=2)] == [
         "kp-08", "kp-09"]
+
+
+def test_repeated_inference_never_becomes_a_stated_preference():
+    from mnemosyne.security import SessionIdentity
+    from mnemosyne.user_model import UserMemoryKind, UserModel, UserModelEntry, effective_authority
+
+    model = UserModel()
+    model.add_entry(UserModelEntry("t", "u", UserMemoryKind.EXPLICIT_PREFERENCE, "Prefers detailed answers."))
+    for cid in ("c1", "c2", "c3"):
+        entry_id = model.add_entry(UserModelEntry("t", "u", UserMemoryKind.INFERRED_PREFERENCE,
+                                                  "Prefers terse answers.", confidence=0.55,
+                                                  source_evidence_cids=[cid]))
+    inferred = model.entries[entry_id]
+    assert inferred.kind is UserMemoryKind.INFERRED_PREFERENCE
+    assert effective_authority(inferred) < 3.0  # three ids from one session are not independent
+    packet = model.context_packet("t", "u", {})
+    assert [e["statement"] for e in packet["authoritative"]] == ["Prefers detailed answers."]
+
+    for session in ("s2", "s3"):
+        inferred.scope.setdefault("independent_sessions", ["s1"])
+        model.corroborate_entry(inferred, "", session)
+    assert inferred.kind is UserMemoryKind.INFERRED_PREFERENCE and inferred.confidence >= 0.85
+    assert 3.0 <= effective_authority(inferred) < 4.0
+
+    # Corroboration counters are not caller-supplied.
+    tools = MemoryTools(LocalMemoryEngine())
+    forged = tools.profile_propose_inference(
+        "t", "u", "Prefers dark mode.", context={"corroboration_count": 50, "independent_sessions": ["a", "b", "c"]})
+    assert set(tools.user_model.entries[forged["id"]].scope) == set()
+    assert effective_authority(tools.user_model.entries[forged["id"]]) < 1.0
+    signed = SessionIdentity("t", "u", "agent", 0, session_id="sess-1")
+    tools.profile_propose_inference("t", "u", "Prefers dark mode.", session_identity=signed)
+    assert tools.user_model.entries[forged["id"]].scope["independent_sessions"] == ["sess-1"]

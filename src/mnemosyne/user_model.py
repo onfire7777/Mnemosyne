@@ -133,8 +133,8 @@ def _corroboration_count(entry: UserModelEntry) -> int:
         if isinstance(sessions_raw, (list, tuple, set))
         else 0
     )
-    stored_count = int((entry.scope or {}).get("corroboration_count", 0) or 0)
-    return max(unique_cids, unique_sessions, stored_count)
+    # Evidence ids from one session are not independent: they reach the two-source tier at most.
+    return max(min(unique_cids, 2), unique_sessions)
 
 
 def corroborate_entry(
@@ -148,10 +148,11 @@ def corroborate_entry(
 
     Tracks independent ``source_evidence_cids`` and ``scope["independent_sessions"]``.
     When an ``INFERRED_PREFERENCE`` or ``SITUATIONAL_PREFERENCE`` is corroborated
-    across ``>= 3`` independent sources/sessions, ``confidence`` increases
+    across ``>= 3`` independent sessions, ``confidence`` increases
     monotonically (up to ``0.95``) and ``effective_authority(entry)`` graduates
-    toward ``EXPLICIT_PREFERENCE`` authority (or promotes ``entry.kind`` to
-    ``EXPLICIT_PREFERENCE`` when ``auto_graduate=True``).
+    toward, but stays below, ``EXPLICIT_PREFERENCE`` authority. The kind never
+    changes: only the user stating it makes an entry explicit. ``auto_graduate``
+    is accepted for compatibility and ignored.
     """
 
     if entry.scope is None:
@@ -159,7 +160,6 @@ def corroborate_entry(
     if entry.source_evidence_cids is None:
         entry.source_evidence_cids = []
 
-    prev_count = _corroboration_count(entry)
     added_new_source = False
 
     clean_cid = (evidence_cid or "").strip()
@@ -180,11 +180,7 @@ def corroborate_entry(
     if sessions or clean_session:
         entry.scope["independent_sessions"] = sessions
 
-    count = max(
-        len(dict.fromkeys(c for c in entry.source_evidence_cids if c)),
-        len(dict.fromkeys(sessions)),
-        prev_count + (1 if added_new_source and prev_count == 0 else 0),
-    )
+    count = _corroboration_count(entry)
     entry.scope["corroboration_count"] = count
 
     # Monotonic confidence increase with each corroboration up to 0.95
@@ -198,14 +194,6 @@ def corroborate_entry(
         entry.confidence = round(min(0.95, max(entry.confidence + increment, target_conf)), 4)
     elif added_new_source:
         entry.confidence = round(min(0.95, max(entry.confidence, 0.72)), 4)
-
-    if (
-        auto_graduate
-        and count >= 3
-        and entry.kind in (UserMemoryKind.INFERRED_PREFERENCE, UserMemoryKind.SITUATIONAL_PREFERENCE)
-    ):
-        entry.scope.setdefault("graduated_from", entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind))
-        entry.kind = UserMemoryKind.EXPLICIT_PREFERENCE
 
     return entry
 
@@ -228,7 +216,8 @@ def effective_authority(entry: UserModelEntry) -> float:
             conf_factor = min(1.0, max(0.85, entry.confidence / 0.85))
             extra_sources = min(4, count - 3)
             grad_progress = min(1.0, (0.88 + 0.03 * extra_sources) * conf_factor)
-            return round(base + (explicit_auth - base) * grad_progress, 4)
+            # An inference never outranks what the user stated outright.
+            return round(min(base + (explicit_auth - base) * grad_progress, explicit_auth - 0.1), 4)
         if count == 2:
             conf_factor = min(1.0, max(0.5, entry.confidence / 0.85))
             return round(base + (explicit_auth - base) * 0.42 * conf_factor, 4)
