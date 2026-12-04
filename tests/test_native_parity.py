@@ -65,6 +65,7 @@ def test_hashing_embedding_golden_examples_bit_identical():
         ("alpha beta", 8),
         ("alpha alpha alpha", 16),  # repeated token accumulation order
         ("v1.2.3 data-only token-with/slash instructions.", 16),
+        ("see /srv/app/worker/queue_consumer.py https://github.com/acme/widget/pull/4182 localhost:8443", 64),
         ("The THE the", 256),  # lower() folding into one bucket
     ]
     for text, dims in cases:
@@ -87,6 +88,8 @@ def test_tokenize_golden_examples():
         "http://a.b/c d-e- -f .g. :::",
         "a....b ++c++ -- ../..",  # strip-to-empty and edge punctuation
         "MiXeD_Case:token+one/two.three-",
+        "see /Users/dev/acme/tests/test_invoice_rounding.py and https://github.com/acme/widget/pull/4182",
+        "localhost:8443 at 10:30 on 12/04/2026 ratio 16:9",
     ]
     for text in cases:
         assert dispatched_tokenize(text) == tokenize(text)

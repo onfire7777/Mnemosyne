@@ -16,12 +16,12 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
-use crate::tokenize::for_each_term;
+use crate::tokenize::{for_each_sub_term, for_each_term};
 
 type Blake2b128 = Blake2b<U16>;
 
 const SIDECAR_MAGIC: &[u8; 4] = b"MNPB";
-const SIDECAR_VERSION: u32 = 2;
+const SIDECAR_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Digest & Unicode-aware tokenizer (parity with mnemosyne.text._tokenize_pure)
@@ -108,15 +108,7 @@ fn for_each_term_any(text: &str, mut f: impl FnMut(&str)) {
             continue;
         }
         f(&buf);
-        if buf.contains('-') {
-            let owned = buf.clone();
-            for part in owned.split('-') {
-                let cleaned = part.trim_matches(|c| matches!(c, '.' | '/' | ':' | '+' | '-'));
-                if !cleaned.is_empty() && cleaned != owned {
-                    f(cleaned);
-                }
-            }
-        }
+        for_each_sub_term(&buf, &mut f);
     }
 }
 

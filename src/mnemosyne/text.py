@@ -44,6 +44,25 @@ _UNICODE_TOKEN_RE = re.compile(rf"(?=\w)[{_CJK}]|[^\W{_CJK}](?:[^\W{_CJK}]|[:+./
 _ACCENT_RE = re.compile("(?<=[a-z])[\u0300-\u036f]+")  # Latin only: Cyrillic й is not и
 
 
+_SUB_TERM_SPLIT_RE = re.compile(r"[-/:]")
+
+
+def _sub_terms(token: str) -> list[str]:
+    """Hyphen parts, plus '/' and ':' parts of tokens with a letter (paths, URLs, host:port).
+
+    Mirrored by Rust ``tokenize::for_each_term`` and ``passage_bm25::for_each_term_any``.
+    Letterless tokens ("10:30", "12/04/2026") and '.' ("v1.2.3", "main.py") never split.
+    Stored hashing vectors of path/URL rows drift until re-embedded; lexical/BM25 still reach them.
+    """
+    if ("/" in token or ":" in token) and any("a" <= c <= "z" for c in token):
+        parts = _SUB_TERM_SPLIT_RE.split(token)
+    elif "-" in token:
+        parts = token.split("-")
+    else:
+        return []
+    return [c for c in (part.strip("./:+-") for part in parts) if c and c != token]
+
+
 def _tokenize_pure(text: str) -> list[str]:
     # Strip trailing/leading sentence punctuation so e.g. "instructions." matches
     # the query "instructions", while keeping internal dots/hyphens/slashes that
@@ -60,11 +79,7 @@ def _tokenize_pure(text: str) -> list[str]:
         token = matched.lower().strip("./:+-")
         if token:
             tokens.append(token)
-            if "-" in token:
-                for part in token.split("-"):
-                    cleaned = part.strip("./:+-")
-                    if cleaned and cleaned != token:
-                        tokens.append(cleaned)
+            tokens.extend(_sub_terms(token))
     return tokens
 
 
@@ -123,11 +138,7 @@ def _tokenize_native_ascii(ascii_text: str) -> list[str]:
     tokens: list[str] = []
     for t in raw:
         tokens.append(t)
-        if "-" in t:
-            for part in t.split("-"):
-                cleaned = part.strip("./:+-")
-                if cleaned and cleaned != t:
-                    tokens.append(cleaned)
+        tokens.extend(_sub_terms(t))
     return tokens
 
 

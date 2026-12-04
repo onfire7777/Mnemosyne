@@ -172,3 +172,43 @@ def test_embedding_service_fails_closed_and_never_echoes_requested_model(monkeyp
     reranked = service.handle_rerank({"query": "q", "documents": ["d"], "model": "real-rerank"})
     assert (reranked["model"], reranked["backend"]) == ("real-rerank", "fallback")
     assert service._health_status(service.handle_health()) == 200
+
+
+def test_tokenize_splits_paths_urls_and_host_port_but_not_times_dates_versions():
+    tok = text_mod.tokenize
+    path = tok("in /Users/dev/acme/tests/test_invoice_rounding.py today")
+    assert "test_invoice_rounding.py" in path and "users/dev/acme/tests/test_invoice_rounding.py" in path
+    assert tok("https://github.com/acme/widget/pull/4182") == [
+        "https://github.com/acme/widget/pull/4182", "https", "github.com", "acme", "widget", "pull", "4182",
+    ]
+    assert tok("localhost:8443") == ["localhost:8443", "localhost", "8443"]
+    assert tok("10:30 12/04/2026 16:9 v1.2.3 main.py") == ["10:30", "12/04/2026", "16:9", "v1.2.3", "main.py"]
+    for t in ("see /srv/app/queue_consumer.py", "https://github.com/acme/widget/pull/4182 Привет"):
+        assert text_mod.tokenize(t) == text_mod._tokenize_pure(t)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_exact_file_name_and_url_queries_find_the_memory(tmp_path, backend):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = LocalMemoryEngine() if backend == "local" else SqliteEngine(str(tmp_path / "m.db"))
+    mems = {
+        "path": "The flaky test lives in /Users/dev/acme/services/billing/tests/test_invoice_rounding.py.",
+        "url": "The design review is tracked at https://github.com/acme/widget/pull/4182 and needs approvals.",
+        "f1": "The billing team meets on Tuesdays to review invoices.",
+        "f2": "The widget project uses pull requests with squash merges.",
+        "f3": "Connection pool tuning is discussed in the database guild.",
+    }
+    ids = {}
+    for key, content in mems.items():
+        cid = engine.append_evidence(
+            Evidence(tenant_id="t", user_id="u", actor="user", source_type="conversation",
+                     content=content, access_policy={"tenant": "t"})
+        )
+        ids[cid] = key
+    for gold, query in (("path", "test_invoice_rounding.py"), ("url", "github.com/acme/widget/pull/4182")):
+        result = engine.retrieve(query, tenant_id="t", record_access=False)
+        assert not result.abstained
+        assert ids.get(result.hits[0].id) == gold
