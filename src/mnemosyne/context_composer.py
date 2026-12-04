@@ -1164,9 +1164,27 @@ def compose_context(query, packet, budget, *, envelope=None):
             score = 3.0 * relevance + 0.5 * priority
             candidates.append((required, score, -index, section, compact, row))
     model = packet.get("user_model", {})
+    standing_rows, standing_bytes = 0, 0
     for index, row in enumerate(model.get("authoritative", []) + model.get("inferred", []) + model.get("support_strategies", [])):
-        relevance = _relevance(query_words, row.get("statement", row.get("pattern", "")), {})
+        statement = row.get("statement", row.get("pattern", ""))
+        relevance = _relevance(query_words, statement, {})
         required = row.get("kind") == "hard_instruction"
+        if not relevance and not required and not content_free and row in model.get("authoritative", []):
+            from mnemosyne.memory_formation import _DIRECTIVE, directive_body
+
+            # shortcut: directive-shaped statements only; agent-paraphrased rows ("User prefers uv")
+            # stay relevance-gated, upgrade to a write-time applies_to flag
+            compact = _compact(row, "user_model")
+            size = token_bound(compact)
+            if (
+                (_DIRECTIVE.match(directive_body(str(statement))) or (row.get("scope") or {}).get("session_id"))
+                and standing_rows < 6 and standing_bytes + size <= total_budget // 20
+            ):
+                # Standing working rules apply without sharing a word with the task; they rank
+                # below every relevance-matched row and are capped at 6 rows and ~5% of budget.
+                standing_rows, standing_bytes = standing_rows + 1, standing_bytes + size
+                candidates.append((False, 0.0, -index, "user_model", compact, row))
+            continue
         if (content_free or not relevance) and not required:
             continue
         priority = 3.2 if row in model.get("authoritative", []) else 2.5

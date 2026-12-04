@@ -62,3 +62,34 @@ def test_engine_without_memory_returns_empty_text():
     result = tools.prepare_context("t", "u", "s", "continue", session_identity=_identity("s"))
     assert result["_context_text"] == "" and result["receipt_id"]
     engine.close()
+
+
+def test_standing_directives_reach_unrelated_prompts_within_a_cap():
+    rows = [{"id": "uv", "kind": "explicit_preference", "statement": "From now on always use uv instead of pip."},
+            {"id": "food", "kind": "explicit_preference", "statement": "I love sushi."}]
+    model = {"authoritative": rows, "inferred": [
+        {"id": "inf", "kind": "inferred_preference", "statement": "Always use tabs."}]}
+    result = compose_context("install requests and write a download script", {"user_model": model}, 16384)
+    assert [row["id"] for row in result["packet"]["user_model"]] == ["uv"]
+    assert compose_context("thanks", {"user_model": model}, 16384)["text"] == ""
+    many = {"authoritative": [{"id": str(i), "kind": "explicit_preference",
+                               "statement": f"Never commit file{i} directly to main."} for i in range(20)]}
+    capped = compose_context("explain the scheduler retries", {"user_model": many}, 16384)
+    assert 0 < len(capped["packet"]["user_model"]) <= 6
+    assert len(capped["text"].encode()) <= 16384
+
+
+def test_session_scoped_directive_is_delivered_only_in_its_session(tmp_path):
+    from mnemosyne.hosts.codex import CodexAdapter
+
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    tools.observe_turn("t", "u", "s1", "Please keep your replies short.", "Will do.",
+                       observation_id="pref", session_identity=_identity("s1"))
+    own = tools.prepare_context("t", "u", "s1", "explain how the scheduler retries failed jobs",
+                                session_identity=_identity("s1"))
+    other = tools.prepare_context("t", "u", "s2", "explain how the scheduler retries failed jobs",
+                                  session_identity=_identity("s2"))
+    assert "keep your replies short" in CodexAdapter._context_text(own)
+    assert "keep your replies short" not in CodexAdapter._context_text(other)
+    engine.close()
