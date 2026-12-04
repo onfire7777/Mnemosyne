@@ -68,6 +68,11 @@ ERASED_METADATA_KEYS = (
     "derived_text_sources",
     "modality",
     "media_type",
+    # Postgres keeps external ids here, not in columns; its erased-replay guard
+    # rebuilds the user-scoped cid from _external_user_id.
+    "_external_tenant_id",
+    "_external_user_id",
+    "_external_session_id",
 )
 _ERASED_METADATA_CID_LISTS = (
     "source_evidence_cids",

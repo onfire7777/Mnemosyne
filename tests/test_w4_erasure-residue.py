@@ -309,3 +309,12 @@ def test_postgres_forget_scrubs_metadata_and_page_vectors_and_retract_drops_vect
     assert page_embedding is None
     assert observation_embedding is None
     assert engine.has_live_pointer_reference("local-object://sha256/" + "0" * 64) is False
+
+    # The replay guard rebuilds a user-scoped cid from the tombstone's _external_user_id:
+    # replaying forgotten sensitive text at a lower sensitivity must stay blocked.
+    sensitive = Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat",
+                         content=f"pin {CANARY}", sensitivity=2)
+    scoped = engine.append_evidence(sensitive)
+    assert engine.forget(tenant, scoped)["erased"] is True
+    sensitive.sensitivity = 0
+    assert engine.append_evidence(sensitive) == scoped
