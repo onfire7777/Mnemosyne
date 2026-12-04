@@ -85,3 +85,41 @@ def test_sentiments_revise_on_one_slot_keeping_degree(old, new, conflict):
 def test_sentiment_flip_supersedes_on_every_engine(engine, statements, expected):
     say(engine, *statements)
     assert active(engine) == expected
+
+
+@pytest.mark.parametrize("statements,expected", [
+    (["I use Vim.", "I switched from Vim to Zed."], {("not_use", "Vim"), ("use", "Zed")}),
+    (["I use Vim as my editor.", "I switched from Vim to Zed last month."], {("not_use", "Vim"), ("use", "Zed")}),
+    (["I use Vim.", "I replaced Vim with Zed."], {("not_use", "Vim"), ("use", "Zed")}),
+    (["I work at Initech.", "I left Initech and joined Globex."], {("not_work_at", "Initech"), ("work_at", "Globex")}),
+    (["I work at Initech.", "I quit my job at Initech."], {("not_work_at", "Initech")}),
+    (["I use Vim.", "I stopped using Vim."], {("not_use", "Vim")}),
+    (["I use Vim.", "I've quit using Vim."], {("not_use", "Vim")}),
+    (["I use Python.", "I started using Rust."], {("use", "Python"), ("use", "Rust")}),
+    (["I work at Initech.", "I'm now working at Globex."], {("work_at", "Globex")}),
+    (["I work at Initech.", "I've been working at Globex since 2022."], {("work_at", "Globex")}),
+    (["I work at Initech.", "I'm not working at Initech anymore."], {("do_not_work_at", "Initech")}),
+    # Nothing stored to revise: only what the words say about the new value.
+    (["I switched from day shift to night shift."], {("switched_to", "night shift")}),
+    (["I replaced the battery with a new one."], set()),
+    (["I stopped by the store."], set()),
+])
+def test_stated_change_retires_the_old_value_and_keeps_the_new_edge(engine, statements, expected):
+    say(engine, *statements)
+    assert active(engine) == expected
+    assert active(engine, "relations") == expected
+
+
+def test_change_of_state_replays_to_the_same_projection(engine):
+    _, switch = say(engine, "I use Vim.", "I switched from Vim to Zed.")
+    repair = reproject_direct_user_memory(engine, "tenant", switch)
+    assert repair["preview"]["obsolete_assertion_ids"] == repair["retired_assertion_ids"] == []
+    assert active(engine) == {("not_use", "Vim"), ("use", "Zed")}
+
+
+def test_base_verb_of_gerunds():
+    from mnemosyne.memory_formation import _base_verb
+
+    forms = {"using": "use", "running": "run", "drinking": "drink", "eating": "eat", "selling": "sell", "living": "live",
+             "studying": "study", "playing": "play", "visiting": "visit", "fixing": "fix", "smoking": "smoke", "going": "go"}
+    assert {gerund: _base_verb(gerund) for gerund in forms} == forms
