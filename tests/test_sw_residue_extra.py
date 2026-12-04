@@ -1,0 +1,60 @@
+"""residue-cleanup categories for derived rows today's extraction rules would not write, and backfill paging."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.models import Assertion, Evidence
+from mnemosyne.residue import residue_cleanup
+from mnemosyne.sqlite_engine import SqliteEngine
+
+POLICY = {"tenant": "t", "allow_principals": ["alice"]}
+
+
+@pytest.fixture(params=["local", "sqlite"])
+def engine(request, tmp_path):
+    store = LocalMemoryEngine() if request.param == "local" else SqliteEngine(tmp_path / "memory")
+    yield store
+    store.close()
+
+
+def _claim(engine, subject, predicate, obj, cid, **calibration):
+    assertion = Assertion("t", subject, predicate, obj, user_id="alice", source_evidence_cids=[cid],
+                          access_policy=POLICY, scope=calibration.pop("scope", {}), calibration=calibration)
+    engine.upsert_assertion(assertion)
+    return assertion.id
+
+
+def _statuses(engine):
+    return {row["id"]: row for row in engine.export_tenant("t")["assertions"]}
+
+
+def test_untracked_config_leaves_are_superseded_and_tracked_ones_stay(engine):
+    text = json.dumps({"name": "atlas", "files": [{"glob": "src"}], "deps": {f"d{i}": "1" for i in range(17)}})
+    event = {"name": "exec_command", "source": "tool", "command": "cat package.json", "cwd": "/work/Atlas",
+             "exit_code": 0, "status": "completed", "output": text}
+    cid = engine.append_evidence(Evidence("t", "alice", "tool", "learning_tool_result", text, trust_tier=3,
+                                          metadata={"tool_observation": event}, access_policy=POLICY))
+    scope = {"workspace": "/work/Atlas", "file": "package.json", "epistemic_class": "observed_tool"}
+    config = {"projection_kind": "project_observation", "observation_kind": "configuration", "scope": scope}
+    tracked = _claim(engine, "Atlas", "configuration.name", "atlas", cid, **config)
+    listed = _claim(engine, "Atlas", "configuration.files.0.glob", "src", cid, **config)
+    wide = _claim(engine, "Atlas", "configuration.deps.d3", "1", cid, **config)
+
+    dry = residue_cleanup(engine)
+    assert dry["counts"]["untracked_config_leaves"] == 2
+    assert set(dry["samples"]["untracked_config_leaves"]) == {listed, wide}
+    assert _statuses(engine)[listed]["status"] == "active"  # the scan changes nothing
+
+    report = residue_cleanup(engine, apply=True, skip_compaction=True)
+    assert report["ok"] and report["after"]["untracked_config_leaves"] == 0
+    rows = _statuses(engine)
+    assert rows[tracked]["status"] == "active"
+    for withdrawn in (listed, wide):  # superseded with its custody, never deleted
+        assert rows[withdrawn]["status"] == "superseded" and rows[withdrawn]["valid_to"]
+        assert rows[withdrawn]["source_evidence_cids"] == [cid]
+    edges = {row["predicate"]: row for row in engine.export_tenant("t")["relations"]}
+    assert edges["configuration.files.0.glob"]["valid_to"]

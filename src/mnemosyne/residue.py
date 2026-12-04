@@ -15,7 +15,7 @@ import sqlite3
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
@@ -25,7 +25,9 @@ from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observations import compute_independent_source_count
 from mnemosyne.passages import passage_sidecar_files, purge_passage_sidecars
 from mnemosyne.pipeline import is_low_information_turn
-from mnemosyne.project_observations import _named_subject
+from mnemosyne.project_observations import (
+    _CONFIG_SUFFIXES, _config_data, _event, _leaves, _named_subject, _output, _tracked_config_leaf,
+)
 from mnemosyne.retrieval import is_retired_summary_metadata
 from mnemosyne.sqlite_schema import configure_connection, json_text
 
@@ -46,6 +48,8 @@ CATEGORIES = (
     "erased_objects",  # externalized payloads only tombstones reference (older forgets kept them): shredded
     # Still written, as a cache: an older forget left erased text in it. Deleted; rebuilt on the next query.
     "passage_sidecars",
+    # configuration.* claims the structural leaf rule no longer tracks (list items, deep or wide-table leaves)
+    "untracked_config_leaves",
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -78,6 +82,7 @@ def _run(
     kind = type(engine).__name__
     for tenant_id in _tenants(engine, kind):  # first: the erasure categories and compaction run after it
         _repair(engine, tenant_id, counts, samples, apply)
+        _rederive(engine, tenant_id, counts, samples, apply)
     if kind == "SqliteEngine":
         _sqlite(engine, counts, files, apply, skip_compaction)
     elif kind == "PostgresEngine":
@@ -186,6 +191,51 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
             engine.observation_upsert(tenant_id, obs, branch)
 
 
+def _rederive(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[str, list[str]], apply: bool) -> None:
+    """Derived rows the current extraction rules would not write from their stored sources: withdrawn, custody kept.
+
+    Automatic knowledge pages rebuild from the changed claims on the KnowledgeMaintenanceWorker's next tick.
+    """
+    for branch in sorted({"main", *engine.list_branches(tenant_id)}):
+        cache: dict[str, Any] = {}
+
+        def source(cid: str) -> Any:
+            if cid not in cache:
+                row = engine.get_evidence(tenant_id, cid, branch=branch)
+                cache[cid] = None if row is None or row.erased else row
+            return cache[cid]
+
+        leaves = [row for row in _scan(engine, tenant_id, branch, "assertions") if _untracked_config_leaf(row, source)]
+        found = {"untracked_config_leaves": [row["id"] for row in leaves]}
+        for category, ids in found.items():
+            counts[category] += len(ids)
+            if ids:  # ids only, never text
+                samples.setdefault(category, []).extend(ids[:5 - len(samples.get(category, []))])
+        if apply:
+            _withdraw_prose_claims(engine, [(tenant_id, branch, row) for row in leaves], reason="untracked-config-leaf")
+
+
+def _untracked_config_leaf(row: dict[str, Any], source: Any) -> bool:
+    """An active configuration.* claim whose every source file, parsed today, holds the key as an untracked leaf.
+
+    The next full re-read retires such a leaf through snapshot reconciliation; this does it now for files never re-read.
+    """
+    path = (row.get("scope") or {}).get("file")
+    if (row.get("status") not in {"active", "contested"} or not row["source_evidence_cids"]
+            or (row.get("calibration") or {}).get("projection_kind") != "project_observation"
+            or not row["predicate"].startswith("configuration.") or not isinstance(path, str)
+            or PurePath(path).suffix.lower() not in _CONFIG_SUFFIXES):
+        return False
+    for cid in row["source_evidence_cids"]:
+        evidence = source(cid)
+        data = None if evidence is None else _config_data(_output(evidence, _event(evidence, None)), path)
+        leaf = next((parts for parts, _ in _leaves(data) if "configuration." + ".".join(parts) == row["predicate"]),
+                    None) if data is not None else None
+        if leaf is None or _tracked_config_leaf(data, leaf):
+            return False  # unreadable, absent or still tracked: left to the next re-read
+    return True
+
+
 def _erased_pointers(engine: Any) -> set[str]:
     """Distinct ``content_pointer`` values on tombstoned evidence, every tenant."""
     kind = type(engine).__name__
@@ -291,14 +341,19 @@ def _scan_prose_claims(engine: Any, tenant_id: str, branch: str, ids: list[str])
     return [(tenant_id, branch, row) for row in rows if _unnamed_prose_claim(row)]
 
 
-def _withdraw_prose_claims(engine: Any, rows: Iterable[tuple[str, str, dict[str, Any]]]) -> None:
+def _withdraw_prose_claims(
+    engine: Any, rows: Iterable[tuple[str, str, dict[str, Any]]], *, reason: str = "prose-subject"
+) -> None:
     """Supersede the claim and close its edge, as project observation reconciliation does; history stays."""
     now = datetime.now(UTC)
     for tenant_id, branch, row in rows:
         valid_from = parse_dt(row["valid_from"])
         valid_to = max(now, valid_from + timedelta(microseconds=1))
         engine.upsert_assertion(Assertion.from_dict({**row, "status": "superseded", "valid_to": valid_to.isoformat(),
-                                                     "superseded_by": f"{REQUESTED_BY}:prose-subject"}), branch=branch)
+                                                     "superseded_by": f"{REQUESTED_BY}:{reason}"}), branch=branch)
+        engine.record_audit_event(tenant_id, "consolidation", "withdraw_assertion", row["id"],
+                                  {"branch": branch, "reason": reason, "source_evidence_cids": row["source_evidence_cids"]},
+                                  source=REQUESTED_BY, trust_tier=row["trust_tier"])
         engine.add_relation(Relation(tenant_id, row["subject"], row["predicate"], row["object"], branch=branch,
             valid_from=valid_from, valid_to=valid_to, source_evidence_cids=row["source_evidence_cids"],
             access_policy=row["access_policy"], id=str(uuid5(NAMESPACE_URL, "project-observation-relation:" + row["id"]))),
