@@ -1525,7 +1525,7 @@ class MemoryTools:
             branch=branch,
         ).to_dict()
         if result["created"]:
-            self._index_later(tenant_id, branch)
+            self._index_later(tenant_id, branch, user_id)
         return result
 
     def residency_policy(self) -> dict[str, object]:
