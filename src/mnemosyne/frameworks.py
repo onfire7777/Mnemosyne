@@ -2402,7 +2402,10 @@ class AutoMemorySession:
         from mnemosyne.ids import evidence_cid
         from mnemosyne.models import Evidence, utc_now
         from mnemosyne.privacy import detect_pii_tags
+        from mnemosyne.evidence_redaction import redact_secrets
 
+        user_text = redact_secrets(user_text)[0]
+        assistant_text = redact_secrets(assistant_text)[0]
         self._turn_count += 1
         now = utc_now()
         expires = now + timedelta(hours=12)

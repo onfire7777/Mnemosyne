@@ -9,6 +9,7 @@ import math
 import random
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
+from mnemosyne.evidence_redaction import redact_secret_tree
 from mnemosyne.ids import new_id
 
 from mnemosyne.models import Evidence
@@ -1265,6 +1266,10 @@ class LearningRuntime:
         source_cids: list[str] | None = None,
         observation_id: str | None = None,
     ) -> dict:
+        # Redact before any other logic so episode state, evidence and source checks agree.
+        user_text = redact_secret_tree(user_text)
+        assistant_text = redact_secret_tree(assistant_text)
+        tool_events = redact_secret_tree(tool_events)
         state = self.writer.read(tenant_id)
         observation_key = None
         if observation_id is not None:
@@ -1288,7 +1293,7 @@ class LearningRuntime:
                 raise ValueError(
                     "captured source belongs to a different or erased session"
                 )
-            if (source.actor, source.content) not in {
+            if (source.actor, redact_secret_tree(source.content)) not in {
                 ("user", user_text),
                 ("assistant", assistant_text),
             }:
@@ -1677,6 +1682,7 @@ class LearningRuntime:
         source_cid: str | None = None,
         target_ids: list[str] | None = None,
     ) -> dict:
+        evidence = redact_secret_tree(evidence)
         self.expire(tenant_id)
         item = signal(kind, value, evidence)
         if target_ids is not None:
@@ -1705,7 +1711,7 @@ class LearningRuntime:
                         or source.erased
                         or source.user_id != episode["user_id"]
                         or source.actor != "user"
-                        or source.content != evidence
+                        or redact_secret_tree(source.content) != evidence
                     ):
                         raise ValueError(
                             "correction source does not match the external user text"
@@ -1900,6 +1906,7 @@ class LearningRuntime:
         """Append late trusted-host observations; never replace a finalized call."""
         import json
 
+        tool_events = redact_secret_tree(tool_events)
         episode = self.episode(tenant_id, episode_id)
         if (episode.get("tenant_id") != tenant_id or episode.get("user_id") != user_id
                 or episode.get("session_id") != session_id

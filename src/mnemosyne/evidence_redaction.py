@@ -129,6 +129,102 @@ SECRET_VALUE_PLACEHOLDERS = frozenset(
 )
 
 
+# Redactor-only rules; kept out of SECRET_PATTERNS, which also drives release scans.
+_FULL_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_STANDALONE_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_GENERIC_API_KEY_RE = re.compile(
+    r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=]\s*['\"]?[A-Za-z0-9._-]{8,}['\"]?"
+)
+_SK_KEY_RE = re.compile(r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}\b")
+_VENDOR_TOKEN_RE = re.compile(
+    r"\b(?:[srp]k_(?:live|test)_[A-Za-z0-9]{16,}"
+    r"|(?:[a-z][a-z0-9]{1,7})?sk_(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{20,}"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|AIza[A-Za-z0-9_-]{30,}"
+    r"|glpat-[A-Za-z0-9_-]{20,}"
+    r"|npm_[A-Za-z0-9]{30,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|gbrain_at_[A-Za-z0-9_-]{12,})\b"
+)
+_CANDIDATE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])")
+_CREDENTIAL_WORD_RE = re.compile(
+    r"(?i)(?<![A-Za-z])(?:api[_ -]?key|access[_ -]?key|private[_ -]?key|secret|token|passw(?:or)?d|credential|bearer|auth)"
+)
+_CREDENTIAL_WINDOW = 40
+_PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[a-z_]+)?\]")
+_SECRET_FIELD_RE = re.compile(r"(?i)(?:password|secret|api[_-]?key|access[_-]?token)$")
+
+
+def _looks_random(token: str) -> bool:
+    if re.fullmatch(r"[0-9A-Fa-f-]+", token):  # hex ids, git SHAs, UUIDs
+        return False
+    return (
+        sum(c.isupper() for c in token) >= 3
+        and sum(c.islower() for c in token) >= 3
+        and sum(c.isdigit() for c in token) >= 2
+    )
+
+
+def redact_secrets(text: str) -> tuple[str, dict[str, int]]:
+    """Replace credential-shaped spans with idempotent ``[REDACTED:<kind>]`` placeholders."""
+    counts: dict[str, int] = {}
+    if not text:
+        return text, counts
+
+    def apply(label: str, pattern: Pattern[str], value: str) -> str:
+        replaced, count = pattern.subn(f"[REDACTED:{label}]", value)
+        if count:
+            counts[label] = counts.get(label, 0) + count
+        return replaced
+
+    scrubbed = apply("private_key_block", _FULL_PRIVATE_KEY_BLOCK_RE, text)
+    for label, pattern in SECRET_PATTERNS:
+        scrubbed = apply(label, pattern, scrubbed)
+    scrubbed = apply("bearer_token", _STANDALONE_BEARER_RE, scrubbed)
+    scrubbed = apply("api_key", _GENERIC_API_KEY_RE, scrubbed)
+    scrubbed = apply("api_key", _SK_KEY_RE, scrubbed)
+    scrubbed = apply("vendor_token", _VENDOR_TOKEN_RE, scrubbed)
+
+    def contextual(match: re.Match[str]) -> str:
+        token = match.group(0)
+        start, end = match.span()
+        # Proximity, not line, bound: tool output is often one minified line.
+        window = (
+            masked[max(0, start - _CREDENTIAL_WINDOW):start]
+            + " "
+            + masked[end:end + _CREDENTIAL_WINDOW]
+        )
+        if not _looks_random(token) or not _CREDENTIAL_WORD_RE.search(window):
+            return token
+        counts["credential"] = counts.get("credential", 0) + 1
+        return "[REDACTED:credential]"
+
+    # Redacting shortens windows, so repeat to a fixed point to stay idempotent.
+    while True:
+        masked = _PLACEHOLDER_RE.sub(lambda m: " " * len(m.group(0)), scrubbed)
+        before = counts.get("credential", 0)
+        scrubbed = _CANDIDATE_TOKEN_RE.sub(contextual, scrubbed)
+        if counts.get("credential", 0) == before:
+            return scrubbed, counts
+
+
+def redact_secret_tree(value: Any, key: str = "", text_redactor: Any = None) -> Any:
+    """Redact string leaves (and keys) of a JSON-like value; secret-named fields are blanked."""
+    redact_text = text_redactor or (lambda text: redact_secrets(text)[0])
+    if isinstance(value, dict):
+        return {
+            redact_text(k) if isinstance(k, str) else k: redact_secret_tree(v, str(k), redact_text)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_secret_tree(v, key, redact_text) for v in value]
+    if isinstance(value, str):
+        return "[REDACTED]" if _SECRET_FIELD_RE.search(key) and len(value) >= 8 else redact_text(value)
+    return value
+
+
 def is_secret_argument_option(option_name: str) -> bool:
     normalized = option_name.strip().lower().replace("_", "-")
     normalized_option = normalized.split("=", 1)[0]

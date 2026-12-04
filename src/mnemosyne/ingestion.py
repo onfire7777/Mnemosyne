@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB, DEFAULT_CONSOLIDATION_PASSES
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.evidence_redaction import SECRET_PATTERNS
+from mnemosyne.evidence_redaction import redact_secrets
 from mnemosyne.ids import evidence_cid
 from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, validate_byte_limit
 from mnemosyne.media import MEDIA_EXTRACT_JOB, extract_derived_text
@@ -38,14 +38,6 @@ from mnemosyne.security import TrustTier
 from mnemosyne.storage import LocalObjectStore
 
 
-_FULL_PRIVATE_KEY_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-)
-_STANDALONE_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
-_GENERIC_API_KEY_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=]\s*['\"]?[A-Za-z0-9._-]{8,}['\"]?"
-)
-_SK_KEY_RE = re.compile(r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}\b")
 _CREDIT_CARD_FALLBACK_RE = re.compile(r"\b(?:\d{4}[ -]?){3}\d{1,7}\b")
 
 
@@ -59,25 +51,8 @@ def scrub_secrets_and_pii(text: str) -> tuple[str, dict[str, Any]]:
             "total_redactions": 0,
         }
 
-    scrubbed = text
-    counts: dict[str, int] = {}
-    secret_total = 0
-
-    def _apply_secret_pattern(label: str, pattern: re.Pattern[str], replacement: str) -> None:
-        nonlocal scrubbed, secret_total
-        matches = list(pattern.finditer(scrubbed))
-        if matches:
-            count = len(matches)
-            counts[label] = counts.get(label, 0) + count
-            secret_total += count
-            scrubbed = pattern.sub(replacement, scrubbed)
-
-    _apply_secret_pattern("private_key_block", _FULL_PRIVATE_KEY_BLOCK_RE, "[REDACTED:private_key_block]")
-    for label, pattern in SECRET_PATTERNS:
-        _apply_secret_pattern(label, pattern, f"[REDACTED:{label}]")
-    _apply_secret_pattern("bearer_token", _STANDALONE_BEARER_RE, "[REDACTED:bearer_token]")
-    _apply_secret_pattern("api_key", _GENERIC_API_KEY_RE, "[REDACTED:api_key]")
-    _apply_secret_pattern("api_key", _SK_KEY_RE, "[REDACTED:api_key]")
+    scrubbed, counts = redact_secrets(text)
+    secret_total = sum(counts.values())
 
     pii_total = 0
     pii_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (

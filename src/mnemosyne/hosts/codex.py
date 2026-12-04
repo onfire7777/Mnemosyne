@@ -13,25 +13,16 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from mnemosyne.evidence_redaction import redact_secret_tree, redact_secrets
 from mnemosyne.experience.integration import _after_outcomes, build_learning_runtime
 from mnemosyne.experience.receipts import digest
 from mnemosyne.hosts.locking import bounded_lock
 from mnemosyne.local_paths import normalize_workspace
 
 
-_SECRET_KEY = re.compile(r"(?i)(?:password|secret|api[_-]?key|access[_-]?token)$")
-
-
 def _redact_tree(value, key=""):
     # Redact leaves: re-parsing redacted JSON text breaks on a secret before an escaped quote.
-    if isinstance(value, dict):
-        return {redact(k) if isinstance(k, str) else k: _redact_tree(v, str(k))
-                for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_tree(v, key) for v in value]
-    if isinstance(value, str):
-        return "[REDACTED]" if _SECRET_KEY.search(key) and len(value) >= 8 else redact(value)
-    return value
+    return redact_secret_tree(value, key, redact)
 
 
 def redact(value):
@@ -42,11 +33,12 @@ def redact(value):
     text = re.sub(
         r"\b(?:sk-|ghp_|github_pat_|gbrain_at_)[A-Za-z0-9_-]{12,}", "[REDACTED]", text
     )
-    return re.sub(
+    text = re.sub(
         r"""(?i)((?:password|secret|api[_-]?key|access[_-]?token)["']?\s*[=:]\s*["']?)[^\s"',}]{8,}""",
         r"\1[REDACTED]",
         text,
     )
+    return redact_secrets(text)[0]
 
 
 def _text(content):
