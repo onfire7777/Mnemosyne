@@ -375,9 +375,14 @@ def _same_domain_family(val_a: str, val_b: str) -> str | None:
         if hit_a and hit_b and hit_a != hit_b:
             return sorted(family)[0]
     # Check morphological substring relation for tool variants (e.g., vim vs neovim, mysql vs mariadb/sqlite)
+    def stem(word: str) -> str:
+        # "answer" and "answers" are one word, not two related values.
+        return re.sub(r"(?:es|ed|ing|s)$", "", word) if len(word) > 4 else word
+
     for a in toks_a:
         for b in toks_b:
-            if a != b and len(a) >= 3 and len(b) >= 3 and (a in b or b in a):
+            if (a != b and len(a) >= 3 and len(b) >= 3 and (a in b or b in a)
+                    and stem(a) != stem(b)):
                 return a if len(a) <= len(b) else b
     return None
 

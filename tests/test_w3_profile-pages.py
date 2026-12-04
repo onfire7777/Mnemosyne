@@ -42,3 +42,25 @@ def test_learned_profile_preferences_need_a_standing_statement(engine, text, exp
     assert ("session" if entries[0].scope.get("session_id") else "global") == expected
     if text.startswith("Always include:"):
         assert entries[0].statement == "Always include: the failing test name; the exact command"
+
+
+def test_ordinary_turns_do_not_decay_stated_preferences():
+    tools = MemoryTools(LocalMemoryEngine())
+
+    def confidences():
+        tools._refresh_user_model()
+        return {e.statement: e.confidence for e in tools.user_model.entries.values()
+                if e.status == "active"}
+
+    for index, text in enumerate([
+        "I prefer short answers.", "I prefer dark mode in the editor.",
+        "Can you write longer answers for the design doc section?",
+        "The light mode screenshot looks broken.",
+        "From now on, answer in American English.",
+    ]):
+        tools.observe_turn("t", "u", f"s{index}", text, "ok", source_trust_tier=0)
+    values = confidences()
+    assert values["I prefer short answers."] == values["I prefer dark mode in the editor."] == 0.9
+
+    tools.observe_turn("t", "u", "s9", "I prefer detailed answers.", "ok", source_trust_tier=0)
+    assert confidences()["I prefer short answers."] < 0.9

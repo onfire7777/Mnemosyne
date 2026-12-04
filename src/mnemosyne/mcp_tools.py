@@ -4471,7 +4471,6 @@ class MemoryTools:
         from mnemosyne.memory_formation import (
             _DIRECTIVE, direct_user_clauses, directive_body, memory_source_clauses,
         )
-        from mnemosyne.user_model import detect_preference_drift
         sources = [source for cid in episode.get("source_cids", [])
                    if (source := self.engine.get_evidence(tenant_id, cid)) is not None
                    and source.actor == "user" and source.user_id == user_id
@@ -4481,25 +4480,6 @@ class MemoryTools:
             return
         source_cids = [source.cid for source in sources]
         self._refresh_user_model()
-        active_user_entries = [
-            entry
-            for entry in self.user_model.entries.values()
-            if entry.tenant_id == tenant_id
-            and entry.user_id == user_id
-            and entry.status == "active"
-        ]
-        drifted = False
-        if active_user_entries:
-            try:
-                drifts = detect_preference_drift(
-                    active_user_entries,
-                    user_text,
-                    new_evidence_cid=source_cids[0],
-                )
-                drifted = bool(drifts)
-            except Exception:
-                drifted = False
-
         durable_pref_re = re.compile(
             r"(?:i (?:would )?prefer|from now on|always\b|never\b|"
             r"i (?:really )?(?:like|love|hate|dislike)\b|"
@@ -4642,8 +4622,6 @@ class MemoryTools:
                 self.profile_record_mistake(tenant_id, user_id, pattern=clause,
                     description=clause, scope=scope, role=role,
                     source_trust_tier=int(TrustTier.USER_AUTHORED))
-        if drifted:
-            self._save_user_model()
 
     def entity_unmerge(
         self,
