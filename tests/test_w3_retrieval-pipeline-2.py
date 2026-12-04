@@ -22,6 +22,7 @@ def test_bridge_entities_keep_identifiers_and_drop_dates_versions_and_lead_words
     found = list(_bridge_entities("Yesterday Ilromisa moved the follow-up to 2024-05-01, e.g. v1.2.3"))
     assert "Ilromisa" in found
     assert not any(e.startswith("Yesterday") or e in {"2024-05-01", "e.g", "v1.2.3"} for e in found)
+    assert list(_bridge_entities("user has_family Rilosmo", identifiers=False)) == ["Rilosmo"]
 
 
 def test_two_hop_bridge_follows_a_lowercase_identifier():

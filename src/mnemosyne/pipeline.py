@@ -851,11 +851,11 @@ _BRIDGE_LEAD_NOISE = frozenset(
 )
 
 
-def _bridge_entities(text: str):
+def _bridge_entities(text: str, identifiers: bool = True):
     # consolidation imports the engines, which import this module.
     from mnemosyne.consolidation import _SALIENT_ENTITY, _entity_span
 
-    for match in re.finditer(_SALIENT_ENTITY.pattern + _BRIDGE_IDENTIFIER, text):
+    for match in re.finditer(_SALIENT_ENTITY.pattern + (_BRIDGE_IDENTIFIER if identifiers else ""), text):
         words = _entity_span(match.group()).split()
         while len(words) > 1 and words[0].casefold() in _BRIDGE_LEAD_NOISE:
             words.pop(0)
@@ -3793,7 +3793,8 @@ def run_retrieval_pipeline(
 
             def collect_bridges(seeds: list[Hit]) -> None:
                 for seed in seeds:
-                    for entity in _bridge_entities(seed.text):
+                    # A fact's text renders its predicate (has_family), which names no entity.
+                    for entity in _bridge_entities(seed.text, seed.kind not in {"assertion", "relation"}):
                         entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
                         if entity_tokens and not entity_tokens.issubset(query_tokens_p):
                             bridges_p.setdefault(entity.casefold(), (entity, seed))
