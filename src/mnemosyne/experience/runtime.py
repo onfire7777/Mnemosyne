@@ -1440,9 +1440,15 @@ class LearningRuntime:
             current = self.writer.read(tenant_id)
             result = capture(current)
             receipt = copy.deepcopy(dict.get(current["receipts"], result["receipt_id"]))
-            self.writer.apply_deferred(
-                tenant_id, "capture",
-                lambda cur: cur["receipts"].__setitem__(receipt["id"], receipt))
+
+            def write_receipt(cur):
+                # A forget that committed after capture has already scrubbed receipts
+                # citing its source: never write one that would bring it back.
+                if all(self.engine.get_evidence(tenant_id, cid) is not None
+                       for cid in receipt["source_cids"]):
+                    cur["receipts"][receipt["id"]] = receipt
+
+            self.writer.apply_deferred(tenant_id, "capture", write_receipt)
             return copy.deepcopy(result)
         return self.writer.apply(tenant_id, "capture", capture)
 

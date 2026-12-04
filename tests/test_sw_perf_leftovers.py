@@ -44,6 +44,22 @@ def test_deferred_receipt_does_not_wait_on_a_foreign_write_lock(tmp_path):
     engine.close()
 
 
+def test_deferred_receipt_is_not_written_after_its_source_was_forgotten(tmp_path, monkeypatch):
+    engine = _sqlite_fact(tmp_path)
+    runtime = LearningRuntime(engine)
+    queued = []
+    monkeypatch.setattr(runtime.writer, "apply_deferred",
+                        lambda tenant, operation, mutation: queued.append((tenant, operation, mutation)))
+    served = runtime.prepare_context("t", "u", "s", "Zephyr launch code",
+                                     task_type="lookup", defer_writes=True)
+    (tenant, operation, mutation), = queued
+    cid = next(hit["id"] for hit in served["hits"])
+    engine.forget("t", cid)
+    runtime.writer.apply(tenant, operation, mutation)  # the background writer runs late
+    assert served["receipt_id"] not in runtime.writer.read("t")["receipts"]
+    engine.close()
+
+
 def test_recall_server_does_not_rerun_busy_errors_in_local_mode(monkeypatch):
     import importlib.util
     import sys
