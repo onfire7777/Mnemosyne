@@ -467,6 +467,19 @@ QUERY_SUPPORT_STOPWORDS = (
     set(QUERY_SUPPORT_STOPWORDS) | QUERY_SUPPORT_QUESTION_STOPWORDS
 )
 
+# Content words on the lists above. Query-support scoring counts them as terms,
+# so evidence about a different thing cannot fully support the question.
+# shortcut: only the support term loop un-stops them; the other readers of the
+# list are unchanged. Delete the entries outright once the full suite covers it.
+# "drink" keeps its own factual-verb rule and "user" stays deictic for the owner.
+_QUERY_SUPPORT_CONTENT_STOPWORDS = frozenset(
+    {
+        "capital", "fast", "film", "films", "movie", "movies", "movi", "song", "songs",
+        "language", "travel", "level", "style", "procedure", "memory",
+        "own", "owned", "owns", "spent", "produce",
+    }
+)
+
 _SCHEMA_NAME_RE = r"([A-Z][A-Za-z0-9_-]*)"
 _ASSIGNED_PROJECT_RE = re.compile(
     rf"\b{_SCHEMA_NAME_RE}\s+is\s+assigned\s+to\s+project\s+{_SCHEMA_NAME_RE}\b",
@@ -30176,6 +30189,63 @@ def _compute_query_support(
         r"\b(?:how (?:many|much|often)|in addition to|or)\b", query, re.I
     )
     boost_action_terms = not has_than_vs_comp and (not personal_dialogue or bool(aggregate_or_alternative))
+    # Answer-type slot: the noun phrase a wh-determiner governs ("which database
+    # does ...") or the adjective after "how" names the kind of answer wanted and
+    # rarely recurs in evidence that states the answer. It is down-weighted only
+    # when a sentence sharing the rest of the question names a new instance.
+    # shortcut: the instance test is lexical (a capitalised or numeric token absent
+    # from the query), so lowercase answers ("uses pnpm") still abstain and an
+    # unrelated capitalised token passes at the threshold; upgrade to a semantic
+    # answer-type check when a reranker verdict is available here.
+    _slot_end_qa = next(
+        (
+            k
+            for k in range(1, min(len(_qa_low), 8))
+            if _is_qa_aux_at(k) or _qa_low[k] in {"is", "are", "was", "were"}
+        ),
+        0,
+    )
+    _slot_norms: set[str] = set()
+    if (_qa_low[:1] in (["what"], ["which"]) and _slot_end_qa > 1) or (
+        _qa_low[:1] == ["how"] and _slot_end_qa == 2
+    ):
+        _slot_norms = {normalise_query_term(t) for t in _qa_low[1:_slot_end_qa]}
+    _slot_instance_present = False
+    if _slot_norms:
+        _slot_rest = [normalise_query_term(t) for t in _q_toks_clean_low]
+        _slot_share = {
+            t
+            for t in _slot_rest
+            if len(t) > 2
+            and t not in _slot_norms
+            and (t not in QUERY_SUPPORT_STOPWORDS or t in _QUERY_SUPPORT_CONTENT_STOPWORDS)
+        } or {
+            # A slot-only question ("What editor do I use?") is tied to its verb.
+            t
+            for t in (normalise_query_term(w) for w in _qa_low[_slot_end_qa + 1 :])
+            if len(t) > 2
+        }
+        _slot_q_words = set(_qa_low) | {w.lower() for w in words}
+        _slot_non_instances = {*_WEEKDAYS, *(d + "s" for d in _WEEKDAYS), *_MONTHS, "user", "assistant"}
+        for _slot_text in term_texts if _slot_share else ():
+            for _slot_sent in re.split(r"(?<=[.!?])\s+|\n+", _QS_ISO_DATE_RE.sub(" ", _slot_text)):
+                _slot_words = re.findall(r"[^\W_]+", _slot_sent)
+                if not any(
+                    (
+                        (_sw_i > 0 and len(_sw) > 1 and _sw[0].isupper())
+                        or any(c.isdigit() for c in _sw)
+                    )
+                    and _sw.lower() not in _slot_q_words
+                    and _sw.lower() not in _slot_non_instances
+                    for _sw_i, _sw in enumerate(_slot_words)
+                ):
+                    continue
+                _slot_cands = _hit_toks_with_variants(_slot_sent)
+                if 2 * sum(_term_matches_cands(t, _slot_cands) for t in _slot_share) >= len(_slot_share):
+                    _slot_instance_present = True
+                    break
+            if _slot_instance_present:
+                break
     for tok_i, token in enumerate(q_toks_clean):
         if token.lower() == "does":
             continue
@@ -30191,6 +30261,7 @@ def _compute_query_support(
             len(term) <= 2
             or (
                 term in QUERY_SUPPORT_STOPWORDS
+                and term not in _QUERY_SUPPORT_CONTENT_STOPWORDS
                 and not (term in {"tell", "told"} and _has_factual_tell)
                 and not (term == "drink" and _has_factual_drink)
                 and not (term == "find" and _has_factual_find)
@@ -30228,6 +30299,8 @@ def _compute_query_support(
         )
         if norm in proper_noun_norms_set:
             base_w = 3.5
+        elif _slot_instance_present and norm in _slot_norms:
+            base_w = 0.15
         elif boost_action_terms and norm in _q_action_verb_norms:
             base_w = 12.0
         elif boost_action_terms and norm in _q_wh_obj_norms:
@@ -46962,6 +47035,14 @@ def _compute_query_support(
         or missing_conjunctions
     )
     final_score = min(weighted_score, 0.35) if not anchor_satisfied else weighted_score
+    if (
+        _slot_instance_present
+        and anchor_satisfied
+        and missing_terms
+        and all(t.lower() in _slot_norms for t in missing_terms)
+    ):
+        # The answer's type was never literally confirmed: support, without confidence.
+        final_score = QUERY_SUPPORT_THRESHOLD
 
     date_specs_matched = (
         all(
