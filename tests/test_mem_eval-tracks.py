@@ -31,3 +31,18 @@ def test_state_tracking_scores_closed_outcomes_from_ids():
     hop_cids = {**cids, "current2": {"c2"}, "stale2": {"s2"}}
     assert state_tracking.score_case(two_hop, tie, hop_cids)["outcome"] == "loss"
 
+
+
+def test_write_path_frames_split_by_frame_and_score_engine_state():
+    from eval.write_path import cases, run_write_path
+
+    splits = {cases.frame_split(f) for frames in cases.FACT_FRAMES.values() for f in frames}
+    assert splits == {"dev", "heldout"}
+    report = run_write_path.run_suite("local", "all")
+    s = report["summary"]
+    # Transient and third-party statements must never become facts about the user.
+    assert s["false_memory_by_class"]["transient"] == 0.0
+    assert s["false_memory_by_class"]["third_party"] == 0.0
+    assert s["attribution_accuracy"] == 1.0
+    assert 0.0 < s["extraction_recall"] <= 1.0
+    assert s["update_applied"] + s["update_omitted"] + s["update_wrong"] == pytest.approx(1.0, abs=1e-3)
