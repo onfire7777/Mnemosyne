@@ -31,6 +31,23 @@ _PERSON_ROLE = "|".join(sorted(_PET_ROLES | _FAMILY_ROLES | set(_SOCIAL_ROLES.sp
 # the raw extractor also yields "(Redis, works_at, scale)".
 _PERSON_STATE = frozenset({"residence", "work_at", "work_for", "work_as", "study_at", "studies_at", "is_a",
                            "moved_to", "promoted_to", "allergic_to", "name", "birthday"})
+_ADPOSITIONS = frozenset({"in", "at", "to", "for", "from"})
+
+
+def _crowded_person_clause(text: str, name: str) -> bool:
+    """True when a clause names another possible person, so He/She cannot bind."""
+    if len(re.findall(r"\b(?:my|our)\s+(?:pet\s+)?(?:" + _PERSON_ROLE + r")\b", text, re.I)) > 1:
+        return True
+    words = re.findall(r"[\w'-]+", text)
+    place = False  # A capitalized word after in/at/to/for/from (and its continuation) is a place or org.
+    for index, word in enumerate(words[1:], 1):
+        capitalized = word[:1].isupper()
+        place = capitalized and (words[index - 1].lower() in _ADPOSITIONS or place)
+        if capitalized and not place and word != name:
+            return True
+    return False
+
+
 _UNSAFE = re.compile(r"\b(?:if|maybe|perhaps|might|would|could|should|may|probably|suppose|imagine|thinks?|thought|believes?|believed|says|said|claims?|claimed|according)\b", re.I)
 
 
@@ -382,7 +399,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
         if graph and fact.status == "active":
             result.relations.append(_relation(fact))
 
-    for span in spans:
+    for index, span in enumerate(spans):
         text = span.quote.strip().rstrip(".! ")
         # Quoted names are ordinary nominal values, not quoted instructions.
         # The clause filter already excluded speech and full quoted sentences.
@@ -511,6 +528,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             known[name] = span
             resolved = name + " " + rest
         named_person = re.fullmatch(r"(?:My|Our)\s+(?:pet\s+)?(" + _PERSON_ROLE + r")\s+([A-Z][a-z]+)\s+(.+)", text)
+        crowded = bool(named_person) and _crowded_person_clause(text, named_person[2])
         if named_person and not named_asset:
             role, name, rest = named_person.groups()
             if role in _KIN_ROLES.split("|") or role in _PET_ROLES:
@@ -537,6 +555,21 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                 result.rejected.append({"reason": "ambiguous_entity_reference", "source_span": span.to_dict()})
                 antecedents = []
                 continue
+        pet_name = re.fullmatch(r"(?:His|Her|Its) name is ([A-Z][a-z]+)", text)
+        introduced = index and re.match(r"(?:I|We)\s+(?:have|got|adopted)\s+an?\s+(?:new\s+)?(" + _PERSON_ROLE + r")\b",
+                                        spans[index - 1].quote)
+        if pet_name and introduced and introduced[1] in _FAMILY_ROLES | _PET_ROLES:
+            introduce(span, introduced[1], pet_name[1])
+            antecedents = [pet_name[1]]
+            continue
+        pronoun = re.match(r"(He|She|His|Her)\s+", text)
+        if antecedent is None and pronoun:
+            if len(antecedents) != 1 or antecedents[0] not in persons:
+                result.rejected.append({"reason": "ambiguous_entity_reference", "source_span": span.to_dict()})
+                antecedents = []
+                continue
+            antecedent = dependency_name = antecedents[0]
+            resolved = antecedent + ("'s " if pronoun[1] in {"His", "Her"} else " ") + text[pronoun.end():]
         if antecedent is None and re.match(r"^(?:It|This (?:server|project|service|app))\s+", text, re.I):
             if len(antecedents) != 1:
                 result.rejected.append({"reason": "ambiguous_entity_reference", "source_span": span.to_dict()})
@@ -586,7 +619,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                 add(fact, graph=fact.status == "active")
                 accepted = True
             if accepted:
-                antecedents = [aliases.get(mentioned, mentioned)] if mentioned else []
+                antecedents = [aliases.get(mentioned, mentioned)] if mentioned and not crowded else []
                 if rich and proposer is not None:
                     unsupported.append(span)
                 continue
@@ -624,8 +657,9 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
         )
         if provider_candidate and span.quote not in supported_clauses:
             unsupported.append(span)
-        # Unrelated intervening sentences break local pronoun resolution.
-        antecedents = []
+        # Unrelated intervening sentences break local pronoun resolution;
+        # an uncrowded person introduction remains the single antecedent.
+        antecedents = [named_person[2]] if named_person and not named_asset and not crowded else []
 
     if proposer is None or not unsupported:
         return result

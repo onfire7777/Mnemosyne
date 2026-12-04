@@ -132,3 +132,20 @@ def test_cross_turn_person_fact_depends_on_introduction(engine):
     assert capture(engine, "Anna moved to Munich.", day=1)[1]["created_count"] == 0
     engine.forget("t", intro)
     assert all(r["status"] != "active" or r["predicate"] != "moved_to" for r in engine.export_tenant("t")["assertions"])
+
+
+@pytest.mark.parametrize("texts,expected,ambiguous", [
+    (("I adopted a dog last week. Her name is Luna.",), {("user", "has_pet", "Luna")}, False),
+    (("My sister Anna visited. She lives in Rome.",),
+     {("user", "has_family", "Anna"), ("Anna", "lives_in", "Rome")}, False),
+    (("My sister Anna visited.", "She lives in Rome."),
+     {("user", "has_family", "Anna"), ("Anna", "lives_in", "Rome")}, False),
+    (("My sister Anna met Bea. She lives in Rome.",), {("user", "has_family", "Anna")}, True),
+    (("My sister Anna and my friend Bea met. She lives in Rome.",), {("user", "has_family", "Anna")}, True),
+    (("She lives in Rome.",), set(), True),
+])
+def test_he_she_bind_only_to_a_single_uncrowded_person(engine, texts, expected, ambiguous):
+    results = [capture(engine, text, day)[1] for day, text in enumerate(texts)]
+    assert run(engine)[0] == expected
+    rejected = [item["reason"] for result in results for item in result["rejected_proposals"]]
+    assert ("ambiguous_entity_reference" in rejected) is ambiguous
