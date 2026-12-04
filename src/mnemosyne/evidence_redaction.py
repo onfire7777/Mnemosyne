@@ -150,7 +150,8 @@ _VENDOR_TOKEN_RE = re.compile(
 )
 _CANDIDATE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])")
 _CREDENTIAL_WORD_RE = re.compile(
-    r"(?i)(?<![A-Za-z])(?:api[_ -]?key|access[_ -]?key|private[_ -]?key|secret|token|passw(?:or)?d|credential|bearer|auth)"
+    r"(?i)(?<![A-Za-z])(?:api[_ -]?key|access[_ -]?key|private[_ -]?key|secret|token|passw(?:or)?d|credential|bearer"
+    r"|auth(?:orization)?)s?(?-i:(?![a-z]))"  # whole word: not "author", "tokenizer", "secretary"; camelCase ok
 )
 _CREDENTIAL_WINDOW = 40
 _PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[a-z_]+)?\]")

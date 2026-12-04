@@ -57,6 +57,8 @@ def test_redact_secrets_covers_credential_shapes_idempotently(text, secret):
     "key RetrievalPipelineConfigurationBuilder handles it",
     "model claude-opus-4-5-20251101 token budget",
     "the session token is expired",
+    "the tokenizer loads SentencePieceBPE2024ModelV3x",
+    "author: OAuth2ClientCredentialsV3Provider",
     '{"token_count": 12, "x": "' + "a" * 80 + '", "blob": "' + _token() + '"}',
 ])
 def test_redact_secrets_leaves_ordinary_text_alone(text):
