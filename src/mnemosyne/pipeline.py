@@ -1357,8 +1357,11 @@ def _hit_typed_interval_overlapping(
     nothing about "on September 1". The hour of slack absorbs a DST change.
     """
     for item in normalize_temporal_intervals(hit.metadata.get("temporal_intervals")):
-        start = _anchor_date_utc_interval(date.fromisoformat(item["start"]), tz, use_local_tz=use_local_tz)[0]
-        end = _anchor_date_utc_interval(date.fromisoformat(item["end"]), tz, use_local_tz=use_local_tz)[1]
+        try:
+            start = _anchor_date_utc_interval(date.fromisoformat(item["start"]), tz, use_local_tz=use_local_tz)[0]
+            end = _anchor_date_utc_interval(date.fromisoformat(item["end"]), tz, use_local_tz=use_local_tz)[1]
+        except (OverflowError, ValueError):
+            continue  # "this year" written in 9999 ends at date.max: one row must not fail the query
         if start < w_end and end > w_start and end - start <= w_end - w_start + timedelta(hours=1):
             return start, end
     return None

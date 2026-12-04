@@ -77,6 +77,14 @@ def test_periods_past_the_calendar_edges_resolve_to_nothing() -> None:
         assert extract_write_time_temporal_intervals(text, created_at=datetime(1, 1, 2, tzinfo=UTC)) == []
 
 
+def test_window_bounds_skip_an_interval_ending_at_date_max() -> None:
+    hit = Hit(id="h", kind="evidence", tenant_id="t", branch="main", text="This year was great.", score=1.0,
+              channel="candidate", metadata={"temporal_intervals": [_iv("9999-01-01", "9999-12-31", "year")]})
+    year = TimeWindow(axis="event", label="year", start=datetime(2026, 1, 1, tzinfo=UTC),
+                      end=datetime(2027, 1, 1, tzinfo=UTC), rest="what")
+    assert _hit_window_bounds(hit, year, {}, bare_happen=False) is None
+
+
 def test_normalize_rejects_malformed_intervals() -> None:
     good = _iv("2026-11-01", "2026-11-30", "month")
     raw = [good, good, _iv("2026-11-30", "2026-11-01", "month"), _iv("nope", "2026-11-30", "month"),
