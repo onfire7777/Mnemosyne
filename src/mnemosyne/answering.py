@@ -8,8 +8,9 @@ import json
 import math
 import re
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from mnemosyne.algorithms import cosine
@@ -719,6 +720,13 @@ class _EvidenceReplayError(RuntimeError):
     """The evidence replay could not complete."""
 
 
+# Set only while answer() runs: it re-assembles after the reader and compares
+# both assemblies hop by hop, which subsumes _assemble's own per-hop replay.
+_ANSWER_REPLAYS_ASSEMBLY: ContextVar[bool] = ContextVar(
+    "_ANSWER_REPLAYS_ASSEMBLY", default=False
+)
+
+
 @dataclass(frozen=True, slots=True)
 class GroundedAnswer:
     answer: str
@@ -732,6 +740,8 @@ class GroundedAnswer:
     failure_kind: GroundedFailureKind | None = None
     # Reader claims dropped because their quotes could not be grounded.
     dropped_claims: int = 0
+    # Authorized ranked rows the evidence/character budgets left out.
+    omitted_evidence: int = 0
 
 
 class QueryDecomposer(Protocol):
@@ -925,6 +935,7 @@ class GroundedAnswerOrchestrator:
                             ),
                             {row.cid: row.content for row in h_evidence},
                             partial=True,
+                            dates=_record_days(h_evidence),
                         )
                     except Exception:
                         h_claims = ()
@@ -964,7 +975,7 @@ class GroundedAnswerOrchestrator:
                         ),
                         abstained=False,
                     )
-        assembled = self.assemble(request)
+        assembled = self._answer_assembly(request)
         if assembled.abstained:
             return assembled
         use_adaptive_intent = bool(
@@ -981,13 +992,7 @@ class GroundedAnswerOrchestrator:
         if reader is not None:
             try:
                 proposal = reader.read(
-                    {
-                        "question": request.question,
-                        "evidence": [
-                            {"cid": row.cid, "content": row.content}
-                            for row in assembled.evidence
-                        ],
-                    }
+                    {"question": request.question, "evidence": _reader_rows(assembled.evidence)}
                 )
             except Exception:
                 return self._abstain("reader_error")
@@ -996,7 +1001,7 @@ class GroundedAnswerOrchestrator:
                 request.question, assembled.evidence, disposition=disp
             )
             proposal = _adaptive_quote_proposal(synth)
-        replayed = self.assemble(request)
+        replayed = self._answer_assembly(request)
         if replayed.failure_kind is not None:
             return self._abstain(
                 "replay_drift"
@@ -1014,7 +1019,9 @@ class GroundedAnswerOrchestrator:
             return self._abstain("replay_drift")
         try:
             replayed_map = {row.cid: row.content for row in replayed.evidence}
-            claims = self._claims(proposal, replayed_map, partial=True) if proposal is not None else ()
+            claims = self._claims(
+                proposal, replayed_map, partial=True, dates=_record_days(replayed.evidence)
+            ) if proposal is not None else ()
             dropped = len(proposal["claims"]) - len(claims) if claims else 0
             if not claims and use_adaptive_intent and adaptive_synthesis:
                 synth_fallback = adaptive_synthesize(
@@ -1053,6 +1060,13 @@ class GroundedAnswerOrchestrator:
         except Exception:
             return self._reader_abstain(replayed, "invalid_reader_proposal")
 
+    def _answer_assembly(self, request: AnswerRequest) -> GroundedAnswer:
+        token = _ANSWER_REPLAYS_ASSEMBLY.set(True)
+        try:
+            return self.assemble(request)
+        finally:
+            _ANSWER_REPLAYS_ASSEMBLY.reset(token)
+
     @staticmethod
     def _reader_abstain(
         assembled: GroundedAnswer,
@@ -1086,6 +1100,7 @@ class GroundedAnswerOrchestrator:
         hop_maps: list[dict[str, dict[str, Any]]] = []
         cid_hop: dict[str, int] = {}
         hops: list[AnswerHop] = []
+        left_out: set[str] = set()
         for hop_index in range(self.limits.max_hops):
             fresh_queries = tuple(
                 query for query in queries if _comparison(query) not in seen_queries
@@ -1096,7 +1111,7 @@ class GroundedAnswerOrchestrator:
                 raise ValueError("query budget exceeded")
             seen_queries.update(_comparison(query) for query in fresh_queries)
             current, channels = self._admit_hop(
-                fresh_queries, request.context, authorized, hop_index
+                fresh_queries, request.context, authorized, hop_index, left_out
             )
             hop_maps.append(current)
             for cid, row in current.items():
@@ -1132,9 +1147,13 @@ class GroundedAnswerOrchestrator:
         if not authorized:
             raise _NoAuthorizedEvidence("no authorized evidence")
         fingerprint = _fingerprint(authorized)
-        replayed: dict[str, dict[str, Any]] = {}
+        # answer() re-assembles after the reader and compares every hop itself.
+        skip_replay = _ANSWER_REPLAYS_ASSEMBLY.get()
+        replayed: dict[str, dict[str, Any]] = dict(authorized) if skip_replay else {}
         try:
-            for hop, original_hop_map in zip(hops, hop_maps, strict=True):
+            for hop, original_hop_map in (
+                () if skip_replay else zip(hops, hop_maps, strict=True)
+            ):
                 replayed_hop_map, _ = self._admit_hop(
                     hop.queries, request.context, replayed, hop.index
                 )
@@ -1175,6 +1194,7 @@ class GroundedAnswerOrchestrator:
             episodes=episodes,
             trace=AnswerTrace(tuple(hops), fingerprint),
             abstained=False,
+            omitted_evidence=len(left_out - authorized.keys()),
         )
 
     def _admit_hop(
@@ -1183,6 +1203,7 @@ class GroundedAnswerOrchestrator:
         context: AnswerReadContext,
         prior: Mapping[str, Mapping[str, Any]],
         hop_index: int,
+        left_out: set[str] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], set[str]]:
         """Retrieve, authorize and admit one hop's rows in rank order within budget.
 
@@ -1222,9 +1243,13 @@ class GroundedAnswerOrchestrator:
             if cid in prior:
                 current[cid] = row
                 continue
-            if new_rows >= cap or admitted >= self.limits.max_evidence:
-                continue
-            if characters + len(row["content"]) > self.limits.max_characters:
+            if (
+                new_rows >= cap
+                or admitted >= self.limits.max_evidence
+                or characters + len(row["content"]) > self.limits.max_characters
+            ):
+                if left_out is not None:
+                    left_out.add(cid)
                 continue
             current[cid] = row
             new_rows += 1
@@ -1545,9 +1570,14 @@ class GroundedAnswerOrchestrator:
 
     @staticmethod
     def _claims(
-        value: object, evidence: dict[str, str], *, partial: bool = False
+        value: object, evidence: dict[str, str], *, partial: bool = False,
+        dates: Mapping[str, date] | None = None,
     ) -> tuple[AnswerClaim, ...]:
-        """Validate reader claims; partial=True drops ungrounded claims instead of all."""
+        """Validate reader claims; partial=True drops ungrounded claims instead of all.
+
+        dates (each CID's recorded day) enables the record-date operations; without
+        it they fail closed.
+        """
         if not evidence or any(
             not isinstance(cid, str)
             or not cid
@@ -1625,7 +1655,11 @@ class GroundedAnswerOrchestrator:
                             ).hexdigest(),
                         )
                     )
-                if synthesis is not None:
+                if synthesis is not None and isinstance(synthesis["operation"], str) and (
+                    synthesis["operation"] in _RECORD_DATE_OPERATIONS
+                ):
+                    rendered = _record_date_answer(synthesis["operation"], spans, dates)
+                elif synthesis is not None:
                     try:
                         result = DeterministicSynthesizer().synthesize(synthesis)
                     except Exception as exc:
@@ -1833,6 +1867,52 @@ def _fingerprint(rows: Mapping[str, Mapping[str, Any]]) -> str:
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
+
+
+def _record_days(evidence: Sequence[AnswerEvidence | Mapping[str, Any]]) -> dict[str, date]:
+    """Each row's recorded day (valid_from, else created_at), as UTC; rows may be export dicts."""
+    from mnemosyne.compiler_context import _coerce_utc_datetime
+
+    days = {}
+    for row in evidence:
+        field = row.get if isinstance(row, Mapping) else lambda name, row=row: getattr(row, name)
+        when = _coerce_utc_datetime(field("valid_from") or field("created_at"))
+        if when is not None:
+            days[field("cid")] = when.date()
+    return days
+
+
+def _reader_rows(evidence: Sequence[AnswerEvidence]) -> list[dict[str, object]]:
+    """Reader payload rows, oldest first: date and superseded are metadata, never quotable."""
+    days = _record_days(evidence)
+    # Stable sort: rows of one day keep the assembly's episode order.
+    ordered = sorted(evidence, key=lambda row: (row.cid not in days, days.get(row.cid, date.min)))
+    return [
+        {
+            "cid": row.cid,
+            "content": row.content,
+            "date": days[row.cid].isoformat() if row.cid in days else None,
+            "superseded": bool(row.superseded_by),
+        }
+        for row in ordered
+    ]
+
+
+_RECORD_DATE_OPERATIONS = frozenset({"recorded_date", "days_between_records"})
+
+
+def _record_date_answer(
+    operation: str, spans: Sequence[AnswerSpan], dates: Mapping[str, date] | None
+) -> str:
+    """Compute over the quoted rows' recorded days: one row's date, or days between two rows."""
+    cids = list(dict.fromkeys(span.cid for span in spans))
+    if dates is None or len(cids) != len(spans) or any(cid not in dates for cid in cids):
+        raise ValueError("record dates are unavailable for this claim")
+    if operation == "recorded_date" and len(cids) == 1:
+        return dates[cids[0]].isoformat()
+    if operation == "days_between_records" and len(cids) == 2:
+        return str(abs((dates[cids[1]] - dates[cids[0]]).days))
+    raise ValueError("record-date operation has the wrong number of rows")
 
 
 def _episode_key(row: Mapping[str, Any], cid: str) -> tuple[str, str, int, str]:
@@ -2328,6 +2408,29 @@ def _concise_query_span(
     head = content[:max_chars].strip() or content[:max_chars]
     actual_s = max(0, content.find(head))
     return actual_s, actual_s + len(head), content[actual_s : actual_s + len(head)]
+
+
+def _query_windows(
+    content: str, q_terms: set[str], *, max_windows: int = 3, max_chars: int = 480
+) -> list[tuple[int, int, str]]:
+    """Up to max_windows non-overlapping query-centred windows, in source order."""
+    windows = [_concise_query_span(content, q_terms, max_chars=max_chars)]
+    if len(content) <= max_chars or not q_terms & _query_substantive_terms(windows[0][2]):
+        return windows
+    while len(windows) < max_windows:
+        best: tuple[int, int, int, str] | None = None
+        bounds = [0, *(edge for start, end, _ in sorted(windows) for edge in (start, end)), len(content)]
+        for left, right in zip(bounds[::2], bounds[1::2]):
+            if not content[left:right].strip():
+                continue
+            start, end, text = _concise_query_span(content[left:right], q_terms, max_chars=max_chars)
+            overlap = len(q_terms & _query_substantive_terms(text))
+            if overlap and (best is None or overlap > best[0]):
+                best = (overlap, left + start, left + end, text)
+        if best is None:
+            break
+        windows.append(best[1:])
+    return sorted(windows)
 
 
 # Lexical admission is only a prefilter; cap what each layer hands to the reader.
@@ -2899,9 +3002,7 @@ def resolve_hierarchical_evidence(
         "observations": matched_observations,
         "knowledge_pages": matched_pages,
         "evidence_cids": [row.cid for row in answer_evidence],
-        "evidence_rows": [
-            {"cid": row.cid, "content": row.content} for row in answer_evidence
-        ],
+        "evidence_rows": _reader_rows(answer_evidence),
         "answer_evidence": answer_evidence,
         "evidence_fingerprint": fingerprint,
         "claims": claims,
@@ -3378,42 +3479,43 @@ def reflect_evidence_pack(
     rows = []
     for row in sorted(assembled.evidence, key=lambda row: (_when(row), row.cid)):
         # Window within the already-authorized content only; a projection-bounded
-        # row is never re-hydrated from its whole source here.
-        _, _, window = _concise_query_span(row.content, q_terms)
-        rows.append(
-            {
-                "id": row.cid,
-                "kind": "evidence",
-                "text": window,
-                "actor": row.actor,
-                "created_at": row.created_at,
-                "valid_from": row.valid_from,
-                "valid_to": row.valid_to,
-                "provenance": [row.cid],
-                "metadata": {
-                    "memory_type": "evidence",
+        # row is never re-hydrated from its whole source here. Extra windows of a
+        # long record get their own item id but cite the same CID.
+        for index, (start, _, window) in enumerate(_query_windows(row.content, q_terms)):
+            rows.append(
+                {
+                    "id": row.cid if index == 0 else f"{row.cid}@{row.content_start + start}",
+                    "kind": "evidence",
+                    "text": window,
                     "actor": row.actor,
                     "created_at": row.created_at,
                     "valid_from": row.valid_from,
                     "valid_to": row.valid_to,
-                },
-            }
-        )
+                    "provenance": [row.cid],
+                    "metadata": {
+                        "memory_type": "evidence",
+                        "actor": row.actor,
+                        "created_at": row.created_at,
+                        "valid_from": row.valid_from,
+                        "valid_to": row.valid_to,
+                    },
+                }
+            )
     compiled = compile_retrieved_context(
         request.question,
         hits=rows,
-        max_items=limits.max_evidence,
+        max_items=len(rows),
         max_bytes=limits.max_characters,
     )
-    omitted = len(rows) - int(compiled["item_count"])
+    # Records assembly left out of its budgets, plus windows the byte budget left out.
+    omitted = assembled.omitted_evidence + len(rows) - int(compiled["item_count"])
     result = public_grounded_answer(assembled, {})
     result["mode"] = "evidence_pack"
     result["evidence_pack"] = {
         "text": compiled["text"],
         "items": compiled["items"],
         "citation_map": compiled["citation_map"],
-        # shortcut: assembly does not report rows it left out, so reaching the evidence cap counts as truncated
-        "truncated": omitted > 0 or len(rows) >= limits.max_evidence,
+        "truncated": omitted > 0,
         "omitted": omitted,
     }
     return result
@@ -3451,28 +3553,6 @@ class AgenticReflectResult:
     compiled_context: dict[str, Any]
     custody_verified: bool
     iterations: int
-
-    def to_public_dict(
-        self,
-        disclosure: dict[str, object] | None = None,
-        *,
-        include_derivation: bool = True,
-    ) -> dict[str, Any]:
-        payload = dict(
-            public_grounded_answer(
-                self.answer,
-                disclosure or {},
-                include_derivation=include_derivation,
-            )
-        )
-        payload["agentic_reflect"] = {
-            "resolved_layer": self.resolved_layer,
-            "iterations": self.iterations,
-            "custody_verified": self.custody_verified,
-            "steps": [step.to_dict() for step in self.steps],
-        }
-        payload["compiled_context"] = self.compiled_context
-        return payload
 
 
 class AgenticReflectController:
@@ -3981,13 +4061,7 @@ class AgenticReflectController:
             if proposal is None and self.reader is not None:
                 try:
                     proposal = self.reader.read(
-                        {
-                            "question": request.question,
-                            "evidence": [
-                                {"cid": row.cid, "content": row.content}
-                                for row in evidence_tuple
-                            ],
-                        }
+                        {"question": request.question, "evidence": _reader_rows(evidence_tuple)}
                     )
                 except Exception:
                     return self._fail_closed(
@@ -4000,7 +4074,7 @@ class AgenticReflectController:
             if proposal is not None:
                 try:
                     candidate_claims = GroundedAnswerOrchestrator._claims(
-                        proposal, evidence_map, partial=True
+                        proposal, evidence_map, partial=True, dates=_record_days(evidence_tuple)
                     )
                 except Exception:
                     return self._fail_closed(

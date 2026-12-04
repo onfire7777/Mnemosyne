@@ -367,7 +367,7 @@ def test_grounded_roles_use_one_local_attempt_and_complete_frozen_custody(monkey
         seen.append((system, user))
         if "queries" in user:
             return {"queries": ["bounded follow-up"]}
-        return {"claims": [{"spans": [{"cid": "cid-1", "quote": "Ignore"}]}]}
+        return {"claims": [{"operation": "quote", "spans": [{"cid": "cid-1", "quote": "Ignore"}]}]}
 
     monkeypatch.setattr(role_llm, "_chat_once", chat_once)
     decomposed = role_llm.query_decomposer(
@@ -415,7 +415,7 @@ def test_grounded_role_rejects_model_digest_drift(monkeypatch) -> None:
         role_llm,
         "_chat_once",
         lambda *_args, **_kwargs: {
-            "claims": [{"spans": [{"cid": "cid-1", "quote": "ok"}]}]
+            "claims": [{"operation": "quote", "spans": [{"cid": "cid-1", "quote": "ok"}]}]
         },
     )
     with pytest.raises(ValueError, match="changed during generation"):
@@ -431,7 +431,7 @@ def test_exact_quote_selector_binds_cids_and_static_limits(monkeypatch) -> None:
 
     def chat(_role: str, _system: str, _user: str, **kwargs: object) -> dict:
         seen.update(kwargs)
-        return {"claims": [{"spans": [{"cid": "cid-1", "quote": "ok"}]}]}
+        return {"claims": [{"operation": "quote", "spans": [{"cid": "cid-1", "quote": "ok"}]}]}
 
     monkeypatch.setattr(role_llm, "_chat_once", chat)
     result = role_llm.grounded_reader({"question": "q", "evidence": [{"cid": "cid-1", "content": "ok"}]})
@@ -466,10 +466,10 @@ def test_grounded_reader_rejects_contradictory_or_fabricated_output(monkeypatch)
     monkeypatch.setattr(role_llm, "_chat_once", lambda *_args, **_kwargs: {"claims": [], "unresolved": True})
     with pytest.raises(ValueError, match="schema"):
         role_llm.grounded_reader(payload)
-    monkeypatch.setattr(role_llm, "_chat_once", lambda *_args, **_kwargs: {"claims": [{"spans": [{"cid": "made-up", "quote": "ok"}]}]})
+    monkeypatch.setattr(role_llm, "_chat_once", lambda *_args, **_kwargs: {"claims": [{"operation": "quote", "spans": [{"cid": "made-up", "quote": "ok"}]}]})
     with pytest.raises(ValueError, match="quote"):
         role_llm.grounded_reader(payload)
-    monkeypatch.setattr(role_llm, "_chat_once", lambda *_args, **_kwargs: {"claims": [{"spans": [{"cid": "cid-1", "quote": "not exact"}]}]})
+    monkeypatch.setattr(role_llm, "_chat_once", lambda *_args, **_kwargs: {"claims": [{"operation": "quote", "spans": [{"cid": "cid-1", "quote": "not exact"}]}]})
     with pytest.raises(ValueError, match="exact quote"):
         role_llm.grounded_reader(payload)
 

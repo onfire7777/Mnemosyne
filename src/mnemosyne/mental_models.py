@@ -24,6 +24,7 @@ from mnemosyne.answering import (
     AnswerReadContext,
     AnswerRequest,
     GroundedAnswerOrchestrator,
+    _record_days,
     public_grounded_answer,
 )
 from mnemosyne.retrieval import classify_scoped_evidence, derived_source_cids, query_time_window
@@ -829,6 +830,7 @@ class MentalModelService:
             validated = GroundedAnswerOrchestrator._claims(
                 {"claims": proposals, "unresolved": False},
                 {cid: row["content"] for cid, row in evidence.items()},
+                dates=_record_days(list(evidence.values())),
             )
             sources = record.get("source_evidence_cids")
             if (not isinstance(sources, list) or not 1 <= len(sources) <= 10000

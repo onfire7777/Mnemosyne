@@ -41,6 +41,7 @@ from mnemosyne.providers.grounded_protocol import (
     DECODING_OPTIONS,
     GENERATION_SPEC,
     PROMPT_BUNDLES,
+    READER_OPERATIONS,
     REQUEST_ENVELOPE,
     render_prompt,
     role_digests,
@@ -273,7 +274,14 @@ def grounded_reader(request: dict) -> dict:
         },
         "required": ["cid", "quote"], "additionalProperties": False,
     }
-    claim = {"type": "object", "properties": {"spans": {"type": "array", "items": span, "minItems": 1, "maxItems": 3}}, "required": ["spans"], "additionalProperties": False}
+    claim = {
+        "type": "object",
+        "properties": {
+            "operation": {"type": "string", "enum": list(READER_OPERATIONS)},
+            "spans": {"type": "array", "items": span, "minItems": 1, "maxItems": 16},
+        },
+        "required": ["operation", "spans"], "additionalProperties": False,
+    }
     schema = {
         "type": "object",
         "properties": {"claims": {"type": "array", "items": claim, "maxItems": 20}},
@@ -292,17 +300,18 @@ def grounded_reader(request: dict) -> dict:
         raise ValueError("model returned invalid grounded-reader claims")
     kept = []
     for row in claims:
-        if not isinstance(row, dict) or set(row) != {"spans"}:
+        if not isinstance(row, dict) or set(row) != {"operation", "spans"} or row["operation"] not in READER_OPERATIONS:
             raise ValueError("model returned invalid claim schema")
-        spans = row["spans"]
-        if not isinstance(spans, list) or not spans or len(spans) > 3:
+        operation, spans = row["operation"], row["spans"]
+        if not isinstance(spans, list) or not spans or len(spans) > (3 if operation == "quote" else 16):
             raise ValueError("model returned invalid claim spans")
         for item in spans:
             if not isinstance(item, dict) or set(item) != {"cid", "quote"} or item["cid"] not in cids or not isinstance(item["quote"], str) or not item["quote"] or len(item["quote"]) > 2_000:
                 raise ValueError("model returned invalid exact quote")
         # A claim whose quote cannot be placed is dropped; Mnemosyne revalidates the rest.
         if all(locate_quote(content_by_cid[item["cid"]], item["quote"]) is not None for item in spans):
-            kept.append(row)
+            # Map the flat model claim to Mnemosyne's span or synthesis claim shape.
+            kept.append({"spans": spans} if operation == "quote" else {"synthesis": {"operation": operation, "spans": spans}})
     if claims and not kept:
         raise ValueError("model returned invalid exact quote")
     claims = kept
@@ -325,15 +334,24 @@ def _signature(*parts: str) -> str:
 
 
 def _evidence_lines(evidence: list[dict]) -> str:
+    # The engine already bounds and redacts each row; print it whole, with the day it was said.
     lines = []
-    for item in evidence[:20]:
+    for item in evidence:
         content = item.get("content") or item.get("gist") or ""
         if isinstance(content, dict):
             content = json.dumps(content, sort_keys=True)
         cid = (item.get("cid") or "")[:12]
-        prefix = f"({cid}) " if cid else ""
-        lines.append(f"- {prefix}{str(content)[:400]}")
+        said = str(item.get("created_at") or "")[:10]
+        prefix = f"({', '.join(part for part in (cid, said) if part)}) " if cid or said else ""
+        lines.append(f"- {prefix}{content}")
     return "\n".join(lines)
+
+
+def _source_cids(handle: object, evidence: list[dict]) -> list[str]:
+    """Full CIDs for a row handle the model cited; an unknown or ambiguous handle maps to none."""
+    handle = str(handle or "").strip().strip("()")[:12]
+    matches = {str(item.get("cid")) for item in evidence if handle and str(item.get("cid") or "").startswith(handle)}
+    return list(matches) if len(matches) == 1 else []
 
 
 BOUNDARY = (
@@ -359,7 +377,7 @@ _SUMMARY_INSTRUCTION = (
 
 
 def evidence_summarizer(request: dict) -> dict:
-    data = _evidence_lines(request.get("evidence") or [])
+    data = _evidence_lines((request.get("evidence") or [])[:20])
     parsed = _chat(
         SUMMARY_BOUNDARY,
         _SUMMARY_INSTRUCTION + data,
@@ -379,21 +397,27 @@ def evidence_summarizer(request: dict) -> dict:
 
 def candidate_extractor(request: dict) -> dict:
     payload = request.get("payload") or {}
-    data = _evidence_lines(request.get("evidence") or [])
+    evidence = request.get("evidence") or []
+    data = _evidence_lines(evidence)
     parsed = _chat(
         BOUNDARY,
-        "Each DATA row is an evidence statement. Extract the factual (subject, predicate, "
-        "object) triples it asserts (at most 8 total), each fully supported by DATA. "
+        "Each DATA row is an evidence statement, prefixed by (row id, YYYY-MM-DD it was said). "
+        "Extract the factual (subject, predicate, object) triples it asserts (at most 12 total), "
+        "each fully supported by DATA. "
         "Decompose every statement so subject, predicate, and object are all non-empty: the "
         "predicate is the verb/relation and the object is its complement -- for a copula "
-        "like 'X is Y', use predicate 'is' and object 'Y'. A declarative row asserts at "
-        "least one fact, so extract at least one complete candidate per non-empty DATA row; "
-        "never invent facts absent from DATA. "
+        "like 'X is Y', use predicate 'is' and object 'Y'. Make every fact self-contained: "
+        "name people and things instead of using pronouns, and resolve relative dates such "
+        "as 'yesterday' or 'last week' against the row's date into YYYY-MM-DD. A declarative "
+        "row asserts at least one fact, so extract at least one complete candidate per "
+        "non-empty DATA row; never invent facts absent from DATA. Set source to the row id "
+        "the fact came from. "
         'Return {"candidates": [{"subject": s, "predicate": p, "object": o, '
-        '"confidence": 0..1}, ...]}. Return an empty list only when DATA is empty.\n'
+        '"source": row-id, "confidence": 0..1}, ...]}. Return an empty list only when DATA is empty.\n'
         f"PAYLOAD HINT: {json.dumps(payload, sort_keys=True)[:400]}\nDATA:\n{data}",
         "candidates",
     )
+    single_source = len({str(item.get("cid") or "") for item in evidence}) == 1
     rows = parsed.get("candidates")
     if not isinstance(rows, list) or not rows:
         raise ValueError("model returned no candidates")
@@ -406,8 +430,12 @@ def candidate_extractor(request: dict) -> dict:
         obj = str(row.get("object") or "").strip()
         if not (subject and predicate and obj):
             continue
+        sources = _source_cids(row.get("source"), evidence)
+        if not sources and not single_source:
+            continue  # a fact from a multi-row batch must name the row it came from
         candidates.append(
             {
+                **({"source_evidence_cids": sources} if sources else {}),
                 "signature": _signature(subject, predicate, obj),
                 "query": f"{subject} {predicate}",
                 "candidate_subject": subject,

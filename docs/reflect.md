@@ -67,8 +67,11 @@ When no grounded reader is configured at all (no provider factory and neither
 set), reflection runs the same multi-hop assembly with the built-in extractive
 decomposer and returns `mode: "evidence_pack"` instead of an answer: `answer` is
 empty, `claims` is empty, and `evidence_pack` holds `text` (one dated line per
-authorized record, oldest first, with short citation handles), `items`,
-`citation_map` (handle to full CID), `truncated`, and `omitted`. The pack holds
+authorized record, oldest first, with short citation handles; a long record
+gets up to three non-overlapping windows around the question's terms, each on
+its own line with the same handle), `items`, `citation_map` (handle to full
+CID), `truncated`, and `omitted` (records the evidence or character budget left
+out of assembly, plus windows the pack's byte budget left out). The pack holds
 only windows the caller is already authorized to read, the same scope `search`
 returns; the calling model does the reading and counting. `abstained` is true
 only when no authorized evidence was found.
@@ -147,16 +150,32 @@ out rather than failing the request. Too many queries still fail closed.
 Provider commands have per-command timeouts; these limits do not impose one
 overall wall-clock deadline for the complete request.
 The same immutable authorization context applies to every retrieval. Evidence
-is reauthorized and replayed before and after the reader; content or access
-policy drift causes abstention. Retrieval does not record access reinforcement,
+is assembled once before the reader and assembled again after it, and the two
+assemblies must match hop by hop, so each query costs two retrievals; content or
+access policy drift causes abstention. A direct assembly without a reader
+replays every hop itself. Retrieval does not record access reinforcement,
 and generated answers are never written to the memory ledger. Existing provider
 caches and service housekeeping retain their normal behavior.
 
-The built-in command reader selects exact quotations. The orchestrator also
-accepts provider proposals for deterministic `add`, `subtract`, `multiply`,
-`divide`, and `compose_date` operations over authorized quoted values. Unsupported
-operations, unknown CIDs, fabricated text, ambiguous synthesis quotes, or
-invalid spans fail closed.
+Each evidence row the reader receives has `cid`, `content`, `date` (the ISO day
+the record was made: its `valid_from`, else `created_at`, else null) and
+`superseded` (true when retrieval named an authorized newer record that replaced
+it), ordered oldest first. `date` and `superseded` are metadata and are never
+quotable; readers injected through `grounded_provider_factory` receive the same
+four keys, and the compact reader still sends only `cid` and `content` on its wire.
+
+The built-in command reader returns flat claims of an `operation` and its
+`spans`: `quote` selects exact quotations, and the other operations are computed
+deterministically over the quoted values: `add`, `subtract`, `multiply`,
+`divide`, `compose_date`, `count` (the number of distinct quoted instances),
+`date_diff` (days between two quoted `YYYY-MM-DD` dates), and the record-date
+operations `recorded_date` (the cited record's day) and `days_between_records`
+(days between two cited records' days), which read the records' own dates rather
+than quoted text; a saved mental-model answer revalidates them against the
+records' current dates. Unsupported operations, unknown CIDs, fabricated text, ambiguous
+synthesis quotes, or invalid spans fail closed. This reader protocol
+(`phase12-candidate-v21`) changes the reader's prompt and serializer digests, so
+an installed command runtime must be reinstalled from a matching commit.
 
 This is a grounded reflection surface, not full Hindsight feature parity.
 Freeform advisory synthesis, personality-driven reasoning and automatic reflection

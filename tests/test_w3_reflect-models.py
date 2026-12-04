@@ -142,8 +142,8 @@ def test_role_llm_reader_drops_unplaceable_quotes_only(monkeypatch):
     monkeypatch.setattr(role_llm, "_model_content_digest", lambda: "a" * 64)
     payload = {"question": "q", "evidence": [{"cid": "cid-1", "content": "Launch is on\nFriday."}]}
     monkeypatch.setattr(role_llm, "_chat_once", lambda *_a, **_k: {"claims": [
-        {"spans": [{"cid": "cid-1", "quote": "Launch is on Friday."}]},
-        {"spans": [{"cid": "cid-1", "quote": "Monday"}]},
+        {"operation": "quote", "spans": [{"cid": "cid-1", "quote": "Launch is on Friday."}]},
+        {"operation": "quote", "spans": [{"cid": "cid-1", "quote": "Monday"}]},
     ]})
     assert role_llm.grounded_reader(payload)["claims"] == [
         {"spans": [{"cid": "cid-1", "quote": "Launch is on Friday."}]}]

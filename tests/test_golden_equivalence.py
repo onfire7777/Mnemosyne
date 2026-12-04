@@ -118,6 +118,14 @@ it, so the facts it grounds carry that principal too and their hashed ids and ju
 move, and eval-query-batch rows now read as the corpus owner. Reading as the owner also lets
 the owner-scoped consolidated observations and facts rank among the hits. No gate decision,
 fact, open relation or abstention changed.
+On sw/reader-providers the three synthetic fixtures were re-dumped (thin/full and a repeated run
+identical) for one deliberate change: a consolidated fact's valid_from is the creation time of
+its earliest source, not the moment the consolidation pass ran, so revision follows when values
+were stated. In rails only validity timestamps moved. In growth the most recently stated
+residence (Oslo) is now current instead of the one consolidated last; in conflicts the later
+single-value rows ("Later N") now revise the earlier multi-value rows, and three conflicting values
+stated in one row at one moment are contested instead of resolved by processing order. Hit order
+and query-support scores moved with those facts; no abstention changed.
 
 To reproduce the original historical baseline instead:
 
