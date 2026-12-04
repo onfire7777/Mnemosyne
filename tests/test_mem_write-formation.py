@@ -143,6 +143,11 @@ def test_cross_turn_person_fact_depends_on_introduction(engine):
     (("My sister Anna met Bea. She lives in Rome.",), {("user", "has_family", "Anna")}, True),
     (("My sister Anna and my friend Bea met. She lives in Rome.",), {("user", "has_family", "Anna")}, True),
     (("She lives in Rome.",), set(), True),
+    # "It" never binds to a person.
+    (("My sister Anna lives in Berlin. It is a big city.",),
+     {("user", "has_family", "Anna"), ("Anna", "lives_in", "Berlin")}, True),
+    (("My sister Anna lives in Berlin.", "It is down again."),
+     {("user", "has_family", "Anna"), ("Anna", "lives_in", "Berlin")}, True),
 ])
 def test_he_she_bind_only_to_a_single_uncrowded_person(engine, texts, expected, ambiguous):
     results = [capture(engine, text, day)[1] for day, text in enumerate(texts)]

@@ -571,7 +571,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             antecedent = dependency_name = antecedents[0]
             resolved = antecedent + ("'s " if pronoun[1] in {"His", "Her"} else " ") + text[pronoun.end():]
         if antecedent is None and re.match(r"^(?:It|This (?:server|project|service|app))\s+", text, re.I):
-            if len(antecedents) != 1:
+            if len(antecedents) != 1 or antecedents[0] in persons:  # "It" never names a person or pet.
                 result.rejected.append({"reason": "ambiguous_entity_reference", "source_span": span.to_dict()})
                 antecedents = []
                 continue
