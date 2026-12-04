@@ -223,3 +223,44 @@ def test_recall_report_summarises_hook_and_server_telemetry(tmp_path, capsys):
     assert report["recall_server"]["total"]["empty"] == 0.5
     main(["recall-report", "--state-dir", str(tmp_path), "--days", "1"])
     assert json.loads(capsys.readouterr().out)["hook"]["total"]["n"] == 10
+
+
+@pytest.mark.parametrize("sentence,predicate,obj", [
+    ("My manager is Orla Vantrees.", "manager", "Orla Vantrees"),
+    ("My phone is a Zenta Q4.", "phone", "a Zenta Q4"),
+    ("My email is orla.v@quorvex.example.", "email", "orla.v@quorvex.example"),
+    ("My manager is now Tobin Quarle.", "manager", "Tobin Quarle"),
+    ("I moved to Lindmere last month.", "residence", "Lindmere"),
+])
+def test_possessive_identifier_and_moved_city_form_clean_facts(sentence, predicate, obj):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+
+    tools = MemoryTools(LocalMemoryEngine())
+    assert tools.capture("t", "u", "user", "chat", sentence)["memory_formation"]["created_count"] >= 1
+    rows = tools.engine.export_tenant("t")["assertions"]
+    assert ("user", predicate, obj) in {(a["subject"], a["predicate"], a["object"]) for a in rows}
+    assert tools.capture("t", "u", "user", "chat", sentence)["memory_formation"]["created_count"] == 0
+
+
+@pytest.mark.parametrize("sentence", [
+    "My coffee is cold.", "My day was terrible.", "My flight is delayed.", "My answer is no.",
+    "My answer is No.", "My problem is the build keeps failing.", "My plan is to call Orla tomorrow.",
+])
+def test_transient_possessive_statements_form_no_fact(sentence):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+
+    tools = MemoryTools(LocalMemoryEngine())
+    assert tools.capture("t", "u", "user", "chat", sentence)["memory_formation"]["created_count"] == 0
+
+
+def test_possessive_identifier_update_supersedes_the_old_value():
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+
+    tools = MemoryTools(LocalMemoryEngine())
+    tools.capture("t", "u", "user", "chat", "My manager is Orla Vantrees.")
+    tools.capture("t", "u", "user", "chat", "My manager is now Tobin Quarle.")
+    status = {a["object"]: a["status"] for a in tools.engine.export_tenant("t")["assertions"] if a["predicate"] == "manager"}
+    assert status == {"Orla Vantrees": "superseded", "Tobin Quarle": "active"}
