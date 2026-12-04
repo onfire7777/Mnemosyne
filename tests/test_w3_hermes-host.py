@@ -84,3 +84,24 @@ def test_profile_doctor_reports_hermes_store_and_broken_provider(tmp_path, monke
         a[0], 0, "Failed to load plugin mnemosyne: No module named mnemosyne\n", ""))
     [entry] = _hermes_health(profile)
     assert entry["store"] == "shared" and entry["status"] == "broken" and "entry point" in entry["fix"]
+
+
+def test_hermes_passes_only_a_supplied_workspace_to_recall(tmp_path, monkeypatch):
+    adapter = HermesAdapter()
+    adapter.initialize("s", hermes_home=tmp_path / "home", user_id="u", cwd=str(tmp_path / "repo"))
+    try:
+        seen = {}
+        prepare = adapter.tools.prepare_context
+
+        def spy(*args, **kwargs):
+            seen["workspace"] = kwargs.get("workspace")
+            return prepare(*args, **kwargs)
+
+        monkeypatch.setattr(adapter.tools, "prepare_context", spy)
+        adapter.prefetch("anything about the repo")
+        assert seen["workspace"] == str(tmp_path / "repo")
+        adapter.initialize("s", hermes_home=tmp_path / "home", user_id="u")
+        adapter.prefetch("anything about the repo")
+        assert seen["workspace"] is None
+    finally:
+        adapter.shutdown()

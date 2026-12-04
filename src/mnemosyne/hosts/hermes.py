@@ -9,6 +9,7 @@ from pathlib import Path
 
 from mnemosyne.experience.receipts import digest
 from mnemosyne.ids import evidence_cid
+from mnemosyne.local_paths import normalize_workspace
 from mnemosyne.models import Evidence
 from mnemosyne.experience.integration import build_learning_runtime, end_learning_session
 from mnemosyne.hosts.codex import CodexAdapter
@@ -29,6 +30,7 @@ class HermesAdapter:
         self.tenant_id = tenant_id
         self.user_id = user_id
         self.session_id = ""
+        self._workspace = None
         self._shared_profile = None
         self._shared_authorized = False
         self._owns_runtime = runtime is None
@@ -102,6 +104,8 @@ class HermesAdapter:
                 # The MCP server's facade: profile user model, pages, observations and compiled context.
                 self.tools = MemoryTools(self.runtime.engine, runtime_state=RuntimeState.from_store_path(store))
             self.session_id = session_id
+            # Only a workspace Hermes supplies scopes recall; never guess one from this process's cwd.
+            self._workspace = normalize_workspace(kwargs.get("cwd") or kwargs.get("workspace"))
             self._writable = kwargs.get("agent_context", "primary") == "primary"
 
     def _identity(self, session):
@@ -120,7 +124,8 @@ class HermesAdapter:
             if self._shared_profile is not None and not self._shared_authorized:
                 return ""
             context = self.tools.prepare_context(
-                self.tenant_id, self.user_id, session, query, session_identity=self._identity(session)
+                self.tenant_id, self.user_id, session, query, workspace=self._workspace,
+                session_identity=self._identity(session),
             )
             self._pending[session] = context["receipt_id"]
             text = CodexAdapter._context_text(context)
