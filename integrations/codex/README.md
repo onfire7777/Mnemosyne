@@ -37,7 +37,11 @@ byte length is a conservative token upper bound, including the instruction-
 authority statement, reporting information and every memory section. Structured
 API fields retain diagnostics for admitted items; clients should not serialize
 the entire API response into the prompt. Atomic claims are omitted rather than
-cut mid-negation or qualifier. Overflow is explicit.
+cut mid-negation or qualifier. Overflow is explicit. When nothing is recalled
+(for example "thanks" or "continue") `_context_text` is empty and the hook
+returns only `_mnemosyne_delivery`, which still carries the receipt id. The host
+hook also leaves out the session's own last eight turns, which the agent
+already holds, unless the prompt asks about earlier conversation.
 
 The immutable receipt records preparation. A separate marker, written only
 after the hook response is flushed, records return. Completion capture does not

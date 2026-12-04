@@ -4222,7 +4222,8 @@ class MemoryTools:
                         risk_level: str | None = None,
                         workspace: str | None = None, delivery_envelope: dict[str, Any] | None = None,
                         role: WriteRole = "agent", source_trust_tier: int = 1,
-                        session_identity: SessionIdentity | None = None) -> dict[str, Any]:
+                        session_identity: SessionIdentity | None = None,
+                        exclude_recent_session_turns: int = 0) -> dict[str, Any]:
         self._learning_session(tenant_id, user_id, session_id, session_identity)
         self._learning_access("prepare_context", role, source_trust_tier)
         clean_query = _require_text(query, field="query")
@@ -4265,7 +4266,8 @@ class MemoryTools:
         prepared = runtime.prepare_context(tenant_id, user_id, session_id,
             clean_query, available_tools, task_type, risk_level,
             workspace=workspace, read_scope=read_scope, supplemental_context=supplemental,
-            delivery_envelope=delivery_envelope)
+            delivery_envelope=delivery_envelope,
+            exclude_recent_session_turns=int(exclude_recent_session_turns or 0))
         try:
             from mnemosyne.compiler_context import compact_host_fallback, compile_host_sections, compile_retrieved_context
 

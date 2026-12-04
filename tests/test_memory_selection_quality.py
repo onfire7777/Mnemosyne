@@ -743,7 +743,8 @@ def test_observe_turn_tags_requests_and_prepare_context_hydrates_exclusion(tmp_p
         assert "fix bugs in the Atlas auth module" not in pp_imp_texts
         assert "run newly added Atlas tests" not in pp_imp_texts
 
-        prepared_eng = runtime.prepare_context("t", "u", "s10c", "Check Atlas engine status reports errors")
+        # Not the stored sentence verbatim: an exact echo of the prompt is never re-injected.
+        prepared_eng = runtime.prepare_context("t", "u", "s10c", "Check Atlas engine status reporting errors")
         assert "Check Atlas engine status reports errors." in {row.get("text", "") for row in prepared_eng["hits"]}
 
         decided = runtime.prepare_context("t", "u", "s11", "What did we decide about Atlas SQLite?")

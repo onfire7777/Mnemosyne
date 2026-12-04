@@ -395,6 +395,7 @@ class LearningRuntime:
         read_scope: dict | None = None,
         supplemental_context: dict | None = None,
         delivery_envelope: dict | None = None,
+        exclude_recent_session_turns: int = 0,
     ) -> dict:
         tools = available_tools or []
         task = classify(query, tools, task_type)
@@ -485,6 +486,7 @@ class LearningRuntime:
             active_variant["id"] if active_variant else None
         )
         artifacts = []
+        capability_gated = False
         for item in state["artifacts"].values():
             # Source readability does not transfer ownership of learned behavior.
             # Match the owner scope used by framework and revalidation serving.
@@ -514,6 +516,12 @@ class LearningRuntime:
             if not {name.casefold() for name in required_tools}.issubset(
                 {name.casefold() for name in tools}
             ):
+                from .candidates import applies_to
+
+                # An applicable artifact is hidden only by the tool manifest: keep the
+                # receipt envelope injected so the agent can report its tools.
+                if applies_to(item, task, task_scope_query):
+                    capability_gated = True
                 continue
             if high_risk:
                 from mnemosyne.skills import effects_of
@@ -627,6 +635,27 @@ class LearningRuntime:
                             hit_meta = {}
                             hit["metadata"] = hit_meta
                         hit_meta["memory_role"] = role
+            if exclude_recent_session_turns > 0:
+                from mnemosyne.context_composer import _history_request
+
+                # Host opt-in: its own last turns are already in the model's context.
+                recent = [] if _history_request(query) else sorted(
+                    (row for row in state["episodes"].values()
+                     if row["session_id"] == session_id and row["user_id"] == user_id),
+                    key=lambda row: row["turn_index"],
+                )[-exclude_recent_session_turns:]
+                # Episode sources also carry cross-session task_match cids; keep those.
+                own = {
+                    cid for cid in {cid for row in recent for cid in row.get("source_cids", [])}
+                    if (source := self.engine.get_evidence(tenant_id, cid)) is not None
+                    and source.session_id == session_id
+                }
+                hits = [hit for hit in hits if not (
+                    hit["id"] in own if hit.get("kind") == "evidence"
+                    else hit.get("kind") == "working"
+                    and (hit.get("metadata") or {}).get("working_kind") == "conversation_turn"
+                    and bool(hit.get("provenance")) and set(hit["provenance"]) <= own
+                )]
             eligible_hits = list(hits)
             # Scoring occurs only after the engine's access, trust and tenant filters.
             if self._enabled(state, "items"):
@@ -1046,6 +1075,7 @@ class LearningRuntime:
                 "receipt_id": receipt["id"], "task_class": task,
                 "prediction": prediction, "mode": mode,
                 "goal_checked": mode == "fast", "exploration": chosen_exploration,
+                "capability_gated": capability_gated,
             }
             if comparison_sample:
                 packet["verification_requests"] = requests + [{"kind": "goal_comparison",

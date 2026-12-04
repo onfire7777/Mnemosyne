@@ -1285,8 +1285,9 @@ def test_f5_t2_empty_retrieval_renders_safe_empty_or_minimal_context_without_cra
             prompt="Completely unrelated prompt with empty store",
         )
     )
-    assert "hookSpecificOutput" in out
-    additional = out["hookSpecificOutput"]["additionalContext"]
+    # Nothing recalled: no context is injected, the receipt stays in the delivery record.
+    assert out["_mnemosyne_delivery"]["receipt_id"]
+    additional = out.get("hookSpecificOutput", {}).get("additionalContext", "")
     assert isinstance(additional, str)
     assert _HEX64_RE.search(additional) is None
 
@@ -1366,7 +1367,7 @@ def test_f5_t2_erased_evidence_excluded_from_compiled_context_and_codex_output(
             prompt="Atlas Vault secret rotation",
         )
     )
-    after_ctx = after["hookSpecificOutput"]["additionalContext"]
+    after_ctx = after.get("hookSpecificOutput", {}).get("additionalContext", "")
     after_receipt = host.runtime.writer.read(e2e_tenant_id)["receipts"][
         after["_mnemosyne_delivery"]["receipt_id"]
     ]
@@ -1399,7 +1400,7 @@ def test_f5_t2_cross_tenant_and_cross_user_isolation_in_codex_compact_delivery(
             prompt="Nebula enclave alpha-99",
         )
     )
-    assert "alpha-99" not in out_b["hookSpecificOutput"]["additionalContext"]
+    assert "alpha-99" not in out_b.get("hookSpecificOutput", {}).get("additionalContext", "")
     receipt_b = host_b.runtime.writer.read(tenant_b)["receipts"][
         out_b["_mnemosyne_delivery"]["receipt_id"]
     ]
@@ -1414,7 +1415,7 @@ def test_f5_t2_cross_tenant_and_cross_user_isolation_in_codex_compact_delivery(
             prompt="Nebula enclave alpha-99",
         )
     )
-    assert "alpha-99" not in out_u["hookSpecificOutput"]["additionalContext"]
+    assert "alpha-99" not in out_u.get("hookSpecificOutput", {}).get("additionalContext", "")
     receipt_u = host_other_user.runtime.writer.read(tenant_a)["receipts"][
         out_u["_mnemosyne_delivery"]["receipt_id"]
     ]

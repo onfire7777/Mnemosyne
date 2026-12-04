@@ -994,11 +994,29 @@ def _request_only(text):
     return bool(sentences) and all(_single_request_only(s) for s in sentences)
 
 
+# shortcut: English-only closed class of acknowledgement, greeting and assent words; any other
+# token ("PR?", a name, another language) keeps normal relevance. Upgrade to a language-aware list.
+_ACK_WORDS = frozenset(
+    "ok okay thanks thank you yes yep yeah no nope sure great good nice cool perfect fine alright "
+    "sounds lgtm hi hello hey continue proceed go ahead on do it that works got please so much very".split()
+)
+
+
+def _content_free(text):
+    """True for a short turn made only of acknowledgement words: nothing to recall or to store."""
+    tokens = re.findall(r"[^\W_]+", str(text).casefold())
+    return 0 < len(tokens) <= 6 and all(token in _ACK_WORDS for token in tokens)
+
+
+def _echo_key(text):
+    return " ".join(str(text).casefold().split()).rstrip(".!").rstrip()
+
+
 def is_conversational_request(text, metadata=None):
     """Return True if text (or its metadata role) represents a conversational request."""
     if isinstance(metadata, dict) and metadata.get("memory_role") == "conversational_request":
         return True
-    return _request_only(text)
+    return _content_free(text) or _request_only(text)
 
 
 def _history_request(query):
@@ -1100,6 +1118,8 @@ def compose_context(query, packet, budget, *, envelope=None):
     irrelevant = 0
     query_words = _words(query)
     historical = _history_request(query)
+    content_free = _content_free(query)
+    query_echo = _echo_key(query)
     for section in ("hits", "observations", "mental_models", "lessons", "procedures", "skills", "knowledge_pages", "verification_requests"):
         for index, row in enumerate(packet.get(section, [])):
             # Omit internal policy_variant JSON noise from injected _context_text;
@@ -1123,13 +1143,19 @@ def compose_context(query, packet, budget, *, envelope=None):
             if is_conv_req and not required and not historical:
                 irrelevant += 1
                 continue
+            # The prompt is already in the model's context, so a stored copy of it answers
+            # nothing. Exact match only: a keyword question still admits the matching fact.
+            if section == "hits" and not required and query_echo and _echo_key(text) == query_echo:
+                irrelevant += 1
+                continue
             # Learned artifacts and verification requests have already passed
             # applicability checks upstream. Raw recall, knowledge pages,
             # observations and mental models require positive relevance.
             if (
                 section in {"hits", "knowledge_pages", "observations", "mental_models"}
                 and not required
-                and not relevance
+                # An acknowledgement ("thanks") shares its only word with unrelated memories.
+                and (content_free or not relevance)
                 and not (historical and is_conv_req)
             ):
                 irrelevant += 1
@@ -1141,7 +1167,7 @@ def compose_context(query, packet, budget, *, envelope=None):
     for index, row in enumerate(model.get("authoritative", []) + model.get("inferred", []) + model.get("support_strategies", [])):
         relevance = _relevance(query_words, row.get("statement", row.get("pattern", "")), {})
         required = row.get("kind") == "hard_instruction"
-        if not relevance and not required:
+        if (content_free or not relevance) and not required:
             continue
         priority = 3.2 if row in model.get("authoritative", []) else 2.5
         score = 3.0 * relevance + 0.5 * priority
@@ -1212,4 +1238,12 @@ def compose_context(query, packet, budget, *, envelope=None):
     # A receipt handle is the recovery path for omitted required items. Details
     # remain in source stores, not repeated inside the injected context.
     delivery = prefix + encode(result)
+    # Nothing to recall: inject nothing instead of receipt telemetry. The packet (and so the
+    # receipt) is still returned; a tool-gated artifact keeps the handle needed to refresh tools.
+    if not required_overflow and not packet.get("capability_gated") and not any(
+        result.get(section) for section in (
+            "hits", "observations", "mental_models", "lessons", "procedures", "skills",
+            "knowledge_pages", "user_model", "verification_requests")
+    ):
+        delivery = ""
     return {"packet": result, "text": delivery, "used_tokens_upper_bound": token_bound(delivery), "omitted": omitted, "required_overflow": required_overflow}
