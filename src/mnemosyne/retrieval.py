@@ -483,14 +483,6 @@ _PROJECT_LEAD_RE = re.compile(
     rf"\bproject\s+{_SCHEMA_NAME_RE}\s+is\s+led\s+by\s+{_SCHEMA_NAME_RE}\b",
     re.IGNORECASE,
 )
-_AS_OF_RE = re.compile(r"\bas\s+of\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
-
-_TEMPORAL_SUBJECTS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("primary_datacenter", ("primary", "datacenter")),
-    ("release_cadence", ("release", "cadence")),
-    ("on_call_tool", ("on-call", "tool")),
-    ("default_cloud", ("default", "cloud")),
-)
 
 
 def workspace_broadcast_from_context(ctx: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -47323,7 +47315,7 @@ def schema_fast_path_rerank(
     G1's schema fast path is deliberately narrow: it only fires for simple
     evidence-grounded joins already present in the retrieved candidate set
     (person -> project -> deadline, person -> manager -> led project, and
-    temporal as-of/current rows). It never fabricates an answer; it reorders
+    current policy/currency rows). It never fabricates an answer; it reorders
     existing hits and records every boost in metadata for auditability.
     """
 
@@ -47426,12 +47418,6 @@ def _schema_fast_path_reasons(query: str, hits: Sequence[Hit]) -> dict[str, str]
                     if manager.lower() in text:
                         reasons[hit.id] = "second-hop project-lead support"
 
-    temporal_subject = _temporal_subject(query_text)
-    if temporal_subject is not None:
-        selected_id = _temporal_selected_hit_id(query_text, hits, temporal_subject)
-        if selected_id:
-            reasons[selected_id] = "temporal as-of/current schema support"
-
     if "current" in query_lower:
         selected_policy = _current_policy_hit_id(query_text, hits)
         if selected_policy:
@@ -47477,45 +47463,6 @@ def _manager_for_person(person: str, hits: Sequence[Hit]) -> str | None:
         match = _REPORTS_TO_RE.search(hit.text)
         if match and match.group(1).lower() == person_lower:
             return match.group(2)
-    return None
-
-
-def _temporal_subject(text: str) -> tuple[str, ...] | None:
-    terms = set(tokenize(text))
-    for _, subject_terms in _TEMPORAL_SUBJECTS:
-        if set(subject_terms).issubset(terms):
-            return subject_terms
-    return None
-
-
-def _temporal_selected_hit_id(
-    query: str, hits: Sequence[Hit], subject_terms: tuple[str, ...]
-) -> str | None:
-    rows: list[tuple[datetime, str]] = []
-    subject_set = set(subject_terms)
-    for hit in hits:
-        if not subject_set.issubset(set(tokenize(hit.text))):
-            continue
-        match = _AS_OF_RE.search(hit.text)
-        if not match:
-            continue
-        parsed = parse_dt(match.group(1))
-        if parsed is not None:
-            rows.append((parsed.astimezone(UTC), hit.id))
-    if not rows:
-        return None
-    rows.sort(key=lambda item: item[0])
-    query_as_of = _AS_OF_RE.search(query)
-    if query_as_of:
-        moment = parse_dt(query_as_of.group(1))
-        if moment is None:
-            return None
-        candidates = [row for row in rows if row[0] <= moment.astimezone(UTC)]
-        return candidates[-1][1] if candidates else rows[0][1]
-    if any(term in query.lower() for term in ("current", "currently", "today", "now")):
-        return rows[-1][1]
-    if "before" in query.lower() and "latest" in query.lower():
-        return rows[-2][1] if len(rows) >= 2 else rows[-1][1]
     return None
 
 

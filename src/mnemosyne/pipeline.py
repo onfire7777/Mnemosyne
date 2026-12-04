@@ -46,6 +46,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from mnemosyne._temporal_anchors import normalize_temporal_anchors
 from mnemosyne.algorithms import normalized_mmr_context
+from mnemosyne.assertion_semantics import assertion_is_additive
 from mnemosyne.calibration import (
     CalibrationSet,
     calibrate_neural_margin_confidence,
@@ -1259,6 +1260,64 @@ def _filter_aux_hits_for_window(
     return scoped
 
 
+def _state_in_force_hits(
+    ops: RetrievalPipelineOps,
+    window: TimeWindow,
+    ranked: list[Hit],
+    *,
+    tenant_id: str,
+    branch: str,
+    k: int,
+) -> tuple[list[Hit], list[Hit]]:
+    """Top topical memories whose stated fact held during ``window`` by assertion validity,
+    and the same-fact statements that held at another time (returned after, never dropped).
+
+    Only non-additive predicates qualify: a state ("I live in Boston") persists, an event
+    ("I adopted a cat") does not.
+    """
+    lookup = getattr(ops, "assertions_citing", None)
+    top_ids = {hit.id for hit in ranked[:k] if hit.kind == "evidence"}
+    if lookup is None or not top_ids:
+        return [], []
+    start, end = window.start.astimezone(timezone.utc), window.end.astimezone(timezone.utc)
+    in_force: dict[str, Any] = {}
+    other: dict[str, Any] = {}
+    for item in lookup(tenant_id, sorted(top_ids), branch):
+        if assertion_is_additive(item.predicate):
+            continue
+        valid_from, valid_to = _parse_utc_dt(item.valid_from), _parse_utc_dt(item.valid_to)
+        if valid_from is None:
+            continue
+        holds = valid_from < end and (valid_to is None or valid_to > start)
+        for cid in item.source_evidence_cids:
+            if holds and cid in top_ids:
+                in_force.setdefault(cid, item)
+            elif not holds:
+                other.setdefault(cid, item)
+    keys = {(str(a.subject).casefold(), str(a.predicate).casefold()) for a in in_force.values()}
+
+    def stamp(hit: Hit, item: Any, fallback: bool, factor: float) -> Hit:
+        valid_to = _parse_utc_dt(item.valid_to)
+        return replace(hit, score=float(hit.score or 0.0) * factor, metadata={
+            **hit.metadata,
+            "temporal_fallback": fallback,
+            "temporal_match": {
+                "axis": "state",
+                "start": _parse_utc_dt(item.valid_from).isoformat(),
+                "end": valid_to.isoformat() if valid_to is not None else None,
+            },
+        })
+
+    holding = [stamp(hit, in_force[hit.id], False, 1.35) for hit in ranked if hit.id in in_force]
+    siblings = [
+        stamp(hit, other[hit.id], True, 0.65)
+        for hit in ranked
+        if hit.id in other and hit.id not in in_force
+        and (str(other[hit.id].subject).casefold(), str(other[hit.id].predicate).casefold()) in keys
+    ]
+    return holding, siblings
+
+
 def _time_window_route(
     ops: RetrievalPipelineOps,
     window: TimeWindow,
@@ -1374,6 +1433,24 @@ def _time_window_route(
     answered = query_support(
         window_support_query(window), [hit for _m, hit in inside[:k]]
     )["score"] >= QUERY_SUPPORT_THRESHOLD
+    ranked_all: list[Hit] | None = None
+    state_siblings: list[Hit] = []
+    if window.axis == "event" and not date_only and not bare_happen and not is_relative_ago and not answered:
+        # A state asserted before the span and still valid during it answers the span.
+        ranked_all = _rank_subset(candidates)
+        holding, state_siblings = _state_in_force_hits(
+            ops, window, ranked_all, tenant_id=tenant_id, branch=branch, k=k
+        )
+        if holding and query_support(window_support_query(window), holding)["score"] >= QUERY_SUPPORT_THRESHOLD:
+            holding_ids = {hit.id for hit in holding}
+            inside = [
+                *((_parse_utc_dt(hit.metadata["temporal_match"]["start"]), hit) for hit in holding),
+                *((m, hit) for m, hit in inside if hit.id not in holding_ids),
+            ]
+            answered = True
+            explain["state_in_force"] = len(holding)
+        else:
+            state_siblings = []
     if not date_only and not bare_happen and (is_relative_ago or not answered):
         # Soft Temporal Fallback / Relative-Ago Proximity Ranking: when 0 hits match the hard window,
         # or when a conversational "X days/weeks ago" query includes a topic, score all non-operational
@@ -1386,7 +1463,7 @@ def _time_window_route(
                 explain["span_unanswered"] = True
         else:
             explain["relative_backfill"] = True
-        ranked = _rank_subset(candidates)
+        ranked = ranked_all if ranked_all is not None else _rank_subset(candidates)
         inside_ids = {hit.id for _m, hit in inside}
         fallback_scored: list[tuple[float, Hit]] = []
         for hit in ranked:
@@ -1432,6 +1509,8 @@ def _time_window_route(
         hits = [hit for _s, hit in fallback_scored]
     else:
         hits = [hit for _moment, hit in inside]
+        returned_ids = {hit.id for hit in hits}
+        hits += [hit for hit in state_siblings if hit.id not in returned_ids]
     if speaker is not None:
         said = [hit for hit in hits if hit.metadata.get("actor") == speaker]
         hits = said + [hit for hit in hits if hit not in said]

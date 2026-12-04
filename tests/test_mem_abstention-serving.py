@@ -145,3 +145,49 @@ def test_an_observation_sharing_one_word_with_a_multi_term_question_is_not_deliv
     one_word, _ = MemoryTools._read_synthesized_context(engine, ctx, "Did the plumber fix the garden tap?")
     two_words, _ = MemoryTools._read_synthesized_context(engine, ctx, "When were the garden roses pruned?")
     assert one_word == [] and len(two_words) == 1
+
+
+def _residence_engine(tmp_path=None):
+    from datetime import datetime, timezone
+
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(str(tmp_path)) if tmp_path is not None else LocalMemoryEngine()
+    for text, when in [
+        ("I live in Boston.", datetime(2025, 1, 10, 12, tzinfo=timezone.utc)),
+        ("I adopted a cat named Miso.", datetime(2025, 2, 3, 12, tzinfo=timezone.utc)),
+        ("I like tea.", datetime(2025, 3, 1, 12, tzinfo=timezone.utc)),
+        ("I moved to Seattle.", datetime(2025, 6, 12, 12, tzinfo=timezone.utc)),
+    ]:
+        cid = engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id="u", actor="user", source_type="conversation", content=text,
+            created_at=when, access_policy={"tenant": TENANT},
+        ))
+        project_direct_user_memory(engine, TENANT, cid)
+    return engine
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+@pytest.mark.parametrize("month", ["March", "May"])
+def test_a_state_asserted_before_the_span_answers_it(month: str, engine_kind: str, tmp_path) -> None:
+    engine = _residence_engine(tmp_path if engine_kind == "sqlite" else None)
+    result = engine.retrieve(
+        f"Where did I live in {month} 2025?", tenant_id=TENANT, record_access=False,
+        filt={"evaluated_at": "2025-12-01T12:00:00+00:00"},
+    )
+    assert result.abstained is False
+    texts = [hit.text for hit in result.hits]
+    assert texts[0] == "I live in Boston."
+    assert result.hits[0].metadata["temporal_match"]["axis"] == "state"
+    # The later value is still returned, after the one in force, marked as outside the span.
+    seattle = next(hit for hit in result.hits if hit.text == "I moved to Seattle.")
+    assert texts.index("I moved to Seattle.") > 0 and seattle.metadata["temporal_fallback"] is True
+
+
+def test_an_event_before_the_span_does_not_answer_it() -> None:
+    result = _residence_engine().retrieve(
+        "What did I adopt in May 2025?", tenant_id=TENANT, record_access=False,
+        filt={"evaluated_at": "2025-12-01T12:00:00+00:00"},
+    )
+    assert result.abstained is True
