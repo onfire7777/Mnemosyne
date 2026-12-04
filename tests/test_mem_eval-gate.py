@@ -14,7 +14,7 @@ SESSION_ITEM = {
     "haystack_dates": ["2026-04-01T10:00:00+00:00", "2026-04-02T10:00:00+00:00"],
     "haystack_sessions": [
         [{"role": "user", "content": "I keep basil and a lemon tree on the balcony.", "has_answer": True},
-         {"role": "assistant", "content": "Both like full sun."}],
+         {"role": "assistant", "content": "Plants on a balcony like basil and lemon trees want full sun."}],
         [{"role": "user", "content": "The bus to the office was late again."},
          {"role": "assistant", "content": "That is frustrating."}],
     ],
@@ -60,8 +60,13 @@ def test_dev_run_never_parses_held_out_and_reports_both_lanes(source_repo, synth
     assert report["default_policy"]["ingest"] == "round"
     assert report["wide_policy"]["policy"] == {"top_k": 24, "token_budget": 262144}
     assert report["query_details"][0]["answer_turn_coverage"] == 1.0
+    # Whole-session user evidence takes the source-only route; a host-shaped store does not.
+    assert report["wide_policy"]["dev"]["source_only_route_share"] == 1.0
+    shaped = report["production_shaped"]
+    assert shaped["dev"]["n_queries"] == 1 and shaped["dev"]["source_only_route_share"] == 0.0
+    assert shaped["query_details"][0]["recall_at_5"] == 1.0
     text = markdown.read_text()
-    assert "Policy Lanes and Delivery" in text
+    assert "Policy Lanes and Delivery" in text and "Production-shaped store" in text
     assert "interleave_fusion" not in text and "cap neutral recency" not in text
     assert "Failure Mode Observed" not in text and "without synthetic fabrication" not in text
     ceiling = "ceiling reached (composite >= 0.90 or recall = 1.0)"

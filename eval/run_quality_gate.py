@@ -234,6 +234,7 @@ class QueryResult:
     # Characters of delivered hits from gold sessions over all delivered characters.
     gold_token_share: float | None = None
     precision_at_returned: float | None = None
+    source_only_route: bool = False
     # Timed around engine.retrieve only; diagnostic, never compared.
     retrieve_ms: float = 0.0
 
@@ -321,8 +322,15 @@ def _delivery_fields(res: Any, unit_of: dict[str, str], gold_refs: list[str],
         "gold_token_share": (sum(len(h.text) for h in res.hits if unit_of.get(h.id) in gold) / total_chars
                              if gold and total_chars else None),
         "precision_at_returned": precision_at_returned(ranked, gold) if gold else None,
+        "source_only_route": _source_only(getattr(res, "explain", {})),
         "retrieve_ms": retrieve_ms,
     }
+
+
+def _source_only(explain: dict[str, Any]) -> bool:
+    """Whether retrieval took the source-only passage route rather than fusion, rerank and MMR."""
+    route = explain.get("source_only_local_fallback")
+    return bool(isinstance(route, dict) and route.get("applied"))
 
 
 def _evaluate_qa_item(
@@ -538,6 +546,7 @@ def _lane_summary(rows: list[QueryResult]) -> dict[str, Any]:
         "mean_hits": _mean([r.hits for r in rows]),
         "mean_used_tokens": _mean([r.used_tokens for r in rows]),
         "hits_returned_when_abstained": _mean([r.hits for r in abstained]),
+        "source_only_route_share": _mean([int(r.source_only_route) for r in rows]),
         "categories": categories,
     }
 
@@ -677,6 +686,82 @@ def _evaluate_real_use(partitions: list[tuple[str, dict[str, Any]]], ctx: Qualit
         rows = [_evaluate_real_use_case(case, data.get("background", []), data["asked_at"], ctx, partition)
                 for case in data.get("cases", [])]
         block[partition] = {**_real_use_summary(rows), "cases": rows}
+    return block
+
+
+def _evaluate_qa_item_production_shaped(item: dict[str, Any], ctx: QualityGateEngineContext,
+                                        k: int = 5) -> dict[str, Any] | None:
+    """Score a session item on the store a host builds: one turn at a time, real actors,
+    direct-user formation, read through MemoryTools.search. Multi-hop corpora are documents."""
+    if item["category"] == "multi_hop":
+        return None
+    is_unanswerable = item["category"] == "abstention" or item["qid"].endswith("_abs")
+    gold = [] if is_unanswerable else item.get("gold_references", [])
+    tenant = f"qg_{item['split']}_{item['category']}_{item['qid']}_turns"
+    engine = ctx.make_engine(tenant, OperatingPolicy())
+    session_of: dict[str, str] = {}
+    for doc_turns, dt_str, sid in zip(item.get("haystack_sessions", []), item.get("haystack_dates", []),
+                                      item.get("haystack_session_ids", []), strict=True):
+        created_at = datetime.fromisoformat(dt_str)
+        for index, turn in enumerate(doc_turns):
+            text = turn.get("content", "")
+            if not text.strip():
+                continue
+            actor = "assistant" if turn.get("role") == "assistant" else "user"
+            cid = _ingest_turn(engine, tenant, "qg-user", actor, text, created_at, f"{sid}#{index}")
+            session_of[cid] = sid
+    found = MemoryTools(engine).search(tenant, item["query"], user_id="qg-user",
+                                       evaluated_at=item.get("question_date"), query_timezone="UTC")
+    strict: list[str] = []
+    for hit in found["hits"]:
+        sid = session_of.get(hit["id"])
+        if sid is not None and sid not in strict:
+            strict.append(sid)
+    credited = resolve_retrieved_doc_ids(found["hits"], session_of)
+    return {
+        "qid": item["qid"],
+        "split": item["split"],
+        "category": item["category"],
+        "is_unanswerable": is_unanswerable,
+        "abstained": bool(found["abstained"]),
+        "source_only_route": _source_only(found.get("explain", {})),
+        "retrieved_ids": strict[:k],
+        "recall_at_5": round(recall_at_k(strict, gold, k), 4),
+        "ndcg_at_5": round(ndcg_at_k(strict, gold, k), 4),
+        "credited_recall_at_5": round(recall_at_k(credited, gold, k), 4),
+        "credited_ndcg_at_5": round(ndcg_at_k(credited, gold, k), 4),
+    }
+
+
+def _production_shaped_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    answerable = [r for r in rows if not r["is_unanswerable"]]
+    unanswerable = [r for r in rows if r["is_unanswerable"]]
+    metrics = ("recall_at_5", "ndcg_at_5", "credited_recall_at_5", "credited_ndcg_at_5")
+
+    def means(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"n": len(subset), **{m: _mean([r[m] for r in subset]) for m in metrics}}
+
+    return {
+        "n_queries": len(rows),
+        **means(answerable),
+        "source_only_route_share": _rate(rows, lambda r: r["source_only_route"]),
+        "answerable_abstention_rate": _rate(answerable, lambda r: r["abstained"]),
+        "unanswerable_abstention_rate": _rate(unanswerable, lambda r: r["abstained"]),
+        "categories": {cat: means([r for r in answerable if r["category"] == cat]) for cat in _SLICES[:3]},
+    }
+
+
+def _production_shaped_block(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    policy = OperatingPolicy()
+    block: dict[str, Any] = {
+        "policy": {"top_k": policy.top_k, "token_budget": policy.token_budget},
+        "ingest": "one turn per item, real actors, direct-user memory formation",
+        "surface": "MemoryTools.search",
+        "note": "Report-only. credited_* counts a derived hit for the one gold session it cites.",
+    }
+    for key, split in _SPLIT_KEYS:
+        block[key] = _production_shaped_summary([r for r in rows if split is None or r["split"] == split])
+    block["query_details"] = rows
     return block
 
 
@@ -911,6 +996,17 @@ def _lane_lines(report: dict[str, Any]) -> list[str]:
             f"| {fmt(row['answer_turn_coverage'])} | {fmt(row['precision_at_returned'])} "
             f"| {fmt(row['mean_hits'])} | {fmt(row['mean_used_tokens'])} |"
         )
+    shaped = report.get("production_shaped")
+    if shaped:
+        row = shaped["all"]
+        lines.extend(["", (
+            f"Production-shaped store ({shaped['ingest']}; {shaped['surface']}): "
+            f"Recall@5 {fmt(row['recall_at_5'])} (credited {fmt(row['credited_recall_at_5'])}), "
+            f"nDCG@5 {fmt(row['ndcg_at_5'])} (credited {fmt(row['credited_ndcg_at_5'])}), "
+            f"source-only route share {fmt(row['source_only_route_share'])}, "
+            f"abstention on answerable {fmt(row['answerable_abstention_rate'])} and on unanswerable "
+            f"{fmt(row['unanswerable_abstention_rate'])} (n={row['n_queries']})."
+        )])
     lines.extend(["", "The shipped-default lane is diagnostic: it is not part of the composite or the legacy floor.", ""])
     return lines
 
@@ -1099,6 +1195,8 @@ def main(argv: list[str] | None = None) -> int:
             for item in active_qa_items
         ]
 
+        production_rows = [row for item in active_qa_items
+                           if (row := _evaluate_qa_item_production_shaped(item, ctx, k=args.k)) is not None]
         real_use = ({**_evaluate_real_use(real_use_partitions, ctx), "dataset_manifest": real_use_hashes}
                     if real_use_partitions else None)
 
@@ -1436,6 +1534,7 @@ def main(argv: list[str] | None = None) -> int:
                 for r in default_results
             ],
         },
+        "production_shaped": _production_shaped_block(production_rows),
         "real_use": real_use,
         "verdicts": verdicts,
         "query_details": [

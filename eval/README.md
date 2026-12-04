@@ -49,6 +49,19 @@ the promotion gate.
 
 ---
 
+## Quality-gate lanes (schema 1.1.0)
+
+Besides the legacy composite (whole sessions, top_k=24, 262144 tokens; the
+committed floor), each run reports, as diagnostics outside the composite:
+`default_policy` (the shipped `OperatingPolicy()` over round-sized items),
+`production_shaped` (one turn per item with real actors and direct-user
+formation, read through `MemoryTools.search`, with the share of cases on the
+source-only route), and `real_use` (hand-authored everyday memories in
+`datasets/quality_gate/real_use_dev.json`, scored on `MemoryTools.search` and
+`prepare_context`; `real_use_confirm.json` is scored only on held-out/all
+runs). A schema 1.1 baseline adds per-lane nDCG, answer-turn coverage and
+answerable-abstention verdicts.
+
 ## Quality-gate source provenance
 
 `python -m eval.run_quality_gate --split dev` permits dirty developer diagnostics.
