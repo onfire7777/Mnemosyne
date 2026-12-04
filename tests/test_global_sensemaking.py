@@ -815,7 +815,9 @@ def test_global_sensemaking_preserves_confidence_and_abstention_gates() -> None:
     theme = _sensemaking(
         engine,
         tenant,
-        "What amber lighthouse theme records dusk weather and harbor delays?",
+        # Names the members ("theme sources"): support no longer infers "theme source 0"
+        # from "theme" by skipping an inserted number (mem/query-support).
+        "Which amber lighthouse theme sources record dusk weather and harbor delays?",
     )
     weak = _sensemaking(engine, tenant, "unrelated pineapple taxonomy without lighthouse terms")
     theme_report = _report(theme)

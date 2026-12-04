@@ -1163,7 +1163,9 @@ def compose_context(query, packet, budget, *, envelope=None):
                 continue
             # The prompt is already in the model's context, so a stored copy of it answers
             # nothing. Exact match only: a keyword question still admits the matching fact.
-            if section == "hits" and not required and query_echo and _echo_key(text) == query_echo:
+            # Stored turns only: an assertion or note that happens to equal the prompt is content.
+            if (section == "hits" and row.get("kind") == "evidence" and not required
+                    and query_echo and _echo_key(text) == query_echo):
                 irrelevant += 1
                 continue
             # Learned artifacts and verification requests have already passed

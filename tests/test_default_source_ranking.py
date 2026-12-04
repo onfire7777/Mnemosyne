@@ -78,11 +78,13 @@ def test_default_recovers_long_rare_term_sources_beyond_channel_cutoff(engine, m
     monkeypatch.setattr(engine, "lexical_search", record_width)
     result = retrieve(engine, query)
     assert {hit.id for hit in result.hits[:2]} == relevant
-    assert len(result.hits) == engine.policy.top_k
+    # The meeting rows share only function words ("where is the"), so the passage
+    # relevance floor drops them instead of padding the result to top_k.
+    assert len(result.hits) == 2
     assert widths == [100]
     assert result.explain["source_only_local_fallback"] == {
         "applied": True, "ranker": "scoped_bm25", "score_scale": "bm25",
-        "candidate_width": 100, "candidate_count": 100,
+        "candidate_width": 100, "candidate_count": 2,
     }
     assert "query_mode" not in result.explain
     assert result.explain["activation"]["applied"] is False

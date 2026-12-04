@@ -509,6 +509,8 @@ def evaluate_candidate(
             "principal": artifact.get("user_id"),
             "user_id": artifact.get("user_id"),
             "role": "reader",
+            # Cases quote user and tool sources; tier-4 assistant replies must not outrank them.
+            "max_trust_tier": 3,
         },
     )
     proposal = Candidate(
