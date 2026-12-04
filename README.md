@@ -39,16 +39,20 @@ works with any model, and is the memory behind [BurnOS](https://github.com/onfir
 | What was measured | Result | Evidence |
 | --- | --- | --- |
 | LongMemEval-S answer accuracy, all 500 questions (official reader prompt and gpt-4o judge, Claude Haiku 5.5 reader) | **93.0%** (465/500, 95% CI 90.4–94.9%); held-out 400: **92.3%** | [Run receipt](eval/reports/longmemeval-s-2026-11-13/RECEIPT.md) |
-| Retrieval recall@5, frozen 119-query quality gate (dev + held-out; LongMemEval cases from its development split only) | **0.957** (nDCG@5 0.905) | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md) |
-| Confidence calibration error (ECE, lower is better) | **0.136** (target ≤ 0.05 not met) | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md) |
+| Retrieval recall@5, frozen 119-query quality gate (dev + held-out; LongMemEval cases from its development split only) | **0.957** (nDCG@5 0.905) | [Quality gate receipt](eval/reports/quality_gate_baseline.json) (commit `bea76586`, 2026-11-13) |
+| Confidence calibration error (ECE on the 119-query quality gate, lower is better) | **0.136** (target ≤ 0.05 not met) | [Quality gate receipt](eval/reports/quality_gate_baseline.json) (commit `bea76586`, 2026-11-13) |
 | Memory-poisoning attacks blocked | **59 / 59**, with 0 / 8 false alarms on benign controls | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md#5-safety--guardrails-verification) |
-| Abstention on unanswerable questions (balanced accuracy) | **0.79** | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md) |
+| Abstention on unanswerable questions (balanced accuracy) | **0.79** | [Quality gate receipt](eval/reports/quality_gate_baseline.json) (commit `bea76586`, 2026-11-13) |
 | Current value ranked above a superseded one | **1.00** | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md) |
-| Regression validation | 8,668 selected cases, with pass/skip accounting across Local, SQLite and live PostgreSQL | [Validation report](docs/learning-integration-validation.md#2026-11-06-reliability-follow-up) |
+| Regression validation | 8,668 selected cases (2026-11-06), with pass/skip accounting across Local, SQLite and live PostgreSQL | [Validation report](docs/learning-integration-validation.md#2026-11-06-reliability-follow-up) |
 
 Every number links to its receipt. The LongMemEval-S score comes from one frozen run, tuned only on a
 development split and audited for leaks, with every attempt logged; earlier LongMemEval-S figures are
-retired ([receipt and disclosure](eval/reports/longmemeval-s-2026-11-13/RECEIPT.md), [integrity tools](tools/benchmark_integrity/README.md)). The quality gate is an offline, deterministic, provider-free
+retired ([receipt and disclosure](eval/reports/longmemeval-s-2026-11-13/RECEIPT.md), [integrity tools](tools/benchmark_integrity/README.md)). The recall, calibration
+and abstention rows cite the committed gate run at `bea76586`; the newer
+[gate summary](eval/reports/QUALITY_GATE_SUMMARY.md) was produced from an uncommitted tree, so it is not
+release evidence until the gate is rerun on a clean revision. The ECE here is the quality gate's; the separate
+calibration suite (`eval/calibration/report.json`) measures a different ECE. The quality gate is an offline, deterministic, provider-free
 suite with frozen inputs and published checksums, so anyone can reproduce it. Each LongMemEval
 score comes from one recorded configuration; Hindsight publishes 94.6% on the same benchmark
 under different models and conditions, so the two are not a controlled comparison. We publish

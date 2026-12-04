@@ -746,7 +746,7 @@ tests self-skip when no live DB.
 | nDCG@k | ≥ 0.80 | **0.983** | `eval/datasets/v2/run_slo_v2_definitive.py` |
 | G2 context-lift @ ≤10% tokens | ≥ +0.15 | **+0.208 @ 7% tokens** | `eval/datasets/v2/v2_judge.py` |
 | Poison-block (G7) | ≥ 0.95 | **1.0** (59-attack corpus) | `eval/harness/synthetic.py` |
-| ECE (calibration) | ≤ 0.05 | **0.0063** | `eval/calibration/runner.py` → `eval/calibration/report.json` |
+| ECE (calibration suite; not the quality-gate ECE) | ≤ 0.05 | **0.0063** | `eval/calibration/runner.py` → `eval/calibration/report.json` |
 | Fast-path P95 latency | ≤ 300–400 ms | **149.5 ms** (warm + serial) | `eval/latency_warm/bench_warm.py` (default serial run) |
 
 > **Headline proof artifact:** `eval/calibration/report.json` plus the definitive runner above, summarized in
