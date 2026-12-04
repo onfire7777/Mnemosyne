@@ -144,3 +144,18 @@ def test_retries_failing_tests_and_other_cwds_are_not_recovery_lessons():
 
     for events_for in (retry, failing_tests, lambda cwd: _gotcha(cwd, fixed_cwd=cwd + "/other")):
         assert not _lessons(events_for)[1]
+
+
+def test_trajectory_log_redacts_credentials_before_lessons_quote_them():
+    from mnemosyne.mcp_tools import MemoryTools
+
+    token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    step = {"name": "shell", "status": "failed", "error": "fatal: repository not found",
+            "command": f"git clone https://x-access-token:{token}@github.com/acme/api.git"}
+    tools = MemoryTools(LocalMemoryEngine())
+    logged = tools.trajectory_log("t", "u", "s", "clone the api repo", [step], "failure", -1.0, "v1")
+    lesson = tools.lesson_induce(logged["id"])
+    assert token not in lesson["content"]
+    found = tools.lesson_search("clone", tenant_id="t", user_id="u")["lessons"]
+    assert found and not any(token in row["content"] for row in found)
+    assert token not in json.dumps(tools.learning.trajectories[logged["id"]].steps)

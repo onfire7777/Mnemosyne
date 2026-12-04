@@ -491,6 +491,10 @@ class LearningSystem:
         return build_learning_runtime(self.engine).status(tenant_id)
 
     def log_trajectory(self, trajectory: Trajectory) -> str:
+        from mnemosyne.evidence_redaction import redact_secret_tree
+        # Same redactor observe_turn uses, so no write path stores raw credentials.
+        trajectory.task = redact_secret_tree(trajectory.task)
+        trajectory.steps = redact_secret_tree(trajectory.steps)
         if trajectory.tenant_id not in getattr(self, "_native_tenants", set()):
             self.load_native([trajectory.tenant_id])
         self.trajectories[trajectory.id] = trajectory
