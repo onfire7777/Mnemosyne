@@ -135,3 +135,22 @@ def test_idle_archived_lesson_is_relearned_as_new_revision(state, reason, relear
     if relearned:
         assert children[0]["revision"] == lesson["revision"] + 1
         assert children[0]["state"] in {"candidate", "probation"}
+
+
+def test_forecast_calibration_is_monotone_and_fit_on_judged_outcomes():
+    from mnemosyne.experience.runtime import calibrate_prediction
+
+    state = {"policy": {"calibration_version": 3, "calibration_bins": {
+        "6": {"n": 25, "successes": 20.0}, "8": {"n": 20, "successes": 6.0}}}}
+    grid = [calibrate_prediction(index / 100, state) for index in range(101)]
+    assert all(a <= b for a, b in zip(grid, grid[1:]))
+
+    runtime = LearningRuntime(LocalMemoryEngine())
+    context = runtime.prepare_context("t", "u", "s", "new task", task_type="task")
+    episode = runtime.observe_turn("t", "u", "s", "new task", "done",
+                                   receipt_ids=[context["receipt_id"]])
+    runtime.record_signal("t", episode_id=episode["episode_id"], kind="acceptance",
+                          value=True, final=True)
+    policy = runtime.writer.read("t")["policy"]
+    assert policy["calibration_version"] == 3
+    assert policy["calibration_bins"]["5"]["n"] == 1

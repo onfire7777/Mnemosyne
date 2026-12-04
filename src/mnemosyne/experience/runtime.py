@@ -149,10 +149,50 @@ def _tool_source_content(event: dict) -> str:
 def calibrate_prediction(prediction: float, state: dict) -> float:
     """Apply the same observed calibration to live and evaluated predictions."""
     policy = state.get("policy", {})
-    row = policy.get("calibration_bins", {}).get(str(min(9, int(prediction * 10))), {})
-    if policy.get("calibration_version") == 2 and row.get("n", 0) >= 20:
-        return (row["successes"] + 1) / (row["n"] + 2)
-    return prediction
+    if policy.get("calibration_version") != 3:
+        return prediction
+    # Count-weighted pool-adjacent-violators keeps a higher raw forecast from calibrating lower.
+    blocks = []
+    for key in range(10):
+        row = policy.get("calibration_bins", {}).get(str(key), {})
+        if row.get("n", 0) >= 1:
+            blocks.append([(row["successes"] + 1) / (row["n"] + 2), row["n"], [key]])
+            while len(blocks) > 1 and blocks[-2][0] > blocks[-1][0]:
+                rate, n, keys = blocks.pop()
+                blocks[-1][0] = (blocks[-1][0] * blocks[-1][1] + rate * n) / (blocks[-1][1] + n)
+                blocks[-1][1] += n
+                blocks[-1][2] += keys
+    applied = {key: rate for rate, n, keys in blocks if n >= 20 for key in keys}
+    index = min(9, int(prediction * 10))
+    if index in applied:
+        return applied[index]
+    lower = max((rate for key, rate in applied.items() if key < index), default=0.0)
+    upper = min((rate for key, rate in applied.items() if key > index), default=1.0)
+    return min(max(prediction, lower), upper)
+
+
+def _calibration_row(state: dict, episode: dict) -> tuple[str, float] | None:
+    """Raw-forecast bin and success of a resolved episode, for the same population X5 judges."""
+    if episode["status"] != "resolved" or episode.get("reward") is None or not episode.get("receipt_ids"):
+        return None
+    receipt = state["receipts"].get(episode["receipt_ids"][-1], {})
+    raw = receipt.get("raw_prediction")
+    policy = receipt.get("effective_policy", {})
+    if raw is None or not policy.get("learning_enabled", True) or policy.get("learning_frozen", False):
+        return None
+    if policy.get("learning_modes", {}).get("metacognition", "active") not in {"active", "shadow"}:
+        return None
+    return str(min(9, int(raw * 10))), (episode["reward"] + 1) / 2
+
+
+def _calibration_bins(state: dict) -> dict:
+    bins = {}
+    for episode in state["episodes"].values():
+        if (row := _calibration_row(state, episode)) is not None:
+            target = bins.setdefault(row[0], {"n": 0, "successes": 0.0})
+            target["n"] += 1
+            target["successes"] += row[1]
+    return bins
 
 
 def _posterior(row: dict | None) -> Posterior:
@@ -1911,29 +1951,19 @@ class LearningRuntime:
             if episode["learning_collected"]:
                 self._credit(state, episode)
             self._update_goal_state(state, episode)
-            if self._collects(state, "metacognition") and any(
-                signal["kind"] in {"verifier", "tests"} for signal in episode["signals"]
-            ):
-                receipt = (
-                    state["receipts"][episode["receipt_ids"][-1]]
-                    if episode["receipt_ids"]
-                    else {}
-                )
-                raw_prediction = receipt.get("raw_prediction")
-                # Earlier bins mixed calibrated outputs with raw inputs. Those
-                # observations cannot be inverted, so rebuild from new receipts.
-                if raw_prediction is not None:
-                    if state["policy"].get("calibration_version") != 2:
-                        state["policy"]["calibration_bins"] = {}
-                        state["policy"]["calibration_version"] = 2
-                    bin_key = str(min(9, int(raw_prediction * 10)))
-                    calibration = (
-                        state["policy"]
-                        .setdefault("calibration_bins", {})
-                        .setdefault(bin_key, {"n": 0, "successes": 0.0})
+            if self._collects(state, "metacognition") and (
+                observed := _calibration_row(state, episode)
+            ) is not None:
+                if state["policy"].get("calibration_version") != 3 or "calibration_bins" not in state["policy"]:
+                    # Older or erased bins are rebuilt from retained raw forecasts, this episode included.
+                    state["policy"]["calibration_bins"] = _calibration_bins(state)
+                    state["policy"]["calibration_version"] = 3
+                else:
+                    calibration = state["policy"]["calibration_bins"].setdefault(
+                        observed[0], {"n": 0, "successes": 0.0}
                     )
                     calibration["n"] += 1
-                    calibration["successes"] += (outcome + 1) / 2
+                    calibration["successes"] += observed[1]
             if self._enabled(state, "skills"):
                 for receipt_id in episode["receipt_ids"]:
                     for item in state["receipts"][receipt_id]["items"]:
@@ -2074,24 +2104,8 @@ class LearningRuntime:
             for key in ("routes", "route_daily"):
                 for task in tasks:
                     state["policy"].get(key, {}).pop(task, None)
-            bins = {}
-            for episode in state["episodes"].values():
-                if episode["status"] != "resolved" or not any(
-                    item["kind"] in {"verifier", "tests"} for item in episode["signals"]
-                ) or not episode.get("receipt_ids"):
-                    continue
-                receipt = state["receipts"][episode["receipt_ids"][-1]]
-                raw = receipt.get("raw_prediction")
-                policy = receipt.get("effective_policy", {})
-                if raw is None or not policy.get("learning_enabled", True) or policy.get("learning_frozen", False):
-                    continue
-                if policy.get("learning_modes", {}).get("metacognition", "active") not in {"active", "shadow"}:
-                    continue
-                row = bins.setdefault(str(min(9, int(raw * 10))), {"n": 0, "successes": 0.0})
-                row["n"] += 1
-                row["successes"] += (episode["reward"] + 1) / 2
-            state["policy"]["calibration_bins"] = bins
-            state["policy"]["calibration_version"] = 2
+            state["policy"]["calibration_bins"] = _calibration_bins(state)
+            state["policy"]["calibration_version"] = 3
             for key in ("policy_outcomes", "policy_replay_pairs"):
                 values = state["policy"].get(key)
                 if isinstance(values, list):

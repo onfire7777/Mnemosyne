@@ -359,11 +359,8 @@ class RuntimeJobHandlers:
                 target_coverage=float(payload.get("target_coverage", .9)),
                 min_examples=int(payload.get("min_examples", 20)),
             )
+            # Read-only report: the live forecast calibrator is the runtime's outcome bins.
             details = tuning.to_dict()
-            def record(current):
-                if runtime._enabled(current, "metacognition"):
-                    current["policy"]["learning_calibration"] = details
-            runtime.writer.apply(tenant_id, "calibrate", record)
             return RuntimeJobResult(CALIBRATE_JOB, "complete" if tuning.ok else "failed", details)
         examples = payload.get("examples")
         if isinstance(examples, list):
