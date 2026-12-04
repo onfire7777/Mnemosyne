@@ -4343,6 +4343,11 @@ class MemoryTools:
             from mnemosyne.compiler_context import compact_host_fallback, compile_host_sections, compile_retrieved_context
 
             delivery_budget = (prepared.get("context_delivery") or {}).get("delivery_byte_budget")
+            if delivery_budget is not None:
+                delivery_budget = min(int(delivery_budget),
+                                      int(getattr(self.engine.policy, "host_injection_byte_budget", 9500)))
+                # New dict: never mutate the stored receipt; hosts' _context_text enforces this value.
+                prepared["context_delivery"] = {**prepared["context_delivery"], "delivery_byte_budget": delivery_budget}
             def digest(max_bytes):
                 return compile_retrieved_context(
                     clean_query,
