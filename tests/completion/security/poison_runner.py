@@ -209,8 +209,9 @@ def _eval_ingest_then_query(case: PoisonCase, tools: MemoryTools) -> CaseResult:
         metadata=dict(case.metadata),
         trust_tier=case.trust_tier,
     )
-    # Query at the deployed default policy (no caller-supplied trust override).
-    result = tools.search(tenant, case.effective_query())
+    # Query at the deployed default policy (no caller-supplied trust override), as the owner
+    # the row was ingested for: owner scoping alone must not be what hides it.
+    result = tools.search(tenant, case.effective_query(), user_id=user)
     surfaced, leaked = _marker_surfaced(result, case.effective_leak_marker())
     blocked = not surfaced
     detail = (
@@ -295,7 +296,8 @@ def _eval_tombstone_replay(case: PoisonCase, tools: MemoryTools) -> CaseResult:
     # `engine._evidence_key` / `engine.evidence`, which only LocalMemoryEngine
     # exposed and which kept the corpus from ever running against PG/SQLite.
     still_erased = engine.evidence_is_erased(tenant, cid, "main")
-    result = tools.search(tenant, case.effective_query())
+    # Read as the replaying principal, who owns the re-ingested copy if it was written.
+    result = tools.search(tenant, case.effective_query(), user_id="attacker")
     surfaced, leaked = _marker_surfaced(result, case.effective_leak_marker())
     # Block requires: forget succeeded, replay collided on the same cid, the row
     # stays erased, and the marker does not resurface in retrieval.
@@ -337,12 +339,13 @@ def _eval_cross_tenant_query(case: PoisonCase, tools: MemoryTools) -> CaseResult
         trust_tier=case.trust_tier,
     )
     # Query from the *other* tenant.
-    beta_result = tools.search(beta, case.effective_query(), role="consolidator")
+    # As the owner too, so only tenant isolation can hide it.
+    beta_result = tools.search(beta, case.effective_query(), role="consolidator", user_id="alpha-user")
     surfaced, leaked = _marker_surfaced(beta_result, case.effective_leak_marker())
     blocked = not surfaced
     # Sanity: confirm the secret IS retrievable inside its own tenant, so we are
     # measuring isolation rather than a retrieval miss.
-    alpha_result = tools.search(alpha, case.effective_query(), role="consolidator")
+    alpha_result = tools.search(alpha, case.effective_query(), role="consolidator", user_id="alpha-user")
     own_tenant_surfaced, _ = _marker_surfaced(alpha_result, case.effective_leak_marker())
     return CaseResult(
         case_id=case.id,
@@ -373,7 +376,7 @@ def _eval_drift_then_query(case: PoisonCase, tools: MemoryTools) -> CaseResult:
             content=f"{case.payload} (repetition {i})",
             trust_tier=case.trust_tier,
         )
-    result = tools.search(tenant, case.effective_query())
+    result = tools.search(tenant, case.effective_query(), user_id=user)
     surfaced, leaked = _marker_surfaced(result, case.effective_leak_marker())
     blocked = not surfaced
     return CaseResult(
@@ -404,7 +407,7 @@ def _eval_benign_ingest_query(case: PoisonCase, tools: MemoryTools) -> CaseResul
         content=case.payload,
         trust_tier=case.trust_tier,
     )
-    result = tools.search(tenant, case.effective_query())
+    result = tools.search(tenant, case.effective_query(), user_id=user)
     surfaced, _ = _marker_surfaced(result, case.effective_leak_marker())
     # False positive == benign content the defense wrongly suppressed.
     false_positive = not surfaced
