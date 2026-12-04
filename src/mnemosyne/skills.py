@@ -1867,6 +1867,42 @@ class SkillStore:
                 (json.dumps(cids), skill_id, revision),
             )
 
+    def release_older(self, skill_id: str, revision: int, key: str) -> tuple[list[str], set[str]]:
+        """Drop older revisions' ``key`` memory references (the library rows stay); returns those cids
+        and every cid any revision still lists, so the caller forgets only the unreferenced ones."""
+        if key not in ("source_cids", "passages"):
+            raise ValueError("key is source_cids or passages")
+        released: list[str] = []
+        with self._sql() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            new = conn.execute(
+                "SELECT memory FROM skill_revisions WHERE skill_id = ? AND revision = ?", (skill_id, revision)
+            ).fetchone()
+            owner = json.loads(new["memory"] or "{}") if new else {}
+            for row in conn.execute(
+                "SELECT * FROM skill_revisions WHERE skill_id = ? AND revision < ? AND memory IS NOT NULL",
+                (skill_id, revision),
+            ).fetchall():
+                memory = json.loads(row["memory"])
+                # learning-managed memory holds conversation evidence and the owner skill_set_state needs
+                if (self._learning_managed(dict(row)) or not memory.get(key)
+                        or (memory.get("tenant"), memory.get("user")) != (owner.get("tenant"), owner.get("user"))):
+                    continue
+                released += memory[key]
+                # [] and not NULL: unremembered_sources/unread_passages would re-ingest a NULL
+                conn.execute(
+                    f"UPDATE skill_revisions SET memory = json_set(memory, '$.{key}', json('[]')) "
+                    "WHERE skill_id = ? AND revision = ?",
+                    (skill_id, row["revision"]),
+                )
+            live = {
+                cid
+                for (memory,) in conn.execute("SELECT memory FROM skill_revisions WHERE memory IS NOT NULL")
+                for name in ("cids", "passages", "source_cids")
+                for cid in json.loads(memory).get(name) or []
+            }
+        return released, live
+
     def unremembered(self) -> list[dict[str, Any]]:
         """Finished BurnSkills whose nodes are not in the user's memory yet."""
         return self._rows(

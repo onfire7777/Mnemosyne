@@ -1,5 +1,6 @@
 """Regression tests for the wave-3 documents and skills batch."""
 
+import json
 from uuid import uuid4
 
 import pytest
@@ -118,3 +119,41 @@ def test_front_matter_reads_yaml_block_scalars():
                               "notes: |-\n  line one\n  line two\n---\nbody")
     assert meta == {"name": "x", "description": "Folded text.", "tags": ["a"], "notes": "line one\nline two"}
     assert body == "body"
+
+
+def _live_texts(tools, tenant, word):
+    rows = tools.engine.export_tenant(tenant)["evidence"]
+    return [r["content"] for r in rows if word in r.get("content", "") and not r.get("retired_at")]
+
+
+def test_reimported_skill_forgets_superseded_text_but_keeps_shared_and_library(tmp_path, monkeypatch):
+    from mnemosyne.mcp_server import MnemosyneMcpServer
+
+    monkeypatch.delenv("MNEMOSYNE_SKILLS_DB", raising=False)
+    head = "---\nname: {}\ndescription: Steps to deploy the billing service\n---\n# Deploy\n\n"
+    shared = "Notify the oncall channel on Slack.\n"
+    deploy, twin = tmp_path / "deploy-checklist", tmp_path / "flyway-notes"
+    deploy.mkdir()
+    twin.mkdir()
+    (deploy / "SKILL.md").write_text(head.format("deploy-checklist") + "Run the migration with flyway.\n\n"
+                                     + "Warm the cache with redis.\n\n" + shared)
+    (twin / "SKILL.md").write_text(head.format("flyway-notes") + "Run the migration with flyway.\n")
+    with MnemosyneMcpServer(store_path=tmp_path / "store.json") as server:
+        tools = server.tools
+        first = tools.framework_import(str(deploy), tenant_id="t", user_id="u")
+        other = tools.framework_import(str(twin), tenant_id="t", user_id="u")
+        (deploy / "SKILL.md").write_text(head.format("deploy-checklist") + "Run the migration with liquibase.\n\n" + shared)
+        assert tools.framework_import(str(deploy), tenant_id="t", user_id="u")["revision"] == 2
+        tools.framework_import(str(deploy), tenant_id="t", user_id="u")  # no re-ingest loop
+        assert _live_texts(tools, "t", "redis") == []  # the superseded step left memory
+        assert len(_live_texts(tools, "t", "liquibase")) == 1
+        assert len(_live_texts(tools, "t", "oncall")) == 1
+        assert len(_live_texts(tools, "t", "flyway")) == 1  # still held by the other skill
+        store = tools.skill_store
+        old = store._skill(first["skill_id"], 1)
+        assert old["name"] == "deploy-checklist" and "flyway" in old["units"]
+        assert json.loads(old["memory"])["source_cids"] == []
+        assert store._skill(other["skill_id"])["name"] == "flyway-notes"
+        tools.skill_forget(other["skill_id"])
+        assert _live_texts(tools, "t", "flyway") == []
+        assert store._skill(first["skill_id"], 1)["name"] == "deploy-checklist"  # history is kept

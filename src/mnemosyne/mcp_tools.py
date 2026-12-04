@@ -4977,6 +4977,7 @@ class MemoryTools:
             except Exception:
                 continue
             skills.sources_read(row["skill_id"], row["revision"], cids)
+            self._forget_older_skill_memory(skills, row, where, "source_cids")
         for row in skills.unread_passages():
             where = json.loads(row["memory"])
             try:
@@ -4988,6 +4989,7 @@ class MemoryTools:
             except Exception:  # noqa: BLE001 - the next skill call tries again
                 continue
             skills.passages_read(row["skill_id"], row["revision"], cids)
+            self._forget_older_skill_memory(skills, row, where, "passages")
         for row in skills.unremembered():
             where = json.loads(row["memory"])
             try:
@@ -5004,6 +5006,11 @@ class MemoryTools:
                 unshared = {**old, **{key: [cid for cid in old.get(key, []) if cid not in live_cids]
                                     for key in ("cids", "passages", "source_cids")}}
                 self._forget_skill_memory(unshared)
+
+    def _forget_older_skill_memory(self, skills: Any, row: dict[str, Any], where: dict[str, Any], key: str) -> None:
+        """An edited skill's superseded text leaves memory; a cid another revision still lists stays."""
+        doomed, live = skills.release_older(row["skill_id"], row["revision"], key)
+        self._forget_skill_memory({"tenant": where["tenant"], key: sorted(set(doomed) - live)})
 
     def _forget_skill_memory(self, where: dict[str, Any]) -> None:
         for cid in [*(where.get("cids") or []), *(where.get("passages") or []), *(where.get("source_cids") or [])]:
