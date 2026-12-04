@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import anyio
 from mcp.server.auth.middleware.bearer_auth import (
     AuthenticatedUser,
     BearerAuthBackend,
@@ -201,8 +202,9 @@ class HostedOAuth:
         async def source(request: Any) -> Any:
             identity = self.request_identity(request, "fetch")
             try:
-                value = sdk_server.mnemosyne_fetch_source(
-                    identity, request.path_params["id"]
+                value = await anyio.to_thread.run_sync(
+                    sdk_server.mnemosyne_fetch_source, identity, request.path_params["id"],
+                    limiter=sdk_server.mnemosyne_limiter,
                 )
             except KeyError:
                 return JSONResponse(
