@@ -42,8 +42,8 @@ _STOP = {
 
 
 def _words(text):
-    # shortcut: English-suffix stemmer only, so other languages, irregular forms ("chose") and
-    # meaning-only hits still need an exact shared word; upgrade when delivery gets embeddings.
+    # shortcut: English-suffix stemmer only, so other languages and irregular forms ("chose") need
+    # an exact shared word unless a configured embedder stamps dense_score; upgrade with a stemmer.
     words = set(re.findall(r"[\w-]{3,}", str(text).casefold())) - _STOP
     # Stop words go first ("issues" must not become "issu") and again after ("wants" -> "want").
     return {normalise_query_term(w) for w in words} - _STOP
@@ -94,6 +94,10 @@ def _relevance(query_words, text, metadata):
             dense_val = float(dense_raw)
             if 0.45 <= dense_val <= 1.01:
                 return max(lexical, min(1.0, dense_val))
+            # A clearly unrelated embedding vetoes one incidental shared word, as a rejecting
+            # neural score does; two shared words or half the query still stand.
+            if dense_val < 0.2 and len(overlap) < 2 and lexical < 0.5:
+                return 0.0
     # One incidental term in a large transcript is not enough. Short atomic
     # facts retain single-entity lookup; long texts need stronger topicality.
     if len(words) > 80 and len(overlap) < 2 and lexical < 0.5:

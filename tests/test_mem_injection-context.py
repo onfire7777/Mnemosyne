@@ -160,3 +160,15 @@ def test_low_grounded_recall_is_annotated_not_dropped():
                                  session_identity=_identity("s2"))
     assert "ops/deploy.sh" in task["_context_text"] and "uncertainty_note" not in task
     engine.close()
+
+
+def test_low_dense_score_vetoes_a_single_incidental_shared_word():
+    from mnemosyne.context_composer import _relevance, _words
+
+    query = _words("write a python script to rename photos")
+    text = "My python Monty escaped his terrarium."
+    assert _relevance(query, text, {"dense_score": 0.05, "rerank_is_neural": False}) == 0.0
+    assert _relevance(query, text, {"dense_score": 0.6, "rerank_is_neural": False}) >= 0.6
+    assert _relevance(query, text, {}) == _relevance(query, text, {"rerank_is_neural": False}) > 0
+    assert _relevance(query, "Python script renames files.", {"dense_score": 0.05}) > 0
+    assert _relevance(_words("which car do I drive"), "I drive a Subaru.", {"dense_score": 0.9}) >= 0.9
