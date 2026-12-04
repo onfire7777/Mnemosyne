@@ -160,3 +160,10 @@ def test_day_first_dates_fact_parser_and_next_weekday_window():
     assert query_time_window("What did we plan for next Friday?", wed, query_timezone="UTC").start.date() == date(2026, 11, 20)
     assert query_time_window("What did we plan for next Friday?", ref, query_timezone="UTC").start.date() == date(2026, 11, 27)
     assert query_time_window("What did I do last Friday?", wed, query_timezone="UTC").start.date() == date(2026, 11, 13)
+
+
+def test_due_to_is_not_a_future_cue_and_overlapping_day_first_keeps_old_reading():
+    created = "2026-12-03T15:00:00Z"
+    assert anchors("Due to rain, the game moved to June 12.", created_at=created, tz="UTC") == ["2026-06-12"]
+    assert anchors("The game was cancelled due to rain on Friday.", created_at=created, tz="UTC") == ["2026-11-27"]
+    assert anchors("On 5 October 12 people came.", created_at=created, tz="UTC") == ["2026-10-12"]

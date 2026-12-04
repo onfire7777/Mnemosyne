@@ -5582,6 +5582,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             "occurred_end",
                             "_candidate_created_at",
                             "_candidate_event_calendar",
+                            "_candidate_source_timezone",
                             "temporal_anchors",
                             "_temporal_anchors",
                         }

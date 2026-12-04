@@ -355,7 +355,7 @@ _DAY_DEICTIC_RE = re.compile(
 )
 # Future orientation in the words before a date; the last branch is a copula governing it ("is on").
 _FUTURE_CUE_RE = re.compile(
-    r"\b(?:will|going\s+to|plan(?:ning)?\s+to|scheduled\s+for|this\s+coming|upcoming|due|booked\s+for)\b"
+    r"\b(?:will|going\s+to|plan(?:ning)?\s+to|scheduled\s+for|this\s+coming|upcoming|due(?!\s+to\b)|booked\s+for)\b"
     r"|'ll\b|\b(?:is|are|'s)\s+(?:(?:due|scheduled|set)\s+)?(?:on|for)\s+$",
     re.IGNORECASE,
 )
@@ -486,6 +486,8 @@ def _clause_tense(text: str, pos: int) -> str | None:
         tok = toks[i]
         if tok in _TENSE_PAST_AUX:
             return "past"
+        if tok == "due" and toks[i + 1 : i + 2] == ["to"]:
+            continue  # "due to rain" is causal, not a schedule
         if tok in _TENSE_NONPAST or tok.endswith(("'ll", "'re", "'m")) or _is_present_be(tok):
             return "nonpast"
         if tok in _IRREGULAR_PAST_TO_BASE or tok in _CLAUSE_FINITE_PAST_VERBS or (
@@ -656,7 +658,13 @@ def resolve_inline_temporal_expressions(
                 d = anchor_date - timedelta(days=days_back)
                 _add(m.group(0), d, f"preceding {wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
 
-    for m in (*_MONTH_NAME_DATE_RE.finditer(text), *_DAY_MONTH_DATE_RE.finditer(text)):
+    month_first = list(_MONTH_NAME_DATE_RE.finditer(text))
+    # "5 October 12 people": a day-first match sharing its month with a month-first one keeps the old reading.
+    day_first = [
+        d for d in _DAY_MONTH_DATE_RE.finditer(text)
+        if not any(d.start() < m.end() and m.start() < d.end() for m in month_first)
+    ]
+    for m in (*month_first, *day_first):
         if m.group("full_month"):
             mon_name = m.group("full_month")
             day_num = int(m.group("f_day"))
