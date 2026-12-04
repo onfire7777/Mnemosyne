@@ -3515,13 +3515,7 @@ def run_retrieval_pipeline(
             bridge_report = {"applied": bool(bridge_lists), "entity_count": len(bridges),
                              "candidate_count": sum(len(hits) for hits in bridge_lists)}
             if bridge_lists:
-                # Bounded: about k//4 per entity and k//2 in all, each followed by a direct match.
-                per_entity, budget = max(1, k // 4), max(1, k // 2)
-                capped_lists: list[list[Hit]] = []
-                for hits in bridge_lists:
-                    capped_lists.append(hits[:min(per_entity, budget)])
-                    budget -= len(capped_lists[-1])
-                bridged = interleave_fusion([bridge_seeds, *capped_lists], k=width)
+                bridged = interleave_fusion([bridge_seeds, *bridge_lists], k=width)
                 seen_bridged = {h.id for h in bridged}
                 q_proper = {
                     w.lower()
@@ -3533,17 +3527,9 @@ def run_retrieval_pipeline(
                     rest_sources.sort(
                         key=lambda h: 0 if (q_proper & set(tokenize(h.text))) else 1
                     )
-                seed_ids = {h.id for h in bridge_seeds}
-                direct = iter(rest_sources)
-                placed: list[Hit] = []
-                for h in bridged:
-                    placed.append(h)
-                    following = next(direct, None) if h.id not in seed_ids else None
-                    if following is not None:
-                        placed.append(following)
                 sources = [
                     replace(h, score=1.0 / idx, channel=h.channel)
-                    for idx, h in enumerate(placed + list(direct), start=1)
+                    for idx, h in enumerate(bridged + rest_sources, start=1)
                 ][:width]
         # Explicit confidence switches the legacy conformal set to per-example
         # probabilities. Do not feed unbounded BM25 siblings into that path,
