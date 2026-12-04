@@ -3265,6 +3265,14 @@ class PassageGraphIndex:
                     for r, near in neighbours.items()
                 },
             )
+            # An older generation of this scope can never be hit again; it only stays as a reuse
+            # base while it is larger than this graph (else up to 4 full graphs would sit in RAM).
+            for old_key in [
+                k
+                for k, g in self._cache.items()
+                if k[0] == scope and k[3] < key[3] and g.n_passages <= n_passages
+            ]:
+                del self._cache[old_key]
             self._cache[key] = graph
             while len(self._cache) > max(1, self._cache_size):
                 self._cache.popitem(last=False)

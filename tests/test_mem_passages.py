@@ -112,6 +112,8 @@ def test_passage_graph_cache_survives_noop_index_and_other_scopes(tmp_path) -> N
     )
     tools.index_passages(TENANT)
     assert graph._graph(TENANT, hits, embedder) is not first
+    # Stale graphs of the scope that are no larger than the rebuild are dropped, not kept in RAM.
+    assert all(g is not first for g in graph._cache.values())
     graph.purge(TENANT, [hits[0].id])
     assert not graph._cache
 
@@ -216,6 +218,9 @@ def test_one_long_hit_is_trimmed_to_its_best_window_under_a_policy_budget() -> N
     assert "backup restore key" in window.text
     marker = window.metadata["text_window"]
     assert marker["trimmed"] is True and 0 <= marker["char_start"] < marker["char_end"] <= len(long_hit.text)
+    # The span is where this window sits, even though the item repeats its paragraphs.
+    body = window.text.replace("[... truncated for budget ...]", "").split()
+    assert body == long_hit.text[marker["char_start"] : marker["char_end"]].split()
     # A large-budget caller (the benchmark runner) and callers without the cap see whole items.
     whole, _ = pipeline._fit_budget_packed(Ops(), [long_hit, *short], 262_144, query=query, cap_oversized=True)
     assert whole[0] is long_hit
