@@ -286,3 +286,21 @@ def test_past_iso_day_in_non_english_question_gets_a_window_and_negatives_stay_n
         assert query_time_window(query, _utc_now(), query_timezone="UTC") is None, query
     for content in ("We met on 03/04/2026.", "Pinned certifi 2024.08.30 for the build.", "See /2026/11/20/ notes."):
         assert extract_write_time_temporal_anchors(content, created_at=_utc_now(), tz="UTC") == [], content
+
+
+def test_stale_native_passage_build_without_stem_fn_falls_back_to_pure(monkeypatch):
+    import types
+
+    class StaleNative:
+        __text_signature__ = "(raw_texts, norm_texts, session_ids)"
+
+        def __init__(self, *args):
+            raise AssertionError("stale native build must not be used")
+
+    real = text_mod.NATIVE
+    if real is None:
+        pytest.skip("native kernels not available")
+    kernels = {k: getattr(real, k) for k in dir(real) if not k.startswith("__")}
+    monkeypatch.setattr(text_mod, "NATIVE", types.SimpleNamespace(**{**kernels, "NativePassageIndex": StaleNative}))
+    idx = passages.PassageIndex(["user: we stopped shipping the old widget"])
+    assert idx._native is None and idx.scores("stop shipping")

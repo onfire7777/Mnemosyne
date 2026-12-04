@@ -690,6 +690,16 @@ def _owner_sidecar_info(
     return base_dir / f".passage_bm25_{scope_tag}.mnpb", source_rev
 
 
+def _stem_fn_native_cls(native_cls: Any) -> Any:
+    """The native index class only when it takes the Python stemmer.
+
+    A stale native build (installed before ``stem_fn``) would rank with its own
+    stems and reject the extra argument, so such hosts use the pure index.
+    """
+    signature = getattr(native_cls, "__text_signature__", None) or ""
+    return native_cls if "stem_fn" in signature else None
+
+
 def _load_passage_sidecar(
     sidecar_path: Path,
     expected_rev: int,
@@ -697,7 +707,7 @@ def _load_passage_sidecar(
     texts: Sequence[str],
 ) -> Any | None:
     native_mod = text_kernels.NATIVE
-    native_cls = (
+    native_cls = _stem_fn_native_cls(
         getattr(native_mod, "NativePassageIndex", None)
         if native_mod is not None
         else None
@@ -773,7 +783,7 @@ class PassageIndex:
         self._doc_subs_cache: dict[int, list[SubPassage]] = {}
 
         native_mod = text_kernels.NATIVE
-        native_cls = (
+        native_cls = _stem_fn_native_cls(
             getattr(native_mod, "NativePassageIndex", None)
             if native_mod is not None
             else None
