@@ -175,3 +175,36 @@ def test_repeated_inference_never_becomes_a_stated_preference():
     signed = SessionIdentity("t", "u", "agent", 0, session_id="sess-1")
     tools.profile_propose_inference("t", "u", "Prefers dark mode.", session_identity=signed)
     assert tools.user_model.entries[forged["id"]].scope["independent_sessions"] == ["sess-1"]
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Lint with ruff, not flake8.", False),
+    ("Run npm ci instead of npm install in CI.", False),
+    ("Check the Grafana board before every deploy.", False),
+    ("Test UI changes in Safari too, not just Chrome.", False),
+    ("Run the tests for this project with pytest -x -q from the repo root.", False),
+    ("List dependencies in pyproject.toml, not requirements.txt.", False),
+    ("Check the changelog whenever you bump a version.", False),
+    ("Run pytest with -n auto in this repo.", False),
+    ("Run the tests again.", True),
+    ("Run pytest -k test_login.", True),
+    ("Check the repo for unused imports.", True),
+    ("Run the tests first.", True),
+    ("Run npm ci instead of npm install?", True),
+])
+def test_standing_imperatives_are_not_one_off_requests(text, expected):
+    from mnemosyne.context_composer import is_conversational_request
+
+    assert is_conversational_request(text) is expected
+    # Rows tagged before this rule existed are re-read from their text.
+    assert is_conversational_request(text, {"memory_role": "conversational_request"}) is expected
+
+
+def test_standing_imperative_evidence_is_delivered():
+    from mnemosyne.context_composer import compose_context
+
+    rule = "Run npm ci instead of npm install in CI."
+    result = compose_context("Should the CI job use npm install?", {"hits": [
+        {"id": "rule", "kind": "evidence", "text": rule, "provenance": ["source"]},
+    ]}, 2048)
+    assert rule in result["text"]
