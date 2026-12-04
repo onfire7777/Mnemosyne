@@ -186,3 +186,32 @@ def test_facet_backfill_with_memoised_hit_stems_matches_across_engines(tmp_path)
 @pytest.mark.parametrize("query", ["Где работает моя сестра?", "Πού δουλεύει η αδερφή μου;", "сестра работает"])
 def test_non_latin_queries_do_not_crash_support(query: str) -> None:
     assert 0.0 <= query_support(query, [_hit("Моя сестра работает в больнице.")])["score"] <= 1.0
+
+
+@pytest.mark.parametrize(
+    ("query", "evidence"),
+    [
+        ("¿Dónde trabaja mi hermana?", "Mi hermana trabaja en el hospital de Valencia."),
+        ("Wo arbeitet meine Schwester?", "Meine Schwester arbeitet im Krankenhaus in Hamburg."),
+        ("Où travaille ma sœur?", "Ma sœur travaille à l'hôpital de Lyon."),
+        ("Where does Müller work?", "Müller works at Siemens."),
+        ("what port does the staging api listen on", "Staging config: API_PORT=8443 on the staging host."),
+        ("what did I set retry max attempts to", "I set retry.maxAttempts = 5 in the client config."),
+    ],
+)
+def test_latin_extended_and_identifier_evidence_is_supported(query: str, evidence: str) -> None:
+    assert query_support(query, [_hit(evidence)])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "evidence"),
+    [
+        ("Wo arbeitet mein Bruder?", "Meine Schwester arbeitet im Krankenhaus in Hamburg."),
+        ("Where does Müller work?", "Schmidt works at Siemens."),
+        ("Tokyo trip dates", "The trip dates for my Lisbon trip are May 3 to May 10."),
+        ("What is my cat's name?", "My dog is called Rex."),
+        ("version 14 release", "We pinned numpy at 3.14 for the release."),
+    ],
+)
+def test_latin_extended_and_identifier_near_misses_stay_unsupported(query: str, evidence: str) -> None:
+    assert query_support(query, [_hit(evidence)])["score"] < QUERY_SUPPORT_THRESHOLD

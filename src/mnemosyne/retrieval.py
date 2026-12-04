@@ -4437,6 +4437,20 @@ _ANCHOR_SENTENCE_START = (
     | _FRONTED_DATE_MODIFIERS
     | _FRONTED_DATE_PREPOSITIONS
 )
+# Sentence-initial interrogatives of other Latin-script languages (es/de/fr/pt/it/nl).
+_ANCHOR_SENTENCE_START_INTERROGATIVES = frozenset(
+    {
+        "qué", "que", "cuál", "cual", "cuáles", "cuales", "quién", "quien", "quiénes", "quienes",
+        "dónde", "donde", "cuándo", "cuando", "cómo", "como", "cuánto", "cuanto", "cuánta", "cuanta",
+        "cuántos", "cuantos", "cuántas", "cuantas",
+        "was", "wer", "wen", "wem", "wessen", "wo", "wann", "wie", "warum", "weshalb", "wieso",
+        "welche", "welcher", "welches", "welchen", "welchem", "woher", "wohin",
+        "quoi", "qui", "où", "quand", "comment", "pourquoi", "quel", "quelle", "quels", "quelles", "combien",
+        "quê", "qual", "quais", "quem", "onde", "quando", "porque", "quanto", "quanta", "quantos", "quantas",
+        "che", "cosa", "chi", "dove", "come", "perché", "perche", "quale", "quali", "quanti", "quante",
+        "wat", "waar", "wanneer", "hoe", "waarom", "welk", "welke", "hoeveel",
+    }
+)
 
 _LOW_WEIGHT_PREDICATES = frozenset(
     {
@@ -25273,7 +25287,7 @@ def _compute_query_support(
     """Specificity-weighted query support with proper-noun, compound-noun, and focal-object grounding."""
     norm_query_apos = query.replace("’", "'")
     word_matches = list(
-        re.finditer(r"[A-Za-z0-9]+(?:[\x27\x2D][A-Za-z0-9]+)*", norm_query_apos)
+        re.finditer(r"[A-Za-z0-9À-ÖØ-öø-ɏ]+(?:[\x27\x2D][A-Za-z0-9À-ÖØ-öø-ɏ]+)*", norm_query_apos)
     )
     words = [m.group(0) for m in word_matches]
     query_ies_alts: dict[str, str] = {}
@@ -25301,6 +25315,13 @@ def _compute_query_support(
             if variants is None:
                 variants = variants_by_token[t] = _normalise_token_variants(t)
             out.extend(variants)
+        # Identifier parts ("API_PORT", "retry.maxAttempts") also ground plain words.
+        # Alphabetic parts only, so "3.14", "v1.2" or "10:30" never ground a number.
+        for raw in re.findall(r"[A-Za-z0-9_./:]+", text):
+            if re.search(r"[A-Za-z0-9][_./:][A-Za-z0-9]|[a-z][A-Z]", raw):
+                for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", raw):
+                    if len(part) >= max(2, min_len):
+                        out.extend(_normalise_token_variants(part.lower()))
         hit_token_cache[key] = out
         return out
 
@@ -25562,7 +25583,9 @@ def _compute_query_support(
                     multiword_proper.append(list(current_mw))
                 current_mw = []
                 continue
-            if i in sentence_start_indices and norm in _ANCHOR_SENTENCE_START:
+            if i in sentence_start_indices and (
+                norm in _ANCHOR_SENTENCE_START or norm in _ANCHOR_SENTENCE_START_INTERROGATIVES
+            ):
                 skip_sentence_start = True
                 if norm == "may":
                     if is_poss_tok:
