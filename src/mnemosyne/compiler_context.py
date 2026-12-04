@@ -1472,6 +1472,38 @@ def _register_citation(
 
 
 
+def context_key(annotation: Mapping[str, Any]) -> str:
+    """Version key of one digest entry: a corrected or re-annotated item gets a new key."""
+    import hashlib
+
+    version = json.dumps([annotation["text"], annotation.get("supersession_note"), annotation.get("contested_note")])
+    return f"{annotation['kind']}:{annotation['id']}:{hashlib.sha256(version.encode()).hexdigest()[:16]}"
+
+
+# The kind hint compile_retrieved_context gives each section, so a key matches the one it computes.
+_DIGEST_SECTION_HINTS = {"mental_models": "mental_model", "observations": "observation",
+                         "knowledge_pages": "knowledge_page", "lessons": "lesson", "procedures": "procedure",
+                         "skills": "skill", "hits": None}
+
+
+def held_in_context(context: Mapping[str, Any], in_context) -> dict[str, str]:
+    """This packet's rows whose current version the host already holds: {context key: item id}.
+
+    Required rows are never held back; superseded, corrected or erased items get a new key or no row."""
+    held = {}
+    for section, hint in _DIGEST_SECTION_HINTS.items():
+        for row in context.get(section) or ():
+            row = _item_as_mapping(row)
+            meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+            if row.get("required") or meta.get("required"):
+                continue
+            annotation = annotate_hit_temporal_epistemic(row, kind_hint=hint)
+            key = context_key(annotation)
+            if annotation["id"] and key in in_context:
+                held[key] = annotation["id"]
+    return held
+
+
 def compact_host_fallback(context, sections, citations):
     """Fit the admitted packet with the same citation handles as the digest."""
     from mnemosyne.context_composer import encode
@@ -1583,8 +1615,12 @@ def compile_retrieved_context(
     tz: tzinfo | None = UTC,
     enumeration: Mapping[str, Any] | None = None,
     reader_agent_id: str | None = None,
+    in_context: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Compile retrieved memory records into a lightweight temporal-epistemic digest.
+
+    With ``in_context`` (keys from ``held_in_context``), each entry carries its ``context_key``;
+    entries the host already holds are listed in one short line instead of in full.
 
     Preserves full source CIDs in structured items and citation maps, renders
     compact short citation handles in ``text``, resolves inline relative dates
@@ -1598,6 +1634,7 @@ def compile_retrieved_context(
     byte_budget = max(0, int(max_bytes)) if max_bytes is not None else None
 
     entries: list[dict[str, Any]] = []
+    held: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     ordered_inputs: list[tuple[str | None, Sequence[Any]]] = [
         ("mental_model", mental_models),
@@ -1624,6 +1661,11 @@ def compile_retrieved_context(
             if key in seen or not ann["text"]:
                 continue
             seen.add(key)
+            if in_context is not None:
+                ann["context_key"] = context_key(ann)
+                if ann["id"] and ann["context_key"] in in_context:
+                    held.append(ann)
+                    continue
             entries.append(ann)
 
     temporal_query = bool(_MULTI_OR_TEMPORAL_CUE_RE.search(query or ""))
@@ -1709,6 +1751,8 @@ def compile_retrieved_context(
                 used = len("\n".join(lines).encode("utf-8"))
                 cap = max(480, (byte_budget - used) // (len(entries) - position) - overhead)
             snippet = _fit_snippet(sanitized, query_words, cap)
+            # A cut entry is not held next turn: another query may need the part left out.
+            complete = text == entry["text"] and snippet == sanitized
             line = f"- {entry['header_tag']} {snippet}{inline_suffix}{cid_suffix}"
             if byte_budget is not None:
                 candidate_bytes = len(("\n".join([*lines, line])).encode("utf-8"))
@@ -1729,6 +1773,7 @@ def compile_retrieved_context(
                             )
                             if short_snip:
                                 line = f"{prefix_str}{short_snip}{suffix_str}"
+                                complete = complete and short_snip == snippet
                                 candidate_bytes = len(
                                     ("\n".join([*lines, line])).encode("utf-8")
                                 )
@@ -1739,12 +1784,30 @@ def compile_retrieved_context(
 
             cid_to_handle = cand_c2h
             handle_to_cid = cand_h2c
+            if not complete:
+                entry.pop("context_key", None)
             entry["citation_handles"] = handles
             entry["citation_handle"] = handles[0] if handles else None
             admitted_entries.append(entry)
             for d in entry["inline_dates"]:
                 inline_anchors.append({"item_id": entry["id"], **d})
             lines.append(line)
+
+    # Held items get a short quoted label (packet [S]/[M] handles restart every turn) and keep
+    # their reporting reference, so the agent can still report using them.
+    labels: list[str] = []
+    for entry in held:
+        text = _HEX64_RE.sub(lambda m: m.group()[:8], _SOURCE_SPAN_REF_RE.sub("", " ".join(entry["text"].split())))
+        label = f'"{_bracket_safe_truncate(text, max_chars=60)}"'
+        if reporting_references and entry["id"] in reporting_references:
+            field, reference = reporting_references[entry["id"]]
+            label += f" ({field}: {reference})"
+        line = "Still current, already in your context from earlier this session: " + "; ".join([*labels, label])
+        if byte_budget is not None and len("\n".join([*lines, line]).encode("utf-8")) > byte_budget:
+            break
+        labels.append(label)
+    if labels:
+        lines.append("Still current, already in your context from earlier this session: " + "; ".join(labels))
 
     # Enumeration questions: further matching records after the prose, oldest first, each cited,
     # inside the same byte budget. The agent counts; nothing here asserts a total.
@@ -1790,5 +1853,5 @@ def compile_retrieved_context(
         "inline_dates": inline_anchors,
         "citations": dict(handle_to_cid),
         "citation_map": dict(handle_to_cid),
-        "text": "\n".join(lines) if admitted_entries else "",
+        "text": "\n".join(lines) if admitted_entries or labels else "",
     }

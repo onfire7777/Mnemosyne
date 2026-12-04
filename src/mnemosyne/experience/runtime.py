@@ -527,6 +527,7 @@ class LearningRuntime:
         supplemental_context: dict | None = None,
         delivery_envelope: dict | None = None,
         exclude_recent_session_turns: int = 0,
+        in_context: list[str] | None = None,
     ) -> dict:
         tools = available_tools or []
         task = classify(query, tools, task_type)
@@ -1426,6 +1427,17 @@ class LearningRuntime:
                 result["reporting_references"] = reporting_references(receipt["items"])
             result["_context_text"] = composed["text"]
             result["context_delivery"] = receipt["context_delivery"]
+            if in_context is not None:
+                from mnemosyne.compiler_context import held_in_context
+                from mnemosyne.context_composer import _history_request
+
+                # Host opt-in: rows it already holds from an earlier turn are referenced, not repeated.
+                # A high-risk or history question gets everything in full.
+                held = {} if high_risk or _history_request(query) else held_in_context(result, set(in_context))
+                for item in receipt["items"]:
+                    if item["item_id"] in held.values():
+                        item["delivery"] = "reference"  # still served: attribution and erasure keep resolving
+                result["in_context"] = sorted(held)
             return result
 
         return self.writer.apply(tenant_id, "capture", capture)

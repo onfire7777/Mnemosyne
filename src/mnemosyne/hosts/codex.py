@@ -20,8 +20,8 @@ from mnemosyne.hosts.locking import bounded_lock
 from mnemosyne.local_paths import normalize_workspace
 
 
-# shortcut: assumes the host still holds its last 8 turns; a compaction inside that window
-# hides them until the user asks a history question. Upgrade with PreCompact handling.
+# shortcut: assumes the host still holds its last 8 turns since its last SessionStart or PreCompact;
+# an unsignalled compaction inside that window hides them until the user asks a history question.
 _RECENT_TURNS_IN_HOST_CONTEXT = 8
 # Tool events parked for a turn no transcript ever completes are retired after this.
 _ORPHAN_GRACE_SECONDS = 86400
@@ -1097,6 +1097,30 @@ class CodexAdapter:
         self._save(path, state)
         return context
 
+    def _held_in_context(self, state, session):
+        """What this session's host context still holds: digest keys of confirmed full deliveries in
+        recent turns, and how many of its own earlier turns (none right after a reset)."""
+        held = state.setdefault("in_context", {})
+        pending = state.pop("in_context_pending", None)
+        if pending and self._delivery_confirmed(state, session, pending["turn_id"], pending["receipt_id"]):
+            held.update(dict.fromkeys(pending["keys"], pending["turn"]))
+        # Sessions from before this counter start from their prepared turns.
+        turn = state["context_turn"] = state.get("context_turn", len(state.get("prepared_turns", {}))) + 1
+        # Re-send after the turns the host is assumed to retain: Codex may compact without a signal.
+        for key in [key for key, at in held.items() if turn - at >= _RECENT_TURNS_IN_HOST_CONTEXT]:
+            del held[key]
+        if "context_reset_turn" not in state:
+            return sorted(held), _RECENT_TURNS_IN_HOST_CONTEXT
+        return sorted(held), max(0, min(_RECENT_TURNS_IN_HOST_CONTEXT, turn - state["context_reset_turn"] - 1))
+
+    @staticmethod
+    def _delivered_keys(context, text):
+        """Keys of digest entries injected in full; none when the digest was cut or replaced by a fallback."""
+        compiled = context.get("compiled_context")
+        if not isinstance(compiled, Mapping) or not compiled.get("text") or compiled["text"] not in text:
+            return []
+        return [item["context_key"] for item in compiled.get("items", ()) if item.get("context_key")]
+
     def _current_receipt(self, facade, state, session, payload):
         receipt_id = payload.get("receipt_id")
         if (not receipt_id or receipt_id != state.get("receipt_id")
@@ -1717,8 +1741,12 @@ class CodexAdapter:
                         return {}
                 state.setdefault("correlation_id", uuid4().hex)
                 state["delivery_status"] = "preparing"
+                in_context, recent_turns = self._held_in_context(state, session)
                 self._save(path, state)
                 prep_snapshot = {
+                    "in_context": in_context,
+                    "recent_turns": recent_turns,
+                    "context_turn": state["context_turn"],
                     "turn_id": turn_id,
                     "prompt": state["prompt"],
                     "available_tools": list(state.get("available_tools", [])),
@@ -1740,11 +1768,13 @@ class CodexAdapter:
                         "available_tools": prep_snapshot["available_tools"],
                         "workspace": prep_snapshot["workspace"],
                         "delivery_envelope": reporting,
-                        "exclude_recent_session_turns": _RECENT_TURNS_IN_HOST_CONTEXT,
+                        "exclude_recent_session_turns": prep_snapshot["recent_turns"],
+                        "in_context": prep_snapshot["in_context"],
                     },
                     session,
                 )
 
+            text = self._context_text(context)
             self._stage("commit_context", session, prep_snapshot["turn_id"])
             with bounded_lock(path.with_suffix(".lock"), timeout=0.75):
                 state = json.loads(path.read_text()) if path.exists() else {"tool_events": []}
@@ -1755,6 +1785,9 @@ class CodexAdapter:
                     state["delivery_status"] = "prepared"
                     state["prepared_at"] = datetime.now(UTC).isoformat()
                     state["delivery"] = context.get("context_delivery", {})
+                    state["in_context_pending"] = {
+                        "turn": prep_snapshot["context_turn"], "turn_id": prep_snapshot["turn_id"],
+                        "receipt_id": context["receipt_id"], "keys": self._delivered_keys(context, text)}
                     self._save(path, state)
                 else:
                     self._save(path, state)
@@ -1769,7 +1802,6 @@ class CodexAdapter:
                     "degraded": os.environ.get("MNEMOSYNE_LOCAL_RECALL") == "1",
                 },
             }
-            text = self._context_text(context)
             if text:  # nothing recalled: inject nothing, the receipt stays in the delivery record
                 output["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": text}
             return output
@@ -1802,6 +1834,14 @@ class CodexAdapter:
                 state.setdefault("observed_turns", {}).setdefault(
                     state["observed_turn"], None
                 )
+            if event in {"SessionStart", "PreCompact"}:
+                # A new, resumed or compacted context holds none of the earlier injections.
+                state.pop("in_context", None)
+                state.pop("in_context_pending", None)
+                state["context_reset_turn"] = state.get("context_turn", len(state.get("prepared_turns", {})))
+            if event == "PreCompact":
+                self._save(path, state)
+                return {}
             if event == "SessionStart":
                 self._transcript(payload, state, session)
                 if state.get("unsupported_origin"):
