@@ -34,3 +34,25 @@ def test_statistical_monitor_defect_can_be_verified_and_resumed():
     runtime.verify_defect("calibration", defect["id"], "abc123", True)
     status = runtime.resume("calibration")
     assert not status["frozen"] and status["open_defects"] == 0
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_calibrate_job_without_scores_is_skipped_and_keeps_recall(tmp_path, backend):
+    from mnemosyne.jobs import RuntimeJobHandlers
+    from mnemosyne.models import Evidence
+    from mnemosyne.queue import InProcessQueue
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = LocalMemoryEngine() if backend == "local" else SqliteEngine(tmp_path)
+    engine.append_evidence(Evidence(
+        tenant_id="t", user_id="u", actor="user", source_type="chat",
+        content="My dentist appointment is on Friday at 3pm.", trust_tier=0,
+        access_policy={"tenant": "t"},
+    ))
+    query = "When is my dentist appointment?"
+    before = engine.retrieve(query, tenant_id="t").abstained
+    assert before is False
+    result = RuntimeJobHandlers(engine, InProcessQueue(), gate_cases=[]).run_calibration({"tenant_id": "t"})
+    assert result.status == "skipped" and result.details["applied"] is False
+    assert engine._calibration_for("t", "fact") is None
+    assert engine.retrieve(query, tenant_id="t").abstained == before

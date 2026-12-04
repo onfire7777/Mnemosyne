@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
 
-from mnemosyne.calibration import CalibrationSet, calibration_examples_from_rows, conformal_threshold, should_abstain, tune_calibration_set
+from mnemosyne.calibration import CalibrationSet, _has_valid_calibration, calibration_examples_from_rows, conformal_threshold, should_abstain, tune_calibration_set
 from mnemosyne.consolidation import (
     CONSOLIDATE_EVIDENCE_JOB,
     CONSOLIDATE_SLEEP_JOB,
@@ -402,6 +402,18 @@ class RuntimeJobHandlers:
             scores=[float(score) for score in payload.get("scores", [])],
             target_coverage=float(payload.get("target_coverage", 0.9)),
         )
+        if not _has_valid_calibration(calibration):
+            # An empty or non-finite set would make every recall abstain; never install it implicitly.
+            return RuntimeJobResult(
+                CALIBRATE_JOB,
+                "skipped",
+                {
+                    "tenant_id": calibration.tenant_id,
+                    "memory_type": calibration.memory_type,
+                    "applied": False,
+                    "reason": "no_calibration_scores",
+                },
+            )
         threshold = conformal_threshold(calibration)
         confidence = float(payload.get("confidence", threshold))
         prediction_set_size = int(payload.get("prediction_set_size", 1))
@@ -421,6 +433,7 @@ class RuntimeJobHandlers:
                 "threshold": threshold,
                 "confidence": confidence,
                 "abstain": abstain,
+                "applied": hasattr(self.engine, "set_calibration"),
             },
         )
 
