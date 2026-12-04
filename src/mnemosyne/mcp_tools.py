@@ -1790,7 +1790,15 @@ class MemoryTools:
                 and getattr(p, "status", "active") == "active"
                 and str(p.statement or "").strip().casefold() == norm
             ]
-        # shortcut: Postgres has no statement fallback, only linked twins close; backfill links if legacy rows matter.
+        if hasattr(self.engine, "connect") and hasattr(self.engine, "_set_tenant"):
+            with self.engine.connect() as conn, conn.cursor() as cur:
+                self.engine._set_tenant(cur, stable_uuid("tenant", tenant_id))
+                cur.execute(
+                    "SELECT id FROM preferences WHERE tenant_id = %s AND user_id = %s "
+                    "AND status = 'active' AND lower(btrim(statement)) = %s",
+                    (stable_uuid("tenant", tenant_id), stable_uuid("user", user_id), norm),
+                )
+                return [str(row[0]) for row in cur.fetchall()]
         return []
 
     def _close_preference_twin(self, tenant_id: str, user_id: str, entry: UserModelEntry,
@@ -1800,7 +1808,8 @@ class MemoryTools:
         ids = [linked] if linked else self._active_preference_ids(tenant_id, user_id, entry.statement)
         closed = []
         for row in self.engine.export_tenant(tenant_id, set(ids)).get("preferences", []) if ids else []:
-            if row.get("user_id") != user_id or row.get("status") != "active":
+            # Postgres exports a row without user evidence under its stored user uuid.
+            if stable_uuid("user", str(row.get("user_id"))) != stable_uuid("user", user_id) or row.get("status") != "active":
                 continue
             twin = Preference.from_dict(row)
             twin.status, twin.valid_to = status, at  # type: ignore[assignment]
@@ -4954,7 +4963,7 @@ class MemoryTools:
                     runtime_state.save_user_model(user_model)
             for user_id, preference_id in reopened_twins if engine is not None else ():
                 for row in engine.export_tenant(tenant_id, {preference_id}).get("preferences", []):
-                    if row.get("user_id") == user_id and row.get("status") == "superseded":
+                    if stable_uuid("user", str(row.get("user_id"))) == stable_uuid("user", user_id) and row.get("status") == "superseded":
                         twin = Preference.from_dict(row)
                         twin.status, twin.valid_to = "active", None  # type: ignore[assignment]
                         engine.add_preference(twin)

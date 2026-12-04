@@ -65,3 +65,24 @@ def test_correcting_by_reversal_keeps_one_active_twin(engine):
     assert _twin_status(engine, "Always use tabs for indentation.") == {"superseded"}
     assert _twin_status(engine, "Never use tabs for indentation.") == {"active"}
 
+
+def test_postgres_retire_closes_an_unlinked_legacy_twin():
+    import os
+    import uuid
+
+    pytest.importorskip("psycopg")
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    from mnemosyne.models import Preference
+    from mnemosyne.postgres_engine import PostgresEngine
+
+    engine = PostgresEngine(dsn)
+    tools = MemoryTools(engine)
+    tenant, user = f"t-{uuid.uuid4()}", f"u-{uuid.uuid4()}"
+    legacy = engine.add_preference(Preference(tenant_id=tenant, user_id=user, category="format",
+                                              statement="Prefers tables.", explicit=True))
+    assert tools._active_preference_ids(tenant, user, " prefers TABLES. ") == [legacy]
+    entry = tools.profile_add(tenant, user, kind="explicit_preference", statement="Prefers tables.")
+    assert tools.profile_retire(tenant, user, entry["id"])["preference_ids"] == [legacy]
+    assert tools._active_preference_ids(tenant, user, "Prefers tables.") == []
