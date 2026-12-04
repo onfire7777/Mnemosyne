@@ -72,6 +72,18 @@ def test_restated_relations_fold_into_one_graph_hit_on_every_engine(tmp_path):
         assert breed.metadata["source_evidence_cids"] == [second, first]
 
 
+def test_restatement_fold_does_not_depend_on_k(tmp_path):
+    # A copy found after the k-th slot still folds, so a smaller k (or a deeper cached
+    # payload cut to k) never returns an older id with only part of the provenance.
+    for engine in _engines(tmp_path):
+        tenant = f"t-{uuid4().hex[:8]}"
+        first, second, _old_id, new_id, _ = _restated_store(engine, tenant)
+        for k in (1, 2):
+            breed = next(h for h in engine.graph_ppr(["pepper"], k, tenant_id=tenant, branch="main")
+                         if h.kind == "relation" and h.metadata["predicate"] == "breed")
+            assert breed.id == new_id and breed.provenance == [second, first], (type(engine).__name__, k)
+
+
 def test_restatement_fold_respects_as_of_and_erasure(tmp_path):
     engine = LocalMemoryEngine()
     tenant = "t"

@@ -7427,15 +7427,26 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         relation_by_pair[(target, source)].append(row)
         hits: list[Hit] = []
         folded: dict[Any, int] = {}
+        folded_triples: set[tuple[str, ...]] = set()
 
         def emit(hit: Hit, access_policy: Any) -> None:
             # A restated triple takes one slot; its copies' ids and sources ride along.
+            # Once k slots are full, later copies still fold so the result does not depend on k.
             key = restated_relation_fold_key(hit, access_policy) or hit.id
             if key in folded:
                 hits[folded[key]] = fold_restated_relation_hit(hits[folded[key]], hit)
-            else:
+            elif len(hits) < k:
                 folded[key] = len(hits)
                 hits.append(hit)
+                folded_triples.add(
+                    (hit.branch, *(str(hit.metadata[f]).casefold() for f in ("source", "predicate", "target")))
+                )
+
+        def cannot_fold(rel: dict[str, Any]) -> bool:
+            # Cheap pre-check once full: only a copy of an emitted triple can still change hits.
+            return len(hits) >= k and (
+                str(rel["branch"]), *(str(rel[f]).casefold() for f in ("source", "predicate", "target"))
+            ) not in folded_triples
 
         seen_relation_ids: set[str] = set()
         for rel in {
@@ -7443,7 +7454,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         }.values():
             if not (
                 matches_seed(str(rel["source"])) and matches_seed(str(rel["target"]))
-            ):
+            ) or cannot_fold(rel):
                 continue
             relation_id = str(rel["id"])
             security = rel["hit_security"]
@@ -7497,8 +7508,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ),
                 relation_policy,
             )
-            if len(hits) >= k:
-                return self._mark_retrieved_text_as_data(hits)
+        if len(hits) >= k:
+            return self._mark_retrieved_text_as_data(hits)
         for seed in seed_set:
             adjacency.setdefault(seed, [])
         ranks = ppr_power_iteration(adjacency, matches_seed)
@@ -7521,7 +7532,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             for rel in relation_by_node.get(node, ())
         ):
             relation_id = str(rel["id"])
-            if relation_id in seen_relation_ids:
+            if relation_id in seen_relation_ids or cannot_fold(rel):
                 continue
             security = rel["hit_security"]
             relation_policy = dict(rel.get("hit_access_policy") or {})
@@ -7573,8 +7584,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ),
                 relation_policy,
             )
-            if len(hits) >= k:
-                break
         return self._mark_retrieved_text_as_data(hits)
 
     def refresh_graph_ppr_cache(
