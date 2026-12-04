@@ -250,3 +250,15 @@ def test_unreachable_http_embedder_stops_the_tick_without_backing_off_rows(tmp_p
     assert len(calls) == 1 and len(report["errors"]) == 1
     assert not any("retrieval_index_retry" in (engine.get_evidence("t", cid).metadata or {}) for cid in cids)
     assert _provider_unavailable(retrieval._ProviderHttpError("bad request", 400)) is False
+
+
+def test_postgres_mixed_script_query_keeps_the_cjk_row_like_local_and_sqlite(tmp_path) -> None:
+    pg = _postgres_engine()
+    tenant = f"t-{uuid4()}"
+    found = []
+    for engine in (_engine(tmp_path / "l", "local"), _engine(tmp_path / "s", "sqlite"), pg):
+        rows = {engine.append_evidence(Evidence(tenant, "u", "user", "chat", text, trust_tier=0, access_policy={"tenant": tenant})): text
+                for text in ("我的猫叫小白，它三岁了。", "My Python project uses pytest.")}
+        hits = engine.lexical_search("小白 Python", 5, {"tenant_id": tenant, "branch": "main"})
+        found.append({rows[h.id] for h in hits if h.id in rows})
+    assert found[0] == found[1] == found[2] == {"我的猫叫小白，它三岁了。", "My Python project uses pytest."}

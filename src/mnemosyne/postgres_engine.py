@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import weakref
 from collections import defaultdict
@@ -181,7 +182,7 @@ from mnemosyne.security import (
 from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
-from mnemosyne.text import cosine, hashing_embedding, lexical_score, tokenize
+from mnemosyne.text import _CJK, cosine, hashing_embedding, lexical_score, tokenize
 from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
 
 
@@ -190,6 +191,7 @@ class PostgresUnavailableError(RuntimeError):
 
 
 _DB_USER_ID_UNSET = object()
+_CJK_TOKEN = re.compile(f"[{_CJK}]")
 
 
 def _working_audit_diff(
@@ -5759,6 +5761,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return []
         if k <= 0:
             return []
+        if any(_CJK_TOKEN.match(token) for token in tokenize(query)):
+            # The 'english' tsvector keeps a CJK clause as one lexeme, so @@ never matches a
+            # CJK token; scan in Python as the no-hit fallback already does.
+            # shortcut: Python scan cost grows with the tenant; upgrade to a CJK-segmented tsvector if needed.
+            return self._local_rank(query, k, filt, channel="postgres_lexical_fallback")
         redaction_mode = False
         higher_roles = [
             role_name
