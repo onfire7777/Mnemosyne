@@ -159,9 +159,8 @@ def test_learning_calibration_consumes_resolved_external_outcomes():
         )
     handlers = RuntimeJobHandlers(runtime.engine, InProcessQueue())
     result = handlers.run_calibration({"tenant_id": "t", "memory_type": "learning"})
-    recorded = runtime.writer.read("t")["policy"]["learning_calibration"]
-    assert recorded["calibration"]["memory_type"] == "learning"
-    assert result.details == recorded
+    assert result.details["calibration"]["memory_type"] == "learning"
+    assert "learning_calibration" not in runtime.writer.read("t")["policy"]
 
 
 def test_receipt_freezes_effective_trace_configuration():
