@@ -96,8 +96,8 @@ EFFECT_WORDS = {
     "sends": r"\b(send|sent|email|e-mail|message|reply|forward)\w*",
     "deletes": r"\b(delete|remove|erase|wipe|rm\b|drop)\w*",
     "pays": r"\b(pay|purchase|buy|checkout|charge|order)\w*",
-    "posts": r"\b(post|publish|tweet|upload|share|push)\w*",
-    "installs": r"\b(install|uninstall|pip |npm |winget|choco)\w*",
+    "posts": r"\bpost(s|ed|ing)?\b|\b(publish|tweet|upload|share|push)\w*",
+    "installs": r"\b(install|uninstall|winget|choco)\w*|\bnpm (i|install|publish)\b",
 }
 
 
@@ -1419,7 +1419,8 @@ class SkillStore:
                 "SELECT effects, approved FROM skill_revisions WHERE skill_id = ? ORDER BY revision DESC LIMIT 1",
                 (skill_id,),
             ).fetchone()
-            changed_effects = bool(effects) and (previous is None or set(json.loads(previous["effects"])) != set(effects))
+            # Approval covers the effects it was given for: only an effect the approved revision lacked resets it.
+            changed_effects = bool(effects) and (previous is None or not set(effects) <= set(json.loads(previous["effects"])))
             approved = not effects or bool(previous and previous["approved"] and not changed_effects)
             conn.execute(
                 "INSERT INTO skill_revisions (skill_id, revision, name, applicability, needs, effects, attachments, "
@@ -1813,7 +1814,8 @@ class SkillStore:
                     ),
                 )
                 converted_effects = effects_of(fw["nodes"], json.loads(row["attachments"]), fw["meta"].get("effects"))
-                if set(converted_effects) != set(json.loads(row["effects"])):
+                if set(converted_effects) != set(json.loads(row["effects"])) and not (
+                        row["approved"] and set(converted_effects) <= set(json.loads(row["effects"]))):
                     conn.execute("UPDATE skill_revisions SET needs_approval = ?, approved = ? WHERE skill_id = ? AND revision = ?",
                                  (int(bool(converted_effects)), int(not converted_effects), skill_id, revision))
                 # Conversion establishes structure, while local outcomes establish utility.
@@ -2794,7 +2796,7 @@ class SkillStore:
             if row is None or row["revision"] != parent_revision:
                 raise ValueError("skill library parent revision conflict")
             effects = effects_of([{"content":content}], [])
-            changed = set(effects) != set(json.loads(row["effects"]))
+            changed = not set(effects) <= set(json.loads(row["effects"]))
             if changed and effects and not artifact.get("approved"):
                 raise ValueError("changed effects require operator approval")
             revision = parent_revision + 1

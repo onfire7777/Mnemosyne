@@ -1061,9 +1061,9 @@ def is_conversational_request(text, metadata=None):
 
 def _history_request(query):
     return bool(re.search(
-        r"\b(?:what (?:did|have) (?:i|we) "
+        r"\b(?:what (?:did|have) (?:i|we|you) "
         r"(?:(?:just|previously|earlier|recently|before|already|originally|initially)\s+)?"
-        r"(?:ask|asked|say|said|mention|mentioned|"
+        r"(?:ask|asked|say|said|mention|mentioned|tell|told|suggest|suggested|recommend|recommended|"
         r"request|requested|prompt|prompted|write|wrote|written|type|typed|send|sent|query|queried)|"
         r"(?:previous|earlier|past|last) (?:questions?|requests?|prompts?)|"
         r"(?:asked|requested|said|prompted) (?:before|earlier|previously))\b",
@@ -1130,6 +1130,20 @@ def _compact(row, section):
                 # Data the user adopted, still in the assistant's words: never a user statement or a directive.
                 result["label"] = "Assistant proposal the user accepted (assistant-worded, unverified)"
     return result
+
+
+# (alias, canonical): read models emit both keys; an equal alias only repeats the value in the prompt.
+_DELIVERY_ALIASES = (("observation_id", "id"), ("model_id", "id"), ("page_id", "id"),
+                     ("content", "text"), ("text", "answer"), ("source_cids", "source_evidence_cids"))
+
+
+def _delivered(result):
+    """Injected form of a composed packet: the returned packet keeps every key, the text drops equal aliases."""
+    def strip(row):
+        return {key: value for key, value in row.items() if not any(
+            key == alias and canonical in row and row[canonical] == value for alias, canonical in _DELIVERY_ALIASES)}
+    return {key: [strip(row) if isinstance(row, dict) else row for row in value] if isinstance(value, list) else value
+            for key, value in result.items()}
 
 
 def _section_text(compact, section):
@@ -1296,9 +1310,9 @@ def compose_context(query, packet, budget, *, envelope=None):
         kp_exceeds = (
             section == "knowledge_pages"
             and not required
-            and token_bound(trial["knowledge_pages"]) > kp_cap
+            and token_bound(_delivered(trial)["knowledge_pages"]) > kp_cap
         )
-        if (token_bound(trial) > budget or kp_exceeds) and section == "knowledge_pages" and original.get("claims"):
+        if (token_bound(_delivered(trial)) > budget or kp_exceeds) and section == "knowledge_pages" and original.get("claims"):
             # A page is a collection of independently cited claims. Fit whole
             # claims against the final JSON envelope and the 40% page cap;
             # a text-only budget misses provenance/escaping overhead.
@@ -1312,14 +1326,14 @@ def compose_context(query, packet, budget, *, envelope=None):
                            "source_evidence_cids": sorted({cid for fact in claims for cid in fact["source_evidence_cids"]})}
                 candidate = {**result, section: result.get(section, []) + [compact],
                              "omitted": total_candidates, "required_overflow": len(candidates)}
-                if token_bound(candidate) <= budget and (
-                    required or token_bound(candidate["knowledge_pages"]) <= kp_cap
+                if token_bound(_delivered(candidate)) <= budget and (
+                    required or token_bound(_delivered(candidate)["knowledge_pages"]) <= kp_cap
                 ):
                     selected, fitted = claims, candidate
             if fitted is not None:
                 trial = fitted
                 kp_exceeds = False
-        if token_bound(trial) <= budget and not kp_exceeds:
+        if token_bound(_delivered(trial)) <= budget and not kp_exceeds:
             result = trial
             seen.add(claim)
             if request_words:
@@ -1330,7 +1344,7 @@ def compose_context(query, packet, budget, *, envelope=None):
     result.update(omitted=omitted, required_overflow=required_overflow)
     # A receipt handle is the recovery path for omitted required items. Details
     # remain in source stores, not repeated inside the injected context.
-    delivery = prefix + encode(result)
+    delivery = prefix + encode(_delivered(result))
     # Nothing to recall: inject nothing instead of receipt telemetry. The packet (and so the
     # receipt) is still returned; a tool-gated artifact keeps the handle needed to refresh tools.
     if not required_overflow and not packet.get("capability_gated") and not any(

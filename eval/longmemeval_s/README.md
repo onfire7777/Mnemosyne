@@ -74,6 +74,16 @@ official gpt-4o prompt as the declared primary and any alternative judge
 prompts named before the run. Reader answers are already stored (`hypothesis`),
 so re-grading needs no new code.
 
+The next `RECEIPT.md` must also state that the single-question-template rules
+added after the published run (commits `9c1625e8`, `f253a5b3`, `c0bbfb2a` and
+`b805b06b`) were audited and removed: the chronological event-list rescue
+(`caf37925`), the referenced-exchange quantity guard (`47c7d76e`), the
+achievement and `-ical` summary rescues (`ed6cbcb5`) and the artist-to-album
+expansion (`37b89100`), with the wh-subject attestation narrowed to a verbatim
+repeat (`26bbcf35`). It must also state that both quality-gate partitions are
+LongMemEval development data, so neither is a blind test. The 2026-11-13
+receipt stays as published.
+
 ## Product-path and scale tracks (offline, development split)
 
 These measure the code agents actually call. All run with `--dry-run` and
