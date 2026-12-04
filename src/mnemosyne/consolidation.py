@@ -545,6 +545,15 @@ class _PreparedFact:
             # Continue the tenant-level fact's own lineage, as consolidation
             # did before facts carried an owner.
             ownership = {}
+        sources = [
+            item for cid in job.source_evidence_cids
+            if (item := engine.get_evidence(job.tenant_id, cid, branch)) is not None and not item.erased
+        ]
+        # A fact holds from when its sources stated it, not from when consolidation ran,
+        # so a late or backfilled pass cannot supersede facts stated after it.
+        stated = {"valid_from": min(item.created_at for item in sources)} if sources else {}
+        if event_time := _source_event_time(job.candidate_object, sources):
+            ownership = {**ownership, "calibration": {**ownership.get("calibration", {}), **event_time}}
         engine.upsert_assertion(
             Assertion(
                 tenant_id=job.tenant_id,
@@ -552,6 +561,7 @@ class _PreparedFact:
                 predicate=job.candidate_predicate,
                 object=job.candidate_object,
                 confidence=job.confidence,
+                **stated,
                 source_evidence_cids=job.source_evidence_cids,
                 status="active",
                 trust_tier=job.trust_tier,
@@ -573,6 +583,40 @@ class _PreparedFact:
             ),
             branch=branch,
         )
+
+
+def _source_event_time(text: str, sources: Sequence[Evidence]) -> dict[str, Any]:
+    """Event time read from the source sentence that states the value, never from model output.
+
+    Relative dates resolve against that source's own creation time. Recorded as
+    qualifiers (as the direct-memory path does); valid_from stays the statement
+    time, so supersession keeps following when facts were said.
+    """
+    from mnemosyne.episodic_facts import IsoDateTime, parse_relative_or_prose_date
+
+    needle = " ".join(str(text or "").split()).casefold()
+    if not needle:
+        return {}
+    for item in sources:
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", str(item.content or "")):
+            if needle not in " ".join(sentence.split()).casefold():
+                continue
+            start, end, precision = parse_relative_or_prose_date(sentence, reference_time=item.created_at)
+            if start is None or end is None or precision == "none":
+                continue
+            return {
+                "qualifiers": {
+                    "occurrence_start": IsoDateTime(start),
+                    "occurrence_end": IsoDateTime(end),
+                    "temporal_precision": precision,
+                },
+                "event_time": {
+                    "status": "resolved", "precision": precision,
+                    "start": str(IsoDateTime(start)), "end": str(IsoDateTime(end)),
+                    "wording": sentence.strip(),
+                },
+            }
+    return {}
 
 
 @dataclass(slots=True)

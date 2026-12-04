@@ -112,6 +112,15 @@ above plus two merged batches that had not re-dumped: w3/trust-provenance adds
 ``erased_knowledge_pages`` / ``reprojected_sources`` to forget results and reconciles branch
 observations on merge, which opens 6 more contradictions in growth (13 -> 19).
 
+On sw/reader-providers the three synthetic fixtures were re-dumped (thin/full and a repeated run
+identical) for one deliberate change: a consolidated fact's valid_from is the creation time of
+its earliest source, not the moment the consolidation pass ran, so revision follows when values
+were stated. In rails only validity timestamps moved. In growth the most recently stated
+residence (Oslo) is now current instead of the one consolidated last; in conflicts the later
+single-value rows ("Later N") now revise the earlier multi-value rows, and three conflicting values
+stated in one row at one moment are contested instead of resolved by processing order. Hit order
+and query-support scores moved with those facts; no abstention changed.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json

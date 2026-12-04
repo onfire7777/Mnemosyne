@@ -102,3 +102,36 @@ def test_evidence_pack_gives_a_long_record_up_to_three_cited_windows_and_exact_t
     assert 0 < len(admitted) <= 4
     assert pack["evidence_pack"]["truncated"] is True
     assert pack["evidence_pack"]["omitted"] == len(visits) - len(admitted)
+
+
+def test_consolidated_fact_holds_from_its_source_time_with_engine_derived_event_time() -> None:
+    from datetime import UTC, datetime
+
+    from mnemosyne.consolidation import ConsolidationJob, _PreparedFact
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+
+    def said(text: str, day: int) -> str:
+        return engine.append_evidence(Evidence(
+            "t", "u", "user", "chat", text, created_at=datetime(2026, 3, day, 12, tzinfo=UTC),
+            access_policy={"tenant": "t"},
+        ))
+
+    def consolidate(obj: str, cid: str) -> None:
+        job = ConsolidationJob("t", obj, "Ada lives in", "Ada", "lives in", obj, [cid])
+        _PreparedFact(job, None, {"tenant": "t"}).apply(engine, "main")
+
+    newer = said("Ada moved to Oslo yesterday.", 20)
+    older = said("Ada lives in Lima.", 2)
+    consolidate("Oslo", newer)
+    consolidate("Lima", older)  # a late pass over an older statement
+    state = {row["object"]: row for row in engine.export_tenant("t")["assertions"]}
+    assert state["Oslo"]["status"] == "active"
+    assert state["Oslo"]["valid_from"].startswith("2026-03-20T12:00")
+    assert state["Oslo"]["calibration"]["qualifiers"]["temporal_precision"] == "day"
+    assert str(state["Oslo"]["calibration"]["qualifiers"]["occurrence_start"]).startswith("2026-03-19")
+    assert state["Lima"]["status"] == "superseded"
+    assert state["Lima"]["valid_from"].startswith("2026-03-02T12:00")
+    assert "qualifiers" not in state["Lima"]["calibration"]
