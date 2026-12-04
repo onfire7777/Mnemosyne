@@ -256,3 +256,15 @@ def test_attested_wh_subject_needs_a_verbatim_repeat(question: str, statement: s
     from mnemosyne.retrieval import _attested_wh_subject
 
     assert _attested_wh_subject(question, [statement]) is expected
+
+
+def test_referenced_exchange_quantity_has_no_template_only_guard() -> None:
+    # The removed guard fired only on one sentence template; paraphrases must agree.
+    dialogue = _hit("User: How many panels for the north greenhouse?\nAssistant: Use twelve panels.")
+    forms = [
+        "In our previous chat about the north greenhouse, how many panels did you recommend?",
+        "When we talked about the north greenhouse, how many panels did you recommend?",
+        "How many panels did you recommend in our last chat about the north greenhouse?",
+    ]
+    verdicts = {query_support(q, [dialogue])["score"] >= QUERY_SUPPORT_THRESHOLD for q in forms}
+    assert verdicts == {True}

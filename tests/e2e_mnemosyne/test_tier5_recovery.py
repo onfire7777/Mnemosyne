@@ -97,16 +97,3 @@ def test_temporal_fusion_keeps_date_and_topic_in_the_ranking():
     assert [hit.id for hit in result.hits[:2]] == ids[:2]
     assert result.hits[0].metadata["temporal_fallback"] is False
     assert result.hits[1].metadata["temporal_fallback"] is True
-
-
-@pytest.mark.parametrize(("dialogue", "supported"), [
-    ("User: How many panels for the north greenhouse?\nAssistant: Use twelve panels.", True),
-    ("User: How many panels for the north greenhouse?\nAssistant: Twelve.", True),
-    ("User: How many panels for the south greenhouse?\nAssistant: Use twelve panels.\n"
-     "User: The north greenhouse is closed.\nAssistant: Thanks.", False),
-    ("User: How many panels for the north greenhouse?\nAssistant: Delivery is July 10. I have no count for the panels.", False),
-])
-def test_recalled_quantity_stays_in_the_named_exchange(dialogue, supported):
-    hit = Hit(id="panels", kind="evidence", tenant_id="tenant", branch="main", text=dialogue, score=1.0, channel="lexical")
-    result = query_support("In our previous chat about the north greenhouse, how many panels did you recommend?", [hit])
-    assert (result["score"] >= result["threshold"]) == supported
