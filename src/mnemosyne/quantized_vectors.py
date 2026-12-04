@@ -4,7 +4,9 @@ Provides:
 1. ``QuantizedVectorIndex``:
    - 1-bit packed binary codes (Hamming similarity via 256-entry LUT popcount, 32x smaller than fp32)
    - Symmetric ``int8`` scalar quantization (4x smaller than fp32)
-   - Exact ``float32`` L2-normalized rescoring over the coarse shortlist, preserving >99% Recall@k
+   - Exact ``float32`` L2-normalized rescoring over the coarse shortlist; ``int8_rescore`` (what
+     ``auto`` uses) keeps >99% Recall@k. The binary stage is explicit opt-in
+     (``binary_int8_rescore``) and its recall depends on the data.
    - Deterministic binary serialization (``to_bytes`` / ``from_bytes``) and erasure-safe ``remove_ids``
 2. Local adapter auto-discovery (``discover_local_embedding_provider``,
    ``discover_local_reranker``, ``auto_local_retrieval_adapters``):
@@ -298,9 +300,8 @@ class QuantizedVectorIndex:
         active_n = int(candidate_idx.size) if candidate_idx is not None else n
         chosen_mode = mode
         if chosen_mode == "auto":
-            if active_n >= max(1024, self.binary_min_candidates * 2):
-                chosen_mode = "binary_int8_rescore"
-            elif active_n >= max(64, self.int8_min_candidates):
+            # The binary stage's fixed shortlist loses recall on dense clusters; it is opt-in only.
+            if active_n >= max(64, self.int8_min_candidates):
                 chosen_mode = "int8_rescore"
             else:
                 chosen_mode = "exact"

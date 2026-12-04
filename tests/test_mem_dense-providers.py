@@ -151,3 +151,21 @@ def test_embedding_service_lift_modes(monkeypatch, lift):
 
     exact = all(abs(cos(vecs[0], v) - cos(lifted[0], w)) < 1e-9 for v, w in zip(vecs[1:], lifted[1:]))
     assert exact is (lift == "pad")
+
+
+def test_quantized_auto_mode_keeps_recall_on_dense_clusters():
+    np = pytest.importorskip("numpy")
+    from mnemosyne.quantized_vectors import QuantizedVectorIndex
+
+    rng = np.random.default_rng(3)
+    n, centres, noise, dims = 4000, 10, 2.0, 384
+    centers = rng.standard_normal((centres, dims), dtype=np.float32)
+    docs = centers[rng.integers(0, centres, size=n)] + noise * rng.standard_normal((n, dims), dtype=np.float32)
+    idx = QuantizedVectorIndex.from_vectors([f"d{i}" for i in range(n)], docs)
+    queries = centers[rng.integers(0, centres, size=30)] + noise * rng.standard_normal((30, dims), dtype=np.float32)
+    recalls = []
+    for q in queries:
+        exact = {i for i, _ in idx.search(q, k=10, mode="exact")}
+        auto = {i for i, _ in idx.search(q, k=10, mode="auto")}
+        recalls.append(len(exact & auto) / 10)
+    assert float(np.mean(recalls)) >= 0.99
