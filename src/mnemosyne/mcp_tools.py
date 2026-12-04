@@ -1029,7 +1029,9 @@ class MemoryTools:
                 branch=candidate_branch,
             )
 
-        gate = PromotionGate(self.engine, regression_cases).evaluate(tenant_id, candidate, apply_candidate)
+        gate = PromotionGate(self.engine, regression_cases).evaluate(
+            tenant_id, candidate, apply_candidate, reader=user_id
+        )
         return {"item_id": item.item_id, "gate": gate.to_dict(), "security": security}
 
     def working_replace(

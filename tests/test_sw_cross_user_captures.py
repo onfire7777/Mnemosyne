@@ -83,6 +83,30 @@ def test_every_writer_kind_is_readable_by_its_owner_only(engine, tmp_path) -> No
     assert "140k" in str(alice_context)
 
 
+def test_working_promote_replays_cases_as_the_owner_of_captured_sources() -> None:
+    from datetime import UTC, datetime
+
+    from mnemosyne.security import SessionIdentity
+
+    now = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
+    scope = {"tenant_id": "t", "session_id": "s", "user_id": "alice", "agent_id": "a", "task_id": "task",
+             "branch": "main"}
+    tools = MemoryTools(LocalMemoryEngine())
+    cid = tools.capture("t", "alice", "user", "episode", "Finish the scoped task", session_id="s")["cid"]
+    item_id = tools.working_seed(
+        **scope, kind="active_goal", content="Finish the scoped task", evidence_ids=[cid], ttl_seconds=30,
+        created_at=now, role="agent", source_trust_tier=1,
+        session_identity=SessionIdentity("t", "alice", "agent", 1, agent_id="a", session_id="s"),
+    )["item"]["item_id"]
+    promoted = tools.working_promote(
+        **scope, item_id=item_id, as_of=now,
+        cases=[{"id": "pass", "signature": "task", "query": "Finish", "expected_substring": "Finish"}],
+        role="operator", source_trust_tier=0,
+        session_identity=SessionIdentity("t", "alice", "operator", 0, agent_id="a", session_id="s"),
+    )
+    assert promoted["gate"]["promoted"] is True
+
+
 def test_postgres_schema_repair_keeps_owner_scoped_embeddings(tmp_path) -> None:
     dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
     if not dsn:
