@@ -761,7 +761,7 @@ def antecedent_dependent_sources(rows, cid: str, branch: str = "main", *, named_
 def withdraw_alias_identity(engine, tenant_id: str, alias_row: dict, branch: str = "main", *, reason: str) -> list[str]:
     """Retract a wrong capture-time alias and rebuild the facts that resolved through it."""
     from copy import deepcopy
-    from mnemosyne.models import Assertion
+    from mnemosyne.models import Assertion, Relation
 
     now = utc_now().isoformat()
     tombstone = deepcopy(alias_row)
@@ -770,8 +770,16 @@ def withdraw_alias_identity(engine, tenant_id: str, alias_row: dict, branch: str
     tombstone["expired_at"] = now
     tombstone.setdefault("calibration", {})["identity_withdrawn"] = {"reason": reason, "at": now}
     engine.upsert_assertion(Assertion.from_dict(tombstone), branch=branch)
-    sources = antecedent_dependent_sources(engine.export_tenant(tenant_id)["assertions"],
-                                           alias_row["source_evidence_cids"][0], branch)
+    snapshot = engine.export_tenant(tenant_id)
+    # The alias graph edge would keep serving the wrong link; expire it the way reprojection retires edges.
+    for row in snapshot["relations"]:
+        if (row.get("branch", "main") == branch and row.get("predicate") == "entity_alias"
+                and (row["source"], row["target"]) == (alias_row["subject"], alias_row["object"])
+                and alias_row["source_evidence_cids"][0] in row.get("source_evidence_cids", [])):
+            edge = deepcopy(row)
+            edge.setdefault("access_policy", {})["expires_at"] = now
+            engine.add_relation(Relation.from_dict(edge), branch=branch)
+    sources = antecedent_dependent_sources(snapshot["assertions"], alias_row["source_evidence_cids"][0], branch)
     for source_cid in sources:
         reproject_direct_user_memory(engine, tenant_id, source_cid, branch)
     return sources

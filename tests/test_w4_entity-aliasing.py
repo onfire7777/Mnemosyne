@@ -135,6 +135,8 @@ def test_entity_unmerge_withdraws_a_capture_time_rename_and_rehomes_its_facts(en
     assert result["reprojected_cids"] == [later]
     reproject_direct_user_memory(engine, "t", rename)  # a replay must not bring the link back
     assert not [row for row in active(engine) if row["predicate"] == "entity_alias"]
+    assert all(row.get("access_policy", {}).get("expires_at") for row in engine.export_tenant("t")["relations"]
+               if row["predicate"] == "entity_alias")  # the graph edge is withdrawn too
     [fact] = [row for row in active(engine) if row["predicate"] == "uses"]
     assert (fact["subject"], fact["source_evidence_cids"]) == ("Iris", [later])
 
