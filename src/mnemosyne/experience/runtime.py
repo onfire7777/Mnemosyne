@@ -665,6 +665,12 @@ class LearningRuntime:
                     and (hit.get("metadata") or {}).get("working_kind") == "conversation_turn"
                     and bool(hit.get("provenance")) and set(hit["provenance"]) <= own
                 )]
+                if enumeration:
+                    # The enumeration list must not re-inject the turns the hits just dropped.
+                    kept = [row for row in enumeration["rows"]
+                            if not (row["kind"] == "evidence" and row["id"] in own)]
+                    enumeration = {**enumeration, "rows": kept,
+                                   "matched": enumeration["matched"] - (len(enumeration["rows"]) - len(kept))}
             eligible_hits = list(hits)
             # Scoring occurs only after the engine's access, trust and tenant filters.
             if self._enabled(state, "items"):
@@ -1167,6 +1173,8 @@ class LearningRuntime:
             receipt["source_cids"] = sorted(set((task_match or {}).get("source_cids", [])) |
                 {cid for item in chosen if item["id"] in delivered for cid in item["source_cids"]} |
                 {cid for cids in receipt["item_sources"].values() for cid in cids} |
+                # Enumeration rows reach the host digest, so erasure must find this receipt by them.
+                {cid for row in (live_enumeration or {}).get("rows", ()) for cid in row["source_cids"]} |
                 {cid for section in ("user_model", "verification_requests") for row in rendered.get(section, ())
                  for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())})
             current["receipts"][receipt["id"]] = receipt

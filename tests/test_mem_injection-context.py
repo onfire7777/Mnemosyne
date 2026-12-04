@@ -279,4 +279,7 @@ def test_enumeration_questions_get_cited_rows_beyond_top_k_without_changing_hits
     assert "Further matching records" in text and text.count("[") == text.count("]")
     assert erased not in {c for row in prepared["enumeration"]["rows"] for c in row["source_cids"]}
     assert len(text.encode()) <= prepared["context_delivery"]["delivery_byte_budget"]
+    # Erasure finds the receipt through every cid the digest delivered, enumeration rows included.
+    receipt = tools._learning_runtime().writer.read("t")["receipts"][prepared["receipt_id"]]
+    assert {c for row in prepared["enumeration"]["rows"] for c in row["source_cids"]} <= set(receipt["source_cids"])
     engine.close()

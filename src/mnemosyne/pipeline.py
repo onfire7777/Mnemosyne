@@ -779,7 +779,7 @@ def _enumeration_rows(query: str, shown: list[Hit], candidates: list[Hit], floor
         budget_tokens -= approx_tokens(snippet)
         interval = _event_time_interval(hit)
         rows.append({
-            "id": hit.id, "kind": hit.kind,
+            "id": hit.id, "kind": hit.kind, "branch": hit.branch,
             "created_at": hit.metadata.get("created_at") or hit.metadata.get("_candidate_created_at"),
             "event_start": interval[0].isoformat() if interval else None,
             "event_end": interval[1].isoformat() if interval else None,
