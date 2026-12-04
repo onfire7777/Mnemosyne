@@ -313,3 +313,45 @@ def test_done_obligation_completes_and_cancels_its_reminder():
     states = {row["calibration"]["commitment_state"]: row["status"] for row in engine.export_tenant("t")["assertions"]
               if row["predicate"] == "commitment_state"}
     assert states.get("completed") == "active"
+
+
+def test_hosted_owner_reads_and_writes_use_the_owner_zone(tmp_path):
+    server = _owner_server(tmp_path, resource_url="https://memory.example/mcp", source_timezone="Asia/Tokyo")
+    facade = server.mnemosyne_mcp_facade
+    seen, call_tool = {}, facade.call_tool
+    facade.call_tool = lambda name, args: seen.setdefault(name, args) and call_tool(name, args)
+    try:
+        _owner_call(server, "capture", {"content": "We discussed the workshop.", "actor": "user"})
+        _owner_call(server, "search", {"query": "What did we discuss yesterday?"})
+        _owner_call(server, "deep_search", {"query": "What did we discuss yesterday?"})
+    finally:
+        facade.close()
+    assert seen["capture"]["metadata"]["source_timezone"] == "Asia/Tokyo"
+    assert seen["search"]["query_timezone"] == seen["deep_search"]["query_timezone"] == "Asia/Tokyo"
+
+
+def test_deep_search_takes_a_validated_caller_zone():
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine()
+    tools, filters, deep_search = MemoryTools(engine), [], engine.deep_search
+    engine.deep_search = lambda **kw: filters.append(kw["filt"]) or deep_search(**kw)
+    with pytest.raises(ValueError):
+        tools.deep_search("t", "What did we discuss yesterday?", query_timezone="Not/AZone")
+    tools.deep_search("t", "What did we discuss yesterday?", query_timezone="Asia/Tokyo")
+    assert [filt["query_timezone"] for filt in filters] == ["Asia/Tokyo"]
+
+
+def test_prepare_context_retrieval_window_uses_the_caller_zone():
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.security import SessionIdentity
+
+    engine = LocalMemoryEngine()
+    filters, retrieve = [], engine.retrieve
+    engine.retrieve = lambda *a, **kw: filters.append(kw.get("filt") or {}) or retrieve(*a, **kw)
+    identity = SessionIdentity("t", "u", "agent", 1, agent_id="codex", session_id="session")
+    MemoryTools(engine).prepare_context("t", "u", "session", "What did we discuss yesterday?",
+                                        session_identity=identity, query_timezone="Asia/Tokyo")
+    assert filters and all(filt.get("query_timezone") == "Asia/Tokyo" for filt in filters)
