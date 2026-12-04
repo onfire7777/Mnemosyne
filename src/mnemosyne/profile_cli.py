@@ -139,7 +139,10 @@ def _run(args: argparse.Namespace) -> dict | None:
         raise ValueError("Choose a local client from 'mneme profile clients' or use --url for a remote client")
     profile = SharedProfile.load(path)
     if command == "show":
-        return {"profile": str(path), **profile.as_dict()}
+        from mnemosyne.commitment_memory import default_source_timezone
+
+        source = "profile" if profile.timezone else "system" if default_source_timezone() else "unset"
+        return {"profile": str(path), **profile.as_dict(), "timezone_source": source}
     if command == "connect":
         agent = args.agent if args.agent is not None else CLIENTS[args.client].agent_id
         profile.session(agent)  # reject unusable provenance before changing settings
@@ -186,6 +189,9 @@ def _run(args: argparse.Namespace) -> dict | None:
         owner = {"tenant_id": profile.tenant_id, "user_id": profile.user_id}
         if any(binding != owner for binding in auth.owners.values()):
             raise ValueError("Every authorized subject must map to this profile's tenant_id and user_id")
+        if profile.timezone is None:
+            print("Dated reminders stay unscheduled until you set the owner's zone: "
+                  "mneme profile init --timezone <IANA name>", file=sys.stderr)
         serve_sdk_streamable_http(hosted_oauth=auth, backend="sqlite", store_path=profile.store,
                                   streamable_http_path=auth.resource_url.path, port=args.port,
                                   after_capture=_maintenance_trigger(profile),

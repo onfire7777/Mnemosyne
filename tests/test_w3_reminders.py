@@ -114,3 +114,29 @@ def test_user_commitments_reach_every_agent_of_the_owner_but_agent_followups_do_
     with pytest.raises(PermissionError):
         engine.update_intention(TENANT, "own", user_id=USER, agent_id="claude-code", session_id="s-1",
                                 due_at=NOW + timedelta(days=1))
+
+
+@pytest.mark.parametrize("stored, platform, user, expected", [
+    ("Asia/Tokyo", None, "lee", "Asia/Tokyo"),
+    (None, "cli", None, "America/New_York"),
+    (None, None, "lee", None),  # a hosted session never takes the server's zone
+])
+def test_hermes_shared_profile_session_uses_the_owner_zone(tmp_path, monkeypatch, stored, platform, user, expected):
+    import argparse
+
+    from mnemosyne.hosts.hermes import HermesAdapter
+    from mnemosyne.profile_cli import _run
+
+    monkeypatch.delenv("MNEMOSYNE_TIMEZONE", raising=False)
+    monkeypatch.setenv("TZ", "America/New_York")
+    path = tmp_path / "profile.json"
+    initialize_profile(path, user="lee", timezone=stored)
+    shown = _run(argparse.Namespace(profile=path, profile_command="show"))
+    assert shown["timezone_source"] == ("profile" if stored else "system")
+    adapter = HermesAdapter()
+    adapter.save_config({"shared_profile": str(path)}, tmp_path / "hermes")
+    adapter.initialize("s", platform=platform, user_id=user, hermes_home=tmp_path / "hermes")
+    try:
+        assert adapter.runtime.engine._learning_configuration.get("source_timezone") == expected
+    finally:
+        adapter.shutdown()
