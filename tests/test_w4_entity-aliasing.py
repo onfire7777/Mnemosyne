@@ -84,3 +84,41 @@ def test_two_friends_make_the_role_reference_ambiguous(engine):
     _, result = capture(engine, "My friend works at Google.", hour=2)
     assert "ambiguous_entity_reference" in {item["reason"] for item in result["rejected_proposals"]}
     assert not [row for row in active(engine) if row["subject"] in {"Sam", "Bob"} and row["predicate"] == "works_at"]
+
+
+@pytest.mark.parametrize(("intro", "alias", "follow_up", "old"), [
+    ("My project is Hermes.", "Hermes was renamed to Iris.", "Iris uses Postgres.", "Hermes"),
+    ("My project is Hermes.", "We changed the name of Hermes to Iris.", "Iris uses Postgres.", "Hermes"),
+    ("My project is Hermes.", "We rebranded Hermes as Iris.", "Iris uses Postgres.", "Hermes"),
+    ("My project is Hermes.", "We renamed the Hermes project to Iris.", "Iris uses Postgres.", "Hermes"),
+    ("Our service api-gw runs on ECS.", "We renamed api-gw to edge-proxy.", "edge-proxy uses Postgres.", "api-gw"),
+    ("My friend Robert lives in Austin.", "Robert goes by Bob.", "Bob uses Linux.", "Robert"),
+    ("My friend Robert lives in Austin.", "Robert is also known as Bob.", "Bob uses Linux.", "Robert"),
+    ("My friend Robert lives in Austin.", "Bob is short for Robert.", "Bob uses Linux.", "Robert"),
+])
+def test_rename_and_nickname_phrasings_link_to_the_original_entity(engine, intro, alias, follow_up, old):
+    capture(engine, intro)
+    capture(engine, alias, hour=1)
+    _, result = capture(engine, follow_up, hour=2)
+    assert [row["subject"] for row in active(engine) if row["predicate"] == "entity_alias"] == [old]
+    assert {row["subject"] for row in active(engine) if row["id"] in result["assertion_ids"]} == {old}
+
+
+def test_alias_recognition_rejects_adjectives_and_non_people(engine):
+    _, result = capture(engine, "My project is open-source.")
+    assert result["count"] == 0
+    _, result = capture(engine, "Our service end-to-end latency is high.", hour=1)
+    assert not [row for row in active(engine) if row["predicate"] == "has_service"]
+    capture(engine, "My server is Atlas.", hour=2)
+    _, result = capture(engine, "Atlas goes by Borealis.", hour=3)
+    assert "ambiguous_or_unknown_rename" in {item["reason"] for item in result["rejected_proposals"]}
+    _, result = capture(engine, "We renamed Zephyr to Borealis.", hour=4)
+    assert not [row for row in active(engine) if row["predicate"] == "entity_alias"]
+
+
+def test_case_variants_of_a_known_name_update_one_entity(engine):
+    capture(engine, "My server is Atlas.")
+    capture(engine, "Atlas runs Debian.", hour=1)
+    capture(engine, "ATLAS runs Ubuntu.", hour=2)
+    capture(engine, "atlas runs Fedora.", hour=3)
+    assert {(row["subject"], row["object"]) for row in active(engine) if row["predicate"] == "runs"} == {("Atlas", "Fedora")}
