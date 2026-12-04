@@ -438,7 +438,9 @@ _FOREIGN_DAY_OFFSETS = {
     "вчера": -1, "昨天": -1, "前天": -2, "昨日": -1, "一昨日": -2, "demain": 1, "明天": 1,
 }
 _FOREIGN_DAY_RE = re.compile(
-    r"(?<![\w-])(?:anteayer|ayer|vorgestern|gestern|hier|ontem|ieri|вчера|demain)(?![\w-])|一昨日|昨天|前天|昨日|明天",
+    # 前天 not as the tail of 以前/目前/之前... nor before 气: 目前天气 is "the current weather".
+    r"(?<![\w-])(?:anteayer|ayer|vorgestern|gestern|hier|ontem|ieri|вчера|demain)(?![\w-])"
+    r"|一昨日|昨天|(?<![以之目提当眼先从此事面])前天(?!气)|昨日|明天",
     re.IGNORECASE,
 )
 # French "hier" (yesterday) only beside a French cue: in German and Dutch it means "here".

@@ -35,7 +35,8 @@ def test_non_english_yesterday_words_and_yearless_cjk_days_name_a_span(question,
 
 @pytest.mark.parametrize(
     "question",
-    ["Ich bin hier, was habe ich gemacht?", "¿Qué haré mañana?", "我明天做什么？", "Was mache ich morgen?"],
+    ["Ich bin hier, was habe ich gemacht?", "¿Qué haré mañana?", "我明天做什么？", "Was mache ich morgen?",
+     "目前天气怎么样？", "以前天气很好吗？"],
 )
 def test_colliding_and_future_foreign_words_name_no_span(question) -> None:
     assert query_time_window(question, _NOW, query_timezone="UTC") is None
