@@ -11446,6 +11446,20 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 items = [_row_to_observation(r, tenant_id) for r in cur.fetchall()]
         return drop_lost_custody_observations(self, tenant_id, branch, items, status)
 
+    def observation_watermark(self, tenant_id: str, branch: str = "main") -> tuple[Any, ...]:
+        """Moves whenever an observation of the branch is added, changed or removed."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                self._set_tenant(cur, db_tenant_id)
+                self._ensure_observations_schema(cur)
+                cur.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(version), 0), MAX(updated_at) "
+                    "FROM observations WHERE tenant_id = %s AND branch = %s",
+                    (db_tenant_id, branch),
+                )
+                return tuple(cur.fetchone())
+
     def observation_reconcile(
         self,
         tenant_id: str,

@@ -710,6 +710,7 @@ class _EngineCustodyMixin:
         subject: str | None = None,
         topic: str | None = None,
         status: str | None = None,
+        limit: int = 100,
     ) -> list[dict[str, Any]]:
         return [
             obs.to_dict()
@@ -719,6 +720,7 @@ class _EngineCustodyMixin:
                 subject=subject,
                 topic=topic,
                 status=status or "all",
+                limit=limit,
             )
         ]
 

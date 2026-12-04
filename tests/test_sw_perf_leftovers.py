@@ -178,3 +178,46 @@ def test_local_lexical_search_owns_its_bm25_stats_and_forget_purges_them(monkeyp
     monkeypatch.undo()
     engine.forget("t", cids[0])
     assert not any("plot 0" in key for key in engine._bm25_stats_cache)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_prompt_observations_reach_past_the_newest_100_and_recheck_custody(tmp_path, monkeypatch, backend):
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.answering import AnswerReadContext
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.observations import Observation, ProofQuote
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = LocalMemoryEngine() if backend == "local" else SqliteEngine(tmp_path / "store")
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    cids = []
+    for index in range(150):
+        topic = "violin lessons" if index == 0 else f"errand {index}"
+        quote = f"The {topic} happen on day {index}."
+        cid = engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="conversation", content=quote,
+            access_policy={"tenant": "t"}))
+        cids.append(cid)
+        engine.observation_upsert("t", observation=Observation(
+            tenant_id="t", user_id="u", subject="schedule", topic=topic, content=quote, branch="main",
+            proof_quotes=[ProofQuote(cid=cid, quote=quote, start=0, end=len(quote))],
+            source_evidence_cids=[cid], independent_source_count=1, standing=0.85,
+            created_at=start + timedelta(hours=index), updated_at=start + timedelta(hours=index)))
+    ctx = AnswerReadContext(tenant_id="t", user_id="u", role="reader")
+
+    def served():
+        found, _ = MemoryTools._read_synthesized_context(engine, ctx, "When are the violin lessons?")
+        return [row["topic"] for row in found]
+
+    assert "violin lessons" in served()  # the oldest of 150 observations
+    lists, gets = [], []
+    listing, getting = engine.observation_list, engine.observation_get
+    monkeypatch.setattr(engine, "observation_list", lambda *a, **kw: lists.append(1) or listing(*a, **kw))
+    monkeypatch.setattr(engine, "observation_get", lambda *a, **kw: gets.append(1) or getting(*a, **kw))
+    assert "violin lessons" in served()
+    assert lists == [] and len(gets) <= 6  # warm: no listing, custody only on served rows
+    engine.forget("t", cids[0])
+    assert "violin lessons" not in served()
+    engine.close()

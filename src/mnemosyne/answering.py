@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -2149,6 +2150,67 @@ def _stored_item_embedding(
     return None
 
 
+_ALL_OBSERVATIONS = 1_000_000
+
+
+def cached_active_observations(
+    engine: Any, tenant_id: str, branch: str, user_id: str | None, filt: Mapping[str, Any]
+) -> list[tuple[dict[str, Any], str, list[float] | None]]:
+    """Every active observation of ``user_id`` as ``(row, layer text, stored vector)``.
+
+    Loaded without a cap and reused until the engine's observation watermark
+    moves. Readability is never cached: erasure changes evidence, not the
+    observation row, so callers check custody per prompt on what they return."""
+    watermark_fn = getattr(engine, "observation_watermark", None)
+    try:
+        watermark = watermark_fn(tenant_id, branch) if callable(watermark_fn) else None
+    except Exception:
+        watermark = None
+    cache = engine.__dict__.setdefault("_observation_context_cache", {}) if hasattr(engine, "__dict__") else None
+    embedder = getattr(getattr(engine, "adapters", None), "embedding", None)
+    key = (tenant_id, branch, user_id, repr(sorted(filt.items())), id(embedder))
+    if watermark is not None and cache is not None:
+        entry = cache.get(key)
+        if entry is not None and entry[0] == watermark:
+            return entry[1]
+    raw: list[Any] = []
+    for method_name in ("list_observations", "observation_list"):
+        fn = getattr(engine, method_name, None)
+        if callable(fn):
+            try:
+                raw = list(fn(tenant_id, branch=branch, user_id=user_id, status="active",
+                              limit=_ALL_OBSERVATIONS))
+                break
+            except TypeError:
+                try:
+                    raw = list(fn(tenant_id, branch=branch))
+                    break
+                except Exception:
+                    pass
+            except Exception:
+                pass
+    prepared = []
+    for item in raw:
+        obs_dict = (
+            item.to_dict()
+            if hasattr(item, "to_dict")
+            else (dict(item) if isinstance(item, Mapping) else None)
+        )
+        if not isinstance(obs_dict, dict) or obs_dict.get("status", "active") != "active":
+            continue
+        if user_id and obs_dict.get("user_id") and obs_dict.get("user_id") != user_id:
+            continue
+        obs_id = str(obs_dict.get("observation_id") or obs_dict.get("id") or "")
+        prepared.append((
+            obs_dict,
+            f"{obs_dict.get('subject', '')} {obs_dict.get('topic', '')} {obs_dict.get('content', '')}",
+            _stored_item_embedding(engine, tenant_id, branch, "observation", obs_id, obs_dict, filt=filt),
+        ))
+    if watermark is not None and cache is not None:
+        cache[key] = (watermark, prepared)
+    return prepared
+
+
 def _query_embedding_if_semantic(engine: Any, question: str) -> list[float] | None:
     adapters = getattr(engine, "adapters", None)
     embedder = getattr(adapters, "embedding", None)
@@ -2400,52 +2462,15 @@ def resolve_hierarchical_evidence(
     # Layer 2: Active corroborated Observations (hybrid dense + BM25)
     if resolved_layer == "none":
         layers_checked.append("observation")
-        raw_obs_list: list[Any] = []
-        for method_name in ("list_observations", "observation_list"):
-            fn = getattr(engine, method_name, None)
-            if callable(fn):
-                try:
-                    raw_obs_list = list(
-                        fn(
-                            context.tenant_id,
-                            branch=context.branch,
-                            user_id=context.user_id,
-                            status="active",
-                        )
-                    )
-                    break
-                except TypeError:
-                    try:
-                        raw_obs_list = list(
-                            fn(context.tenant_id, branch=context.branch)
-                        )
-                        break
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-
         from mnemosyne.observations import ProofQuote, verify_proof_quote
 
         candidate_obs: list[dict[str, Any]] = []
         obs_texts: list[str] = []
         obs_vecs: list[list[float] | None] = []
-        for item in raw_obs_list:
-            obs_dict = (
-                item.to_dict()
-                if hasattr(item, "to_dict")
-                else (dict(item) if isinstance(item, Mapping) else None)
-            )
-            if not isinstance(obs_dict, dict):
-                continue
-            if obs_dict.get("status", "active") != "active":
-                continue
-            if (
-                context.user_id
-                and obs_dict.get("user_id")
-                and obs_dict.get("user_id") != context.user_id
-            ):
-                continue
+        # Live evidence custody is verified per candidate below, on every call.
+        for obs_dict, obs_text, obs_vec in cached_active_observations(
+            engine, context.tenant_id, context.branch, context.user_id, context.to_filter()
+        ):
             indep_sources = int(obs_dict.get("independent_source_count", 1) or 1)
             standing = float(obs_dict.get("standing", 0.51) or 0.51)
             if (
@@ -2454,22 +2479,9 @@ def resolve_hierarchical_evidence(
                 and (indep_sources < 2 and standing < 0.6)
             ):
                 continue
-            obs_id = str(obs_dict.get("observation_id") or obs_dict.get("id") or "")
             candidate_obs.append(obs_dict)
-            obs_texts.append(
-                f"{obs_dict.get('subject', '')} {obs_dict.get('topic', '')} {obs_dict.get('content', '')}"
-            )
-            obs_vecs.append(
-                _stored_item_embedding(
-                    engine,
-                    context.tenant_id,
-                    context.branch,
-                    "observation",
-                    obs_id,
-                    obs_dict,
-                    filt=context.to_filter(),
-                )
-            )
+            obs_texts.append(obs_text)
+            obs_vecs.append(obs_vec)
 
         q_vec_obs = _get_query_vec() if any(v is not None for v in obs_vecs) else None
         obs_scores = _hybrid_layer_scores(
@@ -2578,7 +2590,7 @@ def resolve_hierarchical_evidence(
 
         scored_obs.sort(key=lambda item: (item[0], item[1]))
         for _, _, obs_dict, obs_claims, live_map in scored_obs[:_HIERARCHY_LAYER_TOP_K]:
-            matched_observations.append(obs_dict)
+            matched_observations.append(copy.deepcopy(obs_dict))  # the row is the shared cache's
             verified_rows.update(live_map)
             claims.extend(obs_claims)
         if matched_observations and claims:

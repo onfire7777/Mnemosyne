@@ -9848,6 +9848,17 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return drop_lost_custody_observations(
                 self, tenant_id, branch, [_observation_from_row(r) for r in rows], status)
 
+    def observation_watermark(self, tenant_id: str, branch: str = "main") -> tuple[Any, ...]:
+        """Moves whenever an observation of the branch is added, changed or removed."""
+        with self._lock:
+            conn = self._connect(tenant_id)
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(version), 0), COALESCE(MAX(updated_at), '') "
+                "FROM observations WHERE tenant_id = ? AND branch = ?",
+                (tenant_id, branch),
+            ).fetchone()
+            return (id(conn), *row)
+
     def observation_reconcile(
         self,
         tenant_id: str,

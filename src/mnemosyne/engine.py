@@ -1319,6 +1319,7 @@ class MemoryEngine(Protocol):
         subject: str | None = None,
         topic: str | None = None,
         status: str | None = None,
+        limit: int = 100,
     ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -3888,6 +3889,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 items.append(Observation.from_dict(row))
             items.sort(key=lambda item: item.created_at, reverse=True)
             return drop_lost_custody_observations(self, tenant_id, branch, items[:limit], status)
+
+    def observation_watermark(self, tenant_id: str, branch: str = "main") -> tuple[Any, ...]:
+        """Moves whenever an observation changes: every mutator persists, bumping the version."""
+        with self._lock:
+            return (id(self), self._store_version)
 
     def observation_reconcile(
         self,

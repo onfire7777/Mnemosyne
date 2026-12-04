@@ -1573,7 +1573,11 @@ class MentalModelService:
 
         list_obs = getattr(self.engine, "list_observation_records", None)
         if callable(list_obs):
-            for obs in list_obs(context.tenant_id, branch=context.branch, status="active") or []:
+            from mnemosyne.answering import _ALL_OBSERVATIONS
+
+            # Uncapped: dependency topics from observations older than the newest 100 count too.
+            for obs in list_obs(context.tenant_id, branch=context.branch, status="active",
+                                limit=_ALL_OBSERVATIONS) or []:
                 if obs.get("user_id") != context.user_id:
                     continue
                 cids = [str(c) for c in (obs.get("source_evidence_cids") or []) if c]
