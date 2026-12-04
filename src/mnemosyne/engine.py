@@ -4559,6 +4559,18 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     _get_evidence_orig = get_evidence
 
+    def evidence_metadata_many(
+        self, tenant_id: str, cids: Sequence[str], branch: str = "main"
+    ) -> dict[str, dict[str, Any]]:
+        """Metadata of live evidence rows by cid, like SqliteEngine.evidence_metadata_many."""
+        found: dict[str, dict[str, Any]] = {}
+        with self._source_operation(tenant_id, branch):
+            for cid in dict.fromkeys(cids):
+                ev = self._evidence_row(tenant_id, branch, cid) if cid else None
+                if ev is not None and not ev.erased:
+                    found[cid] = copy.deepcopy(ev.metadata)
+        return found
+
     def _get_evidence_readonly(
         self, tenant_id: str, cid: str, branch: str = "main"
     ) -> Evidence | None:

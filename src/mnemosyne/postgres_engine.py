@@ -3641,6 +3641,32 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         row = cur.fetchone()
         return _row_to_evidence(row, cid) if row else None
 
+    def evidence_metadata_many(
+        self, tenant_id: str, cids: Sequence[str], branch: str = "main"
+    ) -> dict[str, dict[str, Any]]:
+        """Metadata of live evidence rows in one query, like SqliteEngine.evidence_metadata_many."""
+        wanted: dict[bytes, str] = {}
+        for cid in dict.fromkeys(cids):
+            cid_bytes = _cid_bytes_or_none(cid)
+            if cid_bytes is not None:
+                wanted[cid_bytes] = cid
+        if not wanted:
+            return {}
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._source_operation_scope(tenant_id, branch):
+            with self._source_connection(tenant_id, branch, read=True) as conn:
+                with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                    self._set_tenant(cur, db_tenant_id)
+                    cur.execute(
+                        "SELECT cid, metadata FROM evidence "
+                        "WHERE tenant_id = %s AND branch = %s AND erased = false AND cid = ANY(%s)",
+                        (db_tenant_id, branch, list(wanted)),
+                    )
+                    return {
+                        wanted[bytes(row["cid"])]: dict(row["metadata"] or {})
+                        for row in cur.fetchall()
+                    }
+
     def evidence_created_at(
         self, tenant_id: str, cid: str, branch: str = "main"
     ) -> datetime | None:
