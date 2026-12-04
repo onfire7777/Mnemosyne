@@ -24,6 +24,7 @@ from .candidates import (
     observed_steps,
     expected_steps,
     portable_observed_steps,
+    recovery_pairs,
     has_workspace_template,
 )
 from .revisions import install_revision, score_trials, propagate_children, inherit_library_lineage, recompute_trial
@@ -474,6 +475,13 @@ def consolidate(runtime, tenant: str) -> dict:
                     "This correction is quoted from the linked user feedback."
                 )
                 candidates.append(lesson)
+            if episode["status"] == "resolved" and (episode["reward"] or 0) > 0:
+                for steps in recovery_pairs(episode):
+                    lesson = _candidate(task, steps, [episode], kind="lesson")
+                    lesson["explanation"] = (
+                        "The linked tool results record this failed action and the action that worked after it."
+                    )
+                    candidates.append(lesson)
             if episode["reward"] >= 0:
                 continue
             for event in episode["tool_events"]:

@@ -178,6 +178,36 @@ def observed_steps(episode: dict, *, succeeded_only: bool = False) -> list[str]:
     return steps
 
 
+def recovery_pairs(episode: dict) -> list[list[str]]:
+    """[failed action, its first error line, the different action that then worked].
+
+    Each part is quoted from retained tool evidence; the oracle is host exit status.
+    """
+    events = [event for event in episode.get("tool_events", [])
+              if event.get("source") not in EXCLUDED_SOURCES
+              and not event.get("evidence_rejected") and event.get("command")]
+    pairs = []
+    for index, bad in enumerate(events):
+        # A failing test points to a code bug, not to a quirk of the environment.
+        if not _failed(bad) or "passed" in bad or "failed" in bad:
+            continue
+        later = events[index + 1:]
+        if any(event.get("command") == bad["command"] and not _failed(event) for event in later):
+            continue  # a retry that later succeeded was transient, not a gotcha
+        text = bad.get("output") or bad.get("evidence") or bad.get("excerpt_512") or ""
+        error = next((line.strip() for line in str(text).splitlines() if line.strip()), "")[:200]
+        # The next success is the fix; one elsewhere (another cwd) proves nothing here.
+        fixed = next((event for event in later
+                      if event.get("name") == bad.get("name") and not _failed(event)), None)
+        if (not fixed or fixed.get("cwd") != bad.get("cwd") or fixed["command"] == bad["command"]
+                or fixed.get("exit_code") != 0):
+            continue
+        triple = [observed_action(bad), error, observed_action(fixed)]
+        if all(triple) and triple not in pairs:
+            pairs.append(triple)
+    return pairs
+
+
 def compatible_observed_steps(steps: list[str], episode: dict) -> list[str]:
     """Keep persisted name-only procedures comparable to their original events."""
     if any(_is_observed_action(step) for step in steps):
@@ -348,6 +378,10 @@ def candidate_score(artifact: dict, episode: dict) -> float | None:
         from .strategy_roles import abstract_score
         return abstract_score(artifact, episode)
     if artifact.get("content_kind", artifact.get("kind")) == "lesson":
+        steps = artifact.get("steps") or [None]
+        if _action_data(steps[0]) and _action_data(steps[-1]):
+            pairs = recovery_pairs(episode)
+            return float(steps in pairs) if pairs else None
         corrections = correction_texts(episode)
         return float(artifact["content"] in corrections) if corrections else None
     expected = expected_steps(episode)

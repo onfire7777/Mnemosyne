@@ -94,3 +94,53 @@ def test_verified_effectful_learned_procedure_is_served_with_effects_and_needs_o
     approved = runtime.writer.read("t")["artifacts"][procedure["id"]]
     assert approved["approved"] and approved["pinned"]
     assert procedure["id"] not in runtime.status("t")["pending_effect_approvals"]
+
+
+def _gotcha(cwd, *, fix="uv sync", fixed_cwd=None):
+    return [
+        {"name": "shell", "source": "tool", "command": "pip install -r requirements.txt", "cwd": cwd,
+         "status": "failed", "exit_code": 1,
+         "output": "\nerror: externally-managed-environment\nThis environment is externally managed"},
+        {"name": "shell", "source": "tool", "command": fix, "cwd": fixed_cwd or cwd,
+         "status": "completed", "exit_code": 0, "output": "Resolved 12 packages"},
+        {"name": "shell", "source": "tool", "command": "pytest -q", "cwd": cwd,
+         "status": "completed", "exit_code": 0, "output": "5 passed", "passed": 5, "failed": 0},
+    ]
+
+
+def _lessons(events_for):
+    runtime = LearningRuntime(LocalMemoryEngine())
+    state = _learn(runtime, "Install dependencies and run the tests", events_for)
+    return runtime, [row for row in state["artifacts"].values() if row["kind"] == "lesson"]
+
+
+def test_failure_then_different_fix_becomes_a_grounded_lesson():
+    runtime, lessons = _lessons(_gotcha)
+    assert len(lessons) == 1
+    lesson = lessons[0]
+    assert lesson["gate_passed"]
+    bad, error, fixed = lesson["steps"]
+    assert json.loads(bad)["command"] == "pip install -r requirements.txt"
+    assert error == "error: externally-managed-environment"
+    assert json.loads(fixed)["command"] == "uv sync"
+    assert len(lesson["source_quotes"]) == 3
+    for quote in lesson["source_quotes"]:
+        assert runtime.engine.get_evidence("t", quote["cid"]).actor == "tool"
+
+
+def test_retries_failing_tests_and_other_cwds_are_not_recovery_lessons():
+    def retry(cwd):
+        events = _gotcha(cwd)
+        events.insert(2, {**events[0], "status": "completed", "exit_code": 0, "output": "ok"})
+        return events
+
+    def failing_tests(cwd):
+        return [
+            {"name": "shell", "source": "tool", "command": "pytest -x", "cwd": cwd, "status": "failed",
+             "exit_code": 1, "output": "1 failed", "passed": 0, "failed": 1},
+            {"name": "shell", "source": "tool", "command": "pytest -q", "cwd": cwd, "status": "completed",
+             "exit_code": 0, "output": "5 passed", "passed": 5, "failed": 0},
+        ]
+
+    for events_for in (retry, failing_tests, lambda cwd: _gotcha(cwd, fixed_cwd=cwd + "/other")):
+        assert not _lessons(events_for)[1]
