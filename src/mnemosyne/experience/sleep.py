@@ -24,6 +24,7 @@ from .candidates import (
     observed_steps,
     expected_steps,
     portable_observed_steps,
+    recovery_pairs,
     has_workspace_template,
 )
 from .revisions import install_revision, score_trials, propagate_children, inherit_library_lineage, recompute_trial
@@ -461,10 +462,10 @@ def consolidate(runtime, tenant: str) -> dict:
             and episode["reward"] > 0
             and episode["id"] in eligible_episodes
         ]
-        demonstrated = [steps for episode in successes if (steps := observed_steps(episode))]
+        demonstrated = [steps for episode in successes if (steps := observed_steps(episode, succeeded_only=True))]
         if len(demonstrated) >= 2 and (steps := common_sequence(demonstrated)):
             candidates.append(_candidate(task, steps, successes))
-        portable = [portable_observed_steps(episode) for episode in successes]
+        portable = [portable_observed_steps(episode, succeeded_only=True) for episode in successes]
         if (len(portable) >= 2 and all(root for _, root in portable)
                 and len({root for _, root in portable}) >= 2):
             steps = common_sequence([sequence for sequence, _ in portable])
@@ -478,6 +479,13 @@ def consolidate(runtime, tenant: str) -> dict:
                     "This correction is quoted from the linked user feedback."
                 )
                 candidates.append(lesson)
+            if episode["status"] == "resolved" and (episode["reward"] or 0) > 0:
+                for steps in recovery_pairs(episode):
+                    lesson = _candidate(task, steps, [episode], kind="lesson")
+                    lesson["explanation"] = (
+                        "The linked tool results record this failed action and the action that worked after it."
+                    )
+                    candidates.append(lesson)
             if episode["reward"] >= 0:
                 continue
             for event in episode["tool_events"]:
@@ -711,6 +719,12 @@ def consolidate(runtime, tenant: str) -> dict:
             created += 1
         _lifecycle(runtime, state, tenant)
         _compile_knowledge(state)
+        # Earlier unverifiable dream associations: derived, shadow-only and unreferenced.
+        rows = state["policy"].get("hypotheses", {})
+        for key in [key for key, row in rows.items() if key.startswith("dream:")
+                    and row.get("review_contract", {}).get("kind") == "factual"
+                    and row.get("status") not in {"verified", "rejected"}]:
+            rows.pop(key)
         for hypothesis in hypotheses:
             state["policy"].setdefault("hypotheses", {}).setdefault(
                 hypothesis["id"], hypothesis
@@ -764,6 +778,8 @@ def _dream_hypotheses(
                         sources[cid] = source
         report = SandboxedDreamer().dream(list(sources.values()), tenant_id=tenant)
         for item in report.candidates:
+            if item.candidate_kind != "contradiction":
+                continue  # association/structural-hole word pairs can never pass _review
             hypotheses.append(typed_hypothesis(runtime, tenant,
                 {
                     "id": item.id,
@@ -780,7 +796,7 @@ def _dream_hypotheses(
                     "status": "awaiting_external_verifier",
                     "instruction_authority": "none",
                     "capability_tags": ["data-only", "no-write-authority"],
-                }, kind="contradiction" if item.candidate_kind == "contradiction" else "factual"
+                }, kind="contradiction"
             ))
     # Contrastive planning needs successful and failed histories, not only the
     # newest replay batch. Source liveness is independently rechecked by planner.

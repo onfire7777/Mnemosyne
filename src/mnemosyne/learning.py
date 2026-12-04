@@ -491,6 +491,10 @@ class LearningSystem:
         return build_learning_runtime(self.engine).status(tenant_id)
 
     def log_trajectory(self, trajectory: Trajectory) -> str:
+        from mnemosyne.evidence_redaction import redact_secret_tree
+        # Same redactor observe_turn uses, so no write path stores raw credentials.
+        trajectory.task = redact_secret_tree(trajectory.task)
+        trajectory.steps = redact_secret_tree(trajectory.steps)
         if trajectory.tenant_id not in getattr(self, "_native_tenants", set()):
             self.load_native([trajectory.tenant_id])
         self.trajectories[trajectory.id] = trajectory
@@ -613,7 +617,8 @@ class LearningSystem:
         episodes = [row.to_record() for row in trajectories]
         if episodes and all(row.get("status") == "resolved" for row in episodes):
             corrections = [sequence for episode in episodes for sequence in expected_steps(episode)]
-            steps = corrections[0] if corrections else [step for episode in episodes for step in observed_steps(episode)]
+            steps = corrections[0] if corrections else [step for episode in episodes
+                                                    for step in observed_steps(episode, succeeded_only=True)]
         procedure = Procedure(
             tenant_id=lesson.tenant_id, kind="observed_sequence",
             name=f"Procedure for {lesson.failure_signature}", body="\n".join(steps) or lesson.content,

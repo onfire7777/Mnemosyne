@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import partial
+import importlib.util
 import json
 import hashlib
 import os
@@ -193,6 +194,16 @@ def _process(command, cwd, *, stdin=None, capture_root=None, namespace_launcher=
             return {"status": "inconclusive", "reason": "environment_result_invalid", "detail": text[-1000:]}
 
 
+# Forks the sandbox denies: a test that spawns processes cannot be judged here.
+_PROCESS_DENIED = ("BlockingIOError", "Operation not permitted")
+
+
+def _reproduces(environment, baseline):
+    expected = set(environment.get("original_failed_tests", []))
+    failed = set(baseline.get("failed_tests", []))
+    return baseline.get("status") != "inconclusive" and (failed == expected if expected else bool(failed))
+
+
 def _python_variant(environment, replacement):
     with TemporaryDirectory(prefix="mnemosyne-python-experiment-") as directory:
         root = Path(directory)
@@ -217,16 +228,16 @@ def _python_variant(environment, replacement):
                 "with open(os.devnull,'w') as sink,contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):\n import pytest\n"
                 "sys.path[:0]=[sys.argv[1],os.path.join(sys.argv[1],'src')]\n"
                 "class Results:\n"
-                " def __init__(self): self.passed=0; self.failed=0; self.ids=[]\n"
+                " def __init__(self): self.passed=0; self.failed=0; self.ids=[]; self.denied=False\n"
                 " def pytest_runtest_logreport(self,report):\n"
                 "  if report.when=='call' and report.passed: self.passed+=1\n"
-                "  if report.failed: self.failed+=1; self.ids.append(report.nodeid)\n"
+                "  if report.failed: self.failed+=1; self.ids.append(report.nodeid); self.denied|=any(t in str(report.longrepr) for t in " + repr(_PROCESS_DENIED) + ")\n"
                 " def pytest_collectreport(self,report):\n"
                 "  if report.failed: self.failed+=1; self.ids.append(report.nodeid)\n"
                 "r=Results()\n"
                 "with open(os.devnull,'w') as sink,contextlib.redirect_stdout(sink),contextlib.redirect_stderr(sink):\n"
                 " code=pytest.main(['-q','-o','addopts=','-p','no:cacheprovider']+json.loads(sys.argv[2]),plugins=[r])\n"
-                "print(json.dumps({'passed':r.passed,'failed':r.failed,'total':r.passed+r.failed,'failed_tests':r.ids,'exit_code':int(code)}))\n")
+                "print(json.dumps({'passed':r.passed,'failed':r.failed,'total':r.passed+r.failed,'failed_tests':r.ids,'exit_code':int(code),'process_denied':r.denied}))\n")
             selector = json.dumps(environment["tests"])
         else:
             runner.write_text(preamble + "import contextlib,json,os,sys,unittest\n"
@@ -238,7 +249,8 @@ def _python_variant(environment, replacement):
                           " result=unittest.TextTestRunner(stream=sink).run(suite)\n"
                           " failed=len(result.failures)+len(result.errors)+len(result.unexpectedSuccesses)\n"
                           "print(json.dumps({'passed':result.testsRun-failed-len(result.skipped)-len(result.expectedFailures),"
-                          "'failed':failed,'total':result.testsRun,'failed_tests':[test.id() for test,_ in result.failures+result.errors]}))\n")
+                          "'failed':failed,'total':result.testsRun,'failed_tests':[test.id() for test,_ in result.failures+result.errors],"
+                          "'process_denied':any(t in text for _,text in result.failures+result.errors for t in " + repr(_PROCESS_DENIED) + ")}))\n")
             selector = json.dumps({"tests": environment["tests"]} if "tests" in environment else
                                   {"pattern": environment.get("test_pattern", "test*.py")})
         command = _sandbox_command([str(Path(sys.executable).resolve()), "-I", "-S", str(runner), str(root), selector], root)
@@ -263,8 +275,7 @@ def run_environment_experiment(environment, alternative):
         return result
     baseline = _python_variant(environment, {})
     candidate = _python_variant(environment, alternative["files"])
-    expected_failures = set(environment.get("original_failed_tests", []))
-    if expected_failures and not expected_failures <= set(baseline.get("failed_tests", [])):
+    if baseline.get("status") != "inconclusive" and not _reproduces(environment, baseline):
         return {"status": "inconclusive", "reason": "original_failure_not_reproduced", "baseline": baseline, "candidate": candidate}
     return comparison(baseline, candidate)
 
@@ -272,6 +283,8 @@ def run_environment_experiment(environment, alternative):
 def comparison(baseline, candidate):
     if any(row.get("status") == "inconclusive" for row in (baseline, candidate)):
         return {"status": "inconclusive", "reason": "environment_unavailable", "baseline": baseline, "candidate": candidate}
+    if baseline.get("process_denied") or candidate.get("process_denied"):
+        return {"status": "inconclusive", "reason": "process_spawn_unsupported", "baseline": baseline, "candidate": candidate}
     improved = (candidate.get("failed", 1) == 0 and baseline.get("failed", 0) > 0
                 and candidate.get("passed", 0) >= baseline.get("passed", 0) + baseline.get("failed", 0))
     return {"status": "improved" if improved else "not_improved", "baseline": baseline, "candidate": candidate,
@@ -310,6 +323,12 @@ def _failed_environments(episode):
             yield event, environment
 
 
+def _check_env_digest(check):
+    """Digest of a check's environment; legacy rows hold the full copy."""
+    from .receipts import digest
+    return check.get("environment_sha256") or (digest(check["environment"]) if "environment" in check else None)
+
+
 def environment_retry_at(state):
     """Earliest time bounded proposal work is due, or None when nothing remains.
 
@@ -321,11 +340,15 @@ def environment_retry_at(state):
     hypotheses = list(policy.get("hypotheses", {}).values())
     misses = policy.get("environment_proposal_misses", {})
     due = None
+    from .receipts import digest
+    # Legacy rows hold the full environment: digest each once, not once per episode.
+    checks = [(row, _check_env_digest(row.get("review_contract", {}).get("sandbox_check", {})))
+              for row in hypotheses if row.get("environment_cohort")]
     for episode in state.get("episodes", {}).values():
         for _, environment in _failed_environments(episode):
-            attempts = [row for row in hypotheses if row.get("environment_cohort")
-                        and row.get("user_id") == episode.get("user_id")
-                        and row.get("review_contract", {}).get("sandbox_check", {}).get("environment") == environment
+            env_digest = digest(environment)
+            attempts = [row for row, row_digest in checks
+                        if row.get("user_id") == episode.get("user_id") and row_digest == env_digest
                         and set(row.get("source_cids", [])) & set(episode.get("source_cids", []))]
             miss = misses.get(_miss_key(episode, environment), {})
             if not _attempts_ready(attempts) or miss.get("n", 0) >= MAX_MISSES:
@@ -378,6 +401,25 @@ def environment_proposals(runtime, tenant, episodes, limit=2, misses=None):
                     if calls >= limit:
                         break  # Provider work per pass is bounded; this stays due.
                     calls += 1
+                    # Check the failure reproduces here before sending any source to a provider.
+                    reason = None
+                    if environment["kind"] == "python":
+                        if environment.get("runner") == "pytest" and importlib.util.find_spec("pytest") is None:
+                            reason = "runner_unavailable"
+                        else:
+                            baseline = _python_variant(environment, {})
+                            if baseline.get("reason") == "environment_timeout":
+                                reason = "environment_timeout"
+                            elif not _reproduces(environment, baseline):
+                                reason = baseline.get("reason") or "original_failure_not_reproduced"
+                            elif baseline.get("process_denied"):
+                                reason = "process_spawn_unsupported"  # no repair could be judged here
+                    if reason:
+                        # The environment is immutable, so only a timeout is worth retrying.
+                        count = miss.get("n", 0) + 1 if reason == "environment_timeout" else MAX_MISSES
+                        misses[miss_key] = {"n": count, "next_attempt": timestamp + 300 * 3 ** (count - 1),
+                                            "reason": reason}
+                        break
                     try:
                         proposed = proposer(environment=deepcopy(environment), failure=event.get("output", ""),
                                             task=episode.get("user_text", ""), previous_attempts=deepcopy(previous))
@@ -392,9 +434,11 @@ def environment_proposals(runtime, tenant, episodes, limit=2, misses=None):
                     count = miss.get("n", 0) + 1
                     misses[miss_key] = {"n": count, "next_attempt": timestamp + 300 * 3 ** (count - 1)}
                     break
+                # The environment stays in the source evidence; the check binds it by digest.
+                env_digest = digest(environment)
                 for alternative in alternatives:
                     identity = "environment:" + digest([cohort, alternative])
-                    check = {"version": 1, "kind": "isolated_environment", "environment": deepcopy(environment),
+                    check = {"version": 1, "kind": "isolated_environment", "environment_sha256": env_digest,
                              "alternative": deepcopy(alternative), "source_cid": cid}
                     row = {"id": identity, "content": str(alternative.get("rationale") or "Compare a proposed repair with the retained failing environment."),
                            "steps": [json.dumps(alternative, sort_keys=True)], "sandbox_check": check,

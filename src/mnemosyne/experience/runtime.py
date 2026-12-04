@@ -336,6 +336,12 @@ class LearningRuntime:
             "open_defects": sum(
                 row["status"] != "verified" for row in state["defects"].values()
             ),
+            "pending_effect_approvals": sorted(
+                row["id"] for row in state["artifacts"].values()
+                if row.get("origin") == "learned" and row.get("gate_passed")
+                and row.get("needs_approval") and not row.get("approved")
+                and row["state"] not in {"retired", "archived", "rejected"}
+            ),
         }
 
     def mode(self, tenant_id: str, component: str, mode: str) -> dict:
@@ -578,17 +584,23 @@ class LearningRuntime:
                 ):
                     continue
             component = "skills" if item["kind"] in {"skill", "chunk"} else "lessons"
+            # Verified learned procedures are data-only; serving them unapproved (with their
+            # effects listed) lets them earn outcomes. Activation still needs approval.
+            unapproved = item.get("needs_approval") and not item.get("approved")
             if (
                 not self._enabled(state, component)
-                or item.get("needs_approval")
-                and not item.get("approved")
+                or unapproved
+                and not (item.get("origin") == "learned" and item.get("gate_passed")
+                         and item["state"] != "active")
             ):
                 continue
             if not self._sources_live(tenant_id, item.get("source_cids", []), user_id):
                 continue
-            from .candidates import applies_to
+            from .candidates import applies_to, bound_to_other_workspace
 
             if not applies_to(item, task, task_scope_query):
+                continue
+            if bound_to_other_workspace(item.get("steps", []), workspace):
                 continue
             if item.get("strategy_contract"):
                 from .strategies import strategy_applies, validated_strategy
@@ -1123,6 +1135,10 @@ class LearningRuntime:
                 live_enumeration = {**enumeration, "rows": live_rows, "matched": matched,
                                     "shown": len(live_rows), "truncated": len(live_rows) < matched}
             chosen = [row for row in chosen if self._sources_live(tenant_id, row.get("source_cids", []), user_id)]
+            for row in chosen:
+                if row.get("needs_approval") and not row.get("approved"):
+                    from mnemosyne.skills import effects_of
+                    row.update(effects=effects_of([{"content": row["content"]}], []), effects_need_approval=True)
             extra = supplemental_context or {}
             profiles = {key: [row for row in extra.get("user_model", {}).get(key, []) if current_sources(row)]
                         for key in ("authoritative", "inferred", "support_strategies")}
@@ -1465,6 +1481,22 @@ class LearningRuntime:
                 )
             if replies or episode.get("signals"):
                 self.resolve(tenant_id, episode["id"])
+        # A reply that only restates memory served this turn is an echo, not new evidence:
+        # every sentence's content words lie within one served source, with no negation.
+        echo_sources = set()
+        if assistant_text and receipts:
+            import re
+            from mnemosyne.context_composer import _words
+            served = {cid: _words(source.content) for receipt in receipts
+                      for cid in receipt.get("source_cids", ())
+                      if (source := self.engine.get_evidence(tenant_id, cid)) is not None
+                      and not source.erased and source.user_id == user_id}
+            sentences = [words for part in re.split(r"(?<=[.!?])\s+|\n+", assistant_text)
+                         if (words := _words(part))]
+            matches = [[cid for cid, words in served.items() if sentence <= words] for sentence in sentences]
+            if (matches and all(matches)
+                    and not re.search(r"\b(?:not|no|never)\b|n't\b", assistant_text, re.I)):
+                echo_sources = {cid for match in matches for cid in match}
         cids = []
         turn_workspace = receipts[-1].get("workspace") if receipts else None
         from mnemosyne.context_composer import is_conversational_request
@@ -1526,7 +1558,9 @@ class LearningRuntime:
                             else "self_generated",
                             **({"memory_role": "host_generated"} if host_generated
                                else {"memory_role": "phatic"} if is_low_information_turn(text)
-                               else {"memory_role": "conversational_request"} if is_conv_request else {}),
+                               else {"memory_role": "conversational_request"} if is_conv_request
+                               else {"memory_role": "memory_echo", "echo_of": sorted(echo_sources)}
+                               if actor == "assistant" and echo_sources else {}),
                             **({"workspace": turn_workspace} if turn_workspace else {}),
                             **({"source_timezone": self.engine._learning_configuration["source_timezone"]}
                                if getattr(self.engine, "_learning_configuration", {}).get("source_timezone") else {}),
@@ -2897,6 +2931,19 @@ class LearningRuntime:
         result = self.writer.apply(tenant_id, "retire_artifact", retire)
         self._sync_library_revision_states(tenant_id)
         return result
+
+    def approve_artifact_effects(self, tenant_id: str, target: str) -> dict:
+        """Operator approval for a learned artifact's effects; audited like every policy change."""
+        def change(state):
+            artifact = state["artifacts"].get(target)
+            if artifact is None or artifact.get("origin") != "learned":
+                raise ValueError("learned artifact not found")
+            if artifact["state"] in {"retired", "archived", "rejected"}:
+                raise ValueError("terminal revisions cannot be approved")
+            artifact["approved"] = True
+            return artifact
+
+        return self.writer.apply(tenant_id, "approve_effects", change)
 
     def pin(self, tenant_id: str, target: str, pinned: bool = True) -> dict:
         def change(state):

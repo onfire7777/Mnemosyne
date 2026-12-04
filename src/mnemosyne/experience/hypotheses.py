@@ -148,14 +148,15 @@ def _review(runtime, tenant, row, state):
         if check:
             from .hypothesis_sandbox import run_experiment
             if check.get("kind") == "isolated_environment":
-                from .environment_experiments import run_environment_experiment
+                from .environment_experiments import _check_env_digest, run_environment_experiment
                 cid = check.get("source_cid")
                 source = runtime.engine.get_evidence(tenant, cid) if cid in row["source_cids"] else None
-                if (not source or source.actor != "tool"
-                        or source.metadata.get("experiment_environment") != check.get("environment")):
+                environment = source.metadata.get("experiment_environment") if source else None
+                if (not source or source.actor != "tool" or environment is None
+                        or _check_env_digest(check) != digest(environment)):
                     return {"status": "inconclusive", "reason": "environment_source_unavailable",
                             "verifier": "isolated-environment:v1", "support": []}
-                outcome = run_environment_experiment(check["environment"], check["alternative"])
+                outcome = run_environment_experiment(environment, check["alternative"])
                 completed = outcome["status"] in {"improved", "not_improved"}
                 return {"status": "rejected" if outcome["status"] == "not_improved" else "inconclusive",
                         "reason": "environment_improved_awaiting_live_outcome" if outcome["status"] == "improved"

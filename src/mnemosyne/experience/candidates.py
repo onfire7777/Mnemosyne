@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from copy import deepcopy
 import json
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath
 from urllib.parse import unquote
 
 from mnemosyne.local_paths import normalize_workspace
@@ -148,7 +148,12 @@ def _is_observed_action(step: str) -> bool:
     return isinstance(value, dict) and value.get("type") == "tool_action"
 
 
-def observed_steps(episode: dict) -> list[str]:
+def _failed(event: dict) -> bool:
+    code = event.get("exit_code")
+    return event.get("status") in {"failed", "failure"} or (type(code) is int and code != 0)
+
+
+def observed_steps(episode: dict, *, succeeded_only: bool = False) -> list[str]:
     """Preserve literal external actions in observed order.
 
     Names are executable identifiers: never stringify arbitrary values or trim
@@ -163,11 +168,44 @@ def observed_steps(episode: dict) -> list[str]:
             or event.get("source") in EXCLUDED_SOURCES
         ):
             continue
+        # A failed attempt is not a step of the demonstrated workflow; credit callers still see it.
+        if succeeded_only and _failed(event):
+            continue
         action = observed_action(event)
         if action is None:
             return []
         steps.append(action)
     return steps
+
+
+def recovery_pairs(episode: dict) -> list[list[str]]:
+    """[failed action, its first error line, the different action that then worked].
+
+    Each part is quoted from retained tool evidence; the oracle is host exit status.
+    """
+    events = [event for event in episode.get("tool_events", [])
+              if event.get("source") not in EXCLUDED_SOURCES
+              and not event.get("evidence_rejected") and event.get("command")]
+    pairs = []
+    for index, bad in enumerate(events):
+        # A failing test points to a code bug, not to a quirk of the environment.
+        if not _failed(bad) or "passed" in bad or "failed" in bad:
+            continue
+        later = events[index + 1:]
+        if any(event.get("command") == bad["command"] and not _failed(event) for event in later):
+            continue  # a retry that later succeeded was transient, not a gotcha
+        text = bad.get("output") or bad.get("evidence") or bad.get("excerpt_512") or ""
+        error = next((line.strip() for line in str(text).splitlines() if line.strip()), "")[:200]
+        # The next success is the fix; one elsewhere (another cwd) proves nothing here.
+        fixed = next((event for event in later
+                      if event.get("name") == bad.get("name") and not _failed(event)), None)
+        if (not fixed or fixed.get("cwd") != bad.get("cwd") or fixed["command"] == bad["command"]
+                or fixed.get("exit_code") != 0):
+            continue
+        triple = [observed_action(bad), error, observed_action(fixed)]
+        if all(triple) and triple not in pairs:
+            pairs.append(triple)
+    return pairs
 
 
 def compatible_observed_steps(steps: list[str], episode: dict) -> list[str]:
@@ -222,13 +260,26 @@ def has_workspace_template(steps: list[str]) -> bool:
     return any(_action_data(step).get("cwd") == WORKSPACE_VARIABLE for step in steps)
 
 
-def portable_observed_steps(episode: dict) -> tuple[list[str], str | None]:
-    steps = observed_steps(episode)
+def portable_observed_steps(episode: dict, *, succeeded_only: bool = False) -> tuple[list[str], str | None]:
+    steps = observed_steps(episode, succeeded_only=succeeded_only)
     roots = {normalize_workspace(value) for step in steps if _workspace(value := _action_data(step).get("cwd"))}
     if len(roots) != 1:
         return steps, None
     root = next(iter(roots))
     return [template_workspace(step, root) for step in steps], root
+
+
+def bound_to_other_workspace(steps: list[str], workspace) -> bool:
+    """A literal cwd learned in one repo is no evidence for another repo."""
+    current = normalize_workspace(workspace)
+    if not current:
+        return False
+    for step in steps:
+        cwd = _action_data(step).get("cwd")
+        root = normalize_workspace(cwd) if isinstance(cwd, str) else None
+        if root and not (PurePath(root).is_relative_to(current) or PurePath(current).is_relative_to(root)):
+            return True
+    return False
 
 
 def _canonical_workspace_step(step):
@@ -327,6 +378,10 @@ def candidate_score(artifact: dict, episode: dict) -> float | None:
         from .strategy_roles import abstract_score
         return abstract_score(artifact, episode)
     if artifact.get("content_kind", artifact.get("kind")) == "lesson":
+        steps = artifact.get("steps") or [None]
+        if _action_data(steps[0]) and _action_data(steps[-1]):
+            pairs = recovery_pairs(episode)
+            return float(steps in pairs) if pairs else None
         corrections = correction_texts(episode)
         return float(artifact["content"] in corrections) if corrections else None
     expected = expected_steps(episode)
@@ -345,7 +400,12 @@ def candidate_score(artifact: dict, episode: dict) -> float | None:
         if observed:
             if action_occurrence(artifact, episode) is None:
                 return 0.0
-            if len(artifact["steps"]) < len(observed):
+            # The whole workflow minus its failed attempts is what induction learned.
+            succeeded = {"tool_events": [event for event in episode.get("tool_events", [])
+                                         if not _failed(event)]}
+            whole = (len(artifact["steps"]) == len(compatible_observed_steps(artifact["steps"], succeeded))
+                     and action_occurrence(artifact, succeeded) is not None)
+            if len(artifact["steps"]) < len(observed) and not whole:
                 from .signals import verified_target_outcome
                 outcome = verified_target_outcome({"id": None, **artifact}, episode)
                 return None if outcome is None else float(outcome > 0)
@@ -1009,6 +1069,8 @@ def verification_requests(
         if (
             item.get("status") in {"verified", "rejected"}
             or item.get("user_id") != user
+            # A finished content-only review has nothing left for the host to do.
+            or item.get("review_exhausted") and item.get("review_complete") and not item.get("steps")
         ):
             continue
         if not applicable(item) or not runtime._sources_live(
