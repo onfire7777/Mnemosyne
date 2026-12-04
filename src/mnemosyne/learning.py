@@ -613,7 +613,8 @@ class LearningSystem:
         episodes = [row.to_record() for row in trajectories]
         if episodes and all(row.get("status") == "resolved" for row in episodes):
             corrections = [sequence for episode in episodes for sequence in expected_steps(episode)]
-            steps = corrections[0] if corrections else [step for episode in episodes for step in observed_steps(episode)]
+            steps = corrections[0] if corrections else [step for episode in episodes
+                                                    for step in observed_steps(episode, succeeded_only=True)]
         procedure = Procedure(
             tenant_id=lesson.tenant_id, kind="observed_sequence",
             name=f"Procedure for {lesson.failure_signature}", body="\n".join(steps) or lesson.content,

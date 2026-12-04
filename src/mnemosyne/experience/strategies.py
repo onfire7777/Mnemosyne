@@ -149,7 +149,8 @@ def propose_strategies(state, *, limit=8):
         contract = _contract(episode, state["receipts"])
         if not contract or episode.get("status") != "resolved" or (episode.get("reward") or 0) <= 0:
             continue
-        for steps in (observed_steps(episode), portable_observed_steps(episode)[0]):
+        for steps in (observed_steps(episode, succeeded_only=True),
+                      portable_observed_steps(episode, succeeded_only=True)[0]):
             if steps:
                 key = digest([episode.get("tenant_id"), episode.get("user_id"), _shape(contract),
                               [_canonical_workspace_step(step) for step in steps]])

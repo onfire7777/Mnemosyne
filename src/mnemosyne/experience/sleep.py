@@ -457,10 +457,10 @@ def consolidate(runtime, tenant: str) -> dict:
             and episode["reward"] > 0
             and episode["id"] in eligible_episodes
         ]
-        demonstrated = [steps for episode in successes if (steps := observed_steps(episode))]
+        demonstrated = [steps for episode in successes if (steps := observed_steps(episode, succeeded_only=True))]
         if len(demonstrated) >= 2 and (steps := common_sequence(demonstrated)):
             candidates.append(_candidate(task, steps, successes))
-        portable = [portable_observed_steps(episode) for episode in successes]
+        portable = [portable_observed_steps(episode, succeeded_only=True) for episode in successes]
         if (len(portable) >= 2 and all(root for _, root in portable)
                 and len({root for _, root in portable}) >= 2):
             steps = common_sequence([sequence for sequence, _ in portable])

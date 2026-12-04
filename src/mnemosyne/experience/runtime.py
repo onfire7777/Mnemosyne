@@ -546,9 +546,11 @@ class LearningRuntime:
                 continue
             if not self._sources_live(tenant_id, item.get("source_cids", []), user_id):
                 continue
-            from .candidates import applies_to
+            from .candidates import applies_to, bound_to_other_workspace
 
             if not applies_to(item, task, task_scope_query):
+                continue
+            if bound_to_other_workspace(item.get("steps", []), workspace):
                 continue
             if item.get("strategy_contract"):
                 from .strategies import strategy_applies, validated_strategy
