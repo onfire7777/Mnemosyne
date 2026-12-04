@@ -94,6 +94,14 @@ On mem/integration both were re-dumped once more (thin/full and repeated runs id
 union of the merged batches: the three refreshes above plus calibrated abstained confidence,
 query support on untrimmed hit text, echo exclusion and identical-projection collapse.
 
+On w3/belief-semantics both were re-dumped (thin/full identical) for one deliberate change:
+trust tiers 0 and 1 form one revision band, so recency decides between the user's own
+statements. In growth the tier-1 Dakar/Hanoi/Oslo updates now supersede the tier-0 Quito
+instead of being trust_rejected, and forgetting the update that superseded Oslo reopens it
+(reinstated_after_erasure); in conflicts the capture-batch gate now also lists candidate 5 as
+a supersession-rate rejection, which renumbers some assertion ids. No active fact, query hit
+text, score or abstention changed.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
