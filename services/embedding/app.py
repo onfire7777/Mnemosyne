@@ -29,9 +29,11 @@ semantic requirement is that more relevant documents score higher.
 Two execution paths:
 
 * **Real path** (preferred): sentence-transformers / torch.
-  - Embedding model:  ``BAAI/bge-small-en-v1.5`` (384-dim) by default, projected
-    to ``EMBED_DIMS`` via a deterministic, seeded random projection (a real,
-    information-preserving linear map), or ``all-MiniLM-L6-v2``.
+  - Embedding model:  ``BAAI/bge-small-en-v1.5`` (384-dim) by default, or
+    ``all-MiniLM-L6-v2``, lifted to ``EMBED_DIMS`` per ``EMBEDDING_SERVICE_LIFT``:
+    ``pad`` zero-pads (cosine is preserved exactly); ``project`` (the legacy
+    default, kept so existing stores stay in one vector space) applies a seeded
+    random projection, which perturbs cosine and neighbour order.
   - Reranker model:   ``cross-encoder/ms-marco-MiniLM-L-6-v2`` (real
     cross-encoder relevance scoring).
 
@@ -85,6 +87,13 @@ FORCE_FALLBACK: bool = os.environ.get("EMBEDDING_SERVICE_FORCE_FALLBACK", "") no
     "false",
     "False",
 )
+
+#: How a narrower model vector reaches ``EMBED_DIMS``: ``pad`` keeps cosine exact;
+#: ``project`` is the legacy seeded projection. Switching changes the vector space,
+#: so re-embed the store (NULL its embeddings) and re-scope the embedding cache.
+LIFT: str = os.environ.get("EMBEDDING_SERVICE_LIFT", "project").strip().lower()
+if LIFT not in ("pad", "project"):
+    raise ValueError("EMBEDDING_SERVICE_LIFT must be 'pad' or 'project'")
 
 HOST: str = os.environ.get("EMBEDDING_SERVICE_HOST", "127.0.0.1")
 PORT: int = int(os.environ.get("EMBEDDING_SERVICE_PORT", "8000"))
@@ -195,6 +204,7 @@ class Backend:
     embed_model_name: str = DEFAULT_EMBED_MODEL
     rerank_model_name: str = DEFAULT_RERANK_MODEL
     dims: int = EMBED_DIMS
+    lift: str = LIFT
 
     _embed_model: Any = field(default=None, init=False, repr=False)
     _rerank_model: Any = field(default=None, init=False, repr=False)
@@ -220,10 +230,10 @@ class Backend:
             self._backend_kind = "fallback"
 
     def _projection_matrix(self, src_dim: int) -> list[list[float]]:
-        """Deterministic seeded random projection src_dim -> self.dims.
+        """Deterministic seeded random projection src_dim -> self.dims (legacy lift).
 
-        A real, information-preserving linear map (Johnson–Lindenstrauss style)
-        so true model semantics survive the lift to VECTOR(1024). Cached.
+        Johnson–Lindenstrauss style: it only approximately preserves cosine, so
+        neighbour order can change. Kept for stores built with it. Cached.
         """
 
         if self._proj is not None:
@@ -243,6 +253,8 @@ class Backend:
             out = list(vec)
         elif n > self.dims:
             out = list(vec[: self.dims])  # Matryoshka truncation
+        elif self.lift == "pad":
+            out = list(vec) + [0.0] * (self.dims - n)
         else:
             proj = self._projection_matrix(n)
             out = [sum(row[i] * vec[i] for i in range(n)) for row in proj]
@@ -294,6 +306,7 @@ class Backend:
                 "model": self.embed_model_name,
                 "dimensions": self.dims,
                 "backend": self._backend_kind,
+                "lift": self.lift,
             },
             "reranker": {
                 "model": self.rerank_model_name,

@@ -47909,6 +47909,8 @@ class HttpEmbeddingProvider:
     extra_body_json: str | None = None
     # Auto discovery opts in; explicit HTTP providers retain their policy.
     loopback_only: bool = False
+    #: Prepended to stored-document text (E5 ``"passage: "``); queries get only ``query_prefix``.
+    document_prefix: str = ""
 
     def _payload(self, texts: object) -> dict[str, object]:
         payload: dict[str, object] = {"input": texts}
@@ -47924,6 +47926,9 @@ class HttpEmbeddingProvider:
         return payload
 
     def embed(self, text: str) -> list[float]:
+        return self._embed_cached(_with_query_prefix(text, self.document_prefix))
+
+    def _embed_cached(self, text: str) -> list[float]:
         cache_key = _http_embedding_cache_key(self, text)
         if self.cache_size > 0:
             cached = _http_embedding_cache_get(cache_key)
@@ -47932,7 +47937,7 @@ class HttpEmbeddingProvider:
             if cached is not None:
                 _http_embedding_cache_put(cache_key, cached, self.cache_size)
                 return cached
-        normalized = self.embed_sensitive(text)
+        normalized = self._embed_uncached(text)
         if _http_embedding_disk_cache_safe(self, text):
             normalized = _http_embedding_disk_cache_put(
                 self, cache_key, text, normalized, self.cache_size
@@ -47948,11 +47953,18 @@ class HttpEmbeddingProvider:
         admission rule SqliteEngine's A1 embedding cache hardcodes. Engines
         route private-partition content here.
         """
+        return self._embed_uncached(_with_query_prefix(text, self.document_prefix))
+
+    def _embed_uncached(self, text: str) -> list[float]:
+        return _normalize_vector(self.raw_embedding(text), self.dims)
+
+    def raw_embedding(self, text: str) -> list[float]:
+        """The model's response vector before truncation or padding to ``dims``; never cached."""
         response = _post_json(
             self.url, self._payload(text), self.api_key, self.timeout_seconds,
             **({"loopback_only": True} if self.loopback_only else {}),
         )
-        return _normalize_vector(_extract_embedding(response), self.dims)
+        return _extract_embedding(response)
 
     def purge_cache(self) -> None:
         """Drop every cached vector in this provider's scope (memory + disk).
@@ -47991,7 +48003,7 @@ class HttpEmbeddingProvider:
         usable batch shape fall back to per-item ``embed`` calls, so results
         and their order always match the sequential path exactly.
         """
-        items = list(texts)
+        items = [_with_query_prefix(text, self.document_prefix) for text in texts]
         if not items:
             return []
         results: list[list[float] | None] = [None] * len(items)
@@ -48012,7 +48024,7 @@ class HttpEmbeddingProvider:
             return [vector for vector in results if vector is not None]
         if len(missing) == 1:
             index, text, _cache_key = missing[0]
-            results[index] = self.embed(text)
+            results[index] = self._embed_cached(text)
             return [vector for vector in results if vector is not None]
         payload = self._payload([text for _index, text, _cache_key in missing])
         try:
@@ -48023,14 +48035,14 @@ class HttpEmbeddingProvider:
         except _ProviderHttpError as exc:
             if 400 <= exc.code < 500:
                 for index, text, _cache_key in missing:
-                    results[index] = self.embed(text)
+                    results[index] = self._embed_cached(text)
                 return [vector for vector in results if vector is not None]
             raise
         try:
             vectors = _extract_embeddings_batch(response, expected=len(missing))
         except ValueError:
             for index, text, _cache_key in missing:
-                results[index] = self.embed(text)
+                results[index] = self._embed_cached(text)
             return [vector for vector in results if vector is not None]
         for (index, _text, cache_key), vector in zip(missing, vectors, strict=True):
             normalized = _normalize_vector(vector, self.dims)
@@ -48043,7 +48055,7 @@ class HttpEmbeddingProvider:
         return [vector for vector in results if vector is not None]
 
     def embed_query(self, query: str) -> list[float]:
-        return self.embed(_with_query_prefix(query, self.query_prefix))
+        return self._embed_cached(_with_query_prefix(query, self.query_prefix))
 
     def cache_report(self) -> dict[str, object]:
         report: dict[str, object] = {
@@ -49005,6 +49017,8 @@ def retrieval_adapters_from_env(prefix: str = "MNEMOSYNE", *, fresh_local_embedd
             cache_path=os.environ.get(f"{prefix}_EMBEDDING_CACHE_PATH"),
             cache_ttl_seconds=embedding_cache_ttl_seconds,
             cache_scope=os.environ.get(f"{prefix}_EMBEDDING_CACHE_SCOPE", "default"),
+            query_prefix=os.environ.get(f"{prefix}_EMBEDDING_QUERY_PREFIX", "query: "),
+            document_prefix=os.environ.get(f"{prefix}_EMBEDDING_DOCUMENT_PREFIX", ""),
         )
     elif embedding_provider == "auto":
         from mnemosyne.quantized_vectors import discover_local_embedding_provider
