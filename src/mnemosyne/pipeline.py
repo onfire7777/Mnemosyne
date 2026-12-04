@@ -2419,8 +2419,9 @@ def _order_restated_statements(
 ) -> list[Hit]:
     """Serve a plain-language restatement above the statement it replaces.
 
-    Extractor-independent fallback for user evidence with no assertion chain:
-    when two of the owner's statements are both in the top score band and share
+    Extractor-independent fallback for user evidence with no assertion chain
+    (and assertions projected from exactly one such statement): when two of the
+    owner's statements are both in the top score band and share
     a query term, and the later one carries a state-change cue, the later one is
     placed directly above the earlier one and the pair is tagged
     (``earlier_statement_of`` / ``later_statement_of``). Only reorders the
@@ -2434,7 +2435,8 @@ def _order_restated_statements(
         return ordered
     band = [
         h for h in ordered
-        if h.kind == "evidence" and h.metadata.get("actor") == "user"
+        if ((h.kind == "evidence" and h.metadata.get("actor") == "user")
+            or (h.kind == "assertion" and len(h.provenance) == 1 and h.metadata.get("status", "active") == "active"))
         and not h.metadata.get("supersedes") and not h.metadata.get("superseded_by")
         and float(h.score or 0.0) >= top * 0.55
     ]
@@ -2443,14 +2445,16 @@ def _order_restated_statements(
     tenant_id, branch = filt["tenant_id"], filt["branch"]
     cands: list[tuple[Hit, Any, set[str]]] = []
     for h in band:
-        shared = {normalise_query_term(t) for t in tokenize(h.text)} & terms
-        row = ops.get_evidence(tenant_id, h.id, branch) if shared else None
-        if row is not None and getattr(row, "created_at", None) is not None:
+        row = ops.get_evidence(tenant_id, h.id if h.kind == "evidence" else h.provenance[0], branch)
+        if row is None or getattr(row, "created_at", None) is None or row.actor != "user":
+            continue
+        shared = {normalise_query_term(t) for t in tokenize(row.content)} & terms
+        if shared:
             cands.append((h, row, shared))
     earlier_of: dict[str, list[str]] = {}
     later_of: dict[str, list[str]] = {}
     for later, lrow, lterms in cands:
-        if not _STATE_CHANGE_CUE.search(later.text) or _ADDITIVE_CUE.search(later.text):
+        if not _STATE_CHANGE_CUE.search(lrow.content) or _ADDITIVE_CUE.search(lrow.content):
             continue
         for earlier, erow, eterms in cands:
             if (earlier.id != later.id and erow.created_at < lrow.created_at
