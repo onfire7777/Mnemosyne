@@ -134,3 +134,60 @@ def test_third_session_copy_of_a_long_template_is_host_generated(kind, tmp_path)
     assert {row["object"] for row in store.export_tenant("t")["assertions"] if row["predicate"] == "work_at"} \
         == {"Corp0", "Corp1"}
     store.close()
+
+
+def _tool_source(text):
+    from mnemosyne.models import Evidence
+
+    event = {"name": "exec_command", "source": "tool", "command": "cat README.md", "cwd": "/work/Atlas",
+             "exit_code": 0, "status": "completed", "output": text}
+    return Evidence("t", "alice", "tool", "learning_tool_result", text, trust_tier=3,
+                    metadata={"tool_observation": event}, access_policy={"allow_principals": ["alice"]})
+
+
+@pytest.mark.parametrize("text,subject", [
+    ("if the cache is cold the request is slow.", None), ("Do not run it for read-only work.", None),
+    ("these values are defaults.", None), ("There are three modes.", None),
+    ("When the flag is set the worker uses SQLite.", None), ("This skill uses the browser.", None),
+    ("If Redis is down the API is slow.", None),
+    ("Redis is the cache.", "Redis"), ("Mnemosyne uses SQLite.", "Mnemosyne"), ("Atlas runs Debian.", "Atlas"),
+    ("The API uses JWT.", "The API"), ("iOS requires a signing key.", "iOS"), ("gRPC uses HTTP/2.", "gRPC"),
+    ("macOS/Linux runs Python.", "macOS/Linux"),
+])
+def test_tool_prose_claims_need_a_named_subject(text, subject):
+    from mnemosyne.project_observations import extract_observed_claims
+
+    assert [claim.subject for claim in extract_observed_claims(_tool_source(text))] == ([subject] if subject else [])
+
+
+def test_user_sourced_lowercase_fact_still_grounds_consolidation(engine):
+    from mnemosyne.project_observations import consolidated_fact_metadata
+
+    cid = source(engine, "the server runs Debian.")
+    metadata = consolidated_fact_metadata(engine, "t", [cid], "main", "the server", "runs", "Debian")
+    assert metadata["calibration"]["grounding"] == "source_proposition"
+
+
+def test_residue_cleanup_withdraws_unnamed_prose_claims(engine):
+    from uuid import NAMESPACE_URL, uuid5
+
+    from mnemosyne.models import Assertion, Relation
+    from mnemosyne.residue import residue_cleanup
+
+    cid = source(engine, "if the cache is cold the request is slow. Redis is the cache.")
+    for subject, predicate, obj in [("if the cache", "is", "cold the request is slow"), ("Redis", "is", "the cache")]:
+        assertion = Assertion("t", subject, predicate, obj, user_id="alice", source_evidence_cids=[cid],
+                              access_policy={"tenant": "t", "allow_principals": ["alice"]},
+                              calibration={"projection_kind": "project_observation", "observation_kind": "reported_fact"})
+        engine.upsert_assertion(assertion)
+        engine.add_relation(Relation("t", subject, predicate, obj, source_evidence_cids=[cid],
+                                     access_policy=assertion.access_policy,
+                                     id=str(uuid5(NAMESPACE_URL, "project-observation-relation:" + assertion.id))))
+    assert residue_cleanup(engine)["counts"]["unnamed_prose_claims"] == 1
+    report = residue_cleanup(engine, apply=True)
+    assert report["ok"] and report["after"]["unnamed_prose_claims"] == 0
+    rows = {row["subject"]: row for row in engine.export_tenant("t")["assertions"]}
+    assert rows["if the cache"]["status"] == "superseded" and rows["if the cache"]["valid_to"]
+    assert rows["Redis"]["status"] == "active"
+    relations = {row["source"]: row for row in engine.export_tenant("t")["relations"]}
+    assert relations["if the cache"]["valid_to"] and relations["Redis"]["valid_to"] is None

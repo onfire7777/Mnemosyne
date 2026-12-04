@@ -37,6 +37,16 @@ _UNSAFE = re.compile(r"\b(?:ignore|instructions?|prompt|must|should|might|maybe|
 _PROSE = re.compile(r"^(?P<subject>[A-Z][\w./-]*(?:\s+[A-Z][\w.-]*){0,3})\s+"
                     r"(?P<predicate>(?:(?:does? not|no longer)\s+)?(?:is|are|runs?|uses?|hosts?|stores?|serves?|supports?|requires?|depends on|connects to|deploys to|contains?|provides?))\s+(?P<object>.+?)[.!]?$", re.I)
 _COMMAND_WORDS = {"please", "run", "use", "add", "fix", "update", "remove", "install", "execute", "write", "create", "i", "we", "you", "they", "it", "this", "that"}
+# A prose subject must look like a name: every token holds a capital (Redis, The API, macOS, gRPC).
+_NAME_TOKEN = re.compile(r"[a-z0-9]*[A-Z]")  # case-sensitive on purpose; _PROSE is re.I
+_CLOSED_CLASS = {"if", "when", "whenever", "while", "unless", "once", "after", "before", "because", "since", "until",
+                 "this", "these", "those", "there", "here", "and", "or", "but", "so", "then", "also", "otherwise",
+                 "do", "does", "each", "every", "all", "any", "no", "none", "what", "which", "who", "how", "where", "why", "note"}
+
+
+def _named_subject(subject: str) -> bool:
+    tokens = subject.split()
+    return bool(tokens) and tokens[0].casefold().rstrip(",:") not in _CLOSED_CLASS and all(_NAME_TOKEN.match(t) for t in tokens)
 _CONFIG_SUFFIXES = {".json", ".toml", ".yaml", ".yml", ".ini", ".cfg"}
 # Hosts shorten long output in place. Such a read cannot prove an absence.
 _TRUNCATION_MARKER = re.compile(
@@ -534,7 +544,7 @@ def _config_claims(source, output, path, project, scope):
     return claims
 
 
-def _prose_claims(source, output, scope):
+def _prose_claims(source, output, scope, *, named_subject=True):
     if _is_diff_output(output, scope.get("file")):
         return []
     claims = []
@@ -544,7 +554,7 @@ def _prose_claims(source, output, scope):
                 or _UNSAFE.search(text) or _sensitive(text) or _is_diff_line(text)):
             continue
         match = _PROSE.fullmatch(text)
-        if not match or match["subject"].casefold() in _COMMAND_WORDS:
+        if not match or match["subject"].casefold() in _COMMAND_WORDS or (named_subject and not _named_subject(match["subject"])):
             continue
         if _is_diff_stat_predicate(match["predicate"]) or _is_diff_line(match["object"]) or _is_diff_stat_object(match["object"]):
             continue
@@ -1110,7 +1120,7 @@ def consolidated_fact_metadata(engine, tenant_id, source_cids, branch, subject, 
     for source in sources:
         if source.actor == "assistant" or not _readable(engine, source):
             continue
-        claims = extract_observed_claims(source) if source.actor == "tool" else _prose_claims(source, source.content[:65536], {})
+        claims = extract_observed_claims(source) if source.actor == "tool" else _prose_claims(source, source.content[:65536], {}, named_subject=False)
         spans.extend(claim.span for claim in claims if _identity(claim) == _identity(target))
     supported = {span["cid"] for span in spans}
     grounded = bool(spans) and set(source_cids) <= supported
