@@ -239,6 +239,17 @@ def test_prompt_observations_reach_past_the_newest_100_and_recheck_custody(tmp_p
     engine.close()
 
 
+def test_observation_context_cache_keeps_a_bounded_number_of_readers():
+    from mnemosyne.answering import _OBSERVATION_CACHE_KEYS, AnswerReadContext, cached_active_observations
+    from mnemosyne.engine import LocalMemoryEngine
+
+    engine = LocalMemoryEngine()
+    for index in range(_OBSERVATION_CACHE_KEYS + 5):
+        ctx = AnswerReadContext(tenant_id="t", user_id=f"u{index}", role="reader")
+        cached_active_observations(engine, "t", "main", ctx.user_id, ctx.to_filter())
+    assert len(engine._observation_context_cache) == _OBSERVATION_CACHE_KEYS
+
+
 def test_identifier_parts_are_indexed_and_the_fts_prefilter_still_matches_the_full_scan(tmp_path, monkeypatch):
     import mnemosyne.sqlite_engine as sqlite_engine
     from mnemosyne.engine import LocalMemoryEngine

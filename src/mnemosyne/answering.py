@@ -2151,6 +2151,7 @@ def _stored_item_embedding(
 
 
 _ALL_OBSERVATIONS = 1_000_000
+_OBSERVATION_CACHE_KEYS = 16
 
 
 def cached_active_observations(
@@ -2207,6 +2208,12 @@ def cached_active_observations(
             _stored_item_embedding(engine, tenant_id, branch, "observation", obs_id, obs_dict, filt=filt),
         ))
     if watermark is not None and cache is not None:
+        cache.pop(key, None)
+        while len(cache) >= _OBSERVATION_CACHE_KEYS:  # one entry holds a user's every observation
+            try:
+                cache.pop(next(iter(cache)), None)
+            except (RuntimeError, StopIteration):  # another request thread resized it
+                break
         cache[key] = (watermark, prepared)
     return prepared
 
