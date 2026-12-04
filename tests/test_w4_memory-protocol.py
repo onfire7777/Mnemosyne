@@ -131,3 +131,14 @@ def test_tools_list_publishes_annotations_on_every_profile(tmp_path):
             assert not hints["capture"]["readOnlyHint"]
         finally:
             server.close()
+
+
+def test_memory_tool_refused_rename_leaves_no_copy(tools):
+    tools.document_create("t1", "alice", "memories/user.md", "said by the user", source_trust_tier=0)
+    with pytest.raises(MemoryToolError, match="lower-trust"):
+        tools.memory("t1", "alice", command="rename", old_path="/memories/user.md", new_path="/memories/moved.md")
+    record = tools.engine.get_document_record("t1", "alice", "memories/moved.md")
+    assert record is None or record["deleted"]
+    assert "moved.md" not in tools.memory("t1", "alice", command="view", path="/memories")["result"]
+    with pytest.raises(MemoryToolError, match="directory itself"):
+        tools.memory("t1", "alice", command="delete", path="/memories")

@@ -80,6 +80,9 @@ class MemoryToolAdapter:
             self.service.replace(self.write_context, document_id, text, operation_id=op,
                                  expected_revision=expected_revision, actor="assistant")
 
+    def _transaction(self) -> Any:
+        return self.service.engine.source_transaction(self.write_context.tenant_id, self.write_context.branch)
+
     def _files(self, document_id: str) -> list[tuple[str, int, int]]:
         return self.service.list(self.read_context, document_id + "/")
 
@@ -136,13 +139,17 @@ class MemoryToolAdapter:
 
     def delete(self, path: str) -> str:
         document_id = self._id(path)
+        if document_id == ROOT.lstrip("/"):
+            raise MemoryToolError(f"Error: Cannot delete the {ROOT} directory itself")
         view = self.service.get(self.read_context, document_id)
         targets = [(document_id, view.revision)] if view is not None else [
             (name, revision) for name, revision, _ in self._files(document_id)]
         if not targets:
             raise MemoryToolError(f"Error: The path {path} does not exist")
-        for name, revision in targets:
-            self.service.delete(self.write_context, name, operation_id=f"op-{uuid4().hex}", expected_revision=revision)
+        with self._transaction():  # a directory is deleted whole or not at all
+            for name, revision in targets:
+                self.service.delete(self.write_context, name, operation_id=f"op-{uuid4().hex}",
+                                    expected_revision=revision)
         return f"Successfully deleted {path}"
 
     def rename(self, old_path: str, new_path: str) -> str:
@@ -150,9 +157,10 @@ class MemoryToolAdapter:
         new_id = self._id(new_path)
         if self.service.get(self.read_context, new_id) is not None or self._files(new_id):
             raise MemoryToolError(f"Error: The destination {new_path} already exists")
-        self._write(new_id, view.content, None)
-        self.service.delete(self.write_context, view.document_id, operation_id=f"op-{uuid4().hex}",
-                            expected_revision=view.revision)
+        with self._transaction():  # a refused delete of the old path must not leave the new copy
+            self._write(new_id, view.content, None)
+            self.service.delete(self.write_context, view.document_id, operation_id=f"op-{uuid4().hex}",
+                                expected_revision=view.revision)
         return f"Successfully renamed {old_path} to {new_path}"
 
 
