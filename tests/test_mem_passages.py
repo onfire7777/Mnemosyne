@@ -1,0 +1,57 @@
+"""Focused regressions for the passages batch (ranking, relevance floor, graph cache, windows)."""
+
+from __future__ import annotations
+
+from mnemosyne.models import Hit
+from mnemosyne.passages import rank_passages
+
+
+def _passage(hit_id: str, text: str, created_at: str) -> Hit:
+    return Hit(
+        id=hit_id,
+        kind="evidence",
+        tenant_id="tenant-test",
+        branch="main",
+        text=text,
+        score=0.0,
+        channel="evidence",
+        metadata={"source_type": "session", "_candidate_created_at": created_at},
+    )
+
+
+_UNRELATED = [
+    "Booked the dentist appointment for next Thursday morning.",
+    "The sourdough starter needs feeding twice a day in summer.",
+    "Renewed the car insurance and saved the policy document.",
+    "Planted tomatoes and basil along the south fence.",
+    "The book club picked a historical novel for April.",
+    "Replaced the bicycle chain and adjusted the rear brake.",
+    "Paid the quarterly water bill online.",
+    "Ordered new running shoes in a half size larger.",
+]
+
+
+def test_newer_same_topic_chatter_does_not_outrank_the_older_answer() -> None:
+    answer = _passage(
+        "answer",
+        "The router admin password for the garage network is on a card taped under the workbench drawer.",
+        "2024-01-05T10:00:00+00:00",
+    )
+    # Newer notes on the same topic that lack the question's distinguishing term (password).
+    chatter = [
+        _passage("c1", "Rebooted the garage network router from its admin page after the storm.", "2024-06-01T10:00:00+00:00"),
+        _passage("c2", "The garage network router admin page shows a stronger signal since I moved it higher.", "2024-06-20T10:00:00+00:00"),
+        _passage("c3", "Updated the garage network router firmware from the admin page overnight.", "2024-07-10T10:00:00+00:00"),
+    ]
+    other = [_passage(f"o{i}", text, f"2024-03-{i + 10}T10:00:00+00:00") for i, text in enumerate(_UNRELATED)]
+    ranked = rank_passages(
+        object(), "Where is the router admin password for the garage network?", [answer, *chatter, *other], k=5
+    )
+    assert ranked[0].id == "answer"
+
+
+def test_same_coverage_update_still_surfaces_newest_first() -> None:
+    older = _passage("old", "I swim laps every Tuesday and Thursday at the community pool.", "2023-01-10T10:00:00+00:00")
+    newer = _passage("new", "I swim laps at the community pool only on the first Sunday of each month.", "2023-06-15T10:00:00+00:00")
+    ranked = rank_passages(object(), "How often do I swim laps at the community pool?", [older, newer], k=2)
+    assert [hit.id for hit in ranked] == ["new", "old"]

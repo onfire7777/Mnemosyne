@@ -1796,11 +1796,8 @@ def rank_passages(
     ):
         top_sc = max(final_scores.values())
         if top_sc > 0.0:
-            tie_ratio = (
-                0.42
-                if (is_currency_kw or is_update_intent or is_current_intent)
-                else 0.72
-            )
+            currency_route = is_currency_kw or is_update_intent or is_current_intent
+            tie_ratio = 0.42 if currency_route else 0.72
             q_tokens = {
                 _stem_passage_token(t)
                 for t in tokenize(query.lower())
@@ -1829,9 +1826,17 @@ def rank_passages(
                             len(overlap) >= 2
                             and dts[a] > dts[b]
                             and base_scores[a] >= base_scores[b] * tie_ratio
+                            # Default route: a newer version answers the same question, so it
+                            # covers at least the question terms the older passage covers.
+                            and (
+                                currency_route
+                                or len(cand_tokens[a]) >= len(cand_tokens[b])
+                            )
                         ):
+                            # Default route: land just above b; never leapfrog passages between.
                             final_scores[a] = max(
-                                final_scores[a], base_scores[b] * 1.05
+                                final_scores[a],
+                                base_scores[b] * (1.05 if currency_route else 1.001),
                             )
 
     ranked = sorted(
