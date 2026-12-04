@@ -27,6 +27,7 @@ from mnemosyne.access_policy import (
     apply_statement_redactions,
     apply_text_redactions,
     effective_max_sensitivity,
+    filter_export_for_context,
     may_embed_item,
     may_read_item,
     may_use_stored_embedding,
@@ -5568,7 +5569,32 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             filt.get("max_trust_tier", filt.get("min_trust_tier", default_max_trust))
         )
         max_sensitivity = effective_max_sensitivity(filt, self.policy.max_sensitivity)
-        snapshot = self.export_tenant_filtered(tenant_id, filt)
+        # Evidence-only keyset scan of this branch: the filter's evidence pass reads
+        # nothing else, so exporting assertions, relations and logs was pure cost.
+        rows: list[dict[str, Any]] = []
+        after = ""
+        while True:
+            chunk = self.knowledge_source_batch(
+                tenant_id, branch, collection="evidence", after=after, limit=4096
+            )
+            rows.extend(row for row in chunk if not row.get("erased"))
+            if len(chunk) < 4096:
+                break
+            after = chunk[-1]["cid"]
+        context = {**dict(filt or {}), "tenant_id": tenant_id}
+        snapshot = filter_export_for_context(
+            {"tenant_id": tenant_id, "evidence": rows},
+            context,
+            policy_max_sensitivity=self.policy.max_sensitivity,
+            evidence_gate=lambda row: derived_evidence_readable(
+                self,
+                row,
+                tenant_id=tenant_id,
+                branch=str(row.get("branch") or "main"),
+                filt=context,
+                policy=self.policy,
+            ),
+        )
         candidates = [
             Hit(
                 id=row["cid"],
@@ -11254,6 +11280,33 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 rows = cur.fetchall()
         return [(_row_to_assertion(row) if collection == "assertions" else
                  _row_to_evidence(row, bytes(row["cid"]).hex())).to_dict() for row in rows]
+
+    def scoped_relation_ids(self, tenant_id: str, branch: str) -> set[str]:
+        """Branch relation ids for capture-time formation, without a tenant export."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._mental_model_connection(tenant_id) as conn:
+            with conn.cursor() as cur:
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    "SELECT id::text FROM relations WHERE tenant_id = %s AND branch = %s",
+                    (db_tenant_id, branch),
+                )
+                return {row[0] for row in cur.fetchall()}
+
+    def scoped_user_evidence(self, tenant_id: str, branch: str, user_id: str) -> list[dict[str, Any]]:
+        """Unerased user-actor evidence of one user, same row shape as the export."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._mental_model_connection(tenant_id) as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    "SELECT e.*, t.name AS tenant_name FROM evidence e "
+                    "JOIN tenants t ON t.id = e.tenant_id WHERE e.tenant_id = %s AND e.branch = %s "
+                    "AND e.user_id = %s AND e.actor = 'user' AND e.erased = false",
+                    (db_tenant_id, branch, _stable_uuid("user", user_id)),
+                )
+                rows = cur.fetchall()
+        return [_row_to_evidence(row, _bytes_to_cid(row["cid"])).to_dict() for row in rows]
 
     def knowledge_page_create(
         self,
