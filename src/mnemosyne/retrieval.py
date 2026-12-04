@@ -71,6 +71,7 @@ from mnemosyne.policy import OperatingPolicy
 from mnemosyne.security import TrustTier, sanitize_retrieved_text, trust_weight
 from mnemosyne.text import (
     _BM25_IRREGULAR_STEMS,
+    CJK_RUN_RE,
     TAXONOMIC_EXPANSIONS,
     bm25_lexical_scan,
     cosine,
@@ -25179,6 +25180,24 @@ def _numeral_extras(text: str) -> list[str]:
     return out
 
 
+_CJK_QUESTION_WORDS_RE = re.compile(
+    "为什么|為什麼|什么|甚麼|哪里|哪裡|哪儿|哪个|哪個|多少|怎么|怎麼|哪|谁|誰|几|幾|吗|嗎|呢|是"
+    "|ですか|ますか|どこ|いつ|どう|どれ|どの|なぜ|何|か"
+    "|어떻게|무슨|무엇|어디|언제|누구|어느|뭐|몇|왜"
+)
+_HANGUL_TRAILING_PARTICLE_RE = re.compile(r"(?<=[\uac00-\ud7af])(?:에서|이야|은|는|이|가|을|를|의|에|도|와|과|야|요)$")
+
+
+def _cjk_query_terms(query: str) -> list[str]:
+    """Content terms of CJK query runs (tokenize() emits one character per CJK token):
+    single characters or adjacent bigrams, after dropping question words and Korean particles."""
+    out: list[str] = []
+    for word in _CJK_QUESTION_WORDS_RE.sub(" ", query).split():
+        for run in CJK_RUN_RE.findall(_HANGUL_TRAILING_PARTICLE_RE.sub("", word)):
+            out.extend([run] if len(run) == 1 else [run[i:i + 2] for i in range(len(run) - 1)])
+    return [t for t in dict.fromkeys(out) if not re.fullmatch(r"[\u3040-\u309f]+", t)]
+
+
 def _compute_query_support(
     query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()
 ) -> dict[str, Any]:
@@ -25223,6 +25242,9 @@ def _compute_query_support(
                     and len(t) >= 3 and len(toks[idx_t + 1]) >= 3
                     and t not in QUERY_SUPPORT_STOPWORDS and toks[idx_t + 1] not in QUERY_SUPPORT_STOPWORDS):
                 out.extend(_normalise_token_variants(t + toks[idx_t + 1]))
+        for run in CJK_RUN_RE.findall(text):
+            out.extend(run)
+            out.extend(run[i:i + 2] for i in range(len(run) - 1))
         # Identifier parts ("API_PORT", "retry.maxAttempts") also ground plain words.
         # Alphabetic parts only, so "3.14", "v1.2" or "10:30" never ground a number.
         for raw in re.findall(r"[A-Za-z0-9_./:]+", text):
@@ -30416,6 +30438,11 @@ def _compute_query_support(
             for _pt in _pair_terms:
                 if term_weights[_pt] < _req_wh_w:
                     term_weights[_pt] = _req_wh_w
+
+    for term in _cjk_query_terms(query):
+        if term not in query_terms:
+            query_terms.append(term)
+            term_weights[term] = 1.0
 
     if not query_terms:
         # Fallback to minimal stopwords if all query terms are conversational stopwords

@@ -39,6 +39,7 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_:+./-]*")
 # shortcut: kana/han/hangul are one token per character, and Thai/Indic/vocalised-Arabic words
 # split at combining signs; upgrade to bigrams or a segmenter if precision matters.
 _CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
+CJK_RUN_RE = re.compile(f"[{_CJK}]+")
 # (?=\w) keeps punctuation inside the kana block ("\u30fb") from becoming a token
 _UNICODE_TOKEN_RE = re.compile(rf"(?=\w)[{_CJK}]|[^\W{_CJK}](?:[^\W{_CJK}]|[:+./-])*")
 _ACCENT_RE = re.compile("(?<=[a-z])[\u0300-\u036f]+")  # Latin only: Cyrillic й is not и

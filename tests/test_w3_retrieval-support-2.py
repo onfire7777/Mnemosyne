@@ -130,3 +130,37 @@ def test_compound_spellings_ground_each_other(query: str, hit_text: str) -> None
 )
 def test_compound_join_needs_exact_parts(query: str, hit_text: str) -> None:
     assert query_support(query, _hits(hit_text))["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text", "supported"),
+    [
+        ("我姐姐在哪里工作？", "我姐姐在一家医院工作，她是护士。", True),
+        ("我哥哥在哪里工作？", "我姐姐在一家医院工作，她是护士。", False),
+        ("我的狗叫什么名字？", "我的猫叫小白。", False),
+        ("私の車は何色ですか？", "私の車は赤いです。", True),
+        ("私の自転車は何色ですか？", "私の車は赤いです。", False),
+        ("내 고양이 이름이 뭐야?", "내 고양이 이름은 나비야.", True),
+        ("내 자동차는 무슨 색이야?", "내 고양이 이름은 나비야.", False),
+        ("Kubernetes集群在哪个区域？", "Kubernetes集群部署在东京区域。", True),
+        ("Kubernetes集群在哪个区域？", "Postgres数据库部署在东京区域。", False),
+        ("Where does my brother work?", "My sister works at a hospital as a nurse.", False),
+    ],
+)
+def test_cjk_questions_are_gated_by_support(query: str, hit_text: str, supported: bool) -> None:
+    report = query_support(query, _hits(hit_text))
+    assert report["query_terms"]
+    assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+def test_cjk_near_miss_abstains_end_to_end() -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    for content in ("我姐姐在一家医院工作，她是护士。", "我的猫叫小白。"):
+        engine.append_evidence(Evidence(tenant_id="t", branch="main", user_id="u", actor="user",
+                                        source_type="conversation", content=content, metadata={}))
+    assert engine.retrieve("我哥哥在哪里工作？", tenant_id="t", record_access=False).abstained
+    assert not engine.retrieve("我姐姐在哪里工作？", tenant_id="t", record_access=False).abstained
+    engine.close()
