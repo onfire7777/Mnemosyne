@@ -67,8 +67,11 @@ When no grounded reader is configured at all (no provider factory and neither
 set), reflection runs the same multi-hop assembly with the built-in extractive
 decomposer and returns `mode: "evidence_pack"` instead of an answer: `answer` is
 empty, `claims` is empty, and `evidence_pack` holds `text` (one dated line per
-authorized record, oldest first, with short citation handles), `items`,
-`citation_map` (handle to full CID), `truncated`, and `omitted`. The pack holds
+authorized record, oldest first, with short citation handles; a long record
+gets up to three non-overlapping windows around the question's terms, each on
+its own line with the same handle), `items`, `citation_map` (handle to full
+CID), `truncated`, and `omitted` (records the evidence or character budget left
+out of assembly, plus windows the pack's byte budget left out). The pack holds
 only windows the caller is already authorized to read, the same scope `search`
 returns; the calling model does the reading and counting. `abstained` is true
 only when no authorized evidence was found.

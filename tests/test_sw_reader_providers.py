@@ -40,3 +40,65 @@ def test_answer_runs_two_deep_retrievals_per_query_and_assemble_keeps_its_replay
     queries.clear()
     assert not orchestrator.assemble(request).abstained
     assert len(queries) == 2 * len(set(queries))  # public assemble still replays
+
+
+def _chat_engine(contents: list[str]):
+    from datetime import UTC, datetime
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    for index, content in enumerate(contents):
+        engine.append_evidence(
+            Evidence(
+                tenant_id="tenant-a", user_id="user-a", actor="user", source_type="chat",
+                source_identity="chat-source", session_id=f"s{index}",
+                created_at=datetime(2026, 7, 1 + index, tzinfo=UTC), content=content,
+                metadata={"episode": {"session_id": f"s{index}", "source_identity": "chat-source", "turn_index": 0}},
+                access_policy={"tenant": "tenant-a", "allow_principals": ["user-a"], "purposes": ["support"]},
+            )
+        )
+    return engine
+
+
+def _filler(seed: int, sentences: int) -> str:
+    words = "the river walked morning coffee table window garden paper music quiet street lamp bridge city".split()
+    return " ".join(
+        " ".join(words[(seed + i * 7 + j * 3) % len(words)] for j in range(12)).capitalize() + "."
+        for i in range(sentences)
+    )
+
+
+def test_evidence_pack_gives_a_long_record_up_to_three_cited_windows_and_exact_truncation() -> None:
+    from mnemosyne.answering import AnswerLimits, reflect_evidence_pack
+
+    passages = [
+        "My sister Clara adopted a beagle named Biscuit.",
+        "Clara later said the beagle Biscuit loves the beach.",
+        "In June Clara entered Biscuit the beagle in a dog show.",
+    ]
+    long_record = " ".join(
+        [_filler(1, 40), passages[0], _filler(2, 60), passages[1], _filler(3, 60), passages[2], _filler(4, 40)]
+    )
+    engine = _chat_engine([long_record, *(_filler(i, 3) for i in range(5, 9))])
+    pack = reflect_evidence_pack(
+        engine, AnswerRequest(question="What do I know about Clara's beagle Biscuit?", context=_context())
+    )["evidence_pack"]
+    for passage in passages:
+        assert passage in pack["text"]
+    cids = {item["id"].split("@")[0] for item in pack["items"] if "Biscuit" in " ".join(item.get("text", "").split())}
+    assert len(cids) == 1 and len(pack["citation_map"]) == 5
+    assert len(pack["text"]) <= AnswerLimits().max_characters
+    assert pack["truncated"] is False and pack["omitted"] == 0
+
+    visits = [f"I visited the aquarium with Mo on trip {n}." for n in range(6)]
+    pack = reflect_evidence_pack(
+        _chat_engine(visits),
+        AnswerRequest(question="How many times did I visit the aquarium?", context=_context()),
+        limits=AnswerLimits(max_evidence=4),
+    )
+    admitted = {cid for hop in pack["hops"] for cid in hop["retrieved_cids"]}
+    assert 0 < len(admitted) <= 4
+    assert pack["evidence_pack"]["truncated"] is True
+    assert pack["evidence_pack"]["omitted"] == len(visits) - len(admitted)

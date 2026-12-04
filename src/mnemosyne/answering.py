@@ -737,6 +737,8 @@ class GroundedAnswer:
     failure_kind: GroundedFailureKind | None = None
     # Reader claims dropped because their quotes could not be grounded.
     dropped_claims: int = 0
+    # Authorized ranked rows the evidence/character budgets left out.
+    omitted_evidence: int = 0
 
 
 class QueryDecomposer(Protocol):
@@ -1098,6 +1100,7 @@ class GroundedAnswerOrchestrator:
         hop_maps: list[dict[str, dict[str, Any]]] = []
         cid_hop: dict[str, int] = {}
         hops: list[AnswerHop] = []
+        left_out: set[str] = set()
         for hop_index in range(self.limits.max_hops):
             fresh_queries = tuple(
                 query for query in queries if _comparison(query) not in seen_queries
@@ -1108,7 +1111,7 @@ class GroundedAnswerOrchestrator:
                 raise ValueError("query budget exceeded")
             seen_queries.update(_comparison(query) for query in fresh_queries)
             current, channels = self._admit_hop(
-                fresh_queries, request.context, authorized, hop_index
+                fresh_queries, request.context, authorized, hop_index, left_out
             )
             hop_maps.append(current)
             for cid, row in current.items():
@@ -1191,6 +1194,7 @@ class GroundedAnswerOrchestrator:
             episodes=episodes,
             trace=AnswerTrace(tuple(hops), fingerprint),
             abstained=False,
+            omitted_evidence=len(left_out - authorized.keys()),
         )
 
     def _admit_hop(
@@ -1199,6 +1203,7 @@ class GroundedAnswerOrchestrator:
         context: AnswerReadContext,
         prior: Mapping[str, Mapping[str, Any]],
         hop_index: int,
+        left_out: set[str] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], set[str]]:
         """Retrieve, authorize and admit one hop's rows in rank order within budget.
 
@@ -1238,9 +1243,13 @@ class GroundedAnswerOrchestrator:
             if cid in prior:
                 current[cid] = row
                 continue
-            if new_rows >= cap or admitted >= self.limits.max_evidence:
-                continue
-            if characters + len(row["content"]) > self.limits.max_characters:
+            if (
+                new_rows >= cap
+                or admitted >= self.limits.max_evidence
+                or characters + len(row["content"]) > self.limits.max_characters
+            ):
+                if left_out is not None:
+                    left_out.add(cid)
                 continue
             current[cid] = row
             new_rows += 1
@@ -2262,6 +2271,29 @@ def _concise_query_span(
     head = content[:max_chars].strip() or content[:max_chars]
     actual_s = max(0, content.find(head))
     return actual_s, actual_s + len(head), content[actual_s : actual_s + len(head)]
+
+
+def _query_windows(
+    content: str, q_terms: set[str], *, max_windows: int = 3, max_chars: int = 480
+) -> list[tuple[int, int, str]]:
+    """Up to max_windows non-overlapping query-centred windows, in source order."""
+    windows = [_concise_query_span(content, q_terms, max_chars=max_chars)]
+    if len(content) <= max_chars or not q_terms & _query_substantive_terms(windows[0][2]):
+        return windows
+    while len(windows) < max_windows:
+        best: tuple[int, int, int, str] | None = None
+        bounds = [0, *(edge for start, end, _ in sorted(windows) for edge in (start, end)), len(content)]
+        for left, right in zip(bounds[::2], bounds[1::2]):
+            if not content[left:right].strip():
+                continue
+            start, end, text = _concise_query_span(content[left:right], q_terms, max_chars=max_chars)
+            overlap = len(q_terms & _query_substantive_terms(text))
+            if overlap and (best is None or overlap > best[0]):
+                best = (overlap, left + start, left + end, text)
+        if best is None:
+            break
+        windows.append(best[1:])
+    return sorted(windows)
 
 
 # Lexical admission is only a prefilter; cap what each layer hands to the reader.
@@ -3359,42 +3391,43 @@ def reflect_evidence_pack(
     rows = []
     for row in sorted(assembled.evidence, key=lambda row: (_when(row), row.cid)):
         # Window within the already-authorized content only; a projection-bounded
-        # row is never re-hydrated from its whole source here.
-        _, _, window = _concise_query_span(row.content, q_terms)
-        rows.append(
-            {
-                "id": row.cid,
-                "kind": "evidence",
-                "text": window,
-                "actor": row.actor,
-                "created_at": row.created_at,
-                "valid_from": row.valid_from,
-                "valid_to": row.valid_to,
-                "provenance": [row.cid],
-                "metadata": {
-                    "memory_type": "evidence",
+        # row is never re-hydrated from its whole source here. Extra windows of a
+        # long record get their own item id but cite the same CID.
+        for index, (start, _, window) in enumerate(_query_windows(row.content, q_terms)):
+            rows.append(
+                {
+                    "id": row.cid if index == 0 else f"{row.cid}@{row.content_start + start}",
+                    "kind": "evidence",
+                    "text": window,
                     "actor": row.actor,
                     "created_at": row.created_at,
                     "valid_from": row.valid_from,
                     "valid_to": row.valid_to,
-                },
-            }
-        )
+                    "provenance": [row.cid],
+                    "metadata": {
+                        "memory_type": "evidence",
+                        "actor": row.actor,
+                        "created_at": row.created_at,
+                        "valid_from": row.valid_from,
+                        "valid_to": row.valid_to,
+                    },
+                }
+            )
     compiled = compile_retrieved_context(
         request.question,
         hits=rows,
-        max_items=limits.max_evidence,
+        max_items=len(rows),
         max_bytes=limits.max_characters,
     )
-    omitted = len(rows) - int(compiled["item_count"])
+    # Records assembly left out of its budgets, plus windows the byte budget left out.
+    omitted = assembled.omitted_evidence + len(rows) - int(compiled["item_count"])
     result = public_grounded_answer(assembled, {})
     result["mode"] = "evidence_pack"
     result["evidence_pack"] = {
         "text": compiled["text"],
         "items": compiled["items"],
         "citation_map": compiled["citation_map"],
-        # shortcut: assembly does not report rows it left out, so reaching the evidence cap counts as truncated
-        "truncated": omitted > 0 or len(rows) >= limits.max_evidence,
+        "truncated": omitted > 0,
         "omitted": omitted,
     }
     return result
@@ -3432,28 +3465,6 @@ class AgenticReflectResult:
     compiled_context: dict[str, Any]
     custody_verified: bool
     iterations: int
-
-    def to_public_dict(
-        self,
-        disclosure: dict[str, object] | None = None,
-        *,
-        include_derivation: bool = True,
-    ) -> dict[str, Any]:
-        payload = dict(
-            public_grounded_answer(
-                self.answer,
-                disclosure or {},
-                include_derivation=include_derivation,
-            )
-        )
-        payload["agentic_reflect"] = {
-            "resolved_layer": self.resolved_layer,
-            "iterations": self.iterations,
-            "custody_verified": self.custody_verified,
-            "steps": [step.to_dict() for step in self.steps],
-        }
-        payload["compiled_context"] = self.compiled_context
-        return payload
 
 
 class AgenticReflectController:
