@@ -4526,16 +4526,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     FROM evidence e
                     WHERE tenant_id = %s AND branch = %s AND erased = false
                       AND retired_at IS NULL AND embedding IS NOT NULL AND modality = 'text'
-                      AND char_length(content) >= %s
                       AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
-                      AND NOT EXISTS (
+                      -- octet_length reads the TOAST header only; CASE keeps char_length (a
+                      -- detoast) off rows already segmented, so a tick does not reread them.
+                      AND octet_length(content) >= %s
+                      AND CASE WHEN EXISTS (
                         SELECT 1 FROM evidence_segment_vectors s
                         WHERE s.tenant_id = e.tenant_id AND s.branch = e.branch AND s.cid = e.cid
-                      )
+                      ) THEN false ELSE char_length(content) >= %s END
                     ORDER BY encode(cid, 'hex') < %s, cid ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, SEGMENT_MIN_CHARS, start, cap * 2),
+                    (db_tenant_id, branch, SEGMENT_MIN_CHARS, SEGMENT_MIN_CHARS, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(seg_targets) >= cap:

@@ -3949,9 +3949,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT cid, user_id, source_type, sensitivity, access_policy, metadata "
                 "FROM evidence e WHERE tenant_id = ? AND branch = ? AND erased = 0 "
                 "AND retired_at IS NULL AND embedding IS NOT NULL AND modality = 'text' "
-                f"AND length(content) >= ? AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} "
-                "AND NOT EXISTS (SELECT 1 FROM evidence_segment_vectors s WHERE s.tenant_id = e.tenant_id "
-                "AND s.branch = e.branch AND s.cid = e.cid) ORDER BY cid < ?, cid",
+                f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} "
+                # CASE, not AND: rows already segmented never load their (long) text each tick.
+                "AND CASE WHEN EXISTS (SELECT 1 FROM evidence_segment_vectors s WHERE s.tenant_id = e.tenant_id "
+                "AND s.branch = e.branch AND s.cid = e.cid) THEN 0 ELSE length(content) >= ? END "
+                "ORDER BY cid < ?, cid",
                 (tenant_id, branch, SEGMENT_MIN_CHARS, start),
             ):
                 if len(seg_targets) >= cap:
