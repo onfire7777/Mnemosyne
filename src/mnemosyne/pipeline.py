@@ -1408,6 +1408,24 @@ def _hit_window_bounds(
     return moment.astimezone(timezone.utc), until.astimezone(timezone.utc)
 
 
+def _recorded_secondary_bounds(
+    hit: Hit, window: TimeWindow, times: Mapping[str, datetime], start: datetime, end: datetime, bare_happen: bool,
+) -> tuple[datetime, datetime] | None:
+    """A record naming another date ("booked flights for March 3") still reports an act done when recorded."""
+    recorded = times.get(hit.id)
+    anchors = _hit_temporal_anchor_dates(hit)
+    if (
+        window.axis != "event" or bare_happen or hit.kind != "evidence" or recorded is None
+        or _event_time_interval(hit) is not None or not anchors
+    ):
+        return None
+    recorded = (recorded if recorded.tzinfo else recorded.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    # A record that names its own day ("renewed on 2026-09-30") is dated by that anchor in the asked zone.
+    if any(abs((anchor - recorded.date()).days) <= 1 for anchor in anchors):
+        return None
+    return (recorded, recorded) if start <= recorded < end else None
+
+
 def _filter_aux_hits_for_window(
     ops: RetrievalPipelineOps,
     hits: Sequence[Hit],
@@ -1448,6 +1466,9 @@ def _filter_aux_hits_for_window(
             continue
         moment, until = bounds
         matches = start <= moment < end if moment == until else moment < end and until > start
+        recorded_bounds = None if matches else _recorded_secondary_bounds(hit, window, times, start, end, bare_happen)
+        if recorded_bounds is not None:
+            (moment, until), matches = recorded_bounds, True
         if matches:
             meta: dict[str, Any] = {
                 **hit.metadata,
@@ -1455,6 +1476,7 @@ def _filter_aux_hits_for_window(
                     "axis": window.axis,
                     "start": moment.isoformat(),
                     "end": until.isoformat(),
+                    **({"basis": "recorded"} if recorded_bounds is not None else {}),
                 },
             }
             if allow_fallback:
@@ -1586,6 +1608,7 @@ def _time_window_route(
     # only score the full corpus if soft temporal fallback is genuinely needed.
     in_window_candidates: list[Hit] = []
     in_window_bounds: dict[str, tuple[datetime, datetime]] = {}
+    recorded_only: set[str] = set()
     for hit in candidates:
         bounds = _hit_window_bounds(hit, window, times, bare_happen=bare_happen)
         if bounds is None:
@@ -1597,6 +1620,10 @@ def _time_window_route(
         if matches:
             in_window_candidates.append(hit)
             in_window_bounds[hit.id] = (moment, until)
+        elif (recorded_bounds := _recorded_secondary_bounds(hit, window, times, start, end, bare_happen)):
+            in_window_candidates.append(hit)
+            in_window_bounds[hit.id] = recorded_bounds
+            recorded_only.add(hit.id)
 
     def _rank_subset(subset: list[Hit]) -> list[Hit]:
         if not subset:
@@ -1626,12 +1653,16 @@ def _time_window_route(
         moment, until = in_window_bounds[hit.id]
         hit = replace(hit, metadata={**hit.metadata, "temporal_match": {
             "axis": window.axis, "start": moment.isoformat(), "end": until.isoformat(),
+            **({"basis": "recorded"} if hit.id in recorded_only else {}),
         }})
         if date_only and (speaker is None or hit.metadata.get("actor") == speaker):
             # A known authorized time match is the retrieval signal for a date-only
             # question. Topic questions still need their own lexical/semantic support.
             hit = replace(hit, score=1.0, channel=hit.channel + "+time-window")
         inside.append((moment, hit))
+    if date_only:
+        # A memory's own event date outranks a record that only happened to be written in the span.
+        inside.sort(key=lambda item: item[1].id in recorded_only)
 
     if re.search(r"\b(first|earliest)\b", question):
         if not date_only and inside:

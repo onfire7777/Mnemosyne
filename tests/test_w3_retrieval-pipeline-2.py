@@ -84,3 +84,34 @@ def test_a_question_inside_a_task_prompt_is_ranked_on_its_own(tools):
     assert {_rank(both, "beagle"), _rank(both, "Priya")} == {1, 2}
     assert _rank(tools.search("t", "I moved for the new job. Where do I live now?", user_id="u"), "Lisbon") <= 3
     assert tools.search("t", WRAPPED.format(q="What is my blood type?"), user_id="u")["abstained"]
+
+
+def test_a_record_naming_another_date_still_counts_for_the_day_it_was_made():
+    engine = LocalMemoryEngine()
+    day = datetime(2026, 11, 24, 15, tzinfo=UTC)
+    made_that_day = [
+        "I booked flights to Rome for March 3.",
+        "I scheduled the dentist for next Tuesday.",
+        "I paid the electricity bill due on November 1.",
+        "I went for a run along the river.",
+    ]
+    for text in made_that_day:
+        _append(engine, text, created_at=day, source_type="chat")
+    _append(engine, "I booked a table at the Thai place.", created_at=datetime(2026, 11, 20, 15, tzinfo=UTC),
+            source_type="chat")
+    filt = {"evaluated_at": "2026-11-25T12:00:00+00:00", "query_timezone": "UTC"}
+    for question in ("What did I do yesterday?", "What did I book yesterday?"):
+        result = engine.retrieve(question, "t", record_access=False, filt=filt)
+        assert {h.text for h in result.hits} == set(made_that_day)
+        assert not result.abstained
+        assert {h.metadata["temporal_match"].get("basis") for h in result.hits} == {"recorded", None}
+    # "When did it happen" stays on the date the memory names.
+    from mnemosyne.pipeline import _recorded_secondary_bounds
+    from mnemosyne.retrieval import TimeWindow
+
+    window = TimeWindow(axis="event", label="yesterday", start=datetime(2026, 11, 24, tzinfo=UTC),
+                        end=datetime(2026, 11, 25, tzinfo=UTC), rest="")
+    hit = next(h for h in result.hits if "Rome" in h.text)
+    times = {hit.id: day}
+    assert _recorded_secondary_bounds(hit, window, times, window.start, window.end, False) == (day, day)
+    assert _recorded_secondary_bounds(hit, window, times, window.start, window.end, True) is None
