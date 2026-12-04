@@ -1208,6 +1208,9 @@ class GroundedAnswerOrchestrator:
                 filt={**context.to_filter(), "query_mode": "passages", "include_synthesized": False},
                 record_access=False,
             )
+        if result.abstained and result.explain.get("reality_monitoring", {}).get("ungrounded_only"):
+            # Only self-generated text (e.g. an agent reply) matched: it grounds nothing, so it adds no evidence.
+            return set(), set()
         if result.abstained:
             # Incomplete first-hop coverage is exactly why a decomposer needs
             # another hop. Keep hard grounding gates, but defer answerability

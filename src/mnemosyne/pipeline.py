@@ -919,6 +919,70 @@ def _fit_budget_packed(
     return ops._fit_budget(packed, budget)
 
 
+#: Token cap for the partner turn attached to a conversation-turn hit.
+PAIRED_TURN_MAX_TOKENS = 200
+
+
+def _attach_paired_turns(
+    ops: RetrievalPipelineOps,
+    hits: list[Hit],
+    *,
+    tenant_id: str,
+    branch: str,
+    filt: Mapping[str, Any],
+    policy: OperatingPolicy,
+    budget: int,
+    used: int,
+    query: str = "",
+) -> int:
+    """Attach a turn hit's linked question or reply as data; it never ranks or supports.
+
+    The partner passes the same read gate as a cited source (trust ceiling,
+    sensitivity, access policy, erasure, quarantine) and counts against the budget.
+    """
+    from mnemosyne.retrieval import _item_field, projection_sources_readable
+
+    present = {hit.id for hit in hits if hit.kind == "evidence"}
+    for hit in hits:
+        if hit.kind != "evidence" or hit.metadata.get("source_type") != "learning_turn":
+            continue
+        row = ops.get_evidence(tenant_id, hit.id, branch)
+        meta = (_item_field(row, "metadata") or {}) if row is not None else {}
+        partner_cid = meta.get("reply_cid") or meta.get("reply_to_cid")
+        if not isinstance(partner_cid, str) or partner_cid in present:
+            continue
+        if not projection_sources_readable(
+            ops, [partner_cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=policy
+        ):
+            continue
+        partner = ops.get_evidence(tenant_id, partner_cid, branch)
+        if partner is None:
+            continue
+        trust_tier = int(_item_field(partner, "trust_tier") or 0)
+        text = _trim_hit_window(
+            Hit(id=partner_cid, kind="evidence", tenant_id=tenant_id, branch=branch,
+                text=str(_item_field(partner, "content") or ""), score=0.0, channel="paired_turn",
+                trust_tier=trust_tier),
+            query,
+            max_tokens=PAIRED_TURN_MAX_TOKENS,
+        ).text
+        cost = approx_tokens(text)
+        if not text or used + cost > budget:
+            continue
+        used += cost
+        hit.metadata = {
+            **hit.metadata,
+            "paired_turn": {
+                "cid": partner_cid,
+                "actor": _item_field(partner, "actor"),
+                "reality_class": (_item_field(partner, "metadata") or {}).get("reality_class"),
+                "trust_tier": trust_tier,
+                "text": text,
+            },
+        }
+    return used
+
+
 def _extract_query_facets(query: str) -> list[set[str]]:
     """Extract distinct non-overlapping noun-phrase facet term sets for conjunction / aggregation queries."""
     if not re.search(r"\b(and|or|both|as well as|between)\b", query, re.I):
@@ -1606,7 +1670,9 @@ def _diverse_learning_search(
     width = k
     while True:
         hits = search(query, width, filt)
-        distinct = _distinct_learning_turns(_relevant_memory_hits(hits, include_operational), source_scope)
+        distinct = _distinct_learning_turns(
+            _relevant_memory_hits(hits, include_operational, bool(filt.get("_exclude_request_echoes"))),
+            source_scope)
         if len(distinct) >= k or len(hits) < width or width >= 4096:
             return distinct[:k]
         if len(distinct) == len(hits):
@@ -1614,12 +1680,23 @@ def _diverse_learning_search(
         width = min(4096, width * 2)
 
 
-def _relevant_memory_hits(hits: list[Hit], include_operational: bool) -> list[Hit]:
+def _relevant_memory_hits(
+    hits: list[Hit], include_operational: bool, drop_requests: bool = False,
+) -> list[Hit]:
     """Keep audit traces in the ledger and explicit history, outside ordinary recall.
 
     This is relevance selection, not source authorization: learned artifacts can
     still prove their provenance against the retained original tool output.
     """
+    if drop_requests:
+        # Context composition discards past request echoes after top-k; dropping
+        # them here lets the refill loop give their slots to answering memory.
+        from mnemosyne.context_composer import is_conversational_request
+
+        hits = [hit for hit in hits if not (
+            hit.kind == "evidence" and not hit.metadata.get("required")
+            and is_conversational_request(hit.text, hit.metadata)
+        )]
     if include_operational:
         return hits
     return [hit for hit in hits if not (
@@ -3167,7 +3244,9 @@ def run_retrieval_pipeline(
     collapsed_turns = 0
     if diversify_learning:
         fused = _distinct_learning_turns(
-            _relevant_memory_hits(fused, include_operational), source_scope)
+            _relevant_memory_hits(
+                fused, include_operational, bool(effective_filter.get("_exclude_request_echoes"))),
+            source_scope)
     if working:
         fused, collapsed_turns = _collapse_session_duplicates(fused)
     # Bounded 2-hop entity bridge for provider-backed / mixed-memory retrieval
@@ -3625,6 +3704,10 @@ def run_retrieval_pipeline(
             and not chronological_order and not (window_explain or {}).get("order")
             and workspace_retrieval_advisory.get("status") != "applied"):
         _rank_quantified_self_reports(window_support_query(window) if window else query, budgeted)
+    used = _attach_paired_turns(
+        ops, budgeted, tenant_id=tenant_id, branch=branch, filt=effective_filter,
+        policy=policy, budget=token_budget, used=used, query=query,
+    )
     budgeted = ops._mark_retrieved_text_as_data(budgeted)
     _stamp_hit_origin(ops, budgeted, tenant_id=tenant_id, branch=branch)
     if working_requested:

@@ -28,7 +28,7 @@ CORRECTIONS = (
     r"(?:wrong|incorrect)[.!]*$",
     FEEDBACK_PREFIX
     + r"(?:(?:that|this|it|your (?:answer|response|solution|code|result)) (?:is|was)|that's|it's|you're|you are) "
-    + r"(?:(?:still|actually) )?(?:wrong|incorrect|mistaken|not (?:right|correct|what i (?:asked|meant)))\b",
+    + r"(?:(?:still|actually) )?(?:wrong|incorrect|mistaken|not (?:right|correct|what i (?:asked|meant)))(?![-\w])(?!\s+(?:to|of)\b)",
     FEEDBACK_PREFIX
     + r"(?:this|that|it)(?: still)? (?:doesn't|does not|didn't|did not) work\b",
     FEEDBACK_PREFIX + r"(?:this|that|it)(?: still)? failed\b",
@@ -41,7 +41,7 @@ CORRECTIONS = (
 )
 MID_TURN_CORRECTIONS = (
     r"(?:(?:[,;.]\s*|\s+)but\s+|(?:[.!]\s+))(?:(?:that|this|it|your (?:answer|response|solution|code|result)) (?:is|was)|that's|it's) "
-    r"(?:(?:still|actually) )?(?:wrong|incorrect|mistaken|not (?:right|correct|what i (?:asked|meant)))\b",
+    r"(?:(?:still|actually) )?(?:wrong|incorrect|mistaken|not (?:right|correct|what i (?:asked|meant)))(?![-\w])(?!\s+(?:to|of)\b)",
     r"(?:(?:[,;.]\s*|\s+)but\s+|(?:[.!]\s+))(?:this|that|it)(?: still)? (?:doesn't|does not|didn't|did not) work\b",
     r"(?:(?:[,;.]\s*|\s+)but\s+|(?:[.!]\s+))(?:this|that|it)(?: still)? failed\b",
 )

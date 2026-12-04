@@ -361,8 +361,20 @@ def compute_independent_source_count(evidence_rows: Iterable[Any]) -> int:
     source identities, or CIDs.
     """
     origins: set[str] = set()
+    seen_content: set[str] = set()
     for row in evidence_rows:
         if getattr(row, "actor", None) == "user":
+            metadata = getattr(row, "metadata", None) or {}
+            if (
+                metadata.get("memory_role") in {"operational", "conversational_request", "host_generated"}
+                or metadata.get("reality_class") == "externally_suggested"
+            ):
+                continue
+            # The same text repeated across sessions (a template) is one origin, not corroboration.
+            content = " ".join(str(getattr(row, "content", "") or "").split())
+            if content and content in seen_content:
+                continue
+            seen_content.add(content)
             origin = (
                 getattr(row, "source_identity", None)
                 or getattr(row, "session_id", None)
