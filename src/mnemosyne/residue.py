@@ -32,7 +32,7 @@ from mnemosyne.sqlite_schema import configure_connection, json_text
 CATEGORIES = (
     "host_generated_turns",  # wholly marked-up user turns stored as the user's words: tagged as observe_turn tags them
     "phatic_turns",  # "ok thanks" turns with no memory_role: tagged phatic so consolidation skips them
-    "derived_from_ineligible",  # active assertions / observations resting only on host-generated or phatic turns
+    "derived_from_ineligible",  # active assertions / relations / observations resting only on host-generated or phatic turns
     "observation_source_counts",  # active observations whose stored independent_source_count the current rule changes
     "erased_rows",  # tombstoned evidence that still holds text, a vector or free-text metadata: run through forget() again
     "unscrubbed_erasures",  # beliefs, edges, preferences a past forget retracted but left their text in
@@ -125,6 +125,11 @@ def _scan(engine: Any, tenant_id: str, branch: str, collection: str) -> Iterable
         yield from (row for row in batch if row.get("branch", "main") == branch)
 
 
+def _live_relation(row: dict[str, Any], now: datetime) -> bool:
+    ends = (row.get("valid_to"), (row.get("access_policy") or {}).get("expires_at"))
+    return all(parse_dt(end) is None or parse_dt(end) > now for end in ends)
+
+
 def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[str, list[str]], apply: bool) -> None:
     """Classify turns, withdraw what rests only on them, recount observations; engine APIs only, so every engine agrees."""
     for branch in sorted({"main", *engine.list_branches(tenant_id)}):
@@ -141,6 +146,12 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
             Assertion.from_dict(row) for row in _scan(engine, tenant_id, branch, "assertions")
             if row["status"] in {"active", "contested"} and row["source_evidence_cids"]
             and set(row["source_evidence_cids"]) <= ineligible
+        ]
+        # Retracting an assertion leaves the edge it shares a triple with, so the edge is withdrawn on its own.
+        now = utc_now()
+        relations = [
+            Relation.from_dict(row) for row in _scan(engine, tenant_id, branch, "relations")
+            if _live_relation(row, now) and row["source_evidence_cids"] and set(row["source_evidence_cids"]) <= ineligible
         ]
         observations = engine.observation_list(tenant_id, branch, limit=2**62)
         withdrawn = [obs for obs in observations if obs.source_evidence_cids and set(obs.source_evidence_cids) <= ineligible]
@@ -161,7 +172,8 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
         found = {
             "host_generated_turns": [cid for cid, patch in patches.items() if patch is _HOST_PATCH],
             "phatic_turns": [cid for cid, patch in patches.items() if patch is _PHATIC_PATCH],
-            "derived_from_ineligible": [item.id for item in assertions] + [obs.observation_id for obs in withdrawn],
+            "derived_from_ineligible": [item.id for item in assertions] + [item.id for item in relations]
+            + [obs.observation_id for obs in withdrawn],
             "observation_source_counts": [obs.observation_id for obs in recount],
         }
         for category, ids in found.items():
@@ -180,6 +192,13 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
                 tenant_id, "consolidation", "withdraw_assertion", item.id,
                 {"branch": branch, "reason": "ineligible_sources", "source_evidence_cids": item.source_evidence_cids},
                 source=REQUESTED_BY, trust_tier=item.trust_tier)
+        for edge in relations:  # a serving expiry, as reprojection retires an edge: never a world-time end
+            edge.access_policy = {**edge.access_policy, "expires_at": now.isoformat()}
+            engine.add_relation(edge, branch=branch)
+            engine.record_audit_event(
+                tenant_id, "consolidation", "withdraw_relation", edge.id,
+                {"branch": branch, "reason": "ineligible_sources", "source_evidence_cids": edge.source_evidence_cids},
+                source=REQUESTED_BY)
         for obs in withdrawn:
             engine.observation_retract(tenant_id, obs.observation_id, branch, reason="ineligible_sources", actor=REQUESTED_BY)
         for obs in recount:  # observation_upsert recomputes the count and standing from the stored sources

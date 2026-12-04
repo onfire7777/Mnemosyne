@@ -3967,12 +3967,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
     def knowledge_source_batch(self, tenant_id: str, branch: str = "main", *,
                                collection: str = "assertions", after: str = "",
                                limit: int = 256, ids: list[str] | None = None) -> list[dict[str, Any]]:
-        """Bounded ordered source rows for automatic knowledge maintenance."""
-        if collection not in {"assertions", "evidence"} or not 1 <= limit <= 4096:
+        """Bounded ordered source rows for automatic knowledge maintenance (preferences are tenant-wide)."""
+        if collection not in {"assertions", "evidence", "relations", "preferences"} or not 1 <= limit <= 4096:
             raise ValueError("invalid knowledge source scan")
         with self._lock:
-            rows = getattr(self, collection).in_branch(tenant_id, branch).values()
-            key = "id" if collection == "assertions" else "cid"
+            rows = ([p for p in self.preferences.values() if p.tenant_id == tenant_id] if collection == "preferences"
+                    else getattr(self, collection).in_branch(tenant_id, branch).values())
+            key = "cid" if collection == "evidence" else "id"
             selected = [r for r in rows if (getattr(r, key) or "") > after
                         and (ids is None or getattr(r, key) in ids)]
             return [r.to_dict() for r in sorted(selected, key=lambda r: getattr(r, key))[:limit]]

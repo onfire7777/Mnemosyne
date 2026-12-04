@@ -9929,12 +9929,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
     def knowledge_source_batch(self, tenant_id: str, branch: str = "main", *,
                                collection: str = "assertions", after: str = "",
                                limit: int = 256, ids: list[str] | None = None) -> list[dict[str, Any]]:
-        """Bounded keyset scan; no whole-tenant export on a maintenance tick."""
-        if collection not in {"assertions", "evidence"} or not 1 <= limit <= 4096:
+        """Bounded keyset scan; no whole-tenant export on a maintenance tick. Preferences are tenant-wide."""
+        if collection not in {"assertions", "evidence", "relations", "preferences"} or not 1 <= limit <= 4096:
             raise ValueError("invalid knowledge source scan")
-        key = "id" if collection == "assertions" else "cid"
+        key = "cid" if collection == "evidence" else "id"
+        tenant_wide = collection == "preferences"
         where = ""
-        args: list[Any] = [tenant_id, branch, after]
+        args: list[Any] = [tenant_id, *([] if tenant_wide else [branch]), after]
         if ids is not None:
             if not ids:
                 return []
@@ -9943,9 +9944,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         args.append(limit)
         with self._lock:
             rows = self._connect(tenant_id).execute(
-                f"SELECT * FROM {collection} WHERE tenant_id = ? AND branch = ? AND {key} > ?"
+                f"SELECT * FROM {collection} WHERE tenant_id = ?{'' if tenant_wide else ' AND branch = ?'} AND {key} > ?"
                 f"{where} ORDER BY {key} LIMIT ?", args).fetchall()
-        parser = _assertion_from_row if collection == "assertions" else _evidence_from_row
+        parser = {"assertions": _assertion_from_row, "evidence": _evidence_from_row, "relations": _relation_from_row,
+                  "preferences": lambda row: Preference.from_dict(json.loads(row["record"]))}[collection]
         return [parser(row).to_dict() for row in rows]
 
     def knowledge_page_create(

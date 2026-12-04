@@ -11565,11 +11565,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
     def knowledge_source_batch(self, tenant_id: str, branch: str = "main", *,
                                collection: str = "assertions", after: str = "",
                                limit: int = 256, ids: list[str] | None = None) -> list[dict[str, Any]]:
-        """Bounded keyset scan with the same source representation as export."""
-        if collection not in {"assertions", "evidence"} or not 1 <= limit <= 4096:
+        """Bounded keyset scan with the same source representation as export. Preferences are tenant-wide."""
+        if collection not in {"assertions", "evidence", "relations", "preferences"} or not 1 <= limit <= 4096:
             raise ValueError("invalid knowledge source scan")
-        key = "s.id::text" if collection == "assertions" else "encode(s.cid, 'hex')"
-        args: list[Any] = [_stable_uuid("tenant", tenant_id), branch, after]
+        key = "encode(s.cid, 'hex')" if collection == "evidence" else "s.id::text"
+        tenant_wide = collection == "preferences"
+        args: list[Any] = [_stable_uuid("tenant", tenant_id), *([] if tenant_wide else [branch]), after]
         where = ""
         if ids is not None:
             if not ids:
@@ -11592,15 +11593,25 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "ORDER BY ev.created_at, ev.cid LIMIT 1)"
                 ") AS external_user_id"
             )
+        elif tenant_wide:  # the same user lookup as export_tenant
+            select_cols = (
+                "s.*, t.name AS tenant_name, "
+                "(SELECT ev.metadata->>'_external_user_id' FROM evidence ev "
+                "WHERE ev.tenant_id = s.tenant_id AND ev.cid = ANY(s.source_evidence_cids) "
+                "ORDER BY ev.created_at, ev.cid LIMIT 1) AS external_user_id"
+            )
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, _stable_uuid("tenant", tenant_id))
                 cur.execute(f"SELECT {select_cols} FROM {collection} s "
                             f"JOIN tenants t ON t.id = s.tenant_id WHERE s.tenant_id = %s "
-                            f"AND s.branch = %s AND {key} > %s{where} ORDER BY {key} LIMIT %s", args)
+                            f"{'' if tenant_wide else 'AND s.branch = %s '}AND {key} > %s{where} ORDER BY {key} LIMIT %s",
+                            args)
                 rows = cur.fetchall()
-        return [(_row_to_assertion(row) if collection == "assertions" else
-                 _row_to_evidence(row, bytes(row["cid"]).hex())).to_dict() for row in rows]
+        parser = {"assertions": _row_to_assertion, "evidence": lambda row: _row_to_evidence(row, bytes(row["cid"]).hex()),
+                  "relations": lambda row: _row_to_relation(row, tenant_id),
+                  "preferences": lambda row: _row_to_preference(row, tenant_id)}[collection]
+        return [parser(row).to_dict() for row in rows]
 
     def scoped_relation_ids(self, tenant_id: str, branch: str) -> set[str]:
         """Branch relation ids for capture-time formation, without a tenant export."""
