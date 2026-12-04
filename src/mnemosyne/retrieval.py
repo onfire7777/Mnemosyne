@@ -49360,6 +49360,21 @@ def embedding_space_id(provider: Any) -> str:
     return f"{name}@{getattr(provider, 'dims', 0)}"
 
 
+def stored_vector_in_space(stamp: Any, space: str) -> bool:
+    """Whether a stored vector stamped ``stamp`` may be scored against ``space`` query vectors.
+
+    Unstamped vectors predate stamps and keep the width checks; maintenance re-embeds them.
+    """
+    return not stamp or stamp == space
+
+
+def stored_vector_stale(stamp: Any, space: str | None, restamp_unstamped: bool) -> bool:
+    """Whether maintenance indexing into ``space`` must replace a stored vector stamped ``stamp``."""
+    if space is None:
+        return False
+    return stamp != space if stamp else restamp_unstamped
+
+
 def pinned_embedding_space(engine: Any) -> dict[str, Any] | None:
     """The space a store was explicitly re-embedded into; None for an unpinned store."""
     root = getattr(engine, "root_dir", None)

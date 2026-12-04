@@ -177,6 +177,9 @@ from mnemosyne.postgres_security import (
 )
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
+    stored_vector_stale,
+    embedding_space_id,
+    stored_vector_in_space,
     DENSE_BACKGROUND_ROWS,
     dense_background,
     is_hashing_embedding_provider,
@@ -975,6 +978,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     branch=branch,
                     actor=actor,
                     source=source,
+                    space=embedding_space_id(self.adapters.embedding),
                 )
             except (
                 Exception
@@ -1038,6 +1042,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             )
                             updated = getattr(cur, "rowcount", None)
                             ok = updated is None or int(updated) > 0
+                            if ok and updated is not None:
+                                self._stamp_item_space(
+                                    cur, "assertions", self._embedding_space_column(cur, "assertions"),
+                                    embedding_space_id(self.adapters.embedding),
+                                    "tenant_id = %s AND branch = %s AND id = %s::uuid",
+                                    (db_tenant_id, branch, row_id),
+                                )
                             if ok:
                                 self._audit(
                                     cur,
@@ -3773,6 +3784,26 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         return True
         return False
 
+    def _embedding_space_column(self, cur: Any, table: str) -> bool:
+        """Whether ``table`` records the vector space of its item vectors (added on demand)."""
+        if self._column_exists(cur, table, "embedding_space"):
+            return True
+        return self._apply_optional_ddl(
+            cur, f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS embedding_space TEXT",
+            description=f"{table}.embedding_space column",
+        ) and self._column_exists(cur, table, "embedding_space")
+
+    @staticmethod
+    def _stamp_item_space(cur: Any, table: str, has_space: bool, space: str | None, where: str, args: tuple) -> None:
+        if has_space:
+            cur.execute(f"UPDATE {table} SET embedding_space = %s WHERE {where}", (space, *args))
+
+    def _item_space_sql(self, cur: Any, table: str) -> tuple[str, tuple[Any, ...]]:
+        """A WHERE guard leaving out item vectors stamped with another vector space."""
+        if not self._column_exists(cur, table, "embedding_space"):
+            return "", ()
+        return " AND (embedding_space IS NULL OR embedding_space = %s)", (embedding_space_id(self.adapters.embedding),)
+
     def set_evidence_embedding(
         self,
         tenant_id: str,
@@ -3783,6 +3814,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
         with self.connect() as conn:
@@ -3792,7 +3824,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._ensure_evidence_vector_schema(cur)
                 cur.execute(
                     """
-                    SELECT source_type, trust_tier, capability_tags, sensitivity, access_policy, embedding
+                    SELECT source_type, trust_tier, capability_tags, sensitivity, access_policy, embedding,
+                           metadata->>'embedding_space' AS embedding_space
                     FROM evidence
                     WHERE tenant_id = %s AND branch = %s AND cid = %s AND erased = false
                     FOR UPDATE
@@ -3800,7 +3833,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (db_tenant_id, branch, _cid_to_bytes(cid)),
                 )
                 row = cur.fetchone()
-                if row is None or (only_if_missing and row["embedding"] is not None):
+                if row is None or (only_if_missing and row["embedding"] is not None and (
+                    space is None or row["embedding_space"] == space
+                )):
                     return False
                 embedding_partition = vector_partition_for_item(
                     sensitivity=int(row["sensitivity"]),
@@ -3828,7 +3863,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     UPDATE evidence
                     SET embedding = %s::vector,
                         embedding_partition = %s,
-                        metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb
+                        metadata = (COALESCE(metadata, '{}'::jsonb) - 'embedding_space') || %s::jsonb
                     WHERE tenant_id = %s AND branch = %s AND cid = %s AND erased = false
                     """,
                     (
@@ -3838,6 +3873,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             {
                                 "_mnemosyne_embedding_explicit": True,
                                 "embedding_partition": embedding_partition,
+                                **({"embedding_space": space} if space else {}),
                             }
                         ),
                         db_tenant_id,
@@ -3909,16 +3945,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
                 self._acquire_tenant_source_write_lock(cur, db_tenant_id)
+                has_space = self._embedding_space_column(cur, "assertions")
                 cur.execute(
-                    """
+                    f"""
                     SELECT status, sensitivity, access_policy, trust_tier,
-                           source_evidence_cids, embedding
+                           source_evidence_cids, embedding{", embedding_space" if has_space else ""}
                     FROM assertions
                     WHERE tenant_id = %s AND branch = %s AND id = %s::uuid
                     FOR UPDATE
@@ -3937,11 +3975,14 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         """,
                         (db_tenant_id, branch, assertion_id),
                     )
+                    self._stamp_item_space(cur, "assertions", has_space, None, "tenant_id = %s AND branch = %s AND id = %s::uuid", (db_tenant_id, branch, assertion_id))
                     return True
                 status = str(row["status"])
                 if status not in {"active", "contested"}:
                     return False
-                if only_if_missing and row["embedding"] is not None:
+                if only_if_missing and row["embedding"] is not None and (
+                    space is None or row.get("embedding_space") == space
+                ):
                     return False
                 sensitivity = int(row["sensitivity"])
                 access_policy = dict(row["access_policy"] or {})
@@ -3987,6 +4028,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         assertion_id,
                     ),
                 )
+                self._stamp_item_space(cur, "assertions", has_space, space, "tenant_id = %s AND branch = %s AND id = %s::uuid", (db_tenant_id, branch, assertion_id))
                 self._audit(
                     cur,
                     db_tenant_id,
@@ -4013,6 +4055,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
         with self.connect() as conn:
@@ -4029,10 +4072,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                     if not self._column_exists(cur, "observations", "embedding"):
                         return False
+                has_space = self._embedding_space_column(cur, "observations")
                 cur.execute(
-                    """
+                    f"""
                     SELECT status, sensitivity, access_policy, trust_tier,
-                           source_evidence_cids, embedding
+                           source_evidence_cids, embedding{", embedding_space" if has_space else ""}
                     FROM observations
                     WHERE tenant_id = %s AND branch = %s AND observation_id = %s
                     FOR UPDATE
@@ -4051,11 +4095,14 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         """,
                         (db_tenant_id, branch, observation_id),
                     )
+                    self._stamp_item_space(cur, "observations", has_space, None, "tenant_id = %s AND branch = %s AND observation_id = %s", (db_tenant_id, branch, observation_id))
                     return True
                 status = str(row["status"])
                 if status != "active":
                     return False
-                if only_if_missing and row["embedding"] is not None:
+                if only_if_missing and row["embedding"] is not None and (
+                    space is None or row.get("embedding_space") == space
+                ):
                     return False
                 sensitivity = int(row["sensitivity"])
                 access_policy = dict(row["access_policy"] or {})
@@ -4091,6 +4138,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         observation_id,
                     ),
                 )
+                self._stamp_item_space(cur, "observations", has_space, space, "tenant_id = %s AND branch = %s AND observation_id = %s", (db_tenant_id, branch, observation_id))
                 self._audit(
                     cur,
                     db_tenant_id,
@@ -4112,6 +4160,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
         with self.connect() as conn:
@@ -4126,9 +4175,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                     if not self._column_exists(cur, "preferences", "embedding"):
                         return False
+                has_space = self._embedding_space_column(cur, "preferences")
                 cur.execute(
-                    """
-                    SELECT status, access_policy, source_evidence_cids, embedding
+                    f"""
+                    SELECT status, access_policy, source_evidence_cids, embedding{", embedding_space" if has_space else ""}
                     FROM preferences
                     WHERE tenant_id = %s AND id = %s::uuid
                     FOR UPDATE
@@ -4143,11 +4193,14 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         "UPDATE preferences SET embedding = NULL WHERE tenant_id = %s AND id = %s::uuid",
                         (db_tenant_id, pref_id),
                     )
+                    self._stamp_item_space(cur, "preferences", has_space, None, "tenant_id = %s AND id = %s::uuid", (db_tenant_id, pref_id))
                     return True
                 status = str(row["status"])
                 if status != "active":
                     return False
-                if only_if_missing and row["embedding"] is not None:
+                if only_if_missing and row["embedding"] is not None and (
+                    space is None or row.get("embedding_space") == space
+                ):
                     return False
                 access_policy = dict(row["access_policy"] or {})
                 source_cids = _bytes_list_to_cids(row["source_evidence_cids"])
@@ -4180,6 +4233,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         pref_id,
                     ),
                 )
+                self._stamp_item_space(cur, "preferences", has_space, space, "tenant_id = %s AND id = %s::uuid", (db_tenant_id, pref_id))
                 self._audit(
                     cur,
                     db_tenant_id,
@@ -4201,6 +4255,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
         with self.connect() as conn:
@@ -4233,6 +4288,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 maint = dict(row["maintenance"] or {})
                 if embedding is None:
                     maint.pop("embedding", None)
+                    maint.pop("embedding_space", None)
                     if has_emb_col:
                         cur.execute(
                             """
@@ -4258,7 +4314,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 has_existing = row["embedding"] is not None or (
                     isinstance(maint.get("embedding"), list) and bool(maint["embedding"])
                 )
-                if only_if_missing and has_existing:
+                if only_if_missing and has_existing and (space is None or maint.get("embedding_space") == space):
                     return False
                 sensitivity = int(row["sensitivity"])
                 access_policy = dict(row["access_policy"] or {})
@@ -4282,6 +4338,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                     return False
                 floats = [float(v) for v in embedding]
+                if space:
+                    maint["embedding_space"] = space
+                else:
+                    maint.pop("embedding_space", None)
                 if has_emb_col:
                     maint.pop("embedding", None)
                     cur.execute(
@@ -4327,6 +4387,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         *,
         limit: int = 128,
         start: str = "",
+        space: str | None = None,
+        restamp_unstamped: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         # Rows keyed >= start come first, then the scan wraps around: a rotating start lets
         # every row reach the window even behind rows the worker keeps skipping.
@@ -4342,6 +4404,15 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         if cap == 0:
             return empty
         db_tenant_id = _stable_uuid("tenant", tenant_id)
+        space_args = (space,) if space is not None else ()
+
+        def due(stamp: str | None, guard: str = "") -> str:
+            """Rows with no vector, or (indexing into ``space``) a vector stamped with another space."""
+            if space is None or stamp is None:
+                return "embedding IS NULL"
+            stale = f"{stamp + ' IS NULL OR ' if restamp_unstamped else ''}{stamp} <> %s"
+            return f"(embedding IS NULL OR ({guard}({stale})))"
+
         ev_targets: list[dict[str, Any]] = []
         as_targets: list[dict[str, Any]] = []
         obs_targets: list[dict[str, Any]] = []
@@ -4350,18 +4421,20 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
+                ev_stamp = "metadata->>'embedding_space'"
                 cur.execute(
                     f"""
                     SELECT cid, metadata->>'_external_user_id' AS user_id, content,
                            source_type, sensitivity, access_policy, metadata
                     FROM evidence
                     WHERE tenant_id = %s AND branch = %s AND erased = false
-                      AND retired_at IS NULL AND embedding IS NULL
+                      AND retired_at IS NULL
+                      AND {due(ev_stamp, "NOT (metadata ? 'media_embedding') AND ")}
                       AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
                     ORDER BY encode(cid, 'hex') < %s, cid ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, start, cap * 2),
+                    (db_tenant_id, branch, *space_args, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(ev_targets) >= cap:
@@ -4389,18 +4462,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         }
                     )
 
+                a_stamp = "embedding_space" if self._column_exists(cur, "assertions", "embedding_space") else None
                 cur.execute(
-                    """
+                    f"""
                     SELECT id::text AS id, user_id::text AS user_id, subject, predicate,
                            object, status, sensitivity, access_policy, source_evidence_cids
                     FROM assertions
                     WHERE tenant_id = %s AND branch = %s
                       AND status IN ('active', 'contested')
-                      AND embedding IS NULL
+                      AND {due(a_stamp)}
                     ORDER BY id::text < %s, id ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, start, cap * 2),
+                    (db_tenant_id, branch, *(space_args if a_stamp else ()), start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(as_targets) >= cap:
@@ -4429,8 +4503,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
 
                 if self._table_exists(cur, "observations"):
+                    o_stamp = "embedding_space" if self._column_exists(cur, "observations", "embedding_space") else None
                     obs_emb_cond = (
-                        "AND embedding IS NULL"
+                        f"AND {due(o_stamp)}"
                         if self._column_exists(cur, "observations", "embedding")
                         else ""
                     )
@@ -4444,7 +4519,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         ORDER BY observation_id::text < %s, observation_id ASC
                         LIMIT %s
                         """,
-                        (db_tenant_id, branch, start, cap * 2),
+                        (db_tenant_id, branch, *(space_args if o_stamp and obs_emb_cond else ()), start, cap * 2),
                     )
                     for row in cur.fetchall():
                         if len(obs_targets) >= cap:
@@ -4472,8 +4547,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             }
                         )
 
+                p_stamp = "embedding_space" if self._column_exists(cur, "preferences", "embedding_space") else None
                 pref_emb_cond = (
-                    "AND embedding IS NULL"
+                    f"AND {due(p_stamp)}"
                     if self._column_exists(cur, "preferences", "embedding")
                     else ""
                 )
@@ -4486,7 +4562,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     ORDER BY id::text < %s, id ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, start, cap * 2),
+                    (db_tenant_id, *(space_args if p_stamp and pref_emb_cond else ()), start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(pref_targets) >= cap:
@@ -4512,8 +4588,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
 
                 if self._table_exists(cur, "knowledge_pages"):
+                    kp_stamp = "maintenance->>'embedding_space'"
                     kp_emb_cond = (
-                        "AND embedding IS NULL"
+                        f"AND {due(kp_stamp)}"
                         if self._column_exists(cur, "knowledge_pages", "embedding")
                         else ""
                     )
@@ -4527,7 +4604,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         ORDER BY page_id::text < %s, page_id ASC
                         LIMIT %s
                         """,
-                        (db_tenant_id, branch, start, cap * 2),
+                        (db_tenant_id, branch, *(space_args if kp_emb_cond else ()), start, cap * 2),
                     )
                     for row in cur.fetchall():
                         if len(kp_targets) >= cap:
@@ -4539,7 +4616,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         ):
                             continue
                         maint = dict(row["maintenance"] or {})
-                        if isinstance(maint.get("embedding"), list) and maint["embedding"]:
+                        if isinstance(maint.get("embedding"), list) and maint["embedding"] and not stored_vector_stale(
+                            maint.get("embedding_space"), space, restamp_unstamped
+                        ):
                             continue
                         title = str(row["title"] or "")
                         body = str(row["content_markdown"] or "")
@@ -6408,9 +6487,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
                 self._set_pgvector_hnsw_query_settings(cur, filt)
+                space = embedding_space_id(self.adapters.embedding)
+                a_space, a_space_args = self._item_space_sql(cur, "assertions")
                 self._execute_hot_query(
                     cur,
-                    """
+                    f"""
                     SELECT id, branch, subject, predicate, object, confidence, calibration, scope, status,
                       source_evidence_cids, trust_tier, sensitivity, access_policy, last_accessed, access_count,
                       transaction_time, embedding_partition, 1.0 - (embedding <=> %s::vector) AS score
@@ -6418,7 +6499,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = %s AND branch = %s AND status IN ('active', 'contested')
                       AND trust_tier <= %s AND sensitivity <= %s
                       AND embedding IS NOT NULL
-                      AND embedding_partition <> 'none'
+                      AND embedding_partition <> 'none'{a_space}
                     ORDER BY embedding <=> %s::vector
                     LIMIT %s
                     """,
@@ -6428,6 +6509,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         branch,
                         max_trust,
                         max_sensitivity,
+                        *a_space_args,
                         query_literal,
                         k,
                     ),
@@ -6524,6 +6606,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                       )
                       AND embedding IS NOT NULL
                       AND embedding_partition <> 'none'
+                      AND (NOT (metadata ? 'embedding_space') OR metadata->>'embedding_space' = %s)
                     ORDER BY embedding <=> %s::vector
                     LIMIT %s
                     """,
@@ -6534,6 +6617,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         max_trust,
                         max_sensitivity,
                         include_quarantined,
+                        space,
                         query_literal,
                         k,
                     ),
@@ -6835,11 +6919,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           AND (%s OR NOT (metadata ? 'quarantine_reason'))
                           AND embedding IS NOT NULL
                           AND embedding_partition <> 'none'
+                          AND (NOT (metadata ? 'embedding_space') OR metadata->>'embedding_space' = %s)
                         ORDER BY cid
                         LIMIT %s
                         """,
                         (query_literal, db_tenant_id, branch, max_trust, max_sensitivity,
-                         include_quarantined, DENSE_BACKGROUND_ROWS),
+                         include_quarantined, space, DENSE_BACKGROUND_ROWS),
                     )
                     bg = dense_background(
                         (_bytes_to_cid(row["cid"]), float(row["score"])) for row in cur.fetchall()
@@ -7053,6 +7138,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if has_obs_emb
                 else "NULL AS embedding_literal"
             )
+            if self._column_exists(cur, "observations", "embedding_space"):
+                emb_expr += ", embedding_space"
             cur.execute(
                 f"""
                 SELECT observation_id, branch, subject, topic, content,
@@ -7104,6 +7191,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     raw_text, obs_policy, decision
                 )
                 stored_vec = _vector_from_literal(row.get("embedding_literal"))
+                if not stored_vector_in_space(row.get("embedding_space"), embedding_space_id(self.adapters.embedding)):
+                    stored_vec = None  # another model's vector space
                 used_stored = False
                 vec: list[float] | None = None
                 if (
@@ -7223,15 +7312,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     raw_text, kp_policy, decision
                 )
                 stored_vec = _vector_from_literal(row.get("embedding_literal"))
+                maint = row.get("maintenance") or {}
+                if isinstance(maint, str):
+                    maint = json.loads(maint)
                 if stored_vec is None:
-                    maint = row.get("maintenance") or {}
-                    if isinstance(maint, str):
-                        maint = json.loads(maint)
                     if isinstance(maint, dict) and isinstance(maint.get("embedding"), list):
                         try:
                             stored_vec = [float(v) for v in maint["embedding"]]
                         except (TypeError, ValueError):
                             stored_vec = None
+                if isinstance(maint, dict) and not stored_vector_in_space(
+                    maint.get("embedding_space"), embedding_space_id(self.adapters.embedding)
+                ):
+                    stored_vec = None  # another model's vector space
                 used_stored = False
                 vec = None
                 if (
@@ -11030,6 +11123,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return hashing_embedding(hit.text)
 
         vectors: dict[tuple[str, str], list[float]] = {}
+        space = embedding_space_id(self.adapters.embedding)
         with self.connect() as conn:
             with conn.cursor() as cur:
                 for scope in sorted(set(evidence_scope) | set(assertion_scope)):
@@ -11039,7 +11133,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     cid_map = evidence_scope.get(scope, {})
                     if cid_map:
                         cur.execute(
-                            "SELECT cid, embedding::text, sensitivity, access_policy, embedding_partition"
+                            "SELECT cid, embedding::text, sensitivity, access_policy, embedding_partition,"
+                            " metadata->>'embedding_space'"
                             " FROM evidence WHERE tenant_id = %s AND branch = %s AND cid = ANY(%s)",
                             (db_tenant_id, branch, list(cid_map)),
                         )
@@ -11049,8 +11144,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             sensitivity,
                             access_policy,
                             partition,
+                            stamp,
                         ) in cur.fetchall():
-                            vector = _vector_from_literal(literal)
+                            # Another model's vector space is no vector here (no diversity penalty).
+                            vector = _vector_from_literal(literal) if stored_vector_in_space(stamp, space) else None
                             raw = (
                                 cid_value.tobytes()
                                 if isinstance(cid_value, memoryview)
@@ -11063,8 +11160,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 )
                     assertion_ids = assertion_scope.get(scope, set())
                     if assertion_ids:
+                        stamp_expr = (
+                            "embedding_space" if self._column_exists(cur, "assertions", "embedding_space") else "NULL"
+                        )
                         cur.execute(
-                            "SELECT id::text, embedding::text, sensitivity, access_policy, embedding_partition"
+                            "SELECT id::text, embedding::text, sensitivity, access_policy, embedding_partition,"
+                            f" {stamp_expr}"
                             " FROM assertions WHERE tenant_id = %s AND branch = %s AND id = ANY(%s::uuid[])",
                             (db_tenant_id, branch, sorted(assertion_ids)),
                         )
@@ -11074,8 +11175,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             sensitivity,
                             access_policy,
                             partition,
+                            stamp,
                         ) in cur.fetchall():
-                            vector = _vector_from_literal(literal)
+                            vector = _vector_from_literal(literal) if stored_vector_in_space(stamp, space) else None
                             if vector is not None and assertion_id in assertion_ids:
                                 key = ("assertion", assertion_id)
                                 vectors[key] = gated_vector(

@@ -191,3 +191,117 @@ def test_postgres_dense_background_matches_local_and_sqlite(tmp_path):
         engines[2].close_connections()
     assert stamps[0] == pytest.approx(stamps[1], abs=1e-6)
     assert stamps[0] == pytest.approx(stamps[2], abs=1e-4)
+
+
+# --- Stored vectors carry their vector space; a same-width model switch heals itself ---
+
+class ReversedTopicEmbedding(TopicEmbedding):
+    """Another model of the same width: the same texts land on different axes."""
+
+    name = "topic-model-reversed"
+
+    def embed(self, text):
+        return list(reversed(super().embed(text)))
+
+
+def _use(engine, embedding):
+    engine.adapters = replace(engine.adapters, embedding=embedding,
+                              reranker=LocalSimilarityReranker(embedding_provider=embedding))
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_same_width_model_switch_rejects_and_reembeds_old_vectors(backend, tmp_path):
+    from mnemosyne.retrieval import embedding_space_id
+    from mnemosyne.retrieval_maintenance import maintain_retrieval_index
+
+    engine = SqliteEngine(tmp_path / "db") if backend == "sqlite" else LocalMemoryEngine()
+    model_a, model_b = TopicEmbedding(), ReversedTopicEmbedding()
+    _use(engine, model_a)
+    texts = ["The observatory roster.", "The garden plan.", "The invoice total.",
+             "The meeting notes.", "A plain remark."]
+    cids = [append(engine, text) for text in texts]
+    assert maintain_retrieval_index(engine, "t", "u")["indexed"] == 5
+    assert {engine.get_evidence("t", cid).metadata["embedding_space"] for cid in cids} == {
+        embedding_space_id(model_a)}
+
+    _use(engine, model_b)
+    filt = {"tenant_id": "t", "branch": "main"}
+    hits = engine.vector_search("The garden plan.", 5, filt)
+    assert hits and not any(hit.metadata.get("stored_embedding_used") for hit in hits)
+    report = maintain_retrieval_index(engine, "t", "u")
+    assert report["indexed"] == 5 and report["pending"] == 0
+    assert {engine.get_evidence("t", cid).metadata["embedding_space"] for cid in cids} == {
+        embedding_space_id(model_b)}
+    hits = engine.vector_search("The garden plan.", 5, filt)
+    assert hits[0].id == cids[1] and hits[0].score == pytest.approx(1.0)
+    assert hits[0].metadata["stored_embedding_used"] is True
+    # Indexed into B: a second pass has nothing left to do.
+    assert maintain_retrieval_index(engine, "t", "u")["indexed"] == 0
+    if backend == "sqlite":
+        engine.close()
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_switch_keeps_item_vectors_in_their_own_space(backend, tmp_path):
+    from mnemosyne.models import Assertion
+
+    engine = SqliteEngine(tmp_path / "db") if backend == "sqlite" else LocalMemoryEngine()
+    _use(engine, TopicEmbedding())
+    cid = append(engine, "The garden plan is ready.")
+    aid = engine.upsert_assertion(Assertion(
+        tenant_id="t", user_id="u", subject="garden plan", predicate="is", object="ready",
+        source_evidence_cids=[cid], confidence=0.9, status="active"))
+    assert engine.set_assertion_embedding("t", aid, TopicEmbedding().embed("garden plan is ready"),
+                                          space="topic-model:topic-v1@5")
+    # Indexing again into the same space is a no-op; another space replaces the vector.
+    assert not engine.set_assertion_embedding("t", aid, [1.0] * 5, only_if_missing=True,
+                                              space="topic-model:topic-v1@5")
+    targets = engine.list_unembedded_targets("t", space="topic-model-reversed:topic-v1@5")
+    assert aid in {row["id"] for row in targets["assertions"]}
+    assert not engine.list_unembedded_targets("t", space="topic-model:topic-v1@5")["assertions"]
+    if backend == "local":  # SQLite reads assertion vectors through the native packed scan only
+        hit_filter = {"tenant_id": "t", "branch": "main"}
+        assert any(h.kind == "assertion" and h.metadata.get("stored_embedding_used")
+                   for h in engine.vector_search("garden", 5, hit_filter))
+        _use(engine, ReversedTopicEmbedding())
+        assert not any(h.kind == "assertion" and h.metadata.get("stored_embedding_used")
+                       for h in engine.vector_search("garden", 5, hit_filter))
+    else:
+        engine.close()
+
+
+class ReversedWideTopicEmbedding(WideTopicEmbedding):
+    name = "topic-model-wide-reversed"
+
+    def embed(self, text):
+        return list(reversed(super().embed(text)))
+
+
+def test_postgres_same_width_model_switch_reembeds_old_vectors():
+    import os
+    from uuid import uuid4
+
+    from mnemosyne.postgres_engine import PostgresEngine
+    from mnemosyne.retrieval_maintenance import maintain_retrieval_index
+
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL DSN not configured")
+    tenant = f"space-{uuid4().hex}"
+    engine = PostgresEngine(dsn)
+    try:
+        _use(engine, WideTopicEmbedding())
+        cids = [engine.append_evidence(Evidence(
+            tenant_id=tenant, user_id="u", actor="user", source_type="document", content=text,
+            trust_tier=0, access_policy={"tenant": tenant}))
+            for text in ("The observatory roster.", "The garden plan.", "The invoice total.")]
+        assert maintain_retrieval_index(engine, tenant, "u")["indexed"] == 3
+        _use(engine, ReversedWideTopicEmbedding())
+        filt = {"tenant_id": tenant, "branch": "main"}
+        assert not [h for h in engine.vector_search("The garden plan.", 5, filt) if h.kind == "evidence"
+                    and h.metadata.get("stored_embedding_used") is not False]
+        assert maintain_retrieval_index(engine, tenant, "u")["indexed"] == 3
+        top = [h for h in engine.vector_search("The garden plan.", 5, filt) if h.kind == "evidence"][0]
+        assert top.id == cids[1] and top.score == pytest.approx(1.0, abs=1e-4)
+    finally:
+        engine.close_connections()

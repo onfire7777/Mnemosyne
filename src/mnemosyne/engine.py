@@ -116,6 +116,9 @@ from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
     DENSE_BACKGROUND_ROWS,
+    embedding_space_id,
+    stored_vector_in_space,
+    stored_vector_stale,
     dense_background,
     _spans_calendar_period,
     derived_evidence_readable,
@@ -1527,7 +1530,8 @@ class MemoryEngine(Protocol):
         raise NotImplementedError
 
     def list_unembedded_targets(
-        self, tenant_id: str, branch: str = "main", *, limit: int = 128, start: str = ""
+        self, tenant_id: str, branch: str = "main", *, limit: int = 128, start: str = "",
+        space: str | None = None, restamp_unstamped: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         raise NotImplementedError
 
@@ -1572,6 +1576,7 @@ class MemoryEngine(Protocol):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         raise NotImplementedError
 
@@ -1585,6 +1590,7 @@ class MemoryEngine(Protocol):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         raise NotImplementedError
 
@@ -1598,6 +1604,7 @@ class MemoryEngine(Protocol):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         raise NotImplementedError
 
@@ -1611,6 +1618,7 @@ class MemoryEngine(Protocol):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         raise NotImplementedError
 
@@ -1623,6 +1631,7 @@ class MemoryEngine(Protocol):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         raise NotImplementedError
 
@@ -1861,6 +1870,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         # preferences, knowledge_pages), keyed by (kind, tenant_id, branch, item_id).
         # Preferences are tenant-scoped and use branch="*".
         self._item_embeddings: dict[tuple[str, str, str, str], list[float]] = {}
+        # The vector space each item embedding was written in (embedding_space_id); absent: unstamped.
+        self._item_embedding_spaces: dict[tuple[str, str, str, str], str] = {}
         self._graph_ppr_auth_memo: OrderedDict[
             tuple[Any, ...], tuple[Any, ...]
         ] = OrderedDict()
@@ -4022,6 +4033,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             kp_dict = kp.to_dict()
             self.knowledge_pages[key] = kp_dict
             maint_emb = (kp_dict.get("maintenance") or {}).get("embedding")
+            # A caller-supplied vector carries no space stamp.
+            self._item_embedding_spaces.pop(("knowledge_page", tenant_id, branch, kp.page_id), None)
             if isinstance(maint_emb, list) and maint_emb:
                 self._item_embeddings[("knowledge_page", tenant_id, branch, kp.page_id)] = [
                     float(v) for v in maint_emb
@@ -4104,6 +4117,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             kp_dict = kp.to_dict()
             self.knowledge_pages[key] = kp_dict
             maint_emb = (kp_dict.get("maintenance") or {}).get("embedding")
+            # A caller-supplied vector carries no space stamp.
+            self._item_embedding_spaces.pop(("knowledge_page", tenant_id, branch, kp.page_id), None)
             if isinstance(maint_emb, list) and maint_emb:
                 self._item_embeddings[("knowledge_page", tenant_id, branch, kp.page_id)] = [
                     float(v) for v in maint_emb
@@ -4703,10 +4718,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._source_operation(tenant_id, branch):
             ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
-            if ev is None or ev.erased or (only_if_missing and ev.embedding):
+            if ev is None or ev.erased or (only_if_missing and ev.embedding and (
+                space is None or ev.metadata.get("embedding_space") == space
+            )):
                 return False
             if not may_embed_item(
                 sensitivity=int(ev.sensitivity),
@@ -4735,6 +4753,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 sensitivity=int(ev.sensitivity),
                 access_policy=ev.access_policy,
             )
+            if space:
+                ev.metadata["embedding_space"] = space
+            else:
+                ev.metadata.pop("embedding_space", None)
             self._audit(
                 tenant_id,
                 actor,
@@ -4751,6 +4773,23 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             )
             self._persist_source_change((tenant_id, "evidence", branch, cid))
             return True
+
+    def _item_vector_current(
+        self, emb_key: tuple[str, str, str, str], space: str | None, restamp_unstamped: bool
+    ) -> bool:
+        return bool(self._item_embeddings.get(emb_key)) and not stored_vector_stale(
+            self._item_embedding_spaces.get(emb_key), space, restamp_unstamped)
+
+    def _item_vector_in_space(self, hit: Hit, embedder: Any) -> bool:
+        key = (hit.kind, hit.tenant_id, "*" if hit.kind == "preference" else hit.branch, hit.id)
+        return stored_vector_in_space(
+            getattr(self, "_item_embedding_spaces", {}).get(key), embedding_space_id(embedder))
+
+    def _stamp_item_space(self, emb_key: tuple[str, str, str, str], space: str | None) -> None:
+        if space:
+            self._item_embedding_spaces[emb_key] = space
+        else:
+            self._item_embedding_spaces.pop(emb_key, None)
 
     def _sources_allow_embedding(
         self, tenant_id: str, branch: str, source_cids: list[str]
@@ -4770,6 +4809,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._lock:
             if self._read_only:
@@ -4786,11 +4826,14 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             emb_key = ("assertion", tenant_id, branch, assertion_id)
             if embedding is None:
                 self._item_embeddings.pop(emb_key, None)
+                self._item_embedding_spaces.pop(emb_key, None)
                 self._persist_source_change((tenant_id, "assertions", branch, assertion_id))
                 return True
             if assertion.status not in {"active", "contested"}:
                 return False
-            if only_if_missing and self._item_embeddings.get(emb_key):
+            if only_if_missing and self._item_embeddings.get(emb_key) and (
+                space is None or self._item_embedding_spaces.get(emb_key) == space
+            ):
                 return False
             if not may_embed_item(
                 sensitivity=int(assertion.sensitivity),
@@ -4810,6 +4853,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
                 return False
             self._item_embeddings[emb_key] = [float(v) for v in embedding]
+            self._stamp_item_space(emb_key, space)
             self._persist_source_change((tenant_id, "assertions", branch, assertion_id))
             return True
 
@@ -4823,6 +4867,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._lock:
             if self._read_only:
@@ -4833,12 +4878,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             emb_key = ("observation", tenant_id, branch, observation_id)
             if embedding is None:
                 self._item_embeddings.pop(emb_key, None)
+                self._item_embedding_spaces.pop(emb_key, None)
                 self._persist_source_change((tenant_id, "observations", branch, observation_id))
                 return True
             status = str(row.get("status", "active"))
             if status != "active":
                 return False
-            if only_if_missing and self._item_embeddings.get(emb_key):
+            if only_if_missing and self._item_embeddings.get(emb_key) and (
+                space is None or self._item_embedding_spaces.get(emb_key) == space
+            ):
                 return False
             sensitivity = int(row.get("sensitivity", 0) or 0)
             access_policy = row.get("access_policy")
@@ -4859,6 +4907,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
                 return False
             self._item_embeddings[emb_key] = [float(v) for v in embedding]
+            self._stamp_item_space(emb_key, space)
             self._persist_source_change((tenant_id, "observations", branch, observation_id))
             return True
 
@@ -4871,6 +4920,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._lock:
             if self._read_only:
@@ -4881,11 +4931,14 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             emb_key = ("preference", tenant_id, "*", pref_id)
             if embedding is None:
                 self._item_embeddings.pop(emb_key, None)
+                self._item_embedding_spaces.pop(emb_key, None)
                 self._persist_source_change((tenant_id, "preferences", "*", pref_id))
                 return True
             if pref.status != "active":
                 return False
-            if only_if_missing and self._item_embeddings.get(emb_key):
+            if only_if_missing and self._item_embeddings.get(emb_key) and (
+                space is None or self._item_embedding_spaces.get(emb_key) == space
+            ):
                 return False
             if not may_embed_item(
                 sensitivity=0,
@@ -4902,6 +4955,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
                 return False
             self._item_embeddings[emb_key] = [float(v) for v in embedding]
+            self._stamp_item_space(emb_key, space)
             self._persist_source_change((tenant_id, "preferences", "*", pref_id))
             return True
 
@@ -4915,6 +4969,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._lock:
             if self._read_only:
@@ -4927,6 +4982,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             maint = dict(row.get("maintenance") or {})
             if embedding is None:
                 self._item_embeddings.pop(emb_key, None)
+                self._item_embedding_spaces.pop(emb_key, None)
                 if "embedding" in maint:
                     if maint.get("schema") == "mnemosyne.automatic-knowledge/v1":
                         maint["embedding"] = []
@@ -4943,7 +4999,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             existing = self._item_embeddings.get(emb_key) or (
                 maint.get("embedding") if isinstance(maint.get("embedding"), list) else None
             )
-            if only_if_missing and existing:
+            if only_if_missing and existing and (
+                space is None or self._item_embedding_spaces.get(emb_key) == space
+            ):
                 return False
             sensitivity = int(row.get("sensitivity", 0) or 0)
             access_policy = row.get("access_policy")
@@ -4965,6 +5023,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 return False
             vec = [float(v) for v in embedding]
             self._item_embeddings[emb_key] = vec
+            self._stamp_item_space(emb_key, space)
             maint["embedding"] = list(vec)
             updated_row = dict(row)
             updated_row["maintenance"] = maint
@@ -4979,6 +5038,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         *,
         limit: int = 128,
         start: str = "",
+        space: str | None = None,
+        restamp_unstamped: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         # Same rotation as the SQL engines: keys >= start first, then wrap around.
         cap = max(0, int(limit))
@@ -4995,7 +5056,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     or ev.branch != branch
                     or ev.erased
                     or ev.retired_at is not None
-                    or ev.embedding
+                    or (ev.embedding and (ev.metadata.get("media_embedding") or not stored_vector_stale(
+                        ev.metadata.get("embedding_space"), space, restamp_unstamped)))
                     or ev.source_type in OPERATIONAL_SOURCE_TYPES
                     or is_retired_summary_metadata(ev.metadata)
                     or not may_embed_item(
@@ -5030,8 +5092,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     assertion.tenant_id != tenant_id
                     or assertion.branch != branch
                     or assertion.status not in {"active", "contested"}
-                    or self._item_embeddings.get(
-                        ("assertion", tenant_id, branch, assertion.id)
+                    or self._item_vector_current(
+                        ("assertion", tenant_id, branch, assertion.id), space, restamp_unstamped
                     )
                     or not may_embed_item(
                         sensitivity=int(assertion.sensitivity),
@@ -5065,7 +5127,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 status = str(row.get("status", "active"))
                 if (
                     status != "active"
-                    or self._item_embeddings.get(("observation", tenant_id, branch, oid))
+                    or self._item_vector_current(("observation", tenant_id, branch, oid), space, restamp_unstamped)
                     or not may_embed_item(
                         sensitivity=int(row.get("sensitivity", 0) or 0),
                         access_policy=row.get("access_policy"),
@@ -5084,7 +5146,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 if (
                     pref.tenant_id != tenant_id
                     or pref.status != "active"
-                    or self._item_embeddings.get(("preference", tenant_id, "*", pref.id))
+                    or self._item_vector_current(("preference", tenant_id, "*", pref.id), space, restamp_unstamped)
                     or not may_embed_item(
                         sensitivity=0,
                         access_policy=pref.access_policy,
@@ -5117,8 +5179,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 maint_emb = maint.get("embedding") if isinstance(maint, dict) else None
                 if (
                     status != "active"
-                    or self._item_embeddings.get(("knowledge_page", tenant_id, branch, pid))
-                    or (isinstance(maint_emb, list) and bool(maint_emb))
+                    or self._item_vector_current(("knowledge_page", tenant_id, branch, pid), space, restamp_unstamped)
+                    or (isinstance(maint_emb, list) and bool(maint_emb) and not stored_vector_stale(
+                        self._item_embedding_spaces.get(("knowledge_page", tenant_id, branch, pid)),
+                        space, restamp_unstamped))
                     or not may_embed_item(
                         sensitivity=int(row.get("sensitivity", 0) or 0),
                         access_policy=row.get("access_policy"),
@@ -8078,6 +8142,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         vector = self._item_embeddings.get(("assertion", tenant_id, parent, item_id))
         if vector:
             self._item_embeddings[("assertion", tenant_id, branch, item_id)] = list(vector)
+            self._stamp_item_space(("assertion", tenant_id, branch, item_id),
+                                   self._item_embedding_spaces.get(("assertion", tenant_id, parent, item_id)))
 
     def _discard_branch_embeddings(self, branch: str, tenant_id: str | None) -> None:
         for key in list(self._item_embeddings):
@@ -8851,6 +8917,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     ):
                         # A text vector hashed at another width cannot be compared; re-hash the text instead.
                         return None
+                    if not stored_vector_in_space(ev.metadata.get("embedding_space"), embedding_space_id(embedder)):
+                        return None  # another model's vector space: score the text instead
                     return ev.embedding
             return None
         item_embs = getattr(self, "_item_embeddings", None)
@@ -8884,6 +8952,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 return None
             if type(embedder) is HashingEmbeddingProvider and len(vec) != embedder.dims:
                 return None
+            if not self._item_vector_in_space(hit, embedder):
+                return None
             return vec
         if hit.kind == "preference":
             vec = (
@@ -8912,6 +8982,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             ):
                 return None
             if type(embedder) is HashingEmbeddingProvider and len(vec) != embedder.dims:
+                return None
+            if not self._item_vector_in_space(hit, embedder):
                 return None
             return vec
         if hit.kind == "observation":
@@ -8945,6 +9017,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             ):
                 return None
             if type(embedder) is HashingEmbeddingProvider and len(vec) != embedder.dims:
+                return None
+            if not self._item_vector_in_space(hit, embedder):
                 return None
             return vec
         if hit.kind == "knowledge_page":
@@ -8982,6 +9056,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             ):
                 return None
             if type(embedder) is HashingEmbeddingProvider and len(vec) != embedder.dims:
+                return None
+            if not self._item_vector_in_space(hit, embedder):
                 return None
             return vec
         return None

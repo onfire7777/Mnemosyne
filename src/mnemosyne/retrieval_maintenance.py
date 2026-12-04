@@ -14,8 +14,8 @@ from mnemosyne.access_policy import (
 from mnemosyne.assertion_semantics import assertion_object_key, assertion_predicate_key
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, parse_dt
 from mnemosyne.retrieval import (
-    HashingEmbeddingProvider, embeddings_writable, evidence_current_for_context, is_hashing_embedding_provider,
-    projection_sources_readable,
+    HashingEmbeddingProvider, embedding_space_id, embeddings_writable, evidence_current_for_context,
+    is_hashing_embedding_provider, pinned_embedding_space, projection_sources_readable, stored_vector_stale,
 )
 
 
@@ -254,9 +254,10 @@ def _embed_structured_targets(
         ):
             return
         wrote = (
-            setter(tenant_id, item_id, vector, branch=branch, only_if_missing=True)
+            setter(tenant_id, item_id, vector, branch=branch, only_if_missing=True,
+                   space=embedding_space_id(provider))
             if pass_branch
-            else setter(tenant_id, item_id, vector, only_if_missing=True)
+            else setter(tenant_id, item_id, vector, only_if_missing=True, space=embedding_space_id(provider))
         )
         if wrote is not False:
             report[counter_key] += 1
@@ -376,8 +377,10 @@ def _deduplicate_active_assertions(
 def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="main"):
     """Index a bounded batch with the configured model and fresh source custody.
 
-    Existing vectors are never replaced or mixed with a fallback model. Private
-    sources bypass shared provider caches. Failures remain retryable next tick.
+    Vectors are stamped with the provider's space; vectors from another space
+    (and, for a model in an unpinned store, unstamped ones) are re-embedded, never
+    mixed with a fallback model. Private sources bypass shared provider caches.
+    Failures remain retryable next tick.
     """
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
@@ -400,10 +403,20 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         report["errors"].append({"error": "VectorSpaceMismatch"})
         return report
 
+    space = embedding_space_id(engine.adapters.embedding)
+    # Unstamped vectors predate stamps: a real model re-embeds them once, unless the store's
+    # pin already vouches for their space; hashing vectors are reproducible as they are.
+    restamp = not is_hashing_embedding_provider(engine.adapters.embedding) and pinned_embedding_space(engine) is None
+
+    def indexed(source) -> bool:
+        return bool(source.embedding) and not stored_vector_stale(
+            source.metadata.get("embedding_space"), space, restamp)
+
     list_targets = getattr(engine, "list_unembedded_targets", None)
     targets = (
         # A random start each tick: rows the worker always skips cannot pin the window.
-        list_targets(tenant_id, branch=branch, limit=max(limit * 4, 128), start=secrets.token_hex(4))
+        list_targets(tenant_id, branch=branch, limit=max(limit * 4, 128), start=secrets.token_hex(4),
+                     space=space, restamp_unstamped=restamp)
         if callable(list_targets)
         else None
     )
@@ -411,7 +424,7 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
     pending = []
     for cid in _evidence_candidates(engine, tenant_id, user_id, targets, branch):
         source = engine.get_evidence(tenant_id, cid, branch)
-        if source is None or source.user_id != user_id or source.embedding or source.modality != "text" or not source.content:
+        if source is None or source.user_id != user_id or indexed(source) or source.modality != "text" or not source.content:
             continue
         if source.source_type in OPERATIONAL_SOURCE_TYPES or source.metadata.get("quarantine_reason"):
             continue
@@ -443,13 +456,15 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
     def persist_evidence(source, vector: list[float]) -> None:
         # Recheck after provider I/O; erased/expired sources never reappear.
         current = engine.get_evidence(tenant_id, source.cid, branch)
-        if current is None or current.embedding or not evidence_current_for_context(current, filt) or not projection_sources_readable(
+        # A vector another writer stored during provider I/O is never replaced.
+        if current is None or indexed(current) or current.embedding != source.embedding or not evidence_current_for_context(current, filt) or not projection_sources_readable(
             engine, [source.cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
         ):
             return
         if engine.set_evidence_embedding(
             tenant_id, source.cid, vector, branch=branch,
             actor="retrieval-maintenance", source="configured-embedding-provider", only_if_missing=True,
+            space=space,
         ):
             report["indexed"] += 1
 

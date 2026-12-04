@@ -388,6 +388,7 @@ class _StubEmbedEngine:
         branch: str,
         actor: str,
         source: str,
+        space: str | None = None,
     ) -> bool:
         self.calls.append((cid, list(vector)))
         return True

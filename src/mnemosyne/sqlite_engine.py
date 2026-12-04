@@ -226,6 +226,8 @@ from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.projections import ProjectionRegistry, ProjectionSpec
 from mnemosyne.retrieval import (
+    embedding_space_id,
+    stored_vector_in_space,
     dense_background,
     derived_evidence_readable,
     evidence_current_for_context,
@@ -707,6 +709,23 @@ def _split_kp_embedding(
     if isinstance(emb, list) and emb:
         return clean, pack_embedding([float(v) for v in emb]), True
     return clean, None, True
+
+
+def _row_vector_blob(row: sqlite3.Row, space: str) -> bytes | None:
+    """An item row's embedding blob when it is in ``space`` (or unstamped), else None."""
+    keys = row.keys()
+    if "embedding" not in keys:
+        return None
+    stamp = row["embedding_space"] if "embedding_space" in keys else None
+    return row["embedding"] if stored_vector_in_space(stamp, space) else None
+
+
+def _page_dict_in_space(row: sqlite3.Row, space: str) -> dict[str, Any]:
+    """The page as a dict without the maintenance copy of a vector from another space."""
+    page = _knowledge_page_from_row(row).to_dict()
+    if row["embedding"] is not None and _row_vector_blob(row, space) is None:
+        page["maintenance"] = {k: v for k, v in (page.get("maintenance") or {}).items() if k != "embedding"}
+    return page
 
 
 def _knowledge_page_from_row(row: sqlite3.Row) -> KnowledgePage:
@@ -1258,6 +1277,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 }
                 if "embedding" not in _cols:
                     conn.execute(f"ALTER TABLE {_emb_table} ADD COLUMN embedding BLOB")
+            for _emb_table in ("assertions", "preferences", "observations", "knowledge_pages"):
+                # The vector space (embedding_space_id) an item vector was written in.
+                if "embedding_space" not in {row[1] for row in conn.execute(f"PRAGMA table_info({_emb_table})")}:
+                    conn.execute(f"ALTER TABLE {_emb_table} ADD COLUMN embedding_space TEXT")
             working_columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(working_memory)")
             }
@@ -3458,6 +3481,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         # The missing check and policy snapshot must share the write lock
         # across independently opened engines, not only this instance's RLock.
@@ -3467,7 +3491,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             scope.enter_context(self._source_operation(tenant_id, branch))
             conn = self._connect(tenant_id)
             ev = self._fetch_evidence(tenant_id, cid, branch)
-            if ev is None or ev.erased or (only_if_missing and ev.embedding):
+            if ev is None or ev.erased or (only_if_missing and ev.embedding and (
+                space is None or ev.metadata.get("embedding_space") == space
+            )):
                 return False
             if not may_embed_item(
                 sensitivity=int(ev.sensitivity),
@@ -3497,6 +3523,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 sensitivity=int(ev.sensitivity),
                 access_policy=ev.access_policy,
             )
+            if space:
+                ev.metadata["embedding_space"] = space
+            else:
+                ev.metadata.pop("embedding_space", None)
             with self._embedding_write(conn, source=True):
                 self._write_evidence_mutable(conn, ev)
                 self._audit_row(
@@ -3551,13 +3581,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._lock, ExitStack() as scope:
             conn = self._connect(tenant_id)
             if only_if_missing and not conn.in_transaction:
                 scope.enter_context(self.embedding_transaction(tenant_id))
             row = conn.execute(
-                "SELECT status, sensitivity, access_policy, trust_tier, source_evidence_cids, embedding "
+                "SELECT status, sensitivity, access_policy, trust_tier, source_evidence_cids, embedding, embedding_space "
                 "FROM assertions WHERE tenant_id = ? AND branch = ? AND id = ?",
                 (tenant_id, branch, assertion_id),
             ).fetchone()
@@ -3566,7 +3597,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if embedding is None:
                 with self._embedding_write(conn):
                     conn.execute(
-                        "UPDATE assertions SET embedding = NULL "
+                        "UPDATE assertions SET embedding = NULL, embedding_space = NULL "
                         "WHERE tenant_id = ? AND branch = ? AND id = ?",
                         (tenant_id, branch, assertion_id),
                     )
@@ -3574,7 +3605,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             status = str(row["status"])
             if status not in {"active", "contested"}:
                 return False
-            if only_if_missing and row["embedding"] is not None:
+            if only_if_missing and row["embedding"] is not None and (
+                space is None or row["embedding_space"] == space
+            ):
                 return False
             sensitivity = int(row["sensitivity"])
             access_policy = json.loads(row["access_policy"])
@@ -3601,9 +3634,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             blob = pack_embedding([float(v) for v in embedding])
             with self._embedding_write(conn):
                 conn.execute(
-                    "UPDATE assertions SET embedding = ? "
+                    "UPDATE assertions SET embedding = ?, embedding_space = ? "
                     "WHERE tenant_id = ? AND branch = ? AND id = ?",
-                    (blob, tenant_id, branch, assertion_id),
+                    (blob, space, tenant_id, branch, assertion_id),
                 )
             return True
 
@@ -3617,13 +3650,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._lock, ExitStack() as scope:
             conn = self._connect(tenant_id)
             if only_if_missing and not conn.in_transaction:
                 scope.enter_context(self.embedding_transaction(tenant_id))
             row = conn.execute(
-                "SELECT status, sensitivity, access_policy, source_evidence_cids, embedding "
+                "SELECT status, sensitivity, access_policy, source_evidence_cids, embedding, embedding_space "
                 "FROM observations WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
                 (tenant_id, branch, observation_id),
             ).fetchone()
@@ -3632,7 +3666,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if embedding is None:
                 with self._embedding_write(conn):
                     conn.execute(
-                        "UPDATE observations SET embedding = NULL "
+                        "UPDATE observations SET embedding = NULL, embedding_space = NULL "
                         "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
                         (tenant_id, branch, observation_id),
                     )
@@ -3640,7 +3674,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             status = str(row["status"])
             if status != "active":
                 return False
-            if only_if_missing and row["embedding"] is not None:
+            if only_if_missing and row["embedding"] is not None and (
+                space is None or row["embedding_space"] == space
+            ):
                 return False
             sensitivity = int(row["sensitivity"])
             access_policy = json.loads(row["access_policy"])
@@ -3666,9 +3702,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             blob = pack_embedding([float(v) for v in embedding])
             with self._embedding_write(conn):
                 conn.execute(
-                    "UPDATE observations SET embedding = ? "
+                    "UPDATE observations SET embedding = ?, embedding_space = ? "
                     "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
-                    (blob, tenant_id, branch, observation_id),
+                    (blob, space, tenant_id, branch, observation_id),
                 )
             return True
 
@@ -3681,13 +3717,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._lock, ExitStack() as scope:
             conn = self._connect(tenant_id)
             if only_if_missing and not conn.in_transaction:
                 scope.enter_context(self.embedding_transaction(tenant_id))
             row = conn.execute(
-                "SELECT record, embedding FROM preferences WHERE tenant_id = ? AND id = ?",
+                "SELECT record, embedding, embedding_space FROM preferences WHERE tenant_id = ? AND id = ?",
                 (tenant_id, pref_id),
             ).fetchone()
             if row is None:
@@ -3695,14 +3732,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if embedding is None:
                 with self._embedding_write(conn):
                     conn.execute(
-                        "UPDATE preferences SET embedding = NULL WHERE tenant_id = ? AND id = ?",
+                        "UPDATE preferences SET embedding = NULL, embedding_space = NULL WHERE tenant_id = ? AND id = ?",
                         (tenant_id, pref_id),
                     )
                 return True
             pref = Preference.from_dict(json.loads(row["record"]))
             if pref.status != "active":
                 return False
-            if only_if_missing and row["embedding"] is not None:
+            if only_if_missing and row["embedding"] is not None and (
+                space is None or row["embedding_space"] == space
+            ):
                 return False
             if not may_embed_item(
                 sensitivity=0,
@@ -3723,8 +3762,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             blob = pack_embedding([float(v) for v in embedding])
             with self._embedding_write(conn):
                 conn.execute(
-                    "UPDATE preferences SET embedding = ? WHERE tenant_id = ? AND id = ?",
-                    (blob, tenant_id, pref_id),
+                    "UPDATE preferences SET embedding = ?, embedding_space = ? WHERE tenant_id = ? AND id = ?",
+                    (blob, space, tenant_id, pref_id),
                 )
             return True
 
@@ -3738,13 +3777,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         actor: str = "consolidation",
         source: str = "embedder",
         only_if_missing: bool = False,
+        space: str | None = None,
     ) -> bool:
         with self._lock, ExitStack() as scope:
             conn = self._connect(tenant_id)
             if only_if_missing and not conn.in_transaction:
                 scope.enter_context(self.embedding_transaction(tenant_id))
             row = conn.execute(
-                "SELECT status, sensitivity, access_policy, source_evidence_cids, maintenance, embedding "
+                "SELECT status, sensitivity, access_policy, source_evidence_cids, maintenance, embedding, embedding_space "
                 "FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND page_id = ?",
                 (tenant_id, branch, page_id),
             ).fetchone()
@@ -3756,7 +3796,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     maint.pop("embedding", None)
                 with self._embedding_write(conn):
                     conn.execute(
-                        "UPDATE knowledge_pages SET embedding = NULL, maintenance = ? "
+                        "UPDATE knowledge_pages SET embedding = NULL, embedding_space = NULL, maintenance = ? "
                         "WHERE tenant_id = ? AND branch = ? AND page_id = ?",
                         (json_text(maint), tenant_id, branch, page_id),
                     )
@@ -3764,7 +3804,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             status = str(row["status"])
             if status in {"archived", "retired"}:
                 return False
-            if only_if_missing and row["embedding"] is not None:
+            if only_if_missing and row["embedding"] is not None and (
+                space is None or row["embedding_space"] == space
+            ):
                 return False
             sensitivity = int(row["sensitivity"])
             access_policy = json.loads(row["access_policy"])
@@ -3790,9 +3832,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             blob = pack_embedding([float(v) for v in embedding])
             with self._embedding_write(conn):
                 conn.execute(
-                    "UPDATE knowledge_pages SET embedding = ? "
+                    "UPDATE knowledge_pages SET embedding = ?, embedding_space = ? "
                     "WHERE tenant_id = ? AND branch = ? AND page_id = ?",
-                    (blob, tenant_id, branch, page_id),
+                    (blob, space, tenant_id, branch, page_id),
                 )
             return True
 
@@ -3824,11 +3866,22 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         *,
         limit: int = 128,
         start: str = "",
+        space: str | None = None,
+        restamp_unstamped: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         # Rows keyed >= start come first, then the scan wraps around: a rotating start lets
         # every row reach the window even behind rows the worker keeps skipping.
         # shortcut: prefixed ids (kp-...) all sort after a hex start, so pages do not rotate.
         cap = max(0, int(limit))
+        # A vector stamped with another space (or unstamped, when restamping) is due again.
+        unembedded, ev_unembedded, space_args = "embedding IS NULL", "embedding IS NULL", ()
+        if space is not None:
+            unembedded = (f"(embedding IS NULL OR {'embedding_space IS NULL OR ' if restamp_unstamped else ''}"
+                          "embedding_space != ?)")
+            ev_stamp = "json_extract(metadata, '$.embedding_space')"
+            ev_unembedded = (f"(embedding IS NULL OR (json_extract(metadata, '$.media_embedding') IS NULL AND ("
+                             f"{ev_stamp + ' IS NULL OR ' if restamp_unstamped else ''}{ev_stamp} != ?)))")
+            space_args = (space,)
         if cap == 0:
             return {
                 "evidence": [],
@@ -3843,9 +3896,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             for row in conn.execute(
                 "SELECT cid, user_id, content, source_type, sensitivity, access_policy, metadata "
                 "FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
-                "AND retired_at IS NULL AND embedding IS NULL "
+                f"AND retired_at IS NULL AND {ev_unembedded} "
                 f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} ORDER BY cid < ?, cid",
-                (tenant_id, branch, start),
+                (tenant_id, branch, *space_args, start),
             ):
                 if len(ev_targets) >= cap:
                     break
@@ -3875,8 +3928,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT id, user_id, subject, predicate, object, status, sensitivity, "
                 "access_policy, source_evidence_cids "
                 "FROM assertions WHERE tenant_id = ? AND branch = ? "
-                "AND status IN ('active', 'contested') AND embedding IS NULL ORDER BY id < ?, id",
-                (tenant_id, branch, start),
+                f"AND status IN ('active', 'contested') AND {unembedded} ORDER BY id < ?, id",
+                (tenant_id, branch, *space_args, start),
             ):
                 if len(as_targets) >= cap:
                     break
@@ -3909,8 +3962,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT observation_id, user_id, subject, topic, content, status, "
                 "sensitivity, access_policy, source_evidence_cids "
                 "FROM observations WHERE tenant_id = ? AND branch = ? "
-                "AND status = 'active' AND embedding IS NULL ORDER BY observation_id < ?, observation_id",
-                (tenant_id, branch, start),
+                f"AND status = 'active' AND {unembedded} ORDER BY observation_id < ?, observation_id",
+                (tenant_id, branch, *space_args, start),
             ):
                 if len(obs_targets) >= cap:
                     break
@@ -3942,8 +3995,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             pref_targets: list[dict[str, Any]] = []
             for row in conn.execute(
                 "SELECT id, record FROM preferences WHERE tenant_id = ? "
-                "AND embedding IS NULL ORDER BY id < ?, id",
-                (tenant_id, start),
+                f"AND {unembedded} ORDER BY id < ?, id",
+                (tenant_id, *space_args, start),
             ):
                 if len(pref_targets) >= cap:
                     break
@@ -3971,8 +4024,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT page_id, user_id, path, title, content_markdown, status, "
                 "sensitivity, access_policy, source_evidence_cids, maintenance "
                 "FROM knowledge_pages WHERE tenant_id = ? AND branch = ? "
-                "AND status = 'active' AND embedding IS NULL ORDER BY page_id < ?, page_id",
-                (tenant_id, branch, start),
+                f"AND status = 'active' AND {unembedded} ORDER BY page_id < ?, page_id",
+                (tenant_id, branch, *space_args, start),
             ):
                 if len(kp_targets) >= cap:
                     break
@@ -4501,6 +4554,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     max_sensitivity,
                     exclude_operational,
                     include_synthesized,
+                    # Item vectors from another space are left out when the oracle loads.
+                    embedding_space_id(self.adapters.embedding),
                 )
                 fp = (
                     conn.total_changes,
@@ -4703,13 +4758,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     assertion = _assertion_from_row(row)
                     if isinstance(assertion.source_evidence_cids, list):
                         assertion.source_evidence_cids = intern_cids(assertion.source_evidence_cids)
-                    a_blob = row["embedding"] if "embedding" in row.keys() else None
+                    a_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                     a_rows_to_apply.append((item_id, assertion, a_blob, rowid))
                     if exclude_operational:
                         extra_cited_cids.update(assertion.source_evidence_cids)
             elif collection == "preferences":
                 row = conn.execute(
-                    "SELECT rowid, record, embedding FROM preferences WHERE tenant_id = ? AND id = ?",
+                    "SELECT rowid, record, embedding, embedding_space FROM preferences WHERE tenant_id = ? AND id = ?",
                     (tenant_id, item_id),
                 ).fetchone()
                 if row is None:
@@ -4724,7 +4779,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         purge_bm25_stats = True
                     if isinstance(pref.source_evidence_cids, list):
                         pref.source_evidence_cids = intern_cids(pref.source_evidence_cids)
-                    p_rows_to_apply.append((item_id, pref, row["embedding"], rowid))
+                    p_rows_to_apply.append((item_id, pref, _row_vector_blob(row, embedding_space_id(self.adapters.embedding)), rowid))
 
         if exclude_operational and extra_cited_cids:
             applied = {key for key, ev, _blob, _rowid in ev_rows_to_apply if ev is not None}
@@ -5150,7 +5205,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (tenant_id, branch, max_trust, max_sensitivity),
                 ).fetchall()
                 p_rows = conn.execute(
-                    "SELECT rowid, record, embedding FROM preferences WHERE tenant_id = ? ORDER BY rowid",
+                    "SELECT rowid, record, embedding, embedding_space FROM preferences WHERE tenant_id = ? ORDER BY rowid",
                     (tenant_id,),
                 ).fetchall()
                 if exclude_operational:
@@ -5172,7 +5227,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     if isinstance(assertion.source_evidence_cids, list):
                         assertion.source_evidence_cids = intern_cids(assertion.source_evidence_cids)
                     oracle.assertions[assertion.id] = assertion
-                    a_blob = row["embedding"] if "embedding" in row.keys() else None
+                    a_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                     if a_blob is not None:
                         item_blobs[("assertion", tenant_id, branch, assertion.id)] = a_blob
                     rowid = int(row["rowid"])
@@ -5183,7 +5238,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     if isinstance(pref.source_evidence_cids, list):
                         pref.source_evidence_cids = intern_cids(pref.source_evidence_cids)
                     oracle.preferences[pref.id] = pref
-                    p_blob = row["embedding"] if "embedding" in row.keys() else None
+                    p_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                     if p_blob is not None:
                         item_blobs[("preference", tenant_id, "*", pref.id)] = p_blob
                     rowid = int(row["rowid"])
@@ -5213,7 +5268,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         obs_dict = _observation_from_row(row).to_dict()
                         oid = obs_dict["observation_id"]
                         oracle.observations[(tenant_id, oid, branch)] = obs_dict
-                        o_blob = row["embedding"] if "embedding" in row.keys() else None
+                        o_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                         if o_blob is not None:
                             item_blobs[("observation", tenant_id, branch, oid)] = o_blob
                     kp_rows = conn.execute(
@@ -5222,10 +5277,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         (tenant_id, branch, max_trust, max_sensitivity),
                     ).fetchall()
                     for row in kp_rows:
-                        kp_dict = _knowledge_page_from_row(row).to_dict()
+                        kp_dict = _page_dict_in_space(row, embedding_space_id(self.adapters.embedding))
                         pid = kp_dict["page_id"]
                         oracle.knowledge_pages[(tenant_id, pid, branch)] = kp_dict
-                        k_blob = row["embedding"] if "embedding" in row.keys() else None
+                        k_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                         if k_blob is not None:
                             item_blobs[("knowledge_page", tenant_id, branch, pid)] = k_blob
 
@@ -5582,7 +5637,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         is_hashing
                         and len(f64) != int(embedder.dims) * 8
                         and not ev.metadata.get("media_embedding")
-                    ):
+                    ) and stored_vector_in_space(ev.metadata.get("embedding_space"), embedding_space_id(embedder)):
                         return f64, True
         elif template.kind == "assertion":
             blob = item_blobs.get(
@@ -7615,8 +7670,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     self._insert_assertion_row(conn, assertion)
                     if row["embedding"] is not None:
                         conn.execute(
-                            "UPDATE assertions SET embedding = ? WHERE tenant_id = ? AND branch = ? AND id = ?",
-                            (row["embedding"], tenant_id, name, assertion.id),
+                            "UPDATE assertions SET embedding = ?, embedding_space = ? "
+                            "WHERE tenant_id = ? AND branch = ? AND id = ?",
+                            (row["embedding"], row["embedding_space"], tenant_id, name, assertion.id),
                         )
                     conn.execute(_BRANCH_COPY_INSERT, (tenant_id, name, "assertion", assertion.id, row["id"]))
                 for row in conn.execute(
@@ -8067,7 +8123,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 for branch, aids in wanted_assertions.get(tenant_id, {}).items():
                     for row in self._rows_by_key(conn, "assertions", "id", tenant_id, branch, sorted(aids)):
                         a = _assertion_from_row(row)
-                        a_blob = row["embedding"] if "embedding" in row.keys() else None
+                        a_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                         vec = unpack_embedding(a_blob) if a_blob is not None else None
                         a_map[(tenant_id, branch, a.id)] = (a, vec)
                 pids = wanted_prefs.get(tenant_id)
@@ -8077,23 +8133,23 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         batch = pid_list[start : start + 500]
                         placeholders = ",".join("?" for _ in batch)
                         for row in conn.execute(
-                            f"SELECT id, record, embedding FROM preferences WHERE tenant_id = ? AND id IN ({placeholders})",
+                            f"SELECT id, record, embedding, embedding_space FROM preferences WHERE tenant_id = ? AND id IN ({placeholders})",
                             (tenant_id, *batch),
                         ).fetchall():
                             pref = Preference.from_dict(json.loads(row["record"]))
-                            p_blob = row["embedding"] if "embedding" in row.keys() else None
+                            p_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                             vec = unpack_embedding(p_blob) if p_blob is not None else None
                             pref_map[(tenant_id, pref.id)] = (pref, vec)
                 for branch, oids in wanted_obs.get(tenant_id, {}).items():
                     for row in self._rows_by_key(conn, "observations", "observation_id", tenant_id, branch, sorted(oids)):
                         obs_dict = _observation_from_row(row).to_dict()
-                        o_blob = row["embedding"] if "embedding" in row.keys() else None
+                        o_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                         vec = unpack_embedding(o_blob) if o_blob is not None else None
                         obs_map[(tenant_id, branch, obs_dict["observation_id"])] = (obs_dict, vec)
                 for branch, kpids in wanted_kps.get(tenant_id, {}).items():
                     for row in self._rows_by_key(conn, "knowledge_pages", "page_id", tenant_id, branch, sorted(kpids)):
-                        kp_dict = _knowledge_page_from_row(row).to_dict()
-                        k_blob = row["embedding"] if "embedding" in row.keys() else None
+                        kp_dict = _page_dict_in_space(row, embedding_space_id(self.adapters.embedding))
+                        k_blob = _row_vector_blob(row, embedding_space_id(self.adapters.embedding))
                         vec = unpack_embedding(k_blob) if k_blob is not None else None
                         kp_map[(tenant_id, branch, kp_dict["page_id"])] = (kp_dict, vec)
 
@@ -8112,6 +8168,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         embedding=ev.embedding,
                         embedding_partition=ev.metadata.get("embedding_partition"),
                         media_embedding=bool(ev.metadata.get("media_embedding")),
+                        embedding_space=ev.metadata.get("embedding_space"),
                         filt=filt,
                         policy_max_sensitivity=self.policy.max_sensitivity,
                         embedder=embedder,
@@ -8455,7 +8512,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         them. Inside a caller's transaction (which may roll back) drop instead."""
         with self._lock:
             for scope_key, entry in list(self._scan_oracle_memo.items()):
-                tenant_id, branch, max_trust, max_sensitivity, exclude_operational, _ = scope_key
+                tenant_id, branch, max_trust, max_sensitivity, exclude_operational, *_ = scope_key
                 relevant = written.get(tenant_id, {}).get(branch)
                 if not relevant:
                     continue
@@ -10118,7 +10175,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     user_id = ?, path = ?, title = ?, content_markdown = ?,
                     source_observation_ids = ?, source_assertion_ids = ?, source_evidence_cids = ?,
                     tags = ?, version = ?, status = ?, trust_tier = ?, sensitivity = ?,
-                    access_policy = ?, maintenance = ?, updated_at = ?, embedding = ?
+                    access_policy = ?, maintenance = ?, updated_at = ?,
+                    embedding_space = CASE WHEN embedding IS ? THEN embedding_space END, embedding = ?
                 WHERE tenant_id = ? AND branch = ? AND page_id = ? AND version = ?
                 """,
                 (
@@ -10137,6 +10195,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     json_text(kp.access_policy),
                     json_text(clean_maint),
                     updated_at,
+                    final_emb_blob,
                     final_emb_blob,
                     tenant_id,
                     branch,
