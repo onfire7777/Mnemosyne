@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from mnemosyne.access_policy import (
     VECTOR_PARTITION_PUBLIC, may_embed_item, may_read_item, vector_partition_for_item,
 )
-from mnemosyne.assertion_semantics import assertion_object_key, assertion_predicate_key
+from mnemosyne.assertion_semantics import assertion_object_key, assertion_value_key
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, parse_dt
 from mnemosyne.passages import segment_spans
 from mnemosyne.retrieval import (
@@ -392,7 +392,7 @@ def _deduplicate_active_assertions(
             # Same value identity as the write path, so the sweep and upsert agree.
             key = (
                 row.get("subject", ""),
-                assertion_predicate_key(str(row.get("predicate", ""))),
+                assertion_value_key(str(row.get("predicate", ""))),
                 assertion_object_key(row.get("object", "")),
                 json.dumps(row.get("scope") or {}, sort_keys=True),
                 int(row.get("trust_tier", 0) or 0),

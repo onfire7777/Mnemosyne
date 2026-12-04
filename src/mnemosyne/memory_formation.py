@@ -10,10 +10,10 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne.access_policy import evidence_expiry_deadline, merge_access_policies
 from mnemosyne.episodic_facts import (
-    extract_episodic_facts, _strip_temporal_affixes, _EXTRA_KIN_ROLES, _KIN_ROLES, _PET_SPECIES, _SOCIAL_ROLES,
+    ExtractedFacts, extract_episodic_facts, _strip_temporal_affixes, _EXTRA_KIN_ROLES, _KIN_ROLES, _PET_SPECIES, _SOCIAL_ROLES,
 )
 from mnemosyne.ids import evidence_cid
-from mnemosyne.assertion_semantics import assertion_predicate_key
+from mnemosyne.assertion_semantics import assertion_object_key, assertion_predicate_key
 from mnemosyne._temporal_anchors import anchor_reference_time
 from mnemosyne.models import utc_now
 from mnemosyne.retrieval import projection_sources_readable
@@ -53,6 +53,9 @@ _DIRECTIVE = re.compile(
     r")",
     re.I,
 )
+# "Never commit to main; always open a branch first.": a rule that follows an owned directive is one too,
+# whatever its verb. Alone, "Never mind." stays out.
+_FOLLOW_ON_DIRECTIVE = re.compile(r"^(?:please\s+)?(?:always|never|do\s+not|don['’]t)\s+(?!mind\b)\w", re.I)
 # A correction often opens with an interjection ("No, use bullets instead.").
 # It is still the user's own directive: profile mode matches past the opener
 # while the stored clause keeps the user's exact words.
@@ -98,6 +101,55 @@ _FINAL_STATE_ADVERB = re.compile(
 )
 # A concessive "even if ..." passes the hedge veto but is not part of the value.
 _CONCESSIVE_TAIL = re.compile(r",?\s+even\s+if\b.*$", re.I | re.S)
+# A change of state, restated as the simple-present clauses the extractor reads.
+# Only lasting-state frames: "I've been using it daily" is an activity, not a held value.
+_PROGRESSIVE_STATE = re.compile(r"^I (?:am|have been) (not |no longer )?(working(?= (?:at|for) )|living(?= in )|studying(?= at ))")
+_ASPECTUAL = re.compile(
+    r"^I (?:have )?(?:(?P<stop>stopped|quit|gave up|ceased)|started|began) (?P<gerund>(?!being\b)[a-z]{2,}ing)\b"
+    r"(?! (?:it|them|this|that|these|those)\b)"  # a bare pronoun names no value to store or retire
+)
+_ROLE_TAIL = re.compile(r"^(?:(?P<head>I (?:work|study) (?:at|for) .+?) as|I work as) (?:an?|the) (?P<role>[^,;]+?)[.!]?$")
+# "as a team with Bob", "as a volunteer on weekends": a qualified tail is not a job title.
+_ROLE_QUALIFIER = re.compile(r"\b(?:on|in|at|with|for|and|but|or|when|while|during|from|since|until|because|every)\b")
+_LEFT_JOB = re.compile(r"^I (?:have )?(?:quit|left) my (?:job|position|role) (?:at|with) ")
+_TRANSITION = re.compile(
+    r"^I (?:have )?(?:(?:switched|changed|migrated) from (?P<old>.+?) to |replaced (?P<replaced>.+?) with "
+    r"|(?:quit|left) (?P<job>my (?:job|position|role) (?:at|with) )?(?P<left>.+?),? and (?:have )?joined )(?P<new>.+?)[.!]?$"
+)
+
+
+def _base_verb(gerund: str) -> str:
+    """Bare verb of an -ing form: "running" -> "run", "using" -> "use", "drinking" -> "drink"."""
+    stem = gerund[:-3]
+    if len(stem) > 2 and stem[-1] == stem[-2] and stem[-1] not in "lsz":
+        return stem[:-1]
+    return stem + "e" if re.fullmatch(r"[^aeiou]*[aeiou][^aeiouwxy]", stem) else stem
+
+
+def _state_change_texts(text: str, prior_slot) -> list[tuple[str, str | None]]:
+    """Parser inputs for a clause, each with the stored slot it revises (None: read as worded).
+
+    "Switched from X to Y" names no attribute, so X's slot comes from the user's
+    stored value; with none to revise, only the new value is kept.
+    """
+    if match := _PROGRESSIVE_STATE.match(text):
+        negation = {"not ": "do not ", "no longer ": "no longer "}.get(match[1] or "", "")
+        text = f"I {negation}{_base_verb(match[2])}{text[match.end():]}"
+    elif match := _ASPECTUAL.match(text):
+        text = f"I {'no longer ' if match['stop'] else ''}{_base_verb(match['gerund'])}{text[match.end():]}"
+    if (match := _ROLE_TAIL.match(text)) and not _ROLE_QUALIFIER.search(match["role"]):
+        # The role is the user's occupation, not part of the employer's name.
+        role = [(f"My occupation is {match['role']}.", None)]
+        return [(f"{match['head']}.", None), *role] if match["head"] else role
+    if (match := _TRANSITION.match(text)) is None:
+        if match := _LEFT_JOB.match(text):
+            return [("I no longer work at " + text[match.end():], None)]
+        return [(text, None)]
+    old, new = match["old"] or match["replaced"] or match["left"], _strip_temporal_affixes(match["new"])
+    if (slot := prior_slot(old) or ("work_at" if match["job"] else None)) is not None:
+        return [(f"I no longer use {old}.", slot), (f"I use {new}.", slot)]
+    # "Left the party and joined my friends" names no employer: read as worded.
+    return [(f"I switched to {new}.", None)] if match["old"] else [(text, None)]
 
 
 def _eligible_user_source(source) -> bool:
@@ -264,19 +316,27 @@ def _owner_note_forms(source_or_text, clauses: list[str]) -> dict[str, str]:
 
 def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> list[str]:
     """Return original declarative clauses, omitting quoted or uncertain prose."""
-    def owned(clause: str) -> bool:
+    def owned(clause: str, follow_on: bool = False) -> bool:
         text = notes.get(clause, clause)
         body = directive_body(text) if include_directives else text
         core = _split_lead(body)[1]
         return bool(
-            (_FIRST_PERSON.match(_strip_temporal_affixes(core)) or include_directives and _DIRECTIVE.match(body))
+            (_FIRST_PERSON.match(_strip_temporal_affixes(core))
+             or include_directives and (_DIRECTIVE.match(body) or follow_on and _FOLLOW_ON_DIRECTIVE.match(body)))
             and not _HYPOTHETICAL.search(clause)
             and not re.search(r"\b(?:says|said|told|claims|claimed|believes|believed|thinks|thought|suspects|guesses|according to)\b", clause, re.I)
             and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", core, re.I)
         )
     clauses = memory_source_clauses(source_or_text)
     notes = _owner_note_forms(source_or_text, clauses)
-    return [clause for clause in clauses if owned(clause)]
+    kept, after_directive = [], False
+    for clause in clauses:
+        keep = owned(clause, after_directive)
+        body = directive_body(clause)
+        after_directive = keep and include_directives and bool(_DIRECTIVE.match(body) or _FOLLOW_ON_DIRECTIVE.match(body))
+        if keep:
+            kept.append(clause)
+    return kept
 
 
 def _accepts_keywords(fn, names) -> bool:
@@ -511,9 +571,13 @@ def _semantic_context(engine, source, snapshot) -> dict:
 def project_direct_user_memory(
     engine, tenant_id: str, cid: str, branch: str = "main", *,
     semantic_proposer=None, semantic_reviewer=None, timezone: str | None = None, agent_id: str = "codex",
-    session_id: str | None = None, provider_cursor=None,
+    session_id: str | None = None, provider_cursor=None, prior_assertions: list[dict] | None = None,
 ) -> dict:
-    """Project trusted user evidence through the existing episodic extractor."""
+    """Project trusted user evidence through the existing episodic extractor.
+
+    ``prior_assertions`` (default: the branch's stored rows) are what a stated
+    change of state ("I switched from X to Y") may name; a preview passes the live ones.
+    """
     result = {"source_cid": cid, "assertion_ids": [], "relation_ids": [], "count": 0,
               "created_count": 0, "reason": "ineligible_source", "intention_ids": [],
               "unresolved": [], "rejected_proposals": [], "pending_reviews": []}
@@ -550,6 +614,31 @@ def project_direct_user_memory(
     timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
     commitments = commitment_changes(source, all_clauses, timezone)
     commitment_quotes = {item["span"].quote for item in commitments}
+
+    user_assertions: list[dict] | None = None
+
+    def prior_slot(value: str) -> str | None:
+        """Slot of the user's newest positive value, current when the words were said, that they name."""
+        from mnemosyne.models import parse_dt
+
+        nonlocal user_assertions
+        if prior_assertions is None and user_assertions is None:
+            # Read only when a stated change needs it; the user's own rows of any status.
+            user_assertions = _scoped_assertions(engine, tenant_id, branch, user_id=source.user_id)
+        key = assertion_object_key(value)
+        # Replays must see what the first projection saw, including the value this statement superseded.
+        named = [row for row in (user_assertions if prior_assertions is None else prior_assertions)
+                 if row.get("user_id") == source.user_id and row["subject"] == "user"
+                 and not row.get("scope")  # the restated rows land unscoped; a scoped value would stay current
+                 and cid not in row.get("source_evidence_cids", [])
+                 and (row["status"] in {"active", "contested"} or row["status"] == "superseded" and row.get("valid_to"))
+                 and not assertion_predicate_key(row["predicate"])[1]
+                 and (parse_dt(row.get("valid_from")) or source.created_at) <= source.created_at
+                 and (row.get("valid_to") is None or parse_dt(row["valid_to"]) >= source.created_at)
+                 and ((stored := assertion_object_key(row["object"])) == key or stored.startswith(key + " "))]
+        newest = max(named, key=lambda row: str(row.get("valid_from") or ""), default=None)
+        return None if newest is None else assertion_predicate_key(newest["predicate"])[0]
+
     for clause in clauses:
         if is_owned_entity_clause(clause):
             continue  # The entity projector owns canonical identity and project scope.
@@ -559,12 +648,21 @@ def project_direct_user_memory(
             lambda match: _CONTRACTIONS[match.group().lower()], parser_text,
         )
         parser_text = _FINAL_STATE_ADVERB.sub(r"\1", _PREVERBAL_STATE_ADVERB.sub(r"\1 ", _CONCESSIVE_TAIL.sub("", parser_text)))
-        facts = extract_episodic_facts(
-            parser_text, tenant_id=tenant_id, user_id=source.user_id, branch=branch,
-            # Valid from when the words were said, so backfilled history becomes history, not current state.
-            source_evidence_cids=[cid], created_at=anchor_reference_time(source.created_at, source.metadata),
-            trust_tier=source.trust_tier, access_policy=policy, speaker_role="user",
-        )
+        facts = ExtractedFacts()
+        restated = _state_change_texts(parser_text, prior_slot)
+        for text, slot in restated:
+            part = extract_episodic_facts(
+                text, tenant_id=tenant_id, user_id=source.user_id, branch=branch,
+                # Valid from when the words were said, so backfilled history becomes history, not current state.
+                source_evidence_cids=[cid], created_at=anchor_reference_time(source.created_at, source.metadata),
+                trust_tier=source.trust_tier, access_policy=policy, speaker_role="user",
+            )
+            for item in (*part.assertions, *part.relations) if slot else ():
+                key, negative = assertion_predicate_key(item.predicate)
+                if key == "use":  # the template verb stands for the revised value's own slot
+                    item.predicate = f"not_{slot}" if negative else slot
+            facts.assertions += part.assertions
+            facts.relations += part.relations
         for fact in facts.assertions:
             if not _durable_direct_fact(fact) and _possessive_identifier_fact(fact, parser_text):
                 # New class only: no stored identity depends on the uncleaned value.
@@ -598,7 +696,8 @@ def project_direct_user_memory(
                     fact.calibration.setdefault("qualifiers", {}).update({
                         "current_state": "represented_by_commitment", "end_known": False,
                     })
-            facts.relations = []
+            if restated == [(parser_text, None)]:  # a stated change of state keeps its new value's edge
+                facts.relations = []
         batches.append((clause, facts))
     semantic = build_semantic_projection(source, policy, all_clauses, proposer=semantic_proposer, reviewer=semantic_reviewer,
         supported_clauses={clause for clause, facts in batches if facts.assertions},
@@ -622,7 +721,6 @@ def project_direct_user_memory(
     ]
     # Each proposal already carries its exact original span.
     for fact in semantic.assertions:
-        from mnemosyne.episodic_facts import ExtractedFacts
         relations = [rel for rel in semantic.relations if rel.source == fact.subject
                      and rel.predicate == fact.predicate and rel.target == fact.object]
         batches.append((fact.calibration["source_quote"], ExtractedFacts([fact], relations)))
@@ -807,7 +905,8 @@ def preview_direct_user_memory(
                 scratch.intentions[(tenant_id, item.intention_id)] = Intention.from_dict(intention)
                 copied_intentions.add(item.intention_id)
     projected = project_direct_user_memory(scratch, tenant_id, cid, branch, semantic_proposer=semantic_proposer, semantic_reviewer=semantic_reviewer,
-        timezone=timezone, agent_id=agent_id, session_id=session_id)
+        timezone=timezone, agent_id=agent_id, session_id=session_id,
+        prior_assertions=[row for row in retained["assertions"] if row.get("branch", "main") == branch])
     expected = scratch.export_tenant(tenant_id)
     expected["assertions"] = [row for row in expected["assertions"] if row["id"] in projected["assertion_ids"]]
     expected["relations"] = [row for row in expected["relations"] if row["id"] in projected["relation_ids"]]

@@ -40,7 +40,10 @@ _PREDICATE_ALIASES = {
     "follows": "follow", "runs": "run", "studies": "study", "studied": "study",
     "builds": "build", "built": "build", "deploys": "deploy", "hosts": "host",
     "stores": "store", "requires": "require", "depends_on": "depend_on",
+    "dislikes": "dislike",
 }
+# Sentiments share the like slot so "I hate X" revises "I love X"; the degree stays part of the value.
+_SENTIMENT = {"like": 1, "love": 2, "dislike": -1, "hate": -2}
 _NEGATION = re.compile(
     r"^(?:(?:do|does|did|am|is|are|was|were)_)?"
     r"(?:not|never|no_longer)_"
@@ -53,7 +56,19 @@ def assertion_predicate_key(predicate: str) -> tuple[str, bool]:
     normalized = re.sub(r"\s+", "_", predicate.strip().casefold())
     negative = bool(_NEGATION.match(normalized))
     normalized = _NEGATION.sub("", normalized)
-    return _PREDICATE_ALIASES.get(normalized, normalized), negative
+    key = _PREDICATE_ALIASES.get(normalized, normalized)
+    return ("like" if key in _SENTIMENT else key), negative
+
+
+def sentiment_degree(predicate: str) -> int | None:
+    """Signed strength of a sentiment predicate (love 2 ... hate -2), ignoring negation; None otherwise."""
+    key = _NEGATION.sub("", re.sub(r"\s+", "_", predicate.strip().casefold()))
+    return _SENTIMENT.get(_PREDICATE_ALIASES.get(key, key))
+
+
+def assertion_value_key(predicate: str) -> tuple[str, bool, int | None]:
+    """Predicate part of value identity: slot, explicit negation and sentiment degree."""
+    return (*assertion_predicate_key(predicate), sentiment_degree(predicate))
 
 
 def assertion_is_additive(predicate: str) -> bool:
@@ -83,14 +98,14 @@ def assertion_object_key(value: Any) -> str:
 
 def assertions_same_value(left: Any, right: Any) -> bool:
     return (
-        assertion_predicate_key(_field(left, "predicate"))
-        == assertion_predicate_key(_field(right, "predicate"))
+        assertion_value_key(_field(left, "predicate"))
+        == assertion_value_key(_field(right, "predicate"))
         and assertion_object_key(_field(left, "object")) == assertion_object_key(_field(right, "object"))
         and assertions_share_interval(left, right)
     )
 
 
-_PREF_CMP = re.compile(r"^(.+?)\s+(?:over|instead of|rather than)\s+(.+)$")
+_PREF_CMP = re.compile(r"^(.+?)\s+(?:over|to|instead of|rather than)\s+(.+)$")
 _PREF_CTX = re.compile(r"\s+(?=(?:for|in|on|at|when|while|during|with)\s)")
 
 
@@ -110,6 +125,21 @@ def _preference_choices_conflict(left: str, right: str) -> bool:
     return sum(x != y for x, y in zip(wa, wb)) == 1 and (len(wa) == 1 or wa[-1] == wb[-1])
 
 
+def _sentiments_conflict(left: Any, right: Any, left_object: str, right_object: str) -> bool:
+    """Opposite feelings about one value conflict; a negation retires what it denies and anything stronger."""
+    _, left_negative, left_degree = assertion_value_key(_field(left, "predicate"))
+    _, right_negative, right_degree = assertion_value_key(_field(right, "predicate"))
+    if left_negative == right_negative:
+        return not left_negative and left_degree * right_degree < 0 and left_object == right_object
+    stated, positive, denied, negative = (
+        (right_degree, right_object, left_degree, left_object) if left_negative
+        else (left_degree, left_object, right_degree, right_object)
+    )
+    # "don't like coffee" retires "love coffee" and "like coffee with milk"; "don't love" leaves "like".
+    return (stated * denied > 0 and abs(stated) >= abs(denied)
+            and (positive == negative or positive.startswith(negative + " ")))
+
+
 def assertions_conflict(left: Any, right: Any) -> bool:
     """Compare owned/same-scope peers without erasing unrelated values."""
     left_key, left_negative = assertion_predicate_key(_field(left, "predicate"))
@@ -119,6 +149,8 @@ def assertions_conflict(left: Any, right: Any) -> bool:
     left_object = assertion_object_key(_field(left, "object"))
     right_object = assertion_object_key(_field(right, "object"))
     same_object = left_object == right_object
+    if left_key == "like":
+        return _sentiments_conflict(left, right, left_object, right_object)
     if left_negative != right_negative:
         # Directional: "not coffee" retires "coffee with milk", never the reverse.
         positive, negative = (right_object, left_object) if left_negative else (left_object, right_object)
