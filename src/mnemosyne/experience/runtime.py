@@ -64,6 +64,7 @@ _RESUME_CUE = re.compile(
     r"|(?:last|previous) (?:session|conversation|chat)|what (?:was i|were we) (?:working on|doing)|next step)\b",
     re.IGNORECASE,
 )
+_FOLLOWUP_REFERENCE = re.compile(r"\b(?:he|she|her|hers|him|his|they|them|their|that one|the other)\b", re.IGNORECASE)
 
 
 _TOOL_RAW_OUTPUT_KEYS = frozenset({"output", "stdout", "stderr", "aggregated_output"})
@@ -434,6 +435,32 @@ class LearningRuntime:
             }
         return None
 
+    @staticmethod
+    def _followup_names(state: dict, user_id: str, session_id: str, query: str) -> list[str]:
+        """Names from this session's previous prompt that a pronoun-only follow-up refers to."""
+        from mnemosyne.retrieval import _is_cap_proper_subject_tok
+
+        if not _FOLLOWUP_REFERENCE.search(query) or any(
+            _is_cap_proper_subject_tok(word) for word in re.findall(r"[A-Za-z][\w'’-]*", query)[1:]
+        ):
+            return []
+        previous = max(
+            (row for row in state["episodes"].values()
+             if row["session_id"] == session_id and row["user_id"] == user_id
+             and not row.get("feedback_for_episode_id") and row.get("user_text")),
+            key=lambda row: (row["created_at"], row["id"]), default=None,
+        )
+        # Same recency window observe_turn uses to read a reply as feedback on the previous turn.
+        if previous is None or not 0 <= (now() - datetime.fromisoformat(previous["created_at"])).total_seconds() <= 900:
+            return []
+        names: list[str] = []
+        for sentence in re.split(r"[.!?]+", previous["user_text"]):
+            for word in re.findall(r"[A-Za-z][\w'’-]*", sentence)[1:]:
+                name = re.sub(r"['’]s$", "", word)
+                if _is_cap_proper_subject_tok(word) and name not in names:
+                    names.append(name)
+        return names[:3]
+
     def prepare_context(
         self,
         tenant_id: str,
@@ -657,8 +684,11 @@ class LearningRuntime:
         )
         full_retrieval_performed = not fast_eligible or comparison_sample
         if full_retrieval_performed:
+            names = self._followup_names(state, user_id, session_id, query)
+            # Only the retrieval text carries the names; receipts keep the prompt, so erasure leaves no copy.
             retrieval = self.engine.retrieve(
-                query, tenant_id=tenant_id, filt=retrieval_filter, record_access=True
+                query + (" (" + " ".join(names) + ")" if names else ""),
+                tenant_id=tenant_id, filt=retrieval_filter, record_access=True
             )
             hits = [hit.to_dict() for hit in retrieval.hits]
             # Coverage abstention fires on most task prompts and is ignored here; low grounding

@@ -139,3 +139,38 @@ def test_resume_skips_a_session_holding_only_this_prompt_and_other_users():
     hits = engine.retrieve("Where did we leave off?", tenant_id="t", filt={**filt, "session_id": "C"}).hits
     assert "billing" in hits[0].text
     assert all("billing" not in hit["text"] for hit in tools.search("t", "Where did we leave off?", user_id="v")["hits"])
+
+
+PEOPLE = [("Maya", "tulips"), ("Lena", "peonies"), ("Nora", "lilies"), ("Iris", "orchids"), ("Clara", "daisies"),
+          ("Hanna", "roses"), ("Julia", "irises"), ("Sofia", "poppies"), ("Elena", "dahlias"), ("Greta", "asters"),
+          ("Paula", "violets"), ("Rosa", "freesias")]
+
+
+def test_pronoun_follow_up_carries_the_previous_prompts_name(runtime):
+    from datetime import timedelta
+
+    from mnemosyne.models import Evidence, utc_now
+
+    for day, (name, flower) in enumerate(PEOPLE, 1):
+        runtime.engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="learning_turn",
+            content=f"{name}'s birthday is on March {day} and she loves {flower}.", session_id="facts",
+            trust_tier=1, created_at=utc_now() - timedelta(days=30 + day),
+            access_policy={"tenant": "t", "allow_principals": ["u"]}))
+    follow_up = "When is her birthday, and which flowers does she like?"
+    for name in ("Maya", "Lena", "Nora"):
+        session = "s-" + name
+        _turn(runtime, session, f"I need to plan something nice for {name}.", "Happy to help.")
+        context = runtime.prepare_context("t", "u", session, follow_up, workspace="/work/alpha")
+        assert context["hits"][0]["text"].startswith(name)
+        receipt = runtime.writer.read("t")["receipts"][context["receipt_id"]]
+        assert receipt["query"] == follow_up
+
+    state = runtime.writer.read("t")
+    assert runtime._followup_names(state, "u", "s-Maya", "And Lena's birthday?") == []
+    assert runtime._followup_names(state, "u", "other", follow_up) == []
+    episode = next(row for row in state["episodes"].values() if row["session_id"] == "s-Maya")
+    user_cid = next(cid for cid in episode["source_cids"]
+                    if runtime.engine.get_evidence("t", cid).actor == "user")
+    runtime.engine.forget("t", user_cid)
+    assert runtime._followup_names(runtime.writer.read("t"), "u", "s-Maya", follow_up) == []
