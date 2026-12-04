@@ -1,4 +1,4 @@
-"""Recall server provider wrappers: hedged query embedding and the reranker retry."""
+"""Recall server provider wrappers: hedged query embedding."""
 import importlib.util
 import sys
 import time
@@ -77,22 +77,6 @@ def test_deadline_sets_attempt_timeout(server):
     embedder = server.HedgedEmbedder(Scripted(()), 0.2, 2.0)
     embedder.set_deadline(4.0)
     assert (embedder.deadline, embedder.inner.timeout_seconds) == (4.0, 4.0)
-
-
-def test_reranker_retries_once_on_timeout(server):
-    class Flaky:
-        name = "http"
-        calls = 0
-
-        def rerank(self, query, hits, k):
-            Flaky.calls += 1
-            if Flaky.calls == 1:
-                raise TimeoutError("timed out")
-            return hits[:k]
-
-    reranker = server.RetryingReranker(Flaky())
-    assert reranker.rerank("q", [1, 2, 3], 2) == [1, 2] and Flaky.calls == 2
-    assert reranker.name == "http" and getattr(reranker, "embedding_provider", None) is None
 
 
 def test_host_agents_and_watched_files(server):

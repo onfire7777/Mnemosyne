@@ -100,3 +100,72 @@ def test_rerank_seats_bridge_hit_after_its_seed_with_descending_scores():
     assert ranked[ids.index("hop2")].metadata["rerank_order"] == "after_bridge_seed"
     assert [item.score for item in ranked] == sorted((item.score for item in ranked), reverse=True)
     assert all("rerank" in item.channel for item in ranked)
+
+
+def test_failing_reranker_keeps_the_fused_order(engine):
+    class Broken:
+        name = "http-reranker"
+
+        def __init__(self, error):
+            self.error = error
+
+        def rerank(self, query, hits, k):
+            raise self.error
+
+    from dataclasses import replace
+
+    cid = append(engine, "The quasar observatory is in Cedar Valley.")
+    adapters = engine.adapters
+    for error in (ValueError("stalled"), TimeoutError("slow")):
+        engine.adapters = replace(adapters, reranker=Broken(error))
+        result = retrieve(engine, "Where is the quasar observatory?")
+        assert cid in {item.id for item in result.hits}
+        assert result.explain["rerank"] == {"skipped": type(error).__name__}
+    engine.adapters = replace(adapters, reranker=Broken(PermissionError("denied")))
+    with pytest.raises(PermissionError):
+        retrieve(engine, "Where is the quasar observatory?")
+
+
+def test_timed_out_pooled_request_is_not_sent_twice():
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from mnemosyne.network_safety import clear_network_caches
+    from mnemosyne.retrieval import HttpReranker
+
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append(time.monotonic())
+            if len(seen) > 1:
+                time.sleep(1.5)
+            body = b'{"results": [{"index": 0, "relevance_score": 1.0}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    clear_network_caches()
+    try:
+        reranker = HttpReranker(url=f"http://127.0.0.1:{server.server_address[1]}/rerank",
+                                timeout_seconds=0.5, loopback_only=True)
+        assert reranker.rerank("q", [hit("a", "alpha")], k=1)
+        started = time.monotonic()
+        with pytest.raises(ValueError):
+            reranker.rerank("q", [hit("a", "alpha")], k=1)
+        assert time.monotonic() - started < 0.75
+        assert len(seen) == 2
+    finally:
+        server.shutdown()
+        clear_network_caches()

@@ -3290,14 +3290,22 @@ def run_retrieval_pipeline(
         else fused
     )
     reranked = fused
+    rerank_skipped: str | None = None
     if not (
         chronological_window
         or ops.adapters.reranker is None
         or (relevance_order and ops.adapters.reranker.name == "local-similarity")
     ):
-        reranked = _rerank_seating_bridges(
-            ops.adapters.reranker, rerank_query, rerank_input, k=k, bridge_after=bridge_after,
-        )
+        try:
+            reranked = _rerank_seating_bridges(
+                ops.adapters.reranker, rerank_query, rerank_input, k=k, bridge_after=bridge_after,
+            )
+        except PermissionError:
+            raise
+        except (ValueError, OSError) as exc:
+            # An optional refinement stage: a stalled or refused reranker keeps the
+            # fused order instead of failing the read. The type only, never the message.
+            rerank_skipped = type(exc).__name__
     reranked_neural_signal = neural_rerank_margin_signal(reranked)
     # Bounded iterative facet & residual coverage expansion when multi-facet / aggregation queries
     # miss an explicit facet or distinct session in the initial single-shot ranking.
@@ -3968,6 +3976,8 @@ def run_retrieval_pipeline(
         }
     if bridge_report is not None:
         explain["bridge_expansion"] = bridge_report
+    if rerank_skipped is not None:
+        explain["rerank"] = {"skipped": rerank_skipped}
     if relevance_order:
         explain["activation"] = {"applied": False, "reason": "passage_relevance_order"}
         explain["candidate_width"] = width
@@ -4002,7 +4012,7 @@ def run_retrieval_pipeline(
             graph_k=graph_k,
             policy=policy,
         )
-        stored = current_cache_key == cache_key
+        stored = current_cache_key == cache_key and rerank_skipped is None
         result.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=False, stored=stored)
         if stored:
             _result_cache_put(cache_key, result)
