@@ -1502,6 +1502,64 @@ def _state_in_force_hits(
     return holding, siblings
 
 
+_RESUME_INTENT_RE = re.compile(
+    r"\b(?:where (?:did|were) we (?:leave|left) off"
+    r"|what (?:was i|were we) (?:working on|doing)"
+    r"|(?:our|the) (?:last|previous) (?:session|conversation|chat)"
+    r"|(?:pick(?: it| things)? up|continue|carry on|resume)(?: from)? where we (?:left off|stopped)"
+    r"|last time we (?:talked|spoke|worked))\b",
+    re.IGNORECASE,
+)
+_RESUME_FRAMING_WORDS = frozenset(
+    "let lets us so ok okay now again then pick up continue carry on resume task work working worked doing "
+    "stopped leave left off last previous session conversation chat time before talked spoke".split()
+)
+
+
+def _resume_framing_only(text: str) -> bool:
+    words = [re.split("['’]", w)[0] for w in re.findall(r"[a-z'’]+", text.lower())]
+    return not any(w and w not in _FUNCTION_WORDS and w not in _RESUME_FRAMING_WORDS for w in words)
+
+
+def _last_session_window(
+    ops: RetrievalPipelineOps, query: str, effective_filter: dict[str, Any], *, tenant_id: str, branch: str,
+) -> TimeWindow | None:
+    """'Where did we leave off?': the span of the newest session the caller may read.
+
+    Only for topic-free resume questions; candidates carry the caller's authorization,
+    workspace and erasure scoping because they are the time-window route's own.
+    """
+    if not _resume_framing_only(query):
+        return None
+    include_operational = bool(effective_filter.get("include_operational"))
+    candidates = ops.passage_candidates(
+        effective_filter if include_operational else {**effective_filter, "_exclude_operational_evidence": True})
+    if not include_operational:
+        candidates = _relevant_memory_hits(candidates, False)
+    times = _resolve_candidate_times(ops, candidates, tenant_id, branch)
+    timed = sorted(((times[hit.id], hit.id) for hit in candidates if hit.kind == "evidence" and hit.id in times),
+                   reverse=True)
+    current = _working_session_id(effective_filter)
+    group: list[datetime] = []
+    group_session, only_prompt = None, True
+    for moment, cid in timed:
+        source = ops.get_evidence(tenant_id, cid, branch=branch)
+        session = getattr(source, "session_id", None)
+        # shortcut: turns without a session id are grouped by a fixed 2h gap; make it policy if hosts need it.
+        if group and (session != group_session or session is None and group[-1] - moment > timedelta(hours=2)):
+            # After compaction the caller's own session is the answer; with only this prompt it is not.
+            if not (group_session is not None and group_session == current and only_prompt):
+                break
+            group, only_prompt = [], True
+        if not group:
+            group_session = session
+        group.append(moment)
+        only_prompt = only_prompt and getattr(source, "content", "").strip() == query.strip()
+    if not group or (group_session is not None and group_session == current and only_prompt):
+        return None
+    return TimeWindow(start=group[-1], end=group[0] + timedelta(microseconds=1), label="last session", rest="")
+
+
 def _time_window_route(
     ops: RetrievalPipelineOps,
     window: TimeWindow,
@@ -3017,6 +3075,13 @@ def run_retrieval_pipeline(
         and not effective_filter.get("as_of")
         else None
     )
+    resume_intent = _RESUME_INTENT_RE.search(query)
+    if resume_intent and not deep and not effective_filter.get("as_of"):
+        if window is None:
+            window = _last_session_window(ops, query, effective_filter, tenant_id=tenant_id, branch=branch)
+        elif _resume_framing_only(window.rest):
+            # "Continue where we stopped yesterday": the turns made in the span answer it.
+            window = replace(window, rest="", cased_rest=None, axis="source")
     window_explain: dict[str, Any] | None = None
     window_hits: list[Hit] = []
     diversify_learning = (
@@ -3081,6 +3146,9 @@ def run_retrieval_pipeline(
         window_hits, window_explain = _time_window_route(
             ops, window, effective_filter, tenant_id=tenant_id, branch=branch, passage_graph=passage_graph, k=k
         )
+        if resume_intent and window_explain["date_only"]:
+            window_hits.sort(key=lambda hit: hit.metadata["temporal_match"]["start"], reverse=True)
+            window_explain["order"] = "latest_first"
     elif passage_graph is not None:
         try:
             # HippoRAG 2: fact-seeded Personalized PageRank over the passages this caller
@@ -3766,6 +3834,9 @@ def run_retrieval_pipeline(
             chronological_order = "latest_first"
         else:
             chronological_order = "earliest_first"
+    elif resume_intent:
+        # "Where did we leave off on the billing bug?": the newest of the relevant turns first.
+        chronological_order = "latest_first"
     chronological_window = bool(chronological_order)
     rerank_input = (
         fused[: max(k * 2, policy.rerank_width)]

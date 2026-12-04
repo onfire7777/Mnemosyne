@@ -82,3 +82,60 @@ def test_codex_session_start_and_hermes_block_carry_the_handoff(tmp_path):
     assert "changelog link TODO" in hermes.system_prompt_block()
     hermes.initialize("h2", agent_context="subagent")
     assert hermes.system_prompt_block() == ""
+
+
+def _resume_store(engine):
+    from datetime import timedelta
+
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.models import Evidence, utc_now
+
+    now = utc_now()
+
+    def add(text, days, session, actor="user"):
+        engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor=actor, source_type="learning_turn", content=text,
+            session_id=session, trust_tier=1, created_at=now - timedelta(days=days),
+            metadata={"reality_class": "grounded"}, access_policy={"tenant": "t", "allow_principals": ["u"]}))
+
+    for i, fact in enumerate(["We adopted a cat named Miso from the shelter.", "I run five kilometres every morning.",
+                              "Sam works night shifts as a nurse.", "I started cello lessons in spring.",
+                              "The deploy script lives in ops/deploy.sh and its last step restarts nginx."]):
+        add(fact, 40 + i, "facts")
+    add("Let's refactor the config loader to read TOML instead of INI.", 10, "A")
+    add("The config loader refactor is half done; the parser tests still fail.", 9.99, "A")
+    add("The billing service times out when the Stripe webhook retries; I added a 30s guard.", 1, "B")
+    add("Next step on the billing timeout bug is to add a regression test for webhook retries.", 0.999, "B")
+    return MemoryTools(engine)
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+@pytest.mark.parametrize("question", ["Where did we leave off?", "What was I working on last time?",
+                                      "Pick up the task from our last session.",
+                                      "Let's continue where we stopped yesterday."])
+def test_resume_question_returns_newest_session_first(tmp_path, engine_kind, question):
+    engine = LocalMemoryEngine() if engine_kind == "local" else SqliteEngine(tmp_path / "store")
+    result = _resume_store(engine).search("t", question, user_id="u")
+    assert not result.get("abstained")
+    assert "billing" in result["hits"][0]["text"]
+    assert all("config loader" not in hit["text"] for hit in result["hits"][:2])
+
+
+def test_topical_last_and_left_questions_keep_their_ranking():
+    tools = _resume_store(LocalMemoryEngine())
+    assert "deploy" in tools.search("t", "What is the last step of the deploy script?", user_id="u")["hits"][0]["text"]
+    assert tools.search("t", "Where did I leave my passport?", user_id="u")["explain"].get("time_window") is None
+
+
+def test_resume_skips_a_session_holding_only_this_prompt_and_other_users():
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    tools = _resume_store(engine)
+    engine.append_evidence(Evidence(
+        tenant_id="t", user_id="u", actor="user", source_type="learning_turn", content="Where did we leave off?",
+        session_id="C", trust_tier=1, access_policy={"tenant": "t", "allow_principals": ["u"]}))
+    filt = {"tenant_id": "t", "tenant": "t", "branch": "main", "role": "reader", "user_id": "u", "principal": "u"}
+    hits = engine.retrieve("Where did we leave off?", tenant_id="t", filt={**filt, "session_id": "C"}).hits
+    assert "billing" in hits[0].text
+    assert all("billing" not in hit["text"] for hit in tools.search("t", "Where did we leave off?", user_id="v")["hits"])
