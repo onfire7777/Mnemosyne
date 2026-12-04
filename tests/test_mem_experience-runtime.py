@@ -172,3 +172,16 @@ def test_host_generated_turn_is_low_trust_and_repeats_are_one_origin():
     assert compute_independent_source_count(
         [user_row("s1", "Orion runs on Heroku."), user_row("s2", "x", memory_role="host_generated")]) == 1
 
+
+@pytest.mark.parametrize("text", [
+    "It's wrong to assume the cache is warm; add a check",
+    "That's not right-aligned yet, but fine. Next: the footer",
+    "It's not right to store passwords in plain text, so hash them in the new module",
+    "That was wrong of me, sorry. Now do the footer",
+])
+def test_ordinary_sentences_with_wrong_or_not_right_do_not_fail_the_prior_turn(text):
+    runtime = LearningRuntime(LocalMemoryEngine())
+    first = runtime.observe_turn("t", "u", "s", "Explain this code", "Here is my answer")
+    runtime.observe_turn("t", "u", "s", text, "")
+    prior = runtime.episode("t", first["episode_id"])
+    assert prior["status"] == "open" and prior["reward"] is None and prior["signals"] == []
