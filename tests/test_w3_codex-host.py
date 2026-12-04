@@ -98,3 +98,55 @@ def test_session_end_hook_detaches_its_child(tmp_path, monkeypatch):
     kwargs, payload = started[0]
     assert kwargs["start_new_session"] and payload == {"hook_event_name": "SessionEnd", "session_id": "session"}
     assert not (tmp_path / "host-attempts.jsonl").exists()
+
+
+def _session_state(tmp_path):
+    path = next((tmp_path / "state").glob("session-*.json"))
+    return path, json.loads(path.read_text())
+
+
+def test_orphaned_tool_events_are_retired_with_counts_only(tmp_path):
+    host = LocalHost(tmp_path)
+    transcript = _steered_transcript(tmp_path, [("user", "ship it"), ("final", "shipped")])
+    host.event("Stop", transcript_path=str(transcript))
+    path, state = _session_state(tmp_path)
+    events = [{"source": "tool", "tool_use_id": f"call-{n}", "output": "SECRET OUTPUT"} for n in range(2)]
+    state.update(turn_id="current", pending_tool_events={"gone": events, "fresh": events, "current": events},
+                 pending_tool_events_at={"gone": "2020-01-01T00:00:00+00:00",
+                                         "fresh": datetime.now(UTC).isoformat()})
+    path.write_text(json.dumps(state))
+    host.adapter.recover_completed()
+    path, state = _session_state(tmp_path)
+    assert set(state["pending_tool_events"]) == {"fresh", "current"}
+    assert state["retired_tool_events"]["count"] == 2 and state["retired_tool_events"]["turns"] == 1
+    assert "SECRET" not in json.dumps(state["retired_tool_events"])
+
+
+def test_parked_tool_events_are_bounded_per_turn():
+    from mnemosyne.hosts.codex import _PENDING_EVENTS_CAP, CodexAdapter
+
+    state = {"turn_id": "current", "prompt": "p"}
+    for n in range(_PENDING_EVENTS_CAP + 10):
+        CodexAdapter._queue_tool_event(state, {"turn_id": "older", "tool_event": {"tool_use_id": f"call-{n}"}})
+    assert len(state["pending_tool_events"]["older"]) == _PENDING_EVENTS_CAP
+    assert state["pending_tool_events"]["older"][-1]["tool_use_id"] == f"call-{_PENDING_EVENTS_CAP + 9}"
+    assert state["retired_tool_events"]["count"] == 10
+
+
+def test_late_events_with_a_custody_failure_are_retired_after_three_tries(tmp_path):
+    host = LocalHost(tmp_path)
+    transcript = _steered_transcript(tmp_path, [("user", "ship it"), ("final", "shipped")])
+    host.event("Stop", transcript_path=str(transcript))
+    foreign = host.runtime.observe_turn("t", "u", "another-session", "request", "answer")
+    path, state = _session_state(tmp_path)
+    state["late_tool_events"] = {"late": {"episode_id": foreign.get("episode_id", foreign.get("id")),
+                                          "status": "pending_native_reconciliation",
+                                          "tool_events": [{"source": "tool", "tool_use_id": "call"}]}}
+    path.write_text(json.dumps(state))
+    for _ in range(2):
+        host.adapter.recover_completed()
+    assert "late" in _session_state(tmp_path)[1]["late_tool_events"]
+    host.adapter.recover_completed()
+    path, state = _session_state(tmp_path)
+    assert not state["late_tool_events"]
+    assert state["retired_late_events"]["by_error"] == {"ValueError": 1}

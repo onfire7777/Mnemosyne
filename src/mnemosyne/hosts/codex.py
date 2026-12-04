@@ -23,6 +23,9 @@ from mnemosyne.local_paths import normalize_workspace
 # shortcut: assumes the host still holds its last 8 turns; a compaction inside that window
 # hides them until the user asks a history question. Upgrade with PreCompact handling.
 _RECENT_TURNS_IN_HOST_CONTEXT = 8
+# Tool events parked for a turn no transcript ever completes are retired after this.
+_ORPHAN_GRACE_SECONDS = 86400
+_PENDING_EVENTS_CAP = 64
 
 
 def _redact_tree(value, key=""):
@@ -877,7 +880,35 @@ class CodexAdapter:
         else:
             pending = state.setdefault("pending_tool_events", {})
             pending[turn_id] = _merge_events(pending.get(turn_id, []), [event])
+            CodexAdapter._park_tool_events(state, turn_id)
         return True
+
+    @staticmethod
+    def _park_tool_events(state, turn_id):
+        """Stamp a parked bucket and keep only its newest events."""
+        state.setdefault("pending_tool_events_at", {}).setdefault(turn_id, datetime.now(UTC).isoformat())
+        events = state["pending_tool_events"][turn_id]
+        if len(events) > _PENDING_EVENTS_CAP:
+            state["pending_tool_events"][turn_id] = events[-_PENDING_EVENTS_CAP:]
+            CodexAdapter._count_retired(state, "retired_tool_events", len(events) - _PENDING_EVENTS_CAP)
+
+    @staticmethod
+    def _count_retired(state, key, events, turns=0):
+        retired = state.setdefault(key, {"count": 0, "turns": 0})
+        retired["count"] += events
+        retired["turns"] += turns
+        retired["last_at"] = datetime.now(UTC).isoformat()
+
+    @staticmethod
+    def _orphan_tool_turns(state, completed_turn_ids, now_ts, legacy_ts):
+        """Parked tool-event buckets that no turn can consume any more."""
+        keep = {state.get("turn_id"), *state.get("pending_observations", {}),
+                *(set(completed_turn_ids) - set(state.get("skipped_legacy_turns", {})))}
+        stamps = state.get("pending_tool_events_at", {})
+        return [turn_id for turn_id in state.get("pending_tool_events", {})
+                if turn_id not in keep
+                and now_ts - (_instant(stamps.get(turn_id, legacy_ts)) or datetime.now(UTC)).timestamp()
+                >= _ORPHAN_GRACE_SECONDS]
 
     def _reconcile_late_events(self, facade, state, session):
         pending = state.get("late_tool_events", {})
@@ -963,6 +994,13 @@ class CodexAdapter:
                                                   row["episode_id"], events)
             except (KeyError, ValueError, PermissionError) as error:
                 row["last_error_type"] = type(error).__name__
+                row["attempts"] = row.get("attempts", 0) + 1
+                if row["attempts"] >= 3 and not isinstance(error, KeyError):
+                    # Custody and identity failures repeat for the same input.
+                    pending.pop(turn_id, None)
+                    self._count_retired(state, "retired_late_events", len(row["tool_events"]), 1)
+                    by_error = state["retired_late_events"].setdefault("by_error", {})
+                    by_error[row["last_error_type"]] = by_error.get(row["last_error_type"], 0) + len(row["tool_events"])
                 continue  # Keep evidence durable for repair/retry; capture other turns.
             pending.pop(turn_id, None)
 
@@ -1316,6 +1354,7 @@ class CodexAdapter:
         state["observed_turn"] = turn_id
         pending.pop(turn_id, None)
         state.get("pending_tool_events", {}).pop(turn_id, None)
+        state.get("pending_tool_events_at", {}).pop(turn_id, None)
         completed_usage = state.get("memory_uses", {}).pop(turn_id, None)
         if completed_usage:
             state.setdefault("completed_memory_uses", {})[turn_id] = completed_usage
@@ -1437,7 +1476,10 @@ class CodexAdapter:
                 skipped = set(state.get("skipped_legacy_turns", {}))
                 has_unobserved = any(turn["turn_id"] not in observed | skipped for turn in turns)
                 end_unfinished = state.get("end_requested") and not state.get("ended_at")
-                if not late and not state.get("pending_observations") and not has_unobserved and not end_unfinished:
+                orphans = (state.get("transcript_path") or transcript_missing) and self._orphan_tool_turns(
+                    state, {turn["turn_id"] for turn in turns}, now_ts, path.stat().st_mtime)
+                if (not late and not state.get("pending_observations") and not has_unobserved
+                        and not end_unfinished and not orphans):
                     if (
                         max_age_seconds is not None
                         and report["gc_sessions"] < 64
@@ -1626,6 +1668,7 @@ class CodexAdapter:
                         previous = state["turn_id"]
                         pending_events[previous] = _merge_events(
                             pending_events.get(previous, []), state["tool_events"])
+                        self._park_tool_events(state, previous)
                     state.update(
                         turn_id=turn_id, prompt=prompt, tool_events=[], used_skills=[],
                         used_lessons=[], used_items=[], verification_reports=[],
@@ -1757,6 +1800,7 @@ class CodexAdapter:
                 return self._report_capabilities(facade, state, path, session, payload)
             if event not in {"Stop", "SessionEnd"}:
                 return {}
+            loaded_ts = path.stat().st_mtime if path.exists() else None
             self._reconcile_late_events(facade, state, session)
             self._stage("transcript", session, state.get("turn_id"))
             if state.get("transcript_missing") and not payload.get("transcript_path"):
@@ -1822,6 +1866,12 @@ class CodexAdapter:
             for turn in waiting[:8]:
                 self._observe_completed(facade, state, path, session, turn)
             self._observe_exchanges(facade, state, path, session, recovered)
+            if state.get("transcript_path") or state.get("transcript_missing"):
+                for turn_id in self._orphan_tool_turns(state, {turn["turn_id"] for turn in recovered},
+                                                       datetime.now(UTC).timestamp(), loaded_ts):
+                    self._count_retired(state, "retired_tool_events",
+                                        len(state["pending_tool_events"].pop(turn_id)), 1)
+                    state.get("pending_tool_events_at", {}).pop(turn_id, None)
             if event == "SessionEnd":
                 state["end_requested"] = True
             self._save(path, state)
