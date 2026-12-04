@@ -14,7 +14,7 @@ from mnemosyne.access_policy import (
 from mnemosyne.assertion_semantics import assertion_object_key, assertion_predicate_key
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, parse_dt
 from mnemosyne.retrieval import (
-    HashingEmbeddingProvider, evidence_current_for_context, is_hashing_embedding_provider,
+    HashingEmbeddingProvider, embeddings_writable, evidence_current_for_context, is_hashing_embedding_provider,
     projection_sources_readable,
 )
 
@@ -395,6 +395,10 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         "deduplicated_assertions": 0,
     }
     clock = datetime.now(UTC)
+    if not embeddings_writable(engine, engine.adapters.embedding):
+        # The store was re-embedded into another space; this provider's vectors would mix with it.
+        report["errors"].append({"error": "VectorSpaceMismatch"})
+        return report
 
     list_targets = getattr(engine, "list_unembedded_targets", None)
     targets = (

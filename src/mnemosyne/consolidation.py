@@ -38,7 +38,7 @@ from mnemosyne.lifecycle import FidelityTier, LifecycleState, apply_rehearsal_sc
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, Contradiction, Evidence, Hit, Relation, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy, validate_cadence_tier
 from mnemosyne.privacy import detect_pii_tags, redact_pii_text
-from mnemosyne.retrieval import HashingEmbeddingProvider, derived_source_cids, is_retired_summary_metadata
+from mnemosyne.retrieval import HashingEmbeddingProvider, derived_source_cids, embeddings_writable, is_retired_summary_metadata
 from mnemosyne.security import SecurityPolicy, TrustTier
 from mnemosyne.standing import standing_from_authority_state
 from mnemosyne.text import hashing_embedding
@@ -1239,7 +1239,7 @@ class ConsolidationWorker:
                 pass_results.append(PassResult(pass_name, status, user_model_result))
                 continue
             if pass_name == "embedder":
-                embedder_result = self._embed_evidence(tenant_id, branch, evidence)
+                embedder_result = self._embed_evidence(tenant_id, branch, evidence, user_id=str(payload.get("user_id") or ""))
                 status = "complete" if embedder_result["backend_supported"] else "skipped"
                 if status == "skipped":
                     skipped.append("embedder_backend_unavailable")
@@ -4476,17 +4476,27 @@ class ConsolidationWorker:
                 retired.append(cid)
         return retired
 
-    def _embed_evidence(self, tenant_id: str, branch: str, evidence: list[Evidence]) -> dict[str, Any]:
+    def _embed_evidence(
+        self, tenant_id: str, branch: str, evidence: list[Evidence], *, user_id: str = ""
+    ) -> dict[str, Any]:
         set_embedding = getattr(self.engine, "set_evidence_embedding", None)
         if not callable(set_embedding):
             return {"backend_supported": False, "evaluated": len(evidence), "embedded": 0, "already_embedded": 0}
-        if type(getattr(getattr(self.engine, "adapters", None), "embedding", None)) is not HashingEmbeddingProvider:
-            # A hash vector stored beside a real model's query vectors is noise; leave these rows to the configured provider.
+        provider = getattr(getattr(self.engine, "adapters", None), "embedding", None)
+        if type(provider) is not HashingEmbeddingProvider or not embeddings_writable(self.engine, provider):
+            # A hash vector stored beside a real model's vectors is noise: the configured
+            # provider indexes in its own space, with maintenance's custody and partition rules.
+            maintenance = None
+            if user_id and type(provider) is not HashingEmbeddingProvider:
+                from mnemosyne.retrieval_maintenance import maintain_retrieval_index
+
+                maintenance = maintain_retrieval_index(self.engine, tenant_id, user_id, branch=branch)
             return {
                 "backend_supported": True,
                 "provider": "configured-provider",
                 "evaluated": len(evidence),
-                "embedded": 0,
+                "embedded": maintenance["indexed"] if maintenance else 0,
+                "maintenance": maintenance,
                 "already_embedded": 0,
                 "embedded_cids": [],
                 "failed_cids": [],

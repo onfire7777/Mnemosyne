@@ -48,7 +48,9 @@ works with any model, and is the memory behind [BurnOS](https://github.com/onfir
 
 Every number links to its receipt. The LongMemEval-S score comes from one frozen run, tuned only on a
 development split and audited for leaks, with every attempt logged; earlier LongMemEval-S figures are
-retired ([receipt and disclosure](eval/reports/longmemeval-s-2026-11-13/RECEIPT.md), [integrity tools](tools/benchmark_integrity/README.md)). The recall, calibration
+retired ([receipt and disclosure](eval/reports/longmemeval-s-2026-11-13/RECEIPT.md), [integrity tools](tools/benchmark_integrity/README.md)). That run used a
+cloud embedding model (`qwen/qwen3-embedding-8b`); a default install searches by keyword plus hashing vectors
+until you enable a local model ([semantic recall](docs/shared-profiles.md#semantic-recall)). The recall, calibration
 and abstention rows cite the committed gate run at `bea76586`; the newer
 [gate summary](eval/reports/QUALITY_GATE_SUMMARY.md) was produced from an uncommitted tree, so it is not
 release evidence until the gate is rerun on a clean revision. The ECE here is the quality gate's; the separate
@@ -111,6 +113,8 @@ uv run --locked --extra mcp mneme profile doctor
 `--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra.
 
 Reopen the connected clients. In Claude Code, ask Mnemosyne to remember a fictional workshop name. In Codex, ask Mnemosyne for the name and its source. To add Hermes or Gemini CLI, run the same connect command with `hermes` or `gemini-cli`. [Shared profile guide](docs/shared-profiles.md)
+
+The profile searches by keyword plus hashing vectors until you enable a local embedding model, so a question worded differently from a memory can miss it. To add one (a one-time download, then fully offline): `uv pip install fastembed`, then `uv run --locked --extra mcp mneme profile embeddings enable --yes`. [Semantic recall](docs/shared-profiles.md#semantic-recall)
 
 For ChatGPT, Claude or Gemini on the web, or a CLI on another computer, host the profile once behind HTTPS. Each account authorizes the same memory owner. Access to custom tools and permission to write depend on the host and account plan. [Hosted account setup](docs/hosted-clients.md)
 
@@ -303,7 +307,7 @@ cover bounded multi-hop source lookup, temporal ordering, privacy-safe timestamp
 and confidence corrections, with linked regression evidence.
 
 - Core capture and retrieval are usable; advanced deployment profiles have separate validation needs.
-- Default deterministic embeddings support offline operation but are not equivalent to a configured semantic model.
+- Default deterministic embeddings support offline operation but are not equivalent to a configured semantic model; `mneme profile embeddings enable` adds a local one.
 - Skill audits and coverage reports can identify unresolved content; they do not guarantee correctness.
 - Windows-specific tests exist, but they do not certify every provider, installation or deployment path.
 - Deletion primitives do not establish removal from external backups or unlearning from trained models.

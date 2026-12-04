@@ -47867,14 +47867,22 @@ class LocalSimilarityReranker:
     def rerank(self, query: str, hits: Sequence[Hit], k: int) -> list[Hit]:
         query_vec = embed_query(self.embedding_provider, query)
         semantic_dense = not is_hashing_embedding_provider(self.embedding_provider)
+        index_texts = [lexical_index_text_for_hit(hit) for hit in hits]
+        # One batched call per rerank, not one model inference per candidate.
+        embed_many = getattr(self.embedding_provider, "embed_many", None)
+        doc_vecs = (
+            list(embed_many(index_texts)) if callable(embed_many) and index_texts
+            else [self.embedding_provider.embed(text) for text in index_texts]
+        )
+        if len(doc_vecs) != len(index_texts):
+            raise ValueError("embed_many must return exactly one vector per input text")
         scored: list[Hit] = []
-        texts = [lexical_index_text_for_hit(hit) for hit in hits]
         # Candidate-pool BM25 scaled by the query's own score: a rare answer
         # term must outweigh notes that only echo the query's common words.
-        bm25 = bm25_lexical_scan(query, [*texts, query])
+        bm25 = bm25_lexical_scan(query, [*index_texts, query])
         bm25_query = bm25[-1] or 1.0
-        for hit, index_text, bm25_hit in zip(hits, texts, bm25):
-            dense = cosine(query_vec, self.embedding_provider.embed(index_text))
+        for hit, index_text, doc_vec, bm25_hit in zip(hits, index_texts, doc_vecs, bm25):
+            dense = cosine(query_vec, doc_vec)
             lexical = min(1.0, bm25_hit / bm25_query)
             meta = {
                 **hit.metadata,
@@ -49132,6 +49140,13 @@ def retrieval_adapters_from_env(prefix: str = "MNEMOSYNE", *, fresh_local_embedd
 def configure_runtime_retrieval(engine: Any, *, fresh_local_embeddings: bool = False, passage_graph: Any = None) -> None:
     """Apply configured providers while retaining the engine's native channel names."""
     providers = retrieval_adapters_from_env(fresh_local_embeddings=fresh_local_embeddings)
+    pinned = pinned_embedding_space(engine)
+    if pinned is not None:
+        if fresh_local_embeddings:
+            providers = _adopt_pinned_embedding(providers, pinned)
+        if embedding_space_id(providers.embedding) != pinned["space_id"]:
+            # Stored vectors are from another space: score both sides from text instead.
+            providers = replace(providers, reuse_stored_embeddings=False)
     engine.adapters = replace(
         engine.adapters,
         embedding=providers.embedding,
@@ -49141,8 +49156,68 @@ def configure_runtime_retrieval(engine: Any, *, fresh_local_embeddings: bool = F
         passage_graph=passage_graph if passage_graph is not None else engine.adapters.passage_graph,
         reuse_stored_embeddings=providers.reuse_stored_embeddings,
     )
-    if not fresh_local_embeddings and not os.environ.get("MNEMOSYNE_EMBEDDING_DIMS"):
+    if pinned is None and not fresh_local_embeddings and not os.environ.get("MNEMOSYNE_EMBEDDING_DIMS"):
         adopt_stored_embedding_dims(engine)
+
+
+#: Written beside a SQLite store's tenant files by 'mneme profile embeddings enable'.
+EMBEDDING_SPACE_FILE = "embedding-space.json"
+
+
+def embedding_space_id(provider: Any) -> str:
+    """Name a provider's vector space by provider, model and width; two ids never mix."""
+    name = str(getattr(provider, "name", type(provider).__name__))
+    model = getattr(provider, "model", None)
+    if isinstance(model, str) and model and model not in name:
+        name = f"{name}:{model}"
+    return f"{name}@{getattr(provider, 'dims', 0)}"
+
+
+def pinned_embedding_space(engine: Any) -> dict[str, Any] | None:
+    """The space a store was explicitly re-embedded into; None for an unpinned store."""
+    root = getattr(engine, "root_dir", None)
+    if root is None:
+        return None
+    try:
+        with open(os.path.join(root, EMBEDDING_SPACE_FILE), encoding="utf-8") as handle:
+            pinned = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        pinned = None
+    # An unreadable pin fails closed: no stored vector is trusted and none is written.
+    return pinned if isinstance(pinned, dict) and isinstance(pinned.get("space_id"), str) else {"space_id": ""}
+
+
+def embeddings_writable(engine: Any, provider: Any) -> bool:
+    """Writers may store ``provider`` vectors only in an unpinned store or its own pinned space."""
+    pinned = pinned_embedding_space(engine)
+    if pinned is not None:
+        return pinned["space_id"] == embedding_space_id(provider)
+    if is_hashing_embedding_provider(provider):
+        return True  # default path unchanged: adopt_stored_embedding_dims aligns hashing widths
+    # Unpinned store: a model must not add vectors beside another width (e.g. hashing 1024).
+    probe = getattr(engine, "stored_embedding_dims", None)
+    stored = probe() if callable(probe) else None
+    return not stored or stored == getattr(provider, "dims", None)
+
+
+def _adopt_pinned_embedding(providers: RetrievalAdapters, pinned: dict[str, Any]) -> RetrievalAdapters:
+    """Load the store's pinned local model offline; without it keep today's fresh hashing read."""
+    if pinned.get("provider") != "fastembed" or not isinstance(pinned.get("model"), str):
+        return providers
+    try:
+        from mnemosyne.quantized_vectors import load_fastembed_provider
+
+        embedding = load_fastembed_provider(pinned["model"])
+    except Exception:
+        return providers
+    if embedding_space_id(embedding) != pinned["space_id"]:
+        return providers
+    reranker = providers.reranker
+    if type(reranker) is LocalSimilarityReranker:
+        reranker = replace(reranker, embedding_provider=embedding)
+    return replace(providers, embedding=embedding, reranker=reranker, reuse_stored_embeddings=True)
 
 
 def adopt_stored_embedding_dims(engine: Any) -> None:
