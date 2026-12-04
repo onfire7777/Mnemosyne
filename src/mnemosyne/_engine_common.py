@@ -240,6 +240,16 @@ def apply_retrieval_access_marks(
     return {"assertions": touched_assertions, "evidence": touched_evidence}
 
 
+def assertion_epistemic_metadata(scope: object, calibration: object) -> dict[str, Any]:
+    """Hit metadata naming how an assertion is known (observed_tool, reported_belief, ...)."""
+    scope = scope if isinstance(scope, Mapping) else {}
+    calibration = calibration if isinstance(calibration, Mapping) else {}
+    qualifiers = calibration.get("qualifiers")
+    value = (scope.get("epistemic_class") or calibration.get("epistemic_class")
+             or (qualifiers.get("epistemic_class") if isinstance(qualifiers, Mapping) else None))
+    return {"epistemic_class": value} if value else {}
+
+
 def normalise_reality_class(value: object) -> str | None:
     if value is None:
         return None

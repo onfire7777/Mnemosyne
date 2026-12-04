@@ -88,3 +88,45 @@ def test_delivered_hits_say_who_produced_them():
     assert _epistemic_tag_for({}, hit["metadata"], "evidence") == "TOOL web_page"
     assert _epistemic_tag_for({}, {"actor": "external"}, "evidence") == "EXTERNAL"
     assert _epistemic_tag_for({}, {"actor": "user"}, "evidence") == "USER"
+
+
+def test_digest_confirms_only_user_grounded_verified_facts(engine):
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.models import Evidence
+    from mnemosyne.security import SessionIdentity
+
+    tools = MemoryTools(engine)
+    rows = (("assistant", "Kubernetes clusters", 1), ("tool", "Helm charts", 3), ("user", "Terraform modules", 0))
+    for actor, obj, tier in rows:
+        cid = engine.append_evidence(Evidence("t", "u", actor, "chat", f"Orion deployment uses {obj}.",
+                                              session_id="s1", trust_tier=tier,
+                                              access_policy={"tenant": "t", "allow_principals": ["u"]}))
+        tools.assert_fact("t", "Orion deployment", "uses", obj, [cid], user_id="u", trust_tier=tier)
+    identity = SessionIdentity("t", "u", "operator", 1, agent_id="codex", session_id="s1")
+    text = tools.prepare_context("t", "u", "s1", "Orion deployment Kubernetes Helm Terraform",
+                                 session_identity=identity)["compiled_context"]["text"]
+    tags = {obj: next(line for line in text.splitlines() if obj in line and "uses" in line) for _, obj, _ in rows}
+    assert tags["Kubernetes clusters"].lstrip("- ").startswith("[INFERRED")
+    assert tags["Helm charts"].lstrip("- ").startswith("[UNVERIFIED")
+    assert tags["Terraform modules"].lstrip("- ").startswith("[CONFIRMED")
+
+
+@pytest.mark.parametrize("meta,tier,expected", [
+    ({"reality_class": "grounded"}, 0, "CONFIRMED"), ({}, 1, "CONFIRMED"),
+    ({"reality_class": "externally_suggested"}, 4, "UNVERIFIED"), ({"reality_class": "grounded"}, 3, "UNVERIFIED"),
+    ({"reality_class": "self_generated"}, 0, "INFERRED"), ({"epistemic_class": "agent_experience"}, 0, "INFERRED"),
+    ({"epistemic_class": "reported_belief"}, 0, "REPORTED BELIEF"), ({"status": "contested"}, 0, "CONTESTED"),
+])
+def test_assertion_epistemic_tags(meta, tier, expected):
+    from mnemosyne.compiler_context import _epistemic_tag_for
+
+    assert _epistemic_tag_for({"trust_tier": tier}, meta, "assertion") == expected
+
+
+def test_assertion_hits_carry_epistemic_class():
+    from mnemosyne._engine_common import assertion_epistemic_metadata
+
+    assert assertion_epistemic_metadata({"epistemic_class": "reported_belief"}, {}) == {"epistemic_class": "reported_belief"}
+    assert assertion_epistemic_metadata({}, {"qualifiers": {"epistemic_class": "agent_experience"}}) == {
+        "epistemic_class": "agent_experience"}
+    assert assertion_epistemic_metadata(None, None) == {}

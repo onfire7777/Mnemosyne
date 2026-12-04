@@ -152,6 +152,7 @@ from mnemosyne._engine_common import (
     _to_utc_opt,
     add_preference_transition,
     apply_retrieval_access_marks,
+    assertion_epistemic_metadata,
     register_entity_transition,
     route as route,
     upsert_assertion_transition,
@@ -8419,6 +8420,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         "created_at": iso_utc(assertion.transaction_time),
                         "reality_class": reality_monitoring["reality_class"],
                         "reality_monitoring": reality_monitoring,
+                        **assertion_epistemic_metadata(assertion.scope, assertion.calibration),
                         "last_accessed": assertion.last_accessed.isoformat()
                         if assertion.last_accessed
                         else None,
