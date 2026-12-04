@@ -28,13 +28,15 @@ _DAY_WORD = (r"(?:the day after tomorrow|tomorrow|today|yesterday|in " + _NUMBER
              r"(?:next|this|on|coming) (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|"
              r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{4}-\d{2}-\d{2}|"
              + _MONTH + r"\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+" + _MONTH + r"(?:\s+\d{4})?)")
-_TEMPORAL = re.compile(r"(?:\b(?:by|until|to|on)\s+)?\b" + _DAY_WORD + r"\b(?:\s+at\s+(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?"
+_TEMPORAL = re.compile(r"(?:\b(?:by|until|to|on|before)\s+)?\b" + _DAY_WORD + r"\b(?:\s+at\s+(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?"
                        # A clock time alone ("at 5pm") needs a meridiem or minutes to be a time at all.
                        r"|\bat\s+(?:noon|midnight|\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))\b", re.I)
-_UNCERTAIN = re.compile(r"\b(?:if|maybe|perhaps|might|could|would|may|probably|think|guess|suppose|imagine)\b", re.I)
+_UNCERTAIN = re.compile(r"\b(?:if|maybe|perhaps|might|could|would|may|probably|think|guess|suppose|imagine"
+                        r"|thinking|considering|hoping|wondering)\b", re.I)
 _CONTRACTIONS = {"m": "am", "ll": "will", "ve": "have", "re": "are"}
 # "I need to ..." / "We must ...": an obligation, never a past "-ed" verb. "must have left" is a past guess.
-_OBLIGATION = re.compile(r"(?:I|We)\s+(?:(?:need|have|got)\s+to|must)\s+(?!(?:have|been|be)\b)(.+)", re.I)
+_OBLIGATION = re.compile(r"(?:I|We)\s+(?:(?:need|have|have got|got)\s+to|gotta|must|should|(?:am|are) supposed to)"
+                         r"\s+(?!(?:have|been|be)\b)(.+)", re.I)
 _UTC_ZONES = {"UTC", "Etc/UTC", "Etc/Universal", "Universal", "Etc/Zulu", "Zulu", "GMT", "Etc/GMT"}
 
 
@@ -227,6 +229,8 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
     for span in source_spans(source, clauses):
         text = span.quote.strip().rstrip(".! ")
         text = re.sub(r"\b(I|We)['’](m|ll|ve|re)\b", lambda m: m[1] + " " + _CONTRACTIONS[m[2].lower()], text, flags=re.I)
+        # "I promised Maria I would X" is a promise to X, not a hedge on "would".
+        text = re.sub(r"^(I|We) promised [A-Z][\w-]*(?: that)? (?:(?:I|we) (?:would|will)|(?:I|we)['’]d) ", r"\1 promised to ", text)
         if _UNCERTAIN.search(_TEMPORAL.sub("", text)):  # the month "May" is not the modal "may"
             continue
         kind, action = "pending", None
@@ -241,7 +245,8 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
         elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(" + "|".join(_PAST_VERBS) + r"|(?!(?:need|feed|proceed|exceed|succeed)\b)[a-z]+ed)\s+(.+)", text, re.I):
             # Rescheduling/cancellation is handled as a transition below.
             if (m[1].lower() in {"rescheduled", "postponed", "moved", "cancelled", "canceled", "decided", "promised", "committed"}
-                    or m[1].lower() in {"read", "set", "put"} and not re.search(r"\b(?:have|had|already|just|yesterday)\b", text, re.I)):
+                    or m[1].lower() in {"read", "set", "put"} and not re.search(r"\b(?:have|had|already|just|yesterday)\b", text, re.I)
+                    or m[1].lower() == "got" and re.match(r"(?:I|We)\s+have\s+got\b", text, re.I)):  # possession
                 m = None
             else:
                 kind, action = "completed", m[1] + " " + m[2]
@@ -265,8 +270,12 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
         elif m := re.fullmatch(r"(?:(?:I|We)\s+)?((?:meet|call|visit|pay|submit|finish|launch)\s+.+)", text, re.I):
             if _TEMPORAL.search(m[1]):
                 action = m[1]
-        elif m := re.fullmatch(r"(?:I|We)\s+have\s+(?:a\s+)?((?:meeting|call|appointment)\s+.+)", text, re.I):
+        elif m := re.fullmatch(r"(?:I|We)\s+have\s+(?:got\s+)?(?:an?\s+)?((?:[\w-]+\s+)?(?:meeting|call|appointment|interview|exam"
+                               r"|flight|class|session|deadline|reservation|presentation)\b.+)", text, re.I):
             if _TEMPORAL.search(m[1]):
+                action = m[1]
+        elif m := re.fullmatch(r"(?:I|We)\s+(?:am|are)\s+((?!(?:feeling|being|having|getting)\b)[a-z]+ing\s+.+)", text, re.I):
+            if _TEMPORAL.search(m[1]):  # "I'm meeting Sam on <date>" is a plan
                 action = m[1]
         if action is None:
             continue

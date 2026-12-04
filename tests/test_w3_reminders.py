@@ -269,3 +269,47 @@ def test_everyday_reminder_phrasings_schedule_one_intention(text, action, due):
 def test_past_hypothetical_and_undated_obligations_form_no_reminder(text):
     intentions, states = _commit(text)
     assert intentions == [] and "pending" not in states
+
+
+@pytest.mark.parametrize("text, action", [
+    ("I should email Bob tomorrow.", "email Bob"),
+    ("I've got to renew my passport tomorrow.", "renew my passport"),
+    ("I'm meeting Sam for lunch on 2026-11-20.", "meeting Sam for lunch"),
+    ("We're launching the beta tomorrow.", "launching the beta"),
+    ("I promised Maria I would review her PR tomorrow.", "review her PR"),
+    ("I've got a dentist appointment on 2026-12-01 at 3pm.", "dentist appointment"),
+    ("I must file my taxes before 2027-04-15.", "file my taxes"),
+])
+def test_obligations_promises_plans_and_appointments_schedule(text, action):
+    intentions, states = _commit(text)
+    assert [item.action["text"] for item in intentions] == [action] and states == ["pending"]
+
+
+@pytest.mark.parametrize("text", [
+    "I should really exercise more.",
+    "I'm working on the parser.",
+    "I am thinking about leaving tomorrow.",
+    "I've got a cold today.",
+    "I'm feeling tired today.",
+])
+def test_undated_or_non_plan_statements_schedule_nothing(text):
+    intentions, states = _commit(text)
+    assert intentions == [] and "pending" not in states
+
+
+def test_done_obligation_completes_and_cancels_its_reminder():
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    for hour, text in ((1, "I need to call the dentist tomorrow."), (2, "I called the dentist.")):
+        cid = engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text, trust_tier=1,
+            created_at=datetime(2026, 11, 11, hour, tzinfo=ZoneInfo("UTC")), metadata={"timezone": "America/Los_Angeles"},
+            access_policy={"tenant": "t", "allow_principals": ["u"]}))
+        project_direct_user_memory(engine, "t", cid)
+    assert [item.status for item in engine.list_intentions("t")] == ["cancelled"]
+    states = {row["calibration"]["commitment_state"]: row["status"] for row in engine.export_tenant("t")["assertions"]
+              if row["predicate"] == "commitment_state"}
+    assert states.get("completed") == "active"
