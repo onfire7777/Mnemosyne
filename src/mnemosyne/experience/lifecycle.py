@@ -4,12 +4,15 @@ from dataclasses import replace
 from datetime import datetime
 
 from .runtime import stat_key
+from .utility import POOL_PREFIX
 
 
 def outcome_lifecycle(state, item_id: str, learning: dict):
     rows = []
     for credit in learning["credit"].values():
-        if credit["target_kind"] == "item" and credit["target_id"] == item_id:
+        # Pool rows repeat class credit and hold no outcome counts of their own.
+        if (credit["target_kind"] == "item" and credit["target_id"] == item_id
+                and not credit["task_class"].startswith(POOL_PREFIX)):
             key = stat_key("item", item_id, credit["revision"], credit["task_class"])
             if key in learning["stats"]:
                 rows.append(learning["stats"][key])
