@@ -350,7 +350,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "reflect",
-        "description": "Use for a question that needs a grounded, cited answer rather than raw hits. Answer from authorized long-term memory using bounded multi-hop retrieval and a server-configured grounded reader. Returns exact evidence quotations or supported deterministic calculations, citation spans and derivations; abstains when grounding fails. Does not save generated memories. Requires configured grounded providers. Tenant, user, role and source trust are bound to the signed session when session authentication is enabled.",
+        "description": "Use for a question that needs a grounded, cited answer rather than raw hits. Answer from authorized long-term memory using bounded multi-hop retrieval and a server-configured grounded reader. Returns exact evidence quotations or supported deterministic calculations, citation spans and derivations; abstains when grounding fails. Does not save generated memories. Without a configured grounded reader it returns mode evidence_pack: no answer, but the authorized evidence as dated, chronological, cited lines for the caller to read. Tenant, user, role and source trust are bound to the signed session when session authentication is enabled.",
         "arguments": ["tenant_id", "question"],
     },
     {
@@ -1989,6 +1989,8 @@ class MemoryTools:
         hierarchy_first: bool = True,
     ) -> dict[str, Any]:
         """Produce an ephemeral, source-grounded answer within the caller's scope."""
+        import os
+
         from mnemosyne.answering import (
             AgenticReflectController,
             AnswerLimits,
@@ -1997,6 +1999,7 @@ class MemoryTools:
             GroundedAnswerOrchestrator,
             coerce_disposition,
             public_grounded_answer,
+            reflect_evidence_pack,
         )
         from mnemosyne.providers.grounded_reader import CommandGroundedProvider
 
@@ -2023,6 +2026,19 @@ class MemoryTools:
             lawful_basis=lawful_basis if lawful_basis is not None else (),
             break_glass=break_glass, as_of=as_of,
         )
+        if self._grounded_provider_factory is None and not any(
+            os.environ.get(name)
+            for name in (
+                "MNEMOSYNE_GROUNDED_READER_PROVIDER", "MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER",
+                # A half-configured runtime (commands without providers) must still raise.
+                "MNEMOSYNE_GROUNDED_READER_COMMAND", "MNEMOSYNE_QUERY_DECOMPOSER_COMMAND",
+            )
+        ):
+            # No reader configured at all: return the evidence for the calling model
+            # to read. A present but broken configuration still raises below.
+            return reflect_evidence_pack(
+                self.engine, AnswerRequest(question=question, context=context), limits=limits
+            )
         try:
             factory = self._grounded_provider_factory or CommandGroundedProvider.from_environment
             provider = factory()
@@ -2059,7 +2075,9 @@ class MemoryTools:
             {"query_decomposer"}, {"query_decomposer", "grounded_reader"},
         ):
             disclosure = {}
-        return public_grounded_answer(result, disclosure, include_derivation=True)
+        return public_grounded_answer(
+            result, disclosure, include_derivation=True, include_currency=True
+        )
 
     def _mental_model_service(self) -> Any:
         from mnemosyne.mental_models import MentalModelService

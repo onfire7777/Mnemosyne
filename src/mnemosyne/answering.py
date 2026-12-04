@@ -299,15 +299,27 @@ def _source_bound_anchors(
 
 
 def _later_hop_anchors(
-    proposals: list[str], sources: tuple[str, ...], seen: set[str], limits: AnswerLimits
+    proposals: list[str],
+    sources: tuple[str, ...],
+    seen: set[str],
+    limits: AnswerLimits,
+    *,
+    question: str = "",
 ) -> tuple[str, ...]:
     selected = _source_bound_anchors(
         proposals, sources, limits, expand_literal_tokens=True
     )
+    # Sources arrive in admission (rank) order. Bridge on new entities first; a
+    # literal token from an incidental hit is a weak bridge, so only fall back to
+    # literals when no fresh entity exists.
     catalog = tuple(
         anchor
         for source in sources
-        for anchor in (*_entity_spans(source), *_authorized_literal_tokens(source))
+        for anchor in _entity_spans(source)
+        if _comparison(anchor) not in seen
+        and not (question and _contains_token_span(question, anchor))
+    ) or tuple(
+        anchor for source in sources for anchor in _authorized_literal_tokens(source)
     )
     ordered: list[str] = []
     keys = set(seen)
@@ -607,6 +619,8 @@ class AnswerEvidence:
     # Canonically resolved (role, start, end) ranges in source coordinates.
     # None means unwindowed legacy input; an empty tuple proves no user turns.
     speaker_spans: tuple[tuple[str, int, int], ...] | None = None
+    # Authorized successors retrieval named for this row (both CIDs in evidence).
+    superseded_by: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -700,8 +714,38 @@ def public_grounded_answer(
     disclosure: dict[str, object],
     *,
     include_derivation: bool = False,
+    include_currency: bool = False,
 ) -> dict[str, object]:
-    """Serialize validated claims without exposing raw evidence or read context."""
+    """Serialize validated claims without exposing raw evidence or read context.
+
+    include_currency adds, per claim, the recorded day of each cited row and any
+    authorized successor that superseded it. It is a flag, never a filter: a
+    historical question may rightly cite a superseded row. Off for mental
+    models, whose persisted claim keys are fixed.
+    """
+    rows = {row.cid: row for row in result.evidence} if include_currency else {}
+
+    def _currency(claim: AnswerClaim) -> dict[str, object]:
+        if not include_currency:
+            return {}
+        from mnemosyne.compiler_context import _coerce_utc_datetime
+
+        dates = {}
+        for cid in claim.evidence_cids:
+            row = rows.get(cid)
+            when = _coerce_utc_datetime(row.valid_from or row.created_at) if row else None
+            dates[cid] = when.date().isoformat() if when else None
+        successors = [
+            successor
+            for cid in claim.evidence_cids
+            if cid in rows
+            for successor in rows[cid].superseded_by
+        ]
+        return {
+            "evidence_dates": dates,
+            **({"superseded_by": list(dict.fromkeys(successors))} if successors else {}),
+        }
+
     return {
         "answer": result.answer,
         "claims": [
@@ -720,6 +764,7 @@ def public_grounded_answer(
                     if include_derivation
                     else {}
                 ),
+                **_currency(claim),
                 "evidence_cids": list(claim.evidence_cids),
                 "spans": [
                     {
@@ -822,12 +867,44 @@ class GroundedAnswerOrchestrator:
                 in {"mental_model", "observation", "knowledge_page"}
                 and hierarchical["claims"]
             ):
-                h_claims: tuple[AnswerClaim, ...] = tuple(hierarchical["claims"])
-                if disp is not None:
-                    h_claims = h_claims[: disp.max_claims(len(h_claims))]
+                h_claims: tuple[AnswerClaim, ...] = ()
                 h_evidence: tuple[AnswerEvidence, ...] = tuple(
                     hierarchical["answer_evidence"]
                 )
+                if hierarchical.get("exact_question_match"):
+                    h_claims = tuple(hierarchical["claims"])
+                elif reader is not None and h_evidence:
+                    # Synthesized layers are prioritised evidence, not answers:
+                    # the reader must select spans, else the standard path runs.
+                    try:
+                        h_claims = self._claims(
+                            reader.read(
+                                {
+                                    "question": request.question,
+                                    "evidence": hierarchical["evidence_rows"],
+                                }
+                            ),
+                            {row.cid: row.content for row in h_evidence},
+                        )
+                    except Exception:
+                        h_claims = ()
+                    offsets = {row.cid: row.content_start for row in h_evidence}
+                    h_claims = tuple(
+                        replace(
+                            claim,
+                            spans=tuple(
+                                replace(
+                                    span,
+                                    start=span.start + offsets[span.cid],
+                                    end=span.end + offsets[span.cid],
+                                )
+                                for span in claim.spans
+                            ),
+                        )
+                        for claim in h_claims
+                    )
+                if disp is not None:
+                    h_claims = h_claims[: disp.max_claims(len(h_claims))]
                 if h_claims and h_evidence:
                     h_hop = AnswerHop(
                         index=0,
@@ -851,9 +928,23 @@ class GroundedAnswerOrchestrator:
         if assembled.abstained:
             verifier = PremiseConsistencyVerifier()
             try:
-                # shortcut: re-checks every row the caller may read, O(tenant evidence) per abstention; pass retrieval candidates instead if abstentions get slow
+                # Check the premise against the question's own retrieval candidates,
+                # bounded by deep_top_k rather than tenant size.
+                retrieved = self.engine.retrieve(
+                    request.question,
+                    tenant_id=request.context.tenant_id,
+                    branch=request.context.branch,
+                    deep=True,
+                    filt=request.context.to_filter(),
+                    record_access=False,
+                )
+                candidates = {
+                    str(cid)
+                    for hit in retrieved.hits
+                    for cid in ((hit.id,) if hit.kind == "evidence" else hit.provenance)
+                }
                 evidence_pool = list(
-                    self._authorized_rows(request.context, None).values()
+                    self._authorized_rows(request.context, candidates).values()
                 )
             except Exception:
                 evidence_pool = []
@@ -991,10 +1082,15 @@ class GroundedAnswerOrchestrator:
     def _assemble(self, request: AnswerRequest) -> GroundedAnswer:
         if len(request.question) > self.limits.max_query_characters:
             raise ValueError("question budget exceeded")
-        queries = self._queries(
+        anchors = self._queries(
             self.decomposer.decompose({"question": request.question, "evidence": []}),
             sources=(request.question,),
         )
+        # The caller's own question is the strongest hop-0 query; anchors follow.
+        hop_zero: dict[str, str] = {}
+        for query in (request.question, *anchors):
+            hop_zero.setdefault(_comparison(query), query)
+        queries = tuple(hop_zero.values())[: self.limits.max_queries_per_hop]
         seen_queries: set[str] = set()
         authorized: dict[str, dict[str, Any]] = {}
         hop_maps: list[dict[str, dict[str, Any]]] = []
@@ -1009,27 +1105,13 @@ class GroundedAnswerOrchestrator:
             if len(fresh_queries) > self.limits.max_queries_per_hop:
                 raise ValueError("query budget exceeded")
             seen_queries.update(_comparison(query) for query in fresh_queries)
-            referenced: set[str] = set()
-            windows: dict[str, str] = {}
-            channels: set[str] = set()
-            for query in fresh_queries:
-                query_refs, query_channels = self._retrieve(
-                    query, request.context, windows=windows
-                )
-                referenced.update(query_refs)
-                channels.update(query_channels)
-            current = self._authorized_rows(request.context, referenced, windows=windows)
+            current, channels = self._admit_hop(
+                fresh_queries, request.context, authorized, hop_index
+            )
             hop_maps.append(current)
             for cid, row in current.items():
                 authorized.setdefault(cid, row)
                 cid_hop.setdefault(cid, hop_index)
-            if len(authorized) > self.limits.max_evidence:
-                raise ValueError("evidence budget exceeded")
-            if (
-                sum(len(row["content"]) for row in authorized.values())
-                > self.limits.max_characters
-            ):
-                raise ValueError("character budget exceeded")
             hops.append(
                 AnswerHop(
                     index=hop_index,
@@ -1046,13 +1128,15 @@ class GroundedAnswerOrchestrator:
                 "question": request.question,
                 "evidence": [
                     {"cid": cid, "content": row.get("content", "")}
-                    for cid, row in sorted(authorized.items())
+                    for cid, row in authorized.items()
                 ],
             }
             response = self.decomposer.decompose(payload)
             sources = tuple(row["content"] for row in payload["evidence"])
             proposals = self._query_proposals(response)
-            queries = _later_hop_anchors(proposals, sources, seen_queries, self.limits)
+            queries = _later_hop_anchors(
+                proposals, sources, seen_queries, self.limits, question=request.question
+            )
             if not queries:
                 break
         if not authorized:
@@ -1061,15 +1145,8 @@ class GroundedAnswerOrchestrator:
         replayed: dict[str, dict[str, Any]] = {}
         try:
             for hop, original_hop_map in zip(hops, hop_maps, strict=True):
-                replayed_refs: set[str] = set()
-                replayed_windows: dict[str, str] = {}
-                for query in hop.queries:
-                    query_refs, _ = self._retrieve(
-                        query, request.context, windows=replayed_windows
-                    )
-                    replayed_refs.update(query_refs)
-                replayed_hop_map = self._authorized_rows(
-                    request.context, replayed_refs, windows=replayed_windows
+                replayed_hop_map, _ = self._admit_hop(
+                    hop.queries, request.context, replayed, hop.index
                 )
                 if (
                     set(replayed_hop_map) != set(original_hop_map)
@@ -1089,6 +1166,11 @@ class GroundedAnswerOrchestrator:
             raise
         except Exception as exc:
             raise _EvidenceReplayError("authorized evidence replay failed") from exc
+        for row in replayed.values():
+            if row.get("_superseded_by"):
+                row["_superseded_by"] = tuple(
+                    cid for cid in row["_superseded_by"] if cid in replayed
+                )
         evidence = tuple(
             self._evidence(cid, row, cid_hop[cid])
             for cid, row in sorted(
@@ -1104,6 +1186,61 @@ class GroundedAnswerOrchestrator:
             trace=AnswerTrace(tuple(hops), fingerprint),
             abstained=False,
         )
+
+    def _admit_hop(
+        self,
+        queries: Sequence[str],
+        context: AnswerReadContext,
+        prior: Mapping[str, Mapping[str, Any]],
+        hop_index: int,
+    ) -> tuple[dict[str, dict[str, Any]], set[str]]:
+        """Retrieve, authorize and admit one hop's rows in rank order within budget.
+
+        Shared by the forward pass and the replay so both truncate identically.
+        """
+        ranked_per_query: list[list[str]] = []
+        windows: dict[str, str] = {}
+        superseded: dict[str, tuple[str, ...]] = {}
+        channels: set[str] = set()
+        for query in queries:
+            query_refs, query_channels = self._retrieve(
+                query, context, windows=windows, superseded=superseded
+            )
+            ranked_per_query.append(query_refs)
+            channels.update(query_channels)
+        # Interleave by rank so every query of the hop gets a share of the budget.
+        ranked: dict[str, None] = {}
+        for rank in range(max((len(refs) for refs in ranked_per_query), default=0)):
+            for refs in ranked_per_query:
+                if rank < len(refs):
+                    ranked.setdefault(refs[rank])
+        rows = self._authorized_rows(context, set(ranked), windows=windows)
+        for cid, successors in superseded.items():
+            if cid in rows:
+                rows[cid]["_superseded_by"] = successors
+        cap = max(
+            1, self.limits.max_evidence // (2 if hop_index == 0 else 4)
+        )
+        admitted = len(prior)
+        characters = sum(len(row["content"]) for row in prior.values())
+        current: dict[str, dict[str, Any]] = {}
+        new_rows = 0
+        for cid in ranked:
+            row = rows.get(cid)
+            if row is None:
+                continue
+            if cid in prior:
+                current[cid] = row
+                continue
+            if new_rows >= cap or admitted >= self.limits.max_evidence:
+                continue
+            if characters + len(row["content"]) > self.limits.max_characters:
+                continue
+            current[cid] = row
+            new_rows += 1
+            admitted += 1
+            characters += len(row["content"])
+        return current, channels
 
     def _authorized_rows(
         self, context: AnswerReadContext, referenced: set[str] | None,
@@ -1184,7 +1321,8 @@ class GroundedAnswerOrchestrator:
     def _retrieve(
         self, query: str, context: AnswerReadContext,
         *, windows: dict[str, str] | None = None,
-    ) -> tuple[set[str], set[str]]:
+        superseded: dict[str, tuple[str, ...]] | None = None,
+    ) -> tuple[list[str], set[str]]:
         if not query or len(query) > self.limits.max_query_characters:
             raise ValueError("query budget exceeded")
         retrieve_filter = {**context.to_filter(), "include_synthesized": True}
@@ -1225,14 +1363,19 @@ class GroundedAnswerOrchestrator:
                 or not explain.get("confidence", {}).get("query_support")
             ):
                 raise _NoAuthorizedEvidence("retrieval abstained")
-        referenced: set[str] = set()
+        referenced: dict[str, None] = {}  # hit-rank order
         channels: set[str] = set()
         for hit in result.hits:
             channels.add(str(hit.channel))
             if hit.kind == "evidence":
                 if hit.provenance and set(hit.provenance) != {hit.id}:
                     raise ValueError("evidence hit has invalid provenance")
-                referenced.add(str(hit.id))
+                referenced.setdefault(str(hit.id))
+                successors = hit.metadata.get("superseded_by")
+                if superseded is not None and isinstance(successors, list | tuple):
+                    superseded[str(hit.id)] = tuple(
+                        dict.fromkeys((*superseded.get(str(hit.id), ()), *map(str, successors)))
+                    )
                 if windows is not None and (
                     str(hit.id) not in windows
                     or isinstance(windows[str(hit.id)], _ProjectionWindow)
@@ -1254,7 +1397,7 @@ class GroundedAnswerOrchestrator:
                 )
                 if quote_windows is None:
                     continue
-                referenced.update(source_cids)
+                referenced.update(dict.fromkeys(source_cids))
                 if windows is not None:
                     for cid in source_cids:
                         if cid in quote_windows and (
@@ -1273,14 +1416,14 @@ class GroundedAnswerOrchestrator:
             )
             if set(str(cid) for cid in hit.provenance) != set(source_cids):
                 raise ValueError("projection hit provenance is inconsistent")
-            referenced.update(source_cids)
+            referenced.update(dict.fromkeys(source_cids))
             if windows is not None:
                 for cid in source_cids:
                     # Projection provenance authorizes a lookup, not disclosure
                     # of its entire source. Require the selected projection text
                     # to resolve canonically just like a direct evidence hit.
                     windows.setdefault(cid, _ProjectionWindow(hit.text))
-        return referenced, channels
+        return list(referenced), channels
 
     def _validated_synthesized_windows(
         self,
@@ -1547,6 +1690,7 @@ class GroundedAnswerOrchestrator:
             valid_to=row.get("valid_to"),
             content_start=row.get("content_start", 0),
             speaker_spans=row.get("speaker_spans"),
+            superseded_by=tuple(row.get("_superseded_by") or ()),
         )
 
     @staticmethod
@@ -2101,6 +2245,10 @@ def _concise_query_span(
     return actual_s, actual_s + len(head), content[actual_s : actual_s + len(head)]
 
 
+# Lexical admission is only a prefilter; cap what each layer hands to the reader.
+_HIERARCHY_LAYER_TOP_K = 5
+
+
 def resolve_hierarchical_evidence(
     engine: Any,
     question: str = "",
@@ -2145,6 +2293,7 @@ def resolve_hierarchical_evidence(
     resolved_layer = "none"
     claims: list[AnswerClaim] = []
     verified_rows: dict[str, dict[str, Any]] = {}
+    exact_question_match = False
 
     # Layer 1: Ready, non-stale MentalModels (hybrid dense + BM25)
     layers_checked.append("mental_model")
@@ -2188,7 +2337,8 @@ def resolve_hierarchical_evidence(
             exact_q = _comparison(str(model.get("question", ""))) == _comparison(
                 question
             )
-            if not exact_q and overlap == 0 and bm25 <= 0.0 and dense_cos < 0.45:
+            # BM25 also matches words the substantive-term set excludes, so it is not an admit signal.
+            if not exact_q and overlap == 0 and dense_cos < 0.45:
                 continue
             cids = list(model.get("source_evidence_cids") or [])
             if not cids:
@@ -2237,7 +2387,10 @@ def resolve_hierarchical_evidence(
             if model_claims:
                 scored_models.append((exact_q, hybrid_sc, model, model_claims, live_map))
         scored_models.sort(key=lambda item: (not item[0], -item[1]))
-        for _, _, model, model_claims, live_map in scored_models:
+        exact_question_match = bool(scored_models and scored_models[0][0])
+        if exact_question_match:
+            scored_models = [item for item in scored_models if item[0]]
+        for _, _, model, model_claims, live_map in scored_models[:_HIERARCHY_LAYER_TOP_K]:
             matched_models.append(model)
             verified_rows.update(live_map)
             claims.extend(model_claims)
@@ -2335,7 +2488,7 @@ def resolve_hierarchical_evidence(
         for obs_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
             candidate_obs, obs_scores, strict=True
         ):
-            if q_terms and overlap == 0 and bm25 <= 0.0 and dense_cos < 0.45:
+            if q_terms and overlap == 0 and dense_cos < 0.45:
                 continue
             standing = float(obs_dict.get("standing", 0.51) or 0.51)
             raw_quotes = [
@@ -2424,7 +2577,7 @@ def resolve_hierarchical_evidence(
             scored_obs.append((-hybrid_sc, -standing, obs_dict, [obs_claim], live_map))
 
         scored_obs.sort(key=lambda item: (item[0], item[1]))
-        for _, _, obs_dict, obs_claims, live_map in scored_obs:
+        for _, _, obs_dict, obs_claims, live_map in scored_obs[:_HIERARCHY_LAYER_TOP_K]:
             matched_observations.append(obs_dict)
             verified_rows.update(live_map)
             claims.extend(obs_claims)
@@ -2523,7 +2676,7 @@ def resolve_hierarchical_evidence(
         for (_, page_dict), (overlap, bm25, dense_cos, hybrid_sc) in zip(
             candidate_pages, kp_scores, strict=True
         ):
-            if q_terms and overlap == 0 and bm25 <= 0.0 and dense_cos < 0.45:
+            if q_terms and overlap == 0 and dense_cos < 0.45:
                 continue
             p_cids = list(page_dict.get("source_evidence_cids") or [])
             if not p_cids:
@@ -2647,7 +2800,7 @@ def resolve_hierarchical_evidence(
                 scored_pages.append((-hybrid_sc, page_dict, page_claims, live_map))
 
         scored_pages.sort(key=lambda item: item[0])
-        for _, page_dict, page_claims, live_map in scored_pages:
+        for _, page_dict, page_claims, live_map in scored_pages[:_HIERARCHY_LAYER_TOP_K]:
             matched_pages.append(page_dict)
             verified_rows.update(live_map)
             claims.extend(page_claims)
@@ -2712,6 +2865,8 @@ def resolve_hierarchical_evidence(
         "answer_evidence": answer_evidence,
         "evidence_fingerprint": fingerprint,
         "claims": claims,
+        # Only an exact-question mental model was already reader-validated at refresh.
+        "exact_question_match": resolved_layer == "mental_model" and exact_question_match,
         "contested_caveats": contested_caveats,
         "mission_applied": disp.mission if disp is not None else None,
         "disposition": disp.to_dict() if disp is not None else None,
@@ -3160,6 +3315,70 @@ def compile_answer_context(
     )
 
 
+def reflect_evidence_pack(
+    engine: MemoryEngine, request: AnswerRequest, *, limits: AnswerLimits | None = None
+) -> dict[str, Any]:
+    """Provider-free reflect: dated, cited, chronological authorized evidence, no answer.
+
+    The calling model reads and aggregates; nothing is generated or written here.
+    """
+    from mnemosyne.compiler_context import _coerce_utc_datetime, compile_retrieved_context
+    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
+
+    limits = limits or AnswerLimits()
+    assembled = GroundedAnswerOrchestrator(
+        engine, ExtractiveQueryDecomposer(), limits=limits
+    ).assemble(request)
+    q_terms = _query_substantive_terms(request.question)
+    epoch = datetime.min.replace(tzinfo=UTC)
+
+    def _when(row: AnswerEvidence) -> datetime:
+        return _coerce_utc_datetime(row.valid_from or row.created_at) or epoch
+
+    rows = []
+    for row in sorted(assembled.evidence, key=lambda row: (_when(row), row.cid)):
+        # Window within the already-authorized content only; a projection-bounded
+        # row is never re-hydrated from its whole source here.
+        _, _, window = _concise_query_span(row.content, q_terms)
+        rows.append(
+            {
+                "id": row.cid,
+                "kind": "evidence",
+                "text": window,
+                "actor": row.actor,
+                "created_at": row.created_at,
+                "valid_from": row.valid_from,
+                "valid_to": row.valid_to,
+                "provenance": [row.cid],
+                "metadata": {
+                    "memory_type": "evidence",
+                    "actor": row.actor,
+                    "created_at": row.created_at,
+                    "valid_from": row.valid_from,
+                    "valid_to": row.valid_to,
+                },
+            }
+        )
+    compiled = compile_retrieved_context(
+        request.question,
+        hits=rows,
+        max_items=limits.max_evidence,
+        max_bytes=limits.max_characters,
+    )
+    omitted = len(rows) - int(compiled["item_count"])
+    result = public_grounded_answer(assembled, {})
+    result["mode"] = "evidence_pack"
+    result["evidence_pack"] = {
+        "text": compiled["text"],
+        "items": compiled["items"],
+        "citation_map": compiled["citation_map"],
+        # shortcut: assembly does not report rows it left out, so reaching the evidence cap counts as truncated
+        "truncated": omitted > 0 or len(rows) >= limits.max_evidence,
+        "omitted": omitted,
+    }
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class ReflectToolStep:
     """One bounded read-only step executed by the Agentic Reflect Controller."""
@@ -3266,6 +3485,9 @@ class AgenticReflectController:
         matched_observations: list[dict[str, Any]] = []
         matched_pages: list[dict[str, Any]] = []
         hierarchy_claims: list[AnswerClaim] = []
+        # Only an exact-question mental model may skip the reader; other layers are evidence.
+        hierarchy_exact = False
+        exact_claims: list[AnswerClaim] = []
         resolved_layer = "none"
         hops: list[AnswerHop] = []
 
@@ -3289,7 +3511,7 @@ class AgenticReflectController:
         def _run_tool(
             iteration: int, tool: str, tool_query: str, cids_arg: Sequence[str] = ()
         ) -> tuple[str, list[str]]:
-            nonlocal resolved_layer
+            nonlocal resolved_layer, hierarchy_exact
             clean_q = (tool_query or request.question).strip()[: self.limits.max_query_characters]
             if tool == "search_mental_models":
                 hier = resolve_hierarchical_evidence(
@@ -3310,6 +3532,11 @@ class AgenticReflectController:
                         if m not in matched_models:
                             matched_models.append(m)
                     hierarchy_claims.extend(hier.get("claims") or [])
+                    if bool(hier.get("exact_question_match")) and _comparison(
+                        clean_q
+                    ) == _comparison(request.question):
+                        hierarchy_exact = True
+                        exact_claims.extend(hier.get("claims") or [])
                     if resolved_layer == "none":
                         resolved_layer = "mental_model"
                     cids_found = sorted(live)
@@ -3592,6 +3819,9 @@ class AgenticReflectController:
                     elif layer_name == "knowledge_page":
                         matched_pages.extend(items_found)
                     hierarchy_claims.extend(hier.get("claims") or [])
+                    hierarchy_exact = bool(hier.get("exact_question_match"))
+                    if hierarchy_exact:
+                        exact_claims.extend(hier.get("claims") or [])
                     resolved_layer = layer_name
                     hops.append(
                         AnswerHop(
@@ -3622,7 +3852,7 @@ class AgenticReflectController:
                     )
                 )
 
-            if not hierarchy_claims and iteration < self.max_iterations:
+            if not hierarchy_exact and iteration < self.max_iterations:
                 iteration += 1
                 _, first_cids = _run_tool(iteration, "recall_facts", request.question)
                 if first_cids and iteration < self.max_iterations - 1:
@@ -3647,7 +3877,8 @@ class AgenticReflectController:
                             )._query_proposals(decomp_resp)
                             follow_queries.extend(
                                 _later_hop_anchors(
-                                    proposals, sources_tuple, seen_q, self.limits
+                                    proposals, sources_tuple, seen_q, self.limits,
+                                    question=request.question,
                                 )
                             )
                         except Exception:
@@ -3701,8 +3932,9 @@ class AgenticReflectController:
 
         # Synthesize claims if hierarchy didn't already yield verified claims.
         candidate_claims: tuple[AnswerClaim, ...] = ()
-        if hierarchy_claims:
-            candidate_claims = tuple(hierarchy_claims)
+        if exact_claims:
+            # Observation/page claims gathered by other tool calls still need the reader.
+            candidate_claims = tuple(exact_claims)
         else:
             evidence_map = {cid: row["content"] for cid, row in authorized_rows.items()}
             proposal = provider_proposal

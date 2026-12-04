@@ -135,7 +135,7 @@ def test_replay_failure_is_distinct_from_no_evidence(engine, monkeypatch, phase,
     def replay_retrieve(*args, **kwargs):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 3:  # hop 0 retrieves the question and the anchor; call 3 starts the replay
             if failure == "exception":
                 raise RuntimeError("sensitive diagnostic")
             engine.forget("t", cid)

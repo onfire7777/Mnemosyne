@@ -54,9 +54,24 @@ The result contains `answer`, `abstained`, `claims`, `hops`, and `reader`.
 Each claim has `evidence_cids`, exact `spans`, and a `derivation` identifying a
 quotation or a deterministic synthesis operation. Span offsets index Unicode
 code points in the source string; `slice_sha256` hashes the cited substring's
-UTF-8 bytes. Raw evidence bodies and private read-context fields are not returned
+UTF-8 bytes. Each `reflect` claim also has `evidence_dates` (the recorded ISO day
+of each cited record) and, when a cited record has since been replaced by a
+newer one the caller can read, `superseded_by` with the newer record's CIDs. The
+claim is flagged, not dropped, because a question about the past may need the
+older record. Mental-model answers keep their original claim keys. Raw evidence bodies and private read-context fields are not returned
 in the trace. Retrieval, reader, or replay failures produce an abstention;
-missing/invalid provider configuration is an explicit configuration error.
+an invalid provider configuration is an explicit configuration error.
+
+When no grounded reader is configured at all (no provider factory and neither
+`MNEMOSYNE_GROUNDED_READER_PROVIDER` nor `MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER`
+set), reflection runs the same multi-hop assembly with the built-in extractive
+decomposer and returns `mode: "evidence_pack"` instead of an answer: `answer` is
+empty, `claims` is empty, and `evidence_pack` holds `text` (one dated line per
+authorized record, oldest first, with short citation handles), `items`,
+`citation_map` (handle to full CID), `truncated`, and `omitted`. The pack holds
+only windows the caller is already authorized to read, the same scope `search`
+returns; the calling model does the reading and counting. `abstained` is true
+only when no authorized evidence was found.
 
 ## Provider setup
 
@@ -123,6 +138,12 @@ feature does not imply that an external provider is free or local.
 
 The fixed server-side limits are three hops, four queries per hop, twenty
 evidence records, 24,000 evidence characters, and a 2,000-character question.
+The first hop retrieves with the question itself plus any named anchors from
+it. Later hops follow new named entities found in the admitted evidence, and
+fall back to plain words only when no new entity exists. Each hop admits rows in
+retrieval-rank order, up to half the evidence budget on the first hop and a
+quarter on each later hop; rows past the evidence or character budget are left
+out rather than failing the request. Too many queries still fail closed.
 Provider commands have per-command timeouts; these limits do not impose one
 overall wall-clock deadline for the complete request.
 The same immutable authorization context applies to every retrieval. Evidence
