@@ -175,3 +175,25 @@ def test_time_and_stance_leads_reach_the_extractor(engine, text, expected):
 
 def test_lead_phrased_update_supersedes(engine):
     assert run(engine, "I live in Paris.", "As of last week I live in Lisbon.")[0] == {("user", "residence", "Lisbon")}
+
+
+def test_phatic_turns_are_kept_but_not_recalled(engine):
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.pipeline import is_low_information_turn
+
+    runtime = LearningRuntime(engine)
+    for session in ("s1", "s2"):
+        for text in ("hi", "thanks", "ok", "yes", "lol"):
+            runtime.observe_turn("t", "alice", session, text, "")
+    runtime.observe_turn("t", "alice", "s1", "My sister Anna works at Siemens.", "")
+    rows = [e for e in engine.export_tenant("t")["evidence"] if e["source_type"] == "learning_turn"]
+    phatic = [e for e in rows if e["content"] == "hi"]
+    assert len(phatic) == 2 and all(e["metadata"].get("memory_role") == "phatic" for e in phatic)
+
+    def evidence_texts(query, **filt):
+        hits = engine.retrieve(query, "t", filt={"user_id": "alice", "principal": "alice", **filt}).hits
+        return {hit.text for hit in hits if hit.kind == "evidence"}
+    assert not evidence_texts("hi") & {"hi", "thanks", "ok", "yes", "lol"}
+    assert "hi" in evidence_texts("hi", include_operational=True)
+    assert "My sister Anna works at Siemens." in evidence_texts("Where does Anna work?")
+    assert not any(is_low_information_turn(text) for text in ("Morning", "No dairy", "Yes, the blue one", "42", "Danke"))
