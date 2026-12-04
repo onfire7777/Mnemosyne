@@ -154,3 +154,36 @@ def test_claude_hooks_merge_keeps_existing_and_is_idempotent(tmp_path):
     assert str(hook) in data["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
     assert installer.update_claude_hooks(settings, hook, tmp_path / "backup") is None
     assert json.loads(settings.read_text()) == data
+
+
+def test_failed_turn_does_not_block_later_turns_and_bad_lines_are_skipped(tmp_path, monkeypatch):
+    hook, calls = _hook(tmp_path, monkeypatch, [{"_context_text": "x"}, {"_context_text": "y"}])
+    attempts = []
+
+    def runtime(tool, arguments, timeout):
+        attempts.append(arguments["observation_id"])
+        if arguments["user_text"] == "poison":
+            raise RuntimeError("observe_turn failed (exit 1)")
+        calls.append((tool, arguments))
+        return {}
+
+    monkeypatch.setattr(hook, "runtime", runtime)
+    hook.on_prompt({"prompt": "poison"}, "claude-s")
+    transcript = tmp_path / "t.jsonl"
+    payload = {"transcript_path": str(transcript), "last_assistant_message": "r"}
+    try:  # a failed last turn stays queued for one more try
+        hook.on_stop(payload, "claude-s")
+    except RuntimeError:
+        pass
+    hook.on_prompt({"prompt": "fine"}, "claude-s")
+    poison = json.loads(hook.state_path("claude-s").read_text())[0]
+    transcript.write_text(_row("assistant", poison["submitted_at"], [{"type": "text", "text": "reply"}]) + "\n")
+    try:  # failing again as an earlier turn, it is dropped and does not block the later turn
+        hook.on_stop(payload, "claude-s")
+    except RuntimeError:
+        pass
+    assert len(attempts) == 3 and [call[1]["user_text"] for call in calls] == ["fine"]
+    assert json.loads(hook.state_path("claude-s").read_text()) == []
+    transcript = tmp_path / "partial.jsonl"
+    transcript.write_text(_row("assistant", "2026-01-01T00:00:00Z", [{"type": "text", "text": "kept"}]) + '\n{"type"')
+    assert [row["message"]["content"][0]["text"] for _, row in hook.transcript_rows(transcript)] == ["kept"]

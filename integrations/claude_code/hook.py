@@ -124,16 +124,20 @@ def on_prompt(payload, session):
 
 
 def transcript_rows(path):
-    """Main-thread transcript rows with their timestamps; [] when the transcript is missing or malformed."""
+    """Main-thread transcript rows with their UTC timestamps; malformed lines (e.g. a partly written last line) are skipped."""
+    from mnemosyne.hosts.codex import _instant
     rows = []
     try:
-        with open(path) as transcript:
+        with open(path, errors="replace") as transcript:
             for line in transcript:
-                row = json.loads(line)
-                if row.get("isSidechain") or not row.get("timestamp"):
+                try:
+                    row = json.loads(line)
+                except ValueError:
                     continue
-                rows.append((datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")), row))
-    except Exception:
+                at = _instant(row.get("timestamp")) if isinstance(row, dict) else None
+                if at is not None and not row.get("isSidechain"):
+                    rows.append((at, row))
+    except OSError:
         return []
     return rows
 
@@ -184,7 +188,7 @@ def on_stop(payload, session):
         return None
     from mnemosyne.hosts.codex import redact
     rows = transcript_rows(payload.get("transcript_path") or "")
-    done = set()
+    done, failure = set(), None
     for index, turn in enumerate(turns):
         if turn.get("observed"):
             continue
@@ -198,16 +202,23 @@ def on_stop(payload, session):
             if later:  # a later prompt closed this turn without a reply
                 done.add(turn["turn"])
             continue
-        runtime("observe_turn", {
-            "session_id": session,
-            "user_text": turn["prompt"], "assistant_text": reply[:20000],
-            "tool_events": tool_events(window),
-            "receipt_ids": [turn["receipt_id"]] if turn.get("receipt_id") else [],
-            "observation_id": "claude:" + turn["turn"],  # observe_turn ignores repeats of this id
-        }, timeout=55)
+        try:
+            runtime("observe_turn", {
+                "session_id": session,
+                "user_text": turn["prompt"], "assistant_text": reply[:20000],
+                "tool_events": tool_events(window),
+                "receipt_ids": [turn["receipt_id"]] if turn.get("receipt_id") else [],
+                "observation_id": "claude:" + turn["turn"],  # observe_turn ignores repeats of this id
+            }, timeout=55)
+        except Exception as error:
+            failure = failure or error
+            if not later:  # the last turn gets one more try at the next Stop; an earlier turn is dropped (logged)
+                continue
         done.add(turn["turn"])
-    # Observed turns leave the queue; only a reply-less last turn waits for the next Stop.
+    # Observed turns leave the queue; only a reply-less or failed last turn waits for the next Stop.
     update(path, lambda current: [row for row in current if row.get("turn") not in done and not row.get("observed")])
+    if failure:
+        raise failure
     return None
 
 
