@@ -1866,15 +1866,16 @@ def _fingerprint(rows: Mapping[str, Mapping[str, Any]]) -> str:
     ).hexdigest()
 
 
-def _record_days(evidence: Sequence[AnswerEvidence]) -> dict[str, date]:
-    """Each row's recorded day (valid_from, else created_at), as UTC."""
+def _record_days(evidence: Sequence[AnswerEvidence | Mapping[str, Any]]) -> dict[str, date]:
+    """Each row's recorded day (valid_from, else created_at), as UTC; rows may be export dicts."""
     from mnemosyne.compiler_context import _coerce_utc_datetime
 
     days = {}
     for row in evidence:
-        when = _coerce_utc_datetime(row.valid_from or row.created_at)
+        field = row.get if isinstance(row, Mapping) else lambda name, row=row: getattr(row, name)
+        when = _coerce_utc_datetime(field("valid_from") or field("created_at"))
         if when is not None:
-            days[row.cid] = when.date()
+            days[field("cid")] = when.date()
     return days
 
 

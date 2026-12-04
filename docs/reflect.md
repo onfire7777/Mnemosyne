@@ -171,8 +171,8 @@ deterministically over the quoted values: `add`, `subtract`, `multiply`,
 `date_diff` (days between two quoted `YYYY-MM-DD` dates), and the record-date
 operations `recorded_date` (the cited record's day) and `days_between_records`
 (days between two cited records' days), which read the records' own dates rather
-than quoted text. Persisted mental-model answers cannot use the record-date
-operations. Unsupported operations, unknown CIDs, fabricated text, ambiguous
+than quoted text; a saved mental-model answer revalidates them against the
+records' current dates. Unsupported operations, unknown CIDs, fabricated text, ambiguous
 synthesis quotes, or invalid spans fail closed. This reader protocol
 (`phase12-candidate-v21`) changes the reader's prompt and serializer digests, so
 an installed command runtime must be reinstalled from a matching commit.

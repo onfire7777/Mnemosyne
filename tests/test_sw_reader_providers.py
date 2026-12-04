@@ -262,7 +262,7 @@ def test_record_date_operations_answer_when_and_how_long_between_rows() -> None:
         lambda rows: {"synthesis": {"operation": "recorded_date", "spans": [{"cid": flight, "quote": "Lisbon"}]}}
     ))
     assert result.answer == "2026-03-20"
-    # Without recorded days (e.g. persisted mental-model answers) the operations fail closed.
+    # Without recorded days the operations fail closed.
     with pytest.raises(ValueError):
         GroundedAnswerOrchestrator._claims(
             {"claims": [{"synthesis": {"operation": "recorded_date", "spans": [{"cid": "a", "quote": "x"}]}}],
@@ -297,3 +297,23 @@ def test_role_llm_maps_flat_reader_claims_and_compact_reader_accepts_dated_rows(
     transport = _FixtureTransport()
     _provider(transport).read({"question": "What?", "evidence": [{"cid": "e1", "content": "Paris is sunny.", "date": None, "superseded": False}]})
     assert transport.requests[-1]["payload"]["evidence"] == [{"cid": "e1", "content": "Paris is sunny."}]
+
+
+def test_mental_model_keeps_a_record_date_answer_ready(tmp_path) -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mental_models import MentalModelService
+    from tests.test_mental_models import CTX, Provider, source
+
+    engine = LocalMemoryEngine(tmp_path / "store.json")
+    cid = source(engine, "I flew to Lisbon today.")
+
+    class DateReader(Provider):
+        def read(self, payload):
+            return {"claims": [{"synthesis": {"operation": "recorded_date", "spans": [{"cid": cid, "quote": "Lisbon"}]}}],
+                    "unresolved": False}
+
+    service = MentalModelService(engine, DateReader)
+    model_id = service.create(CTX, "flight", "When did I fly to Lisbon?")["model_id"]
+    result = service.refresh(CTX, model_id)
+    assert result["status"] == "ready" and result["answer"] == engine.get_evidence("t", cid).created_at.date().isoformat()
+    assert service.get(CTX, model_id)["status"] == "ready"
