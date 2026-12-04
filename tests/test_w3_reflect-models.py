@@ -165,3 +165,22 @@ def test_reflect_as_of_skips_memories_written_later(kind, tmp_path):
     assert past["abstained"] is False and past["answer"] == "Friday"
     assert all(later not in hop["retrieved_cids"] for hop in past["hops"])
     assert tools.reflect("t", question, user_id="u", as_of="2025-12-01T00:00:00+00:00")["abstained"] is True
+
+
+def test_reflect_authorizes_by_keyed_export_never_full_tenant(monkeypatch):
+    from tests.test_reflect import seeded_engine
+
+    engine = seeded_engine()
+    original, full = engine.export_tenant_filtered, []
+
+    def export(tenant_id, context, ids=None):
+        full.append(ids is None)
+        return original(tenant_id, context, ids)
+
+    monkeypatch.setattr(engine, "export_tenant_filtered", export)
+    provider = FixtureProvider()
+    result = MemoryTools(engine, grounded_provider_factory=lambda: provider).reflect(
+        "tenant-a", "When does Ada's project launch?", user_id="user-a")
+    assert result["answer"] == "Friday"
+    assert full and not any(full)
+    assert "PRIVATE" not in str(provider.reads) and "SECRET" not in str(provider.reads)

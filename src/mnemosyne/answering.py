@@ -1236,7 +1236,8 @@ class GroundedAnswerOrchestrator:
         if referenced is not None and not referenced:
             return {}
         exported = self.engine.export_tenant_filtered(
-            context.tenant_id, context.to_filter()
+            context.tenant_id, context.to_filter(),
+            None if referenced is None else set(referenced),
         )
         rows = exported.get("evidence")
         if not isinstance(rows, list):
@@ -2038,7 +2039,7 @@ def _verify_live_authorized_evidence(
     if callable(getattr(engine, "export_tenant_filtered", None)):
         try:
             exported = engine.export_tenant_filtered(
-                context.tenant_id, context.to_filter()
+                context.tenant_id, context.to_filter(), set(unique_cids)
             )
             for row in exported.get("evidence", []) or []:
                 if isinstance(row, Mapping) and isinstance(row.get("cid"), str):
