@@ -244,3 +244,28 @@ def test_reschedule_within_one_message_still_supersedes_and_cancels(engine):
     assert second["calibration"]["previous_assertion_id"] == first["id"]
     assert sorted(item.status for item in engine.list_intentions("t")) == ["cancelled", "scheduled"]
     assert project_direct_user_memory(engine, "t", cid)["created_count"] == 0
+
+
+@pytest.mark.parametrize("text,name,predicates", [
+    ("My sister Ilromisa is getting married in June 2027.", "Ilromisa", {"has_family", "has_sister"}),
+    ("My brother Orvan got married in 2018.", "Orvan", {"has_family", "has_brother"}),
+    ("My dog Pepper turns five in March 2027.", "Pepper", {"has_pet", "has_dog", "is_a"}),
+])
+def test_kinship_and_pet_facts_ignore_unrelated_sentence_dates(text, name, predicates):
+    from datetime import UTC, datetime
+
+    from mnemosyne.episodic_facts import extract_episodic_facts
+
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    facts = extract_episodic_facts(text, evidence_ids=["cid"], created_at=now)
+    relations = [r for r in facts.relations if name in (r.source, r.target)]
+    assert predicates <= {r.predicate for r in relations}
+    assert all(r.valid_from == now for r in relations)
+    assert all(a.valid_from == now for a in facts.assertions if a.object == name)
+
+
+def test_future_dated_kin_stays_in_the_current_graph():
+    store = LocalMemoryEngine()
+    project_direct_user_memory(store, "t", source(store, "My sister Ilromisa is getting married in June 2099."))
+    hits = store.graph_ppr(["ilromisa"], 8, tenant_id="t", filt={"tenant_id": "t", "principal": "alice"})
+    assert hits

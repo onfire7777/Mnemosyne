@@ -4276,6 +4276,9 @@ def extract_episodic_facts(
 
         # Check explicit date and relative/prose occurrence interval in this sentence
         sentence_date = parse_explicit_date(s_clean)
+        # Kinship/pet facts start at the sentence date only when the clause states their onset (birth/adoption) and it is not in the future.
+        identity_vf = sentence_date if (sentence_date is not None and sentence_date <= base_valid_from and re.search(
+            r"(?i)\b(?:was|were)\s+born\b|\badopt(?:ed|ion)\b", s_clean)) else None
         occ_start, occ_end, precision = parse_relative_or_prose_date(
             s_clean, reference_time=ref_time
         )
@@ -4419,11 +4422,11 @@ def extract_episodic_facts(
                 effective_subject,
                 "has_family",
                 name,
-                vf=sentence_date,
+                vf=identity_vf,
                 scope={"relation": role},
             )
-            add_relation(effective_subject, "has_family", name, vf=sentence_date)
-            add_relation(effective_subject, f"has_{role}", name, vf=sentence_date)
+            add_relation(effective_subject, "has_family", name, vf=identity_vf)
+            add_relation(effective_subject, f"has_{role}", name, vf=identity_vf)
 
         # Family named: "I have a daughter named Mira", "I have a son named Lucas"
         for m_fam_named in re.finditer(
@@ -4436,11 +4439,11 @@ def extract_episodic_facts(
                 effective_subject,
                 "has_family",
                 name,
-                vf=sentence_date,
+                vf=identity_vf,
                 scope={"relation": role},
             )
-            add_relation(effective_subject, "has_family", name, vf=sentence_date)
-            add_relation(effective_subject, f"has_{role}", name, vf=sentence_date)
+            add_relation(effective_subject, "has_family", name, vf=identity_vf)
+            add_relation(effective_subject, f"has_{role}", name, vf=identity_vf)
 
         # Pets: "My dog Pepper", "My cat Miso", "My pet dog Pepper", "My pet rabbit Coco"
         for m_pet in re.finditer(
@@ -4453,12 +4456,12 @@ def extract_episodic_facts(
                 effective_subject,
                 "has_pet",
                 name,
-                vf=sentence_date,
+                vf=identity_vf,
                 scope={"species": species},
             )
-            add_relation(effective_subject, "has_pet", name, vf=sentence_date)
-            add_relation(effective_subject, f"has_{species}", name, vf=sentence_date)
-            add_relation(name, "is_a", species, vf=sentence_date)
+            add_relation(effective_subject, "has_pet", name, vf=identity_vf)
+            add_relation(effective_subject, f"has_{species}", name, vf=identity_vf)
+            add_relation(name, "is_a", species, vf=identity_vf)
 
         # Pets named: "I have a dog named Pepper", "I have a pet cat named Miso"
         for m_pet_named in re.finditer(
@@ -4471,12 +4474,12 @@ def extract_episodic_facts(
                 effective_subject,
                 "has_pet",
                 name,
-                vf=sentence_date,
+                vf=identity_vf,
                 scope={"species": species},
             )
-            add_relation(effective_subject, "has_pet", name, vf=sentence_date)
-            add_relation(effective_subject, f"has_{species}", name, vf=sentence_date)
-            add_relation(name, "is_a", species, vf=sentence_date)
+            add_relation(effective_subject, "has_pet", name, vf=identity_vf)
+            add_relation(effective_subject, f"has_{species}", name, vf=identity_vf)
+            add_relation(name, "is_a", species, vf=identity_vf)
 
         # Pet breed / attribute: "My dog Pepper is a Beagle", "Pepper is a Beagle"
         m_breed = re.search(
@@ -4490,8 +4493,8 @@ def extract_episodic_facts(
             if any(
                 a.predicate == "has_pet" and a.object == pet_name for a in assertions
             ):
-                add_assertion(pet_name, "breed", breed_str, vf=sentence_date)
-                add_relation(pet_name, "breed", breed_str, vf=sentence_date)
+                add_assertion(pet_name, "breed", breed_str)
+                add_relation(pet_name, "breed", breed_str)
 
         # ----------------------------------------------------------------------
         # 3. Expenses & Counts
