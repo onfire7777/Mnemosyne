@@ -1,6 +1,9 @@
 """Regression tests for the small-fixes sweep batch."""
 
+import importlib
 import json
+
+import pytest
 
 from mnemosyne.context_composer import compose_context, encode, token_bound
 
@@ -49,3 +52,29 @@ def test_distinct_alias_values_are_kept():
                                 "content": "Deploys use blue.", "text": "Deploys use the blue pipeline."}]}
     delivered = json.loads(compose_context("deploys blue", packet, 4000)["text"].split("\n", 1)[1])
     assert delivered["observations"][0]["content"] == "Deploys use blue."
+
+
+def test_history_request_covers_assistant_directed_questions():
+    from mnemosyne.context_composer import _history_request
+
+    for query in ("What did you tell me about my dentist?", "what did you say about the deploy",
+                  "What have you told me so far?", "what did you recommend for dinner",
+                  "What did I tell you about the API key?", "what did we say earlier"):
+        assert _history_request(query), query
+    for query in ("When is my dentist appointment?", "Tell me about the deploy", "What did the tests say?"):
+        assert not _history_request(query), query
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_history_query_returns_memory_echo_while_ordinary_queries_skip_it(tmp_path, backend):
+    echoes = importlib.import_module("tests.test_w4_learning-procedures")
+    _ask = echoes._ask
+
+    runtime, _ = echoes._echo_runtime(tmp_path, backend)
+    restatement = "Your dentist appointment is on Tuesday at 3pm."
+    _, echo = _ask(runtime, "s1", restatement)
+    assert echo.metadata["memory_role"] == "memory_echo"
+    ordinary, _ = _ask(runtime, "s2", "Noted.")
+    assert restatement not in ordinary
+    history, _ = _ask(runtime, "s3", "Noted.", query="What did you tell me about my dentist appointment?")
+    assert restatement in history

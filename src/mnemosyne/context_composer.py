@@ -1061,9 +1061,9 @@ def is_conversational_request(text, metadata=None):
 
 def _history_request(query):
     return bool(re.search(
-        r"\b(?:what (?:did|have) (?:i|we) "
+        r"\b(?:what (?:did|have) (?:i|we|you) "
         r"(?:(?:just|previously|earlier|recently|before|already|originally|initially)\s+)?"
-        r"(?:ask|asked|say|said|mention|mentioned|"
+        r"(?:ask|asked|say|said|mention|mentioned|tell|told|suggest|suggested|recommend|recommended|"
         r"request|requested|prompt|prompted|write|wrote|written|type|typed|send|sent|query|queried)|"
         r"(?:previous|earlier|past|last) (?:questions?|requests?|prompts?)|"
         r"(?:asked|requested|said|prompted) (?:before|earlier|previously))\b",
