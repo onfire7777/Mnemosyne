@@ -49,6 +49,13 @@ returns only `_mnemosyne_delivery`, which still carries the receipt id. The host
 hook also leaves out the session's own last eight turns, which the agent
 already holds, unless the prompt asks about earlier conversation.
 
+A failing tool call (nonzero exit, failed tests) asks the warm recall server for
+earlier memory matching its first error line, once per distinct error per turn and
+within 0.5 seconds, and injects it through PostToolUse without a receipt. Set
+`MNEMOSYNE_FAILURE_RECALL=0` to turn it off. A subagent's prompt gets the same
+digest read-only (`prepare_context` with `record=false`) under its parent thread;
+nothing from a subagent thread is captured.
+
 The immutable receipt records preparation. A separate marker, written only
 after the hook response is flushed, records return. Completion capture does not
 associate an unreturned receipt with a turn. `MemoryUse` is explicit acknowledgement

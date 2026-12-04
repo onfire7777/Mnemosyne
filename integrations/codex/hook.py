@@ -154,13 +154,13 @@ def fast_user_prompt(payload):
     return output, False
 
 
-def warm_prepare(arguments, session_id):
+def warm_prepare(arguments, session_id, *, tool="prepare_context", timeout=WARM_TIMEOUT):
     """The server's reply, or None when it is unavailable. A slow reply raises TimeoutError
     so supervise() moves on to its local retry instead of a cold open it cannot finish."""
-    request = {"tool": "prepare_context", "arguments": arguments, "session_id": session_id,
-               "agent_id": "codex", "embed_deadline": WARM_EMBED_DEADLINE, "budget_seconds": WARM_TIMEOUT}
+    request = {"tool": tool, "arguments": arguments, "session_id": session_id, "agent_id": "codex",
+               "embed_deadline": min(WARM_EMBED_DEADLINE, timeout), "budget_seconds": timeout}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(WARM_TIMEOUT)
+        client.settimeout(timeout)
         try:
             client.connect(str(RECALL_SOCKET))
             client.sendall((json.dumps(request, default=str) + "\n").encode())
@@ -185,13 +185,24 @@ def warm_invoke(facade, name, arguments, session_id=None):
     return _runtime().invoke(facade, name, arguments, session_id)
 
 
+def warm_failure_search(query, session_id):
+    """Read-only search for a failing tool call, warm server only, within half a second."""
+    try:
+        reply = warm_prepare({"query": query, "session_id": session_id}, session_id, tool="search", timeout=0.5)
+    except TimeoutError:
+        return None
+    return reply["result"] if reply else None
+
+
 def adapter(stage_callback=None):
     rt = _runtime()
     from mnemosyne.hosts.codex import CodexAdapter
     return CodexAdapter(state_dir=STATE, tenant_id=rt.TENANT, user_id=rt.USER,
         open_facade=LazyFacade, locked=rt.locked, invoke=warm_invoke, require_delivery_confirmation=True,
         report_command=[sys.executable, str(Path(__file__).resolve()), "--report-use"],
-        stage_callback=stage_callback)
+        stage_callback=stage_callback,
+        # Codex CLI 0.173 accepts additionalContext on PostToolUse; MNEMOSYNE_FAILURE_RECALL=0 turns it off.
+        failure_recall=None if os.environ.get("MNEMOSYNE_FAILURE_RECALL") == "0" else warm_failure_search)
 
 
 def _diagnostic_identity(value):

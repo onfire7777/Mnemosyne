@@ -233,3 +233,61 @@ def test_codex_subagent_preview_writes_no_receipt_with_the_real_runtime(tmp_path
                              "prompt": "Clean up the vendor directory", "turn_id": "turn"})
     assert "vendor/" in output["hookSpecificOutput"]["additionalContext"]
     assert runtime.writer.read("t")["receipts"] == before
+
+
+def test_codex_failing_tool_recalls_earlier_fix_once_per_turn_without_a_receipt(tmp_path):
+    import json
+    from contextlib import nullcontext
+
+    from mnemosyne.hosts.codex import CodexAdapter
+    from mnemosyne.hosts.locking import bounded_lock
+
+    queries, replies = [], []
+
+    def recall(query, session):
+        queries.append((query, session))
+        return replies.pop(0) if replies else {"abstained": False, "hits": [
+            {"id": "lesson-1", "text": "db_conn fixture needs DATABASE_URL exported first."}]}
+
+    adapter = CodexAdapter(state_dir=tmp_path / "state", tenant_id="t", user_id="u",
+                           open_facade=lambda: nullcontext(None), locked=nullcontext,
+                           invoke=lambda facade, name, arguments, session_id=None: {"receipt_id": "r1"},
+                           transcript_root=tmp_path / "transcripts", failure_recall=recall)
+    base = {"session_id": "s", "turn_id": "turn-1"}
+    adapter.handle({**base, "hook_event_name": "UserPromptSubmit", "prompt": "fix the tests", "cwd": "/tmp/repo"})
+    secret = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2"
+    failing = {**base, "hook_event_name": "PostToolUse", "tool_name": "exec_command", "tool_use_id": "c1",
+               "tool_input": {"command": "python -m pytest -q"},
+               "tool_response": {"exit_code": 1, "output": f"ERROR tests/test_db.py::test_x - fixture 'db_conn' "
+                                                           f"not found (line 12) token={secret}\n1 failed in 0.2s"}}
+    output = adapter.handle(failing)
+    context = output["hookSpecificOutput"]["additionalContext"]
+    assert output["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert "Memory: earlier fix for a similar failure" in context and "[lesson-1]" in context
+    assert "DATABASE_URL" in context and context.startswith("Retrieved Mnemosyne memory data.")
+    assert "fixture 'db_conn' not found" in queries[0][0] and secret not in queries[0][0] and "12" not in queries[0][0]
+    path = next((tmp_path / "state").glob("session-*.json"))
+    assert json.loads(path.read_text())["receipt_id"] == "r1"  # the prompt's receipt is untouched
+
+    # Same failure again this turn: no second recall. A different one and a new turn recall.
+    assert adapter.handle({**failing, "tool_use_id": "c2"}) == {}
+    assert len(queries) == 1
+    other = {**failing, "tool_use_id": "c3", "tool_response": {"exit_code": 2, "output": "ImportError: no yaml"}}
+    assert adapter.handle(other) != {}
+    assert adapter.handle({**failing, "turn_id": "turn-2", "tool_use_id": "c4"}) != {}
+    assert len(queries) == 3
+    # Passing commands, abstained searches and mnemosyne tools inject nothing.
+    passing = {**failing, "tool_use_id": "c5", "tool_response": {"exit_code": 0, "output": "1 passed in 0.1s"}}
+    assert adapter.handle(passing) == {}
+    replies.append({"abstained": True, "hits": [{"id": "x", "text": "unrelated"}]})
+    assert adapter.handle({**other, "turn_id": "turn-3", "tool_use_id": "c6"}) == {}
+    assert adapter.handle({**other, "turn_id": "turn-4", "tool_name": "mcp__mnemosyne__search"}) == {}
+    assert len(queries) == 4
+    # A busy session lock spools the event and never recalls.
+    with bounded_lock(path.with_suffix(".lock")):
+        assert adapter.handle({**other, "turn_id": "turn-5", "tool_use_id": "c7"}) == {}
+    assert len(queries) == 4 and path.with_suffix(".spool.jsonl").exists()
+    # Hosts without the capability (no failure_recall) keep returning {}.
+    plain = _codex_adapter(tmp_path / "plain", lambda facade, name, arguments, session_id=None: {"receipt_id": "r"})
+    plain.handle({**base, "hook_event_name": "UserPromptSubmit", "prompt": "fix", "cwd": "/tmp/repo"})
+    assert plain.handle(failing) == {}
