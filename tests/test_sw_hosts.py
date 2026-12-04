@@ -119,3 +119,34 @@ def test_runtime_resolves_owner_from_environment_then_owner_json_and_never_defau
     monkeypatch.setenv("MNEMOSYNE_TENANT", "work")
     runtime = _load("integrations/codex/runtime_template.py", "runtime_sw_hosts_env")
     assert (runtime.TENANT, runtime.USER) == ("work", "bob")
+
+
+def test_claude_failure_recall_fires_once_per_signature_per_turn(tmp_path, monkeypatch):
+    import pytest
+
+    from mnemosyne.hosts.locking import bounded_lock
+
+    hook = _load("integrations/claude_code/hook.py", "claude_hook_sw_hosts")
+    monkeypatch.setattr(hook, "STATE", tmp_path / "claude")
+    calls = []
+    monkeypatch.setattr(hook, "warm_read", lambda tool, arguments, timeout: calls.append(arguments["query"]) or {
+        "abstained": False, "hits": [{"text": "db_conn fixture needs DATABASE_URL exported first."}]})
+    monkeypatch.setattr(hook, "runtime", lambda *args: pytest.fail("no cold path, no capture"))
+    path = hook.state_path("claude-s")
+    hook.save(path, [{"turn": "t1", "prompt": "fix the tests", "submitted_at": "2026-12-04T10:00:00+00:00"}])
+    failing = {"hook_event_name": "PostToolUseFailure", "tool_name": "Bash",
+               "error": "ERROR tests/test_db.py::test_x - fixture 'db_conn' not found (line 12)"}
+    assert hook.on_tool_failure(failing, "claude-s") is not None
+    # The same error with other numbers is the same signature: no second injection this turn.
+    assert hook.on_tool_failure({**failing, "error": failing["error"].replace("12", "40")}, "claude-s") is None
+    assert hook.on_tool_failure({**failing, "error": "ImportError: no module named yaml"}, "claude-s") is not None
+    assert len(calls) == 2
+    # A new turn recalls the first error again; the turn queue itself is preserved.
+    hook.update(path, lambda turns: [*turns, {"turn": "t2", "prompt": "again",
+                                              "submitted_at": "2026-12-04T10:05:00+00:00"}])
+    assert hook.on_tool_failure(failing, "claude-s") is not None
+    assert [turn["turn"] for turn in hook.load(path)] == ["t1", "t2"]
+    # A busy session lock never waits and never recalls.
+    with bounded_lock(path.with_suffix(".lock")):
+        assert hook.on_tool_failure({**failing, "error": "KeyError: missing"}, "claude-s") is None
+    assert len(calls) == 3
