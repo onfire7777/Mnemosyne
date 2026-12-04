@@ -226,6 +226,7 @@ from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.projections import ProjectionRegistry, ProjectionSpec
 from mnemosyne.retrieval import (
+    dense_background,
     derived_evidence_readable,
     evidence_current_for_context,
     filter_derived_adapter_hits,
@@ -5781,6 +5782,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         templates = oracle._candidate_templates(filt)
         finish = getattr(templates, "finish", None)
         hits: list[Hit] = []
+        # (passage id, cosine) of every scored row: the query's background, as Local measures it.
+        background: list[tuple[str, float]] = []
         if (
             text_kernels.NATIVE is None
             and self.adapters.embed_missing_on_read
@@ -5893,6 +5896,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ):
                     if hit_vec is None:
                         continue
+                    if hit.kind == "evidence":
+                        background.append((hit.id, score))
                     if score > 0:
                         self._apply_dense_channel(hit, score)
                         hits.append(hit)
@@ -5903,6 +5908,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     scores = text_kernels.NATIVE.dense_scan_packed(
                         query_bytes, rows_bytes, dims, row_mask
                     )
+                    if type(self.adapters.embedding) is not HashingEmbeddingProvider:
+                        background.extend(
+                            (templates[active_indices[pos]].id, score) for pos, score in enumerate(scores)
+                            if templates[active_indices[pos]].kind == "evidence"
+                        )
                     scored_rows = [
                         (score, active_indices[pos], active_stored[pos])
                         for pos, score in enumerate(scores)
@@ -5925,6 +5935,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if hit_vec is None:
                     continue
                 score = cosine(query_vec, hit_vec)
+                if hit.kind == "evidence":
+                    background.append((hit.id, score))
                 if score > 0:
                     self._apply_dense_channel(hit, score)
                     hits.append(hit)
@@ -5936,9 +5948,12 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     self, query, hits, templates, k, filt, oracle=oracle
                 )
             )
-        return self._mark_retrieved_text_as_data(
-            sorted(hits, key=lambda item: item.score, reverse=True)[:k]
-        )
+        kept = sorted(hits, key=lambda item: item.score, reverse=True)[:k]
+        if type(self.adapters.embedding) is not HashingEmbeddingProvider:
+            bg = dense_background(background)
+            for hit in kept:
+                hit.metadata.update(bg)
+        return self._mark_retrieved_text_as_data(kept)
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
         """Every source passage ``filt`` may read, as memoized read-only rows - clone to change."""

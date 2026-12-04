@@ -18,6 +18,8 @@ from mnemosyne.premise_verifier import PremiseConsistencyVerifier
 from mnemosyne.providers.deterministic_synthesis import DeterministicSynthesizer
 from mnemosyne.retrieval import (
     QUERY_SUPPORT_STOPWORDS,
+    dense_background,
+    dense_floor,
     embed_query,
     normalise_query_term,
 )
@@ -2205,6 +2207,20 @@ def _hybrid_layer_scores(
     return results
 
 
+def _layer_dense_floor(
+    vectors: Sequence[list[float] | None],
+    scores: Sequence[tuple[int, float, float, float]],
+    query_vec: list[float] | None,
+) -> float:
+    """Cosine a layer candidate needs to stand on meaning alone: above the layer's own background."""
+    if query_vec is None:
+        return 0.45
+    return dense_floor(dense_background(
+        (pos, score[2]) for pos, (vec, score) in enumerate(zip(vectors, scores))
+        if vec is not None and len(vec) == len(query_vec)
+    ), 0.45, min_rows=20)
+
+
 def _concise_query_span(
     content: str, q_terms: set[str], *, max_chars: int = 480
 ) -> tuple[int, int, str]:
@@ -2331,6 +2347,7 @@ def resolve_hierarchical_evidence(
         scored_models: list[
             tuple[bool, float, dict[str, Any], list[AnswerClaim], dict[str, dict[str, Any]]]
         ] = []
+        mm_floor = _layer_dense_floor(model_vecs, mm_scores, q_vec_mm)
         for model, (overlap, bm25, dense_cos, hybrid_sc) in zip(
             ready_models, mm_scores, strict=True
         ):
@@ -2338,7 +2355,7 @@ def resolve_hierarchical_evidence(
                 question
             )
             # BM25 also matches words the substantive-term set excludes, so it is not an admit signal.
-            if not exact_q and overlap == 0 and dense_cos < 0.45:
+            if not exact_q and overlap == 0 and dense_cos < mm_floor:
                 continue
             cids = list(model.get("source_evidence_cids") or [])
             if not cids:
@@ -2485,10 +2502,11 @@ def resolve_hierarchical_evidence(
                 float, float, dict[str, Any], list[AnswerClaim], dict[str, dict[str, Any]]
             ]
         ] = []
+        obs_floor = _layer_dense_floor(obs_vecs, obs_scores, q_vec_obs)
         for obs_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
             candidate_obs, obs_scores, strict=True
         ):
-            if q_terms and overlap == 0 and dense_cos < 0.45:
+            if q_terms and overlap == 0 and dense_cos < obs_floor:
                 continue
             standing = float(obs_dict.get("standing", 0.51) or 0.51)
             raw_quotes = [
@@ -2675,10 +2693,11 @@ def resolve_hierarchical_evidence(
         scored_pages: list[
             tuple[float, dict[str, Any], list[AnswerClaim], dict[str, dict[str, Any]]]
         ] = []
+        kp_floor = _layer_dense_floor(page_vecs, kp_scores, q_vec_kp)
         for (_, page_dict), (overlap, bm25, dense_cos, hybrid_sc) in zip(
             candidate_pages, kp_scores, strict=True
         ):
-            if q_terms and overlap == 0 and dense_cos < 0.45:
+            if q_terms and overlap == 0 and dense_cos < kp_floor:
                 continue
             p_cids = list(page_dict.get("source_evidence_cids") or [])
             if not p_cids:

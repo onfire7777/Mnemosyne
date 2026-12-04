@@ -11,7 +11,7 @@ import math
 import re
 from collections.abc import Mapping
 
-from mnemosyne.retrieval import is_neural_rerank_metadata, normalise_query_term
+from mnemosyne.retrieval import dense_floor, is_neural_rerank_metadata, normalise_query_term
 # _CJK: same Han/kana/Hangul ranges the retrieval tokenizer splits per character
 from mnemosyne.text import _CJK, truncate_non_ascii_stem
 
@@ -105,7 +105,7 @@ def _relevance(query_words, text, metadata):
             and math.isfinite(dense_raw)
         ):
             dense_val = float(dense_raw)
-            if 0.45 <= dense_val <= 1.01:
+            if dense_floor(meta, 0.45) <= dense_val <= 1.01:
                 return max(lexical, min(1.0, dense_val))
             # A clearly unrelated embedding vetoes one incidental shared word, as a rejecting
             # neural score does; two shared words or half the query still stand.

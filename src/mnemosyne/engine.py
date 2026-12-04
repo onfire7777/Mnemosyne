@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import heapq
 import json
 import os
 import secrets
@@ -114,6 +115,8 @@ from mnemosyne.knowledge_pages import (
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
+    DENSE_BACKGROUND_ROWS,
+    dense_background,
     _spans_calendar_period,
     derived_evidence_readable,
     evidence_current_for_context,
@@ -5664,6 +5667,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         # (measured 288 ms vs 62 ms per gate retrieve on a 300-document 2Wiki store). Both
         # score identically - each is byte-parity-proven against the per-hit cosine loop.
         hashing_provider = type(self.adapters.embedding) is HashingEmbeddingProvider
+        # (passage id, cosine) of every scored row: the query's background (semantic embedders only).
+        background: list[tuple[str, float]] = []
         use_quantized = bool(
             not hashing_provider
             and (
@@ -5724,14 +5729,20 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     q_deadline = self._candidate_memo_deadline(
                         filt.get("tenant_id"), filt.get("branch", "main"), now_q
                     )
-                    cached_q = (q_deadline, q_index, row_templates, True)
+                    # The exact background rows: the smallest passage ids, as every engine samples them.
+                    bg_rows = heapq.nsmallest(DENSE_BACKGROUND_ROWS, (
+                        (row_templates[rkey][0].id, vec) for rkey, vec in zip(row_keys, row_vecs)
+                        if row_templates[rkey][0].kind == "evidence"
+                    ), key=lambda pair: pair[0])
+                    cached_q = (q_deadline, q_index, row_templates, bg_rows)
                     if q_memo is not None:
                         q_memo[q_memo_key] = cached_q
                         q_memo.move_to_end(q_memo_key)
                         while len(q_memo) > 8:
                             q_memo.popitem(last=False)
             if cached_q is not None:
-                _, q_index, row_templates, _ = cached_q
+                _, q_index, row_templates, bg_rows = cached_q
+                bg = dense_background((cid, cosine(query_vec, vec)) for cid, vec in bg_rows)
                 q_mode = (
                     str(filt["quantized_mode"])
                     if filt.get("quantized_mode")
@@ -5754,6 +5765,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     )
                     hit.channel = scored_channel_for_hit(kind=hit.kind, base_channel=base)
                     hit.metadata["quantized_prefilter"] = q_mode
+                    hit.metadata.update(bg)
                     hits.append(hit)
                 return self._mark_retrieved_text_as_data(hits[:k])
         if text_kernels.NATIVE is not None and not hashing_provider:
@@ -5770,6 +5782,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             candidates = self._candidate_hits(filt)
             vectors = [self._embedding_for_hit(hit, filt) for hit in candidates]
             scores = text_kernels.NATIVE.dense_scan(query_vec, vectors)
+            background.extend(
+                (hit.id, score) for hit, hit_vec, score in zip(candidates, vectors, scores, strict=True)
+                if hit_vec is not None and hit.kind == "evidence"
+            )
             for hit, hit_vec, score in zip(candidates, vectors, scores, strict=True):
                 if hit_vec is None:
                     continue
@@ -5837,6 +5853,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 if hit_vec is None:
                     continue
                 score = cosine(query_vec, hit_vec)
+                if hit.kind == "evidence":
+                    background.append((hit.id, score))
                 if score > 0:
                     hit.score = score
                     stored_raw = bool(hit.metadata.get("stored_embedding_used"))
@@ -5854,9 +5872,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             hits = self._dedup_expanded_hits(
                 expand_source_vectors(self, query, hits, self._candidate_hits(filt), k, filt)
             )
-        return self._mark_retrieved_text_as_data(
-            sorted(hits, key=lambda item: item.score, reverse=True)[:k]
-        )
+        kept = sorted(hits, key=lambda item: item.score, reverse=True)[:k]
+        bg = dense_background(background)
+        for hit in kept:
+            hit.metadata.update(bg)
+        return self._mark_retrieved_text_as_data(kept)
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
         """Every source passage ``filt`` may read, as memoized read-only rows - clone to change."""

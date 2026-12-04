@@ -177,6 +177,9 @@ from mnemosyne.postgres_security import (
 )
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
+    DENSE_BACKGROUND_ROWS,
+    dense_background,
+    is_hashing_embedding_provider,
     derived_evidence_readable,
     projection_sources_readable,
     filter_derived_adapter_hits,
@@ -6820,9 +6823,32 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             filt=filt,
                         )
                     )
-        return self._mark_retrieved_text_as_data(
-            sorted(hits, key=lambda item: item.score, reverse=True)[:k]
-        )
+                bg: dict[str, Any] = {}
+                if not is_hashing_embedding_provider(self.adapters.embedding):
+                    # The query's background: the smallest-cid readable passages, Local's and SQLite's sample.
+                    cur.execute(
+                        """
+                        SELECT cid, 1.0 - (embedding <=> %s::vector) AS score
+                        FROM evidence
+                        WHERE tenant_id = %s AND branch = %s AND erased = false AND retired_at IS NULL
+                          AND trust_tier <= %s AND sensitivity <= %s
+                          AND (%s OR NOT (metadata ? 'quarantine_reason'))
+                          AND embedding IS NOT NULL
+                          AND embedding_partition <> 'none'
+                        ORDER BY cid
+                        LIMIT %s
+                        """,
+                        (query_literal, db_tenant_id, branch, max_trust, max_sensitivity,
+                         include_quarantined, DENSE_BACKGROUND_ROWS),
+                    )
+                    bg = dense_background(
+                        (_bytes_to_cid(row["cid"]), float(row["score"])) for row in cur.fetchall()
+                        if row["score"] is not None
+                    )
+        kept = sorted(hits, key=lambda item: item.score, reverse=True)[:k]
+        for hit in kept:
+            hit.metadata.update(bg)
+        return self._mark_retrieved_text_as_data(kept)
 
     def _synthesized_lexical_hits(
         self,

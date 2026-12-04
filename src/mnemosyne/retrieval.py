@@ -5016,6 +5016,39 @@ def is_hashing_embedding_provider(provider: Any) -> bool:
     return cur is None
 
 
+#: Passages (smallest content ids: a fixed pseudo-random sample) whose query cosines form the background.
+DENSE_BACKGROUND_ROWS = 512
+DENSE_BACKGROUND_KEYS = ("dense_bg_p95", "dense_bg_median", "dense_bg_rows")
+
+
+def dense_background(scored: Any) -> dict[str, Any]:
+    """p95 and median of one query's cosines over the sampled ``(row id, cosine)`` pairs."""
+    import heapq
+
+    sample = sorted(
+        score for _, score in heapq.nsmallest(DENSE_BACKGROUND_ROWS, scored, key=lambda pair: pair[0])
+        if math.isfinite(score)
+    )
+    if not sample:
+        return {}
+    n = len(sample)
+    return {"dense_bg_p95": sample[min(n - 1, int(0.95 * n))], "dense_bg_median": sample[n // 2],
+            "dense_bg_rows": n}
+
+
+def dense_floor(metadata: Mapping[str, Any] | None, legacy: float, *, min_rows: int = 50) -> float:
+    """The cosine a dense match must reach: above this query's background when one was measured.
+
+    Cosine ranges depend on the embedding model, so a fixed cutoff only holds for the
+    model it was tuned on; small stores and hashing (no background) keep ``legacy``.
+    """
+    meta = metadata or {}
+    p95, median, rows = (meta.get(key) for key in DENSE_BACKGROUND_KEYS)
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (p95, median, rows)):
+        return legacy
+    return max(float(p95), float(median) + 0.10) if rows >= min_rows else legacy
+
+
 def is_neural_rerank_metadata(metadata: Mapping[str, Any] | None) -> bool:
     """Return True when hit metadata carries neural cross-encoder/reranker provenance."""
     if not isinstance(metadata, Mapping):
@@ -5058,7 +5091,7 @@ def _has_semantically_verified_hit(hits: Sequence[Hit]) -> bool:
                     dense_val = float(dense_raw)
                 except (TypeError, ValueError):
                     dense_val = float("nan")
-                if math.isfinite(dense_val) and dense_val >= 0.65:
+                if math.isfinite(dense_val) and dense_val >= dense_floor(meta, 0.65):
                     return True
             if (
                 meta.get("stored_embedding_used") is True
@@ -5069,7 +5102,7 @@ def _has_semantically_verified_hit(hits: Sequence[Hit]) -> bool:
                     hit_score = float(hit.score)
                 except (TypeError, ValueError):
                     hit_score = 0.0
-                if math.isfinite(hit_score) and hit_score >= 0.65:
+                if math.isfinite(hit_score) and hit_score >= dense_floor(meta, 0.65):
                     return True
     return False
 

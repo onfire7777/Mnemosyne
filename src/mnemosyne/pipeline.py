@@ -71,8 +71,10 @@ from mnemosyne.retrieval import (
     RetrievalAdapters,
     WORKING_MEMORY_CHANNEL,
     _extract_user_grounding_text,
+    DENSE_BACKGROUND_KEYS,
     activation_explain,
     answer_grounding_floor_report,
+    dense_floor,
     apply_activation_scores,
     apply_workspace_retrieval_advisory,
     filter_derived_adapter_hits,
@@ -573,6 +575,9 @@ LEAN_HIT_DIAGNOSTIC_KEYS = (
     "rerank_is_neural",
     "rerank_score",
     "dense_score",
+    "dense_bg_p95",
+    "dense_bg_median",
+    "dense_bg_rows",
     "stored_embedding_used",
     "stored_media_embedding",
     "embedding_partition",
@@ -3656,6 +3661,12 @@ def run_retrieval_pipeline(
         and (passage_graph is None or window is not None)
         else {}
     )
+    # The engine's dense scan measured this query against a fixed sample of stored rows.
+    dense_bg: dict[str, Any] = next((
+        {key: hit.metadata[key] for key in DENSE_BACKGROUND_KEYS}
+        for hit in (window_dense_aux if window is not None else dense)
+        if all(key in hit.metadata for key in DENSE_BACKGROUND_KEYS)
+    ), {}) if dense_cosines else {}
 
     def _stamp_dense_scores(hits_seq: list[Hit]) -> list[Hit]:
         if not dense_cosines or not hits_seq:
@@ -3674,8 +3685,10 @@ def run_retrieval_pipeline(
                     target = max(cos_val, float(existing))
                 else:
                     target = cos_val
-                if isinstance(existing, bool) or existing != target:
-                    out.append(replace(hit, metadata={**hit.metadata, "dense_score": target}))
+                if isinstance(existing, bool) or existing != target or any(
+                    hit.metadata.get(key) != value for key, value in dense_bg.items()
+                ):
+                    out.append(replace(hit, metadata={**hit.metadata, **dense_bg, "dense_score": target}))
                     changed = True
                     continue
             out.append(hit)
@@ -4628,10 +4641,11 @@ def run_retrieval_pipeline(
                         best_cos = max(top_dense_scores)
                         all_cos = sorted(merged_cosines.values())
                         med_cos = all_cos[len(all_cos) // 2]
-                        if best_cos >= 0.65 and (len(all_cos) < 3 or best_cos - med_cos >= 0.10):
+                        cos_floor = dense_floor(dense_bg, 0.65)
+                        if best_cos >= cos_floor and (len(all_cos) < 3 or best_cos - med_cos >= 0.10):
                             sem_source = "dense_cosine"
                             sem_top = best_cos
-                            sem_floor = 0.65
+                            sem_floor = cos_floor
             if sem_source is not None:
                 support_report["semantic"] = {
                     "source": sem_source,

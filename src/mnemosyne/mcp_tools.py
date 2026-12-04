@@ -4536,6 +4536,7 @@ class MemoryTools:
         from mnemosyne.answering import (
             _finite_vector,
             _hybrid_layer_scores,
+            _layer_dense_floor,
             _query_embedding_if_semantic,
             _query_substantive_terms,
             _stored_item_embedding,
@@ -4634,11 +4635,12 @@ class MemoryTools:
                     query_vec=q_vec,
                 )
                 ranked_obs = []
+                obs_floor = _layer_dense_floor(obs_vecs, scores, q_vec)
                 for obs_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
                     cand_obs, scores, strict=True
                 ):
                     # Same rule as knowledge pages: one shared word of a multi-term query is not enough.
-                    if q_terms and dense_cos < 0.45 and overlap < min(2, len(q_terms)):
+                    if q_terms and dense_cos < obs_floor and overlap < min(2, len(q_terms)):
                         continue
                     row = {
                         "id": str(obs_dict.get("observation_id") or obs_dict.get("id") or ""),
@@ -4659,7 +4661,7 @@ class MemoryTools:
                         "created_at": obs_dict.get("created_at"),
                         "metadata": (
                             {"dense_score": min(1.0, dense_cos), "rerank_is_neural": False}
-                            if dense_cos >= 0.45
+                            if dense_cos >= obs_floor
                             else {}
                         ),
                     }
@@ -4714,11 +4716,12 @@ class MemoryTools:
                     query_vec=q_vec,
                 )
                 ranked_models = []
+                model_floor = _layer_dense_floor(model_vecs, m_scores, q_vec)
                 for m_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
                     cand_models, m_scores, strict=True
                 ):
                     # Same rule as knowledge pages: one shared word of a multi-term query is not enough.
-                    if q_terms and dense_cos < 0.45 and overlap < min(2, len(q_terms)):
+                    if q_terms and dense_cos < model_floor and overlap < min(2, len(q_terms)):
                         continue
                     cids = list(dict.fromkeys(m_dict.get("source_evidence_cids") or []))
                     row = {
@@ -4737,7 +4740,7 @@ class MemoryTools:
                         "updated_at": m_dict.get("updated_at"),
                         "metadata": (
                             {"dense_score": min(1.0, dense_cos), "rerank_is_neural": False}
-                            if dense_cos >= 0.45
+                            if dense_cos >= model_floor
                             else {}
                         ),
                     }
