@@ -46,6 +46,7 @@ from mnemosyne.calibration import (
     copy_confidence_metadata,
 )
 from mnemosyne._temporal_anchors import (
+    anchor_reference_time,
     extract_write_time_temporal_anchors,
     lexical_index_text_for_hit,
     normalize_temporal_anchors,
@@ -272,6 +273,10 @@ def _candidate_time_metadata(
     created = canonical(created_at)
     if created is not None:
         result["_candidate_created_at"] = created
+    # A caller-supplied original time is source content, so a redacted read keeps the recorded time.
+    said_at = created_at if redacted else anchor_reference_time(created_at, metadata)
+    if said_at is not created_at and (mentioned := canonical(said_at)) is not None:
+        result["mentioned_at"] = mentioned
     source_tz = metadata.get("source_timezone")
     if valid_source_timezone(source_tz) is None:
         source_tz = None
@@ -288,7 +293,7 @@ def _candidate_time_metadata(
             anchors = normalize_temporal_anchors(precomputed_anchors)
         elif text:
             anchors = extract_write_time_temporal_anchors(
-                text, created_at=created_at, actor=actor, tz=source_tz
+                text, created_at=said_at, actor=actor, tz=source_tz
             )
         else:
             anchors = []
@@ -4474,7 +4479,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     self._temporal_anchors_cache()[key] = (
                         extract_write_time_temporal_anchors(
                             stored.content,
-                            created_at=stored.created_at,
+                            created_at=anchor_reference_time(stored.created_at, stored.metadata),
                             actor=stored.actor,
                             tz=stored.metadata.get("source_timezone"),
                         )
@@ -8427,7 +8432,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     precomputed_anchors = (
                         extract_write_time_temporal_anchors(
                             text,
-                            created_at=ev.created_at,
+                            created_at=anchor_reference_time(ev.created_at, ev.metadata),
                             actor=ev.actor,
                             tz=ev.metadata.get("source_timezone"),
                         )

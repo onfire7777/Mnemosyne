@@ -48,6 +48,7 @@ from mnemosyne.calibration import (
 )
 from mnemosyne._temporal_anchors import (
     append_temporal_anchor_index_text,
+    anchor_reference_time,
     extract_write_time_temporal_anchors,
     format_temporal_anchor_index_text,
     lexical_index_text_for_hit,
@@ -3066,7 +3067,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ):
                     temporal_anchors = extract_write_time_temporal_anchors(
                         ev.content,
-                        created_at=ev.created_at,
+                        created_at=anchor_reference_time(ev.created_at, ev.metadata),
                         actor=ev.actor,
                         tz=ev.metadata.get("source_timezone"),
                     )
@@ -5757,6 +5758,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             "occurred_start",
                             "occurred_end",
                             "_candidate_created_at",
+                            "mentioned_at",
                             "_candidate_event_calendar",
                             "_candidate_source_timezone",
                             "temporal_anchors",

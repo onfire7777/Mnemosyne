@@ -1813,7 +1813,8 @@ def rank_passages(
     dts: dict[int, datetime] = {}
     for i, h in enumerate(passages):
         val = (
-            h.metadata.get("_candidate_created_at")
+            h.metadata.get("mentioned_at")
+            or h.metadata.get("_candidate_created_at")
             or h.metadata.get("created_at")
             or h.metadata.get("event_start")
         )
@@ -3157,7 +3158,8 @@ class PassageGraphIndex:
                     row_by_cid[hit.id] = row
                 meta = hit.metadata if isinstance(hit.metadata, dict) else {}
                 raw_ts = (
-                    meta.get("_candidate_created_at")
+                    meta.get("mentioned_at")
+                    or meta.get("_candidate_created_at")
                     or meta.get("created_at")
                     or meta.get("event_start")
                 )

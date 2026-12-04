@@ -78,6 +78,7 @@ from mnemosyne.assertion_semantics import (
 from mnemosyne._temporal_anchors import (
     TEMPORAL_ANCHOR_VERSION,
     extract_iso_dates_from_text,
+    anchor_reference_time,
     extract_write_time_temporal_anchors,
     format_temporal_anchor_index_text,
     lexical_index_text_for_hit,
@@ -471,7 +472,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
     if not ev.erased and ev.source_type not in OPERATIONAL_SOURCE_TYPES and ev.content:
         anchors = extract_write_time_temporal_anchors(
             ev.content,
-            created_at=ev.created_at,
+            created_at=anchor_reference_time(ev.created_at, ev.metadata),
             actor=ev.actor,
             tz=ev.metadata.get("source_timezone"),
         )
@@ -1354,13 +1355,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         if erow["erased"] or not erow["content"] or erow["source_type"] in OPERATIONAL_SOURCE_TYPES:
                             continue
                         try:
-                            source_tz = json.loads(erow["metadata"] or "{}").get("source_timezone")
+                            row_meta = json.loads(erow["metadata"] or "{}")
+                            source_tz = row_meta.get("source_timezone")
                         except (ValueError, AttributeError):
-                            source_tz = None
+                            row_meta, source_tz = {}, None
                         anchor_text = format_temporal_anchor_index_text(
                             extract_write_time_temporal_anchors(
                                 erow["content"] or "",
-                                created_at=erow["created_at"],
+                                created_at=anchor_reference_time(erow["created_at"], row_meta),
                                 actor=erow["actor"] or "user",
                                 tz=source_tz,
                             )

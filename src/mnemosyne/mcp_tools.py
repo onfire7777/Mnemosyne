@@ -31,6 +31,7 @@ from time import perf_counter
 from typing import Any, Literal, assert_never
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from mnemosyne._temporal_anchors import parse_mentioned_at
 from mnemosyne.answering import AnswerReadContext, GroundedProvider
 from mnemosyne.engine import (
     Intention,
@@ -96,6 +97,16 @@ def _parse_valid_from(value: str | None) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError("valid_from must be an ISO 8601 timestamp with timezone")
     return parsed.astimezone(UTC)
+
+
+def _with_mentioned_at(metadata: dict[str, Any] | None, mentioned_at: str | None) -> dict[str, Any]:
+    """Metadata carrying a validated caller-supplied ``mentioned_at``; ``created_at`` stays the recorded time."""
+    metadata = dict(metadata or {})
+    raw = mentioned_at if mentioned_at is not None else metadata.get("mentioned_at")
+    if raw is not None:
+        metadata["mentioned_at"] = parse_mentioned_at(raw).isoformat()
+        metadata["mentioned_at_source"] = "caller"
+    return metadata
 
 
 #: The outcomes a trajectory may carry. Mirrors ``learning.Trajectory.outcome``;
@@ -1315,9 +1326,13 @@ class MemoryTools:
         metadata: dict[str, Any] | None = None,
         mirror_turn: bool = False,
         session_identity: SessionIdentity | None = None,
+        mentioned_at: str | None = None,
     ) -> dict[str, Any]:
         self._deny_reader("capture", session_identity)
         _require_text(tenant_id, field="tenant_id")
+        metadata = _with_mentioned_at(metadata, mentioned_at)
+        if mirror_turn and "mentioned_at" in metadata:
+            raise ValueError("mirror_turn is for live turns; drop it when backfilling with mentioned_at")
         enforce_byte_limit(
             content.encode("utf-8"),
             limit=getattr(self.ingestion, "max_ingest_bytes", DEFAULT_MAX_INGEST_BYTES),
@@ -1331,7 +1346,7 @@ class MemoryTools:
             source_identity=source_identity,
             session_id=session_id,
             content=content,
-            metadata=metadata or {},
+            metadata=metadata,
             trust_tier=trust_tier,
             access_policy={"tenant": tenant_id},
         )
@@ -1485,8 +1500,10 @@ class MemoryTools:
         sensitivity: int = 0,
         session_identity: SessionIdentity | None = None,
         path: str | None = None,
+        mentioned_at: str | None = None,
     ) -> dict[str, Any]:
         self._deny_reader("ingest", session_identity)
+        metadata = _with_mentioned_at(metadata, mentioned_at)
         if path is not None:
             if data is not None or content is not None:
                 raise ValueError("ingest takes one of path, data or content")
@@ -1531,7 +1548,7 @@ class MemoryTools:
                 source_identity=source_identity,
                 media_type=media_type,
                 modality=modality,  # type: ignore[arg-type]
-                metadata=metadata or {},
+                metadata=metadata,
                 signed_provenance=signed_provenance,
                 trust_tier=trust_tier,
                 capability_tags=capability_tags or [],

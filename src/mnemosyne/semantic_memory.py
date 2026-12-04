@@ -18,6 +18,7 @@ from mnemosyne.episodic_facts import (
     extract_episodic_facts, split_episodic_clauses, _normalize_open_subject, _normalize_open_predicate,
     _EXTRA_KIN_ROLES, _KIN_ROLES, _PET_SPECIES, _SOCIAL_ROLES,
 )
+from mnemosyne._temporal_anchors import anchor_reference_time
 from mnemosyne.models import Assertion, Relation
 
 DERIVATION_VERSION = "semantic-memory-v3"
@@ -113,7 +114,7 @@ def _fact(source, policy, span, subject, predicate, obj, *, scope=None, **metada
     return Assertion(
         tenant_id=source.tenant_id, user_id=source.user_id, branch=source.branch,
         subject=subject, predicate=predicate, object=obj, scope=scope or {},
-        status="active", confidence=0.9, valid_from=source.created_at,
+        status="active", confidence=0.9, valid_from=anchor_reference_time(source.created_at, source.metadata),
         source_evidence_cids=[source.cid], trust_tier=source.trust_tier,
         sensitivity=source.sensitivity,
         access_policy=dict(policy), calibration=semantic_metadata(source, span, **metadata),
@@ -626,7 +627,8 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             lifted = head[:1].upper() + head[1:] if re.fullmatch(_IDENT, head) and resolved.startswith(head + " ") else None
             facts = extract_episodic_facts(lifted + resolved[len(head):] if lifted else resolved, tenant_id=source.tenant_id,
                 user_id=source.user_id, branch=source.branch, source_evidence_cids=[source.cid],
-                created_at=source.created_at, trust_tier=source.trust_tier, access_policy=policy)
+                created_at=anchor_reference_time(source.created_at, source.metadata),
+                trust_tier=source.trust_tier, access_policy=policy)
             accepted = False
             for fact in facts.assertions:
                 if lifted and fact.subject == lifted:

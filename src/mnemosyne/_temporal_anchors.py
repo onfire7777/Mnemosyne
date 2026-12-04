@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import calendar
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
@@ -877,6 +877,56 @@ def normalize_temporal_anchors(raw: Any) -> list[str]:
             seen.add(iso)
             out.append(iso)
     return out
+
+
+#: How far a caller-supplied ``mentioned_at`` may run ahead of the clock it is checked against.
+MENTIONED_AT_MAX_SKEW = timedelta(minutes=5)
+_MENTIONED_AT_FLOOR = datetime(1900, 1, 1, tzinfo=UTC)
+
+
+def parse_mentioned_at(value: Any, *, recorded_at: datetime | str | None = None) -> datetime:
+    """When content was originally said or written, as aware UTC.
+
+    ``created_at`` stays the recorded (transaction) time; this only dates the
+    words. Raises ValueError unless ``value`` is an aware ISO 8601 string or
+    datetime from 1900 up to ``recorded_at`` (now when omitted) plus clock skew,
+    so a supplied time can date old history but never make a memory newer.
+    """
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            value = None
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("mentioned_at must be an ISO 8601 timestamp with timezone")
+    if isinstance(recorded_at, str):
+        try:
+            recorded_at = datetime.fromisoformat(recorded_at.strip().replace("Z", "+00:00"))
+        except ValueError:
+            recorded_at = None
+    if not isinstance(recorded_at, datetime):
+        recorded_at = datetime.now(UTC)
+    elif recorded_at.tzinfo is None:
+        recorded_at = recorded_at.replace(tzinfo=UTC)
+    try:
+        value = value.astimezone(UTC)
+        in_bounds = _MENTIONED_AT_FLOOR <= value <= recorded_at + MENTIONED_AT_MAX_SKEW
+    except OverflowError:
+        in_bounds = False
+    if not in_bounds:
+        raise ValueError("mentioned_at must be after 1900 and not later than when it is recorded")
+    return value
+
+
+def anchor_reference_time(created_at: Any, metadata: Any) -> Any:
+    """The instant a source's relative words resolve against: its valid ``mentioned_at``, else ``created_at``."""
+    raw = metadata.get("mentioned_at") if isinstance(metadata, Mapping) else None
+    if raw is None:
+        return created_at
+    try:
+        return parse_mentioned_at(raw, recorded_at=created_at)
+    except (TypeError, ValueError):
+        return created_at
 
 
 def extract_iso_dates_from_text(raw: str) -> list[str]:
