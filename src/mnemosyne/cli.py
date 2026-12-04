@@ -3741,6 +3741,7 @@ def _privacy_backfill_scan(
     pii_sensitivity: int,
     include_clean: bool,
 ) -> dict[str, Any]:
+    from mnemosyne.evidence_redaction import redact_secrets
     from mnemosyne.privacy import classify_privacy
 
     exported = engine.export_tenant(tenant_id)
@@ -3758,11 +3759,13 @@ def _privacy_backfill_scan(
         scanned += 1
         content = str(row.get("content") or "")
         privacy = classify_privacy(content, residency=_row_residency(row))
-        if not privacy.pii_tags and not include_clean:
+        # Content-addressed rows cannot be rewritten; tag stored credentials so apply raises sensitivity.
+        pii_tags = [*privacy.pii_tags, *(["credential"] if redact_secrets(content)[1] else [])]
+        if not pii_tags and not include_clean:
             continue
-        for tag in privacy.pii_tags:
+        for tag in pii_tags:
             tag_counts[tag] = tag_counts.get(tag, 0) + 1
-        finding = _privacy_backfill_row(row, privacy.pii_tags, pii_sensitivity=pii_sensitivity)
+        finding = _privacy_backfill_row(row, pii_tags, pii_sensitivity=pii_sensitivity)
         if finding["needs_backfill"] or include_clean:
             findings.append(finding)
     return {

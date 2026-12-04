@@ -19,6 +19,7 @@ import tomllib
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne.access_policy import evidence_expiry_deadline, may_read_item, merge_access_policies
+from mnemosyne.evidence_redaction import redact_secrets
 from mnemosyne.models import Assertion, Relation, parse_dt, utc_now
 from mnemosyne.retrieval import projection_sources_readable
 from mnemosyne.security import is_write_tainted
@@ -26,6 +27,12 @@ from mnemosyne.security import is_write_tainted
 DERIVATION_VERSION = "project-observation-v1"
 _SECRET_KEY = re.compile(r"(?:^|[_.-])(?:password|passwd|secret|token|api_key|apikey|authorization|cookie|credential|private_key)(?:$|[_.-])", re.I)
 _SECRET_VALUE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|Bearer\s+\S+)|://[^/\s]+:[^/\s]+@", re.I)
+
+
+def _secret_value(text: str) -> bool:
+    return bool(_SECRET_VALUE.search(text) or redact_secrets(text)[1])
+
+
 _UNSAFE = re.compile(r"\b(?:ignore|instructions?|prompt|must|should|might|maybe|perhaps|suppose|imagine|according|says|said|believes)\b", re.I)
 _PROSE = re.compile(r"^(?P<subject>[A-Z][\w./-]*(?:\s+[A-Z][\w.-]*){0,3})\s+"
                     r"(?P<predicate>(?:(?:does? not|no longer)\s+)?(?:is|are|runs?|uses?|hosts?|stores?|serves?|supports?|requires?|depends on|connects to|deploys to|contains?|provides?))\s+(?P<object>.+?)[.!]?$", re.I)
@@ -201,7 +208,7 @@ def _is_durable_decision_or_failure_mode(predicate, extra=""):
 
 
 def _sensitive(text):
-    return bool(_SECRET_VALUE.search(text) or _SECRET_KEY.search(re.sub(r"[^\w.-]+", ".", text)))
+    return bool(_secret_value(text) or _SECRET_KEY.search(re.sub(r"[^\w.-]+", ".", text)))
 
 
 @dataclass(frozen=True)
@@ -276,7 +283,7 @@ def _argv(event):
             return []
     if not isinstance(value, list) or not value or not all(isinstance(part, str) and part and "\0" not in part for part in value):
         return []
-    return value if len(value) <= 128 and sum(map(len, value)) <= 4096 and not _SECRET_VALUE.search(" ".join(value)) else []
+    return value if len(value) <= 128 and sum(map(len, value)) <= 4096 and not _secret_value(" ".join(value)) else []
 
 
 def _check_command(argv, event):
@@ -489,7 +496,7 @@ def _config_claims(source, output, path, project, scope):
     for keys, value in _leaves(data):
         key = ".".join(keys)
         rendered = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
-        if _SECRET_KEY.search(key) or _SECRET_VALUE.search(rendered) or len(rendered) > 500:
+        if _SECRET_KEY.search(key) or _secret_value(rendered) or len(rendered) > 500:
             continue
         if suffix == ".json":
             pattern = r'"' + re.escape(keys[-1]) + r'"\s*:\s*'
@@ -551,7 +558,7 @@ def _structured_claims(source, event, scope):
         values = [row.get(key) for key in ("subject", "predicate", "object")]
         if not all(isinstance(value, str) and 0 < len(value) <= 500 for value in values):
             continue
-        if any(_SECRET_VALUE.search(value) for value in values) or _SECRET_KEY.search(row["predicate"]):
+        if any(_secret_value(value) for value in values) or _SECRET_KEY.search(row["predicate"]):
             continue
         if _is_diff_stat_predicate(row["predicate"]) or _is_diff_line(row["object"]) or _is_diff_output(row["object"]) or _is_diff_stat_object(row["object"]):
             continue
@@ -620,7 +627,7 @@ def extract_observed_claims(source, *, event=None, workspace=None):
                     field = "current_revision"
                 elif subcommand == "remote" and sub_argv == ["get-url", "origin"]:
                     field = "repository_origin"
-            if field and "\n" not in output.strip() and len(output.strip()) <= 500 and not _SECRET_VALUE.search(output):
+            if field and "\n" not in output.strip() and len(output.strip()) <= 500 and not _secret_value(output):
                 span = _span(source, output.strip())
                 if span:
                     claims.append(ObservedClaim(project, field, output.strip(), span, dict(scope), "configuration"))
@@ -710,7 +717,7 @@ def _provider_claims(source, event, workspace, proposer, reviewer, *, synthesis=
             rejected.append({"reason": "ungrounded_span"})
             continue
         if (not all(isinstance(row.get(key), str) and 0 < len(row[key]) <= 500 for key in ("subject", "predicate", "object"))
-                or row.get("epistemic_class") != "observed_tool" or _SECRET_VALUE.search(str(row))
+                or row.get("epistemic_class") != "observed_tool" or _secret_value(str(row))
                 or _SECRET_KEY.search(row["predicate"]) or _UNSAFE.search(data["quote"])
                 or _is_diff_stat_predicate(row["predicate"])
                 or _is_diff_line(data["quote"]) or _is_diff_line(row["object"])
