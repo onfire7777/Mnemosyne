@@ -3342,7 +3342,10 @@ def run_retrieval_pipeline(
                 # Facts restating the query's own entity can fill the top two: then
                 # seed from the passages that match the question instead.
                 collect_bridges([
-                    hit for hit in ops.lexical_search(query, max(k, 8), {**bridge_filt, "query_mode": "passages"})
+                    hit for hit in _relevant_memory_hits(
+                        ops.lexical_search(query, max(k, 8), {**bridge_filt, "query_mode": "passages"}),
+                        include_operational,
+                    )
                     if admissible(hit)
                 ][:2])
             fused_keys = {(h.kind, h.id) for h in fused}
@@ -3361,11 +3364,12 @@ def run_retrieval_pipeline(
                         pass
                 if not include_operational:
                     cand_hits = _relevant_memory_hits(cand_hits, False)
+                already_seated = {(h.kind, h.id) for h in bridge_after.get((seed.kind, seed.id), ())}
                 filtered_bridge = [
                     hit for hit in cand_hits
                     if admissible(hit)
                     and hit.id != seed.id
-                    and (hit.kind, hit.id) not in bridge_after.get((seed.kind, seed.id), ())
+                    and (hit.kind, hit.id) not in already_seated
                     and (terms.issubset(set(tokenize(hit.text))) or use_dense_bridge)
                 ]
                 if uncovered_for_seed and len(filtered_bridge) > 1:
