@@ -3313,6 +3313,13 @@ def cmd_export(args: argparse.Namespace) -> None:
     emit(tools.export(args.tenant, **_read_context_kwargs(args)))
 
 
+def cmd_list_memories(args: argparse.Namespace) -> None:
+    tools = load_tools(args)
+    emit(tools.list_memories(
+        args.tenant, limit=args.limit, cursor=args.cursor, branch=args.branch, **_read_context_kwargs(args)
+    ))
+
+
 def _read_context_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "role": getattr(args, "role", "reader"),
@@ -22230,6 +22237,14 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--tenant", required=True)
     _add_read_context_args(export)
     export.set_defaults(func=cmd_export)
+
+    list_memories = sub.add_parser("list-memories", help="Page remembered items newest first; each cid works with forget")
+    list_memories.add_argument("--tenant", required=True)
+    list_memories.add_argument("--limit", type=int, default=50)
+    list_memories.add_argument("--cursor")
+    list_memories.add_argument("--branch", default="main")
+    _add_read_context_args(list_memories)
+    list_memories.set_defaults(func=cmd_list_memories)
 
     calibration_tune = sub.add_parser("calibration-tune")
     calibration_tune.add_argument("--tenant", required=True)

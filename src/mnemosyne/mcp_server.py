@@ -704,7 +704,7 @@ _LEAN_READ_TOOLS = frozenset({"search", "deep_search"})
 #: Tools ``tool_profile="agent"`` lists. Listing only: every tool stays callable by name.
 _AGENT_TOOLS = frozenset({
     "search", "deep_search", "get", "capture", "correct", "supersede", "forget", "reflect", "explain",
-    "schedule_intention", "list_intentions", "cancel_intention", "profile_record_explicit",
+    "schedule_intention", "list_intentions", "cancel_intention", "profile_record_explicit", "list_memories",
 })
 
 #: Left out of the agent listing under ``require_session``: the session binds the first
@@ -766,6 +766,8 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "cancelled_by": "User or agent cancelling it; the session user when omitted.",
     "expected_revision": "Optional revision guard; the call fails if the record changed since.",
     "include_revision": "Include each intention's revision for a later guarded update.",
+    "limit": "Most items per page, default 50.",
+    "cursor": "next_cursor from the previous page.",
 }
 
 #: Server instructions every MCP client receives at initialize.

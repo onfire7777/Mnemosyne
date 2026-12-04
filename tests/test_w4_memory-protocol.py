@@ -91,3 +91,25 @@ def test_forget_by_hit_id_erases_its_source_evidence(tools, kind):
     except KeyError:
         pass
     assert tools.forget("t1", "no-such-memory")["erased"] is False
+
+
+def test_list_memories_pages_forgettable_evidence_with_facts(tools):
+    cids = [tools.capture("t1", "alice", "user", "chat", f"Memory number {i} about gardening.")["cid"] for i in range(5)]
+    from mnemosyne.models import Assertion
+
+    tools.engine.upsert_assertion(Assertion(tenant_id="t1", user_id="alice", subject="alice", predicate="likes",
+                                            object="gardening", source_evidence_cids=[cids[0]], status="active"))
+    tools.document_create("t1", "alice", "notes", "A document is not a listed item.")
+    seen, cursor = [], None
+    while True:
+        page = tools.list_memories("t1", user_id="alice", limit=2, cursor=cursor)
+        assert page["total"] == 5 and len(page["items"]) <= 2
+        seen += [item["cid"] for item in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert sorted(seen) == sorted(cids) and len(seen) == 5
+    first = next(item for item in tools.list_memories("t1", user_id="alice")["items"] if item["cid"] == cids[0])
+    assert first["facts"] == ["alice likes gardening"]
+    tools.forget("t1", cids[1])
+    assert cids[1] not in {item["cid"] for item in tools.list_memories("t1", user_id="alice")["items"]}

@@ -25,6 +25,7 @@ _FIELDS = {
     "deep_search": ("query", "token_budget", "lean", "multi_hop"),
     "get": ("id",),
     "reflect": ("question",),
+    "list_memories": ("limit", "cursor"),
     "memory": ("command", "path", "view_range", "file_text", "old_str", "new_str",
                "insert_line", "insert_text", "old_path", "new_path"),
 }

@@ -439,6 +439,12 @@ TOOL_SPEC: list[dict[str, Any]] = [
         "arguments": ["tenant_id", "role", "user_id", "max_sensitivity", "capability_tags", "purpose"],
     },
     {
+        "name": "list_memories",
+        "description": "Use when the user asks what you remember or wants to review or prune memories. Lists "
+                       "remembered items, newest first, in pages; each cid can be passed to forget.",
+        "arguments": ["tenant_id"],
+    },
+    {
         "name": "residency_policy",
         "description": "Inspect configured data/runtime residency enforcement and transfer allowlists.",
         "arguments": [],
@@ -3431,6 +3437,59 @@ class MemoryTools:
         if not hasattr(self.engine, "export_tenant_filtered"):
             raise NotImplementedError("public export requires engine.export_tenant_filtered")
         return self.engine.export_tenant_filtered(tenant_id, context)
+
+    def list_memories(
+        self,
+        tenant_id: str,
+        user_id: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+        branch: str = "main",
+        role: WriteRole = "reader",
+        max_sensitivity: int | None = None,
+        capability_tags: list[str] | None = None,
+        purpose: str | list[str] | None = None,
+        residency: str | None = None,
+        region: str | None = None,
+        break_glass: bool = False,
+        lawful_basis: str | list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Page the readable evidence rows (the unit forget erases), newest first, with their active facts."""
+        if type(limit) is not int:
+            raise ValueError("limit must be an integer")
+        limit = min(max(limit, 1), 200)
+        context = self._read_context(
+            tenant_id, role=role, user_id=user_id, max_sensitivity=max_sensitivity,
+            capability_tags=capability_tags, purpose=purpose, residency=residency, region=region,
+            break_glass=break_glass, lawful_basis=lawful_basis,
+        )
+        context["branch"] = branch
+        # shortcut: pages a full export_tenant_filtered (O(N) per page, like get/export); add a keyed engine query if stores grow past ~10k rows.
+        exported = self.engine.export_tenant_filtered(tenant_id, context)
+        facts: dict[str, list[str]] = {}
+        for assertion in exported.get("assertions", []):
+            for cid in assertion.get("source_evidence_cids") or []:
+                facts.setdefault(cid, []).append(
+                    f"{assertion.get('subject')} {assertion.get('predicate')} {assertion.get('object')}")
+        rows = sorted(
+            (row for row in exported.get("evidence", []) if not row.get("document_segment_id")),
+            key=lambda row: (str(row.get("created_at") or ""), str(row.get("cid"))), reverse=True,
+        )
+        total = len(rows)
+        if cursor:
+            if type(cursor) is not str or "|" not in cursor:
+                raise ValueError("cursor must be the next_cursor of a previous page")
+            after = tuple(cursor.split("|", 1))
+            rows = [row for row in rows if (str(row.get("created_at") or ""), str(row.get("cid"))) < after]
+        page = rows[:limit]
+        items = [
+            {"cid": row.get("cid"), "text": row.get("content"), "created_at": row.get("created_at"),
+             "actor": row.get("actor"), "source_type": row.get("source_type"), "trust_tier": row.get("trust_tier"),
+             "facts": facts.get(row.get("cid"), [])}
+            for row in page
+        ]
+        next_cursor = f"{page[-1].get('created_at') or ''}|{page[-1].get('cid')}" if len(rows) > limit else None
+        return {"items": items, "next_cursor": next_cursor, "total": total}
 
     def _engine_branch(self, name: str, from_branch: str = "main", kind: str = "scratch", tenant_id: str | None = None) -> None:
         try:
