@@ -176,3 +176,26 @@ def test_due_reminder_and_trusted_constraint_reach_an_unrelated_prompt():
     assert "Call the dentist." in text
     assert "production database" in text
     assert "audit log" not in text
+
+
+def test_read_path_honours_trigger_semantics():
+    from mnemosyne.engine import LocalMemoryEngine
+
+    engine = LocalMemoryEngine()
+    day_ago, two_days_ago = NOW - timedelta(days=1), NOW - timedelta(days=2)
+
+    def window(start, end):
+        return {"start": start.isoformat(), "end": end.isoformat()}
+
+    _intention(engine, "event", {"summary": "build failed"}, trigger_type="event",
+               trigger={"event_type": "build.failed", "match": {}})
+    _intention(engine, "closed", {"summary": "one-off"}, trigger_type="time_window",
+               trigger=window(two_days_ago, day_ago), due_at=two_days_ago)
+    _intention(engine, "open", {"summary": "today"}, trigger_type="time_window",
+               trigger=window(NOW - timedelta(hours=1), NOW + timedelta(hours=1)), due_at=NOW - timedelta(hours=1))
+    _intention(engine, "daily", {"summary": "recurring"}, trigger_type="time_window",
+               trigger=window(two_days_ago, two_days_ago + timedelta(hours=1)), due_at=two_days_ago,
+               recurrence_policy={"type": "interval", "interval_seconds": 86400})
+    _intention(engine, "overdue", {"type": "memory_commitment", "text": "pay rent"}, trigger_type="time_window",
+               trigger=window(two_days_ago, day_ago), due_at=two_days_ago)
+    assert _due(engine, AGENT) == ["daily", "open", "overdue"]

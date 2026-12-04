@@ -169,6 +169,23 @@ def prospective_memory_hits(
             continue
         raw_id = str(_plane_value(intention, "intention_id"))
         action = _plane_value(intention, "action", {})
+        trigger_type = _plane_value(intention, "trigger_type")
+        # due_at is only the earliest moment an event, condition or dependency can
+        # count; such a reminder is delivered once evaluate_intentions fires it.
+        if trigger_type not in {"exact_time", "time_window"}:
+            continue
+        # A closed one-off window is stale; a commitment stays shown as [overdue].
+        # shortcut: recurring windows are never dropped because nothing advances them yet; roll forward virtually once a lifecycle step exists.
+        if (
+            trigger_type == "time_window"
+            and not (isinstance(action, dict) and action.get("type") == "memory_commitment")
+            and (_plane_value(intention, "recurrence_policy", {}) or {}).get("type", "none") == "none"
+        ):
+            from mnemosyne._engine_prospective import _parse_aware_iso
+
+            end = (_plane_value(intention, "trigger_expression", {}) or {}).get("end")
+            if end is not None and as_of >= _parse_aware_iso(end, field="trigger_expression.end"):
+                continue
         text = json.dumps(action, sort_keys=True, separators=(",", ":"), default=str)
         provenance = [str(cid) for cid in _plane_value(intention, "evidence_ids", [])]
         # A source this reader sees redacted still delivers the reminder: the
