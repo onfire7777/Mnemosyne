@@ -70,7 +70,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     embeddings.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL, help="fastembed text embedding model")
     embeddings.add_argument("--yes", action="store_true",
                             help="Consent to the one model download and a re-embed of every memory")
-    for child in (init, show, clients, connect, serve, call, doctor, maintain, host, config, embeddings):
+    backup = sub.add_parser("backup", help="Copy the whole memory store, consistently, while clients keep running")
+    backup.add_argument("--to", type=Path, help="New backup directory (default: <data>/backups/<UTC stamp>)")
+    restore = sub.add_parser("restore", help="Replace the memory store with a backup, keeping later erasures")
+    restore.add_argument("backup", type=Path, help="Backup directory from 'mneme profile backup'")
+    restore.add_argument("--skip-erasure-replay", action="store_true",
+                         help="Restore even when the current store is unreadable, so later erasures cannot be re-applied")
+    for child in (init, show, clients, connect, serve, call, doctor, maintain, host, config, embeddings, backup, restore):
         child.add_argument("--profile", type=Path, help="Path to the shared profile file")
 
 
@@ -280,10 +286,28 @@ def _run(args: argparse.Namespace) -> dict | None:
                   "tier": capability.resolve_tier(facts)[0], "retrieval": _retrieval(profile),
                   "registrations": _registrations(path),
                   "hosts": {"mnemosyne_version": build_version(), "hermes": _hermes_health(path)}}
+        from datetime import UTC, datetime, timedelta
+
+        from mnemosyne.backup import list_backups
+
+        newest = list_backups("sqlite", profile.store)[-1:]
+        created = (datetime.fromisoformat(json.loads((newest[0] / "manifest.json").read_bytes())["created_at"])
+                   if newest else None)
+        report["newest_backup"] = created.isoformat() if created else None
+        if not created or datetime.now(UTC) - created > timedelta(days=7):
+            report["backup_hint"] = "No backup in the last 7 days: run 'mneme profile backup'"
         if not native:
             report["hint"] = ("Native kernels are missing, so recall runs the slower pure-Python path. "
                               "With a Rust toolchain, run 'uv sync --locked --extra mcp --extra native'.")
         return report
+    if command in ("backup", "restore"):
+        from mnemosyne.backup import backup_store, restore_store
+
+        owner = {"tenant_id": profile.tenant_id, "user_id": profile.user_id}
+        if command == "backup":
+            return {"profile": str(path), **backup_store("sqlite", profile.store, args.to, owner=owner)}
+        return {"profile": str(path), **restore_store("sqlite", profile.store, args.backup, owner=owner,
+                                                      replay_erasures=not args.skip_erasure_replay)}
     if command == "maintain":
         bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
         return {**_profile_tick(profile), "profile": str(path)}

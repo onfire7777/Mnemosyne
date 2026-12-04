@@ -1,0 +1,116 @@
+"""Backups copy the whole store; restore and forget keep erasures in every copy."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import stat
+import threading
+from pathlib import Path
+
+import pytest
+
+from mnemosyne.backup import _export, backup_store, restore_store, verify_backup
+from mnemosyne.mcp_server import MnemosyneMcpServer
+
+TENANT, USER = "personal", "owner"
+
+
+def _server(backend, store):
+    return MnemosyneMcpServer(backend=backend, store_path=str(store))
+
+
+def _capture(tools, text):
+    return tools.capture(TENANT, USER, "user", "chat", text)["cid"]
+
+
+def _contents(backend, store):
+    return {row["cid"]: row["content"] for row in _export(backend, store)["evidence"]
+            if row["tenant_id"] == TENANT and not row.get("erased")}
+
+
+def _store(tmp_path, backend):
+    return tmp_path / "data" / ("memory" if backend == "sqlite" else "store.json")
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_restore_round_trips_and_reapplies_erasures_made_after_the_backup(tmp_path, backend):
+    store = _store(tmp_path, backend)
+    server = _server(backend, store)
+    kept = _capture(server.tools, "My favourite colour is teal.")
+    tombstoned = _capture(server.tools, "My sister lives in Lyon.")
+    hard = _capture(server.tools, "My bank PIN hint is the old street name.")
+    blob = server.tools.ingest(TENANT, USER, "user", "file", data=b"private scan " * 400,
+                               media_type="application/octet-stream", modality="file")["cid"]
+    server.close()
+    before = _contents(backend, store)
+    # Outside <data>/backups, so forget cannot scrub it: restore alone must keep the erasures.
+    outside = tmp_path / "offsite"
+    made = backup_store(backend, store, outside)
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o700
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in outside.rglob("*") if p.is_file())
+    assert verify_backup(outside)["files"] and made["files"] == len(verify_backup(outside)["files"])
+
+    server = _server(backend, store)
+    assert server.tools.forget(TENANT, tombstoned)["erased"]
+    assert server.tools.forget(TENANT, hard, requested_by="legal", erasure_mode="hard_delete_legal")["erased"]
+    assert server.tools.forget(TENANT, blob)["erased"]
+    later = _capture(server.tools, "I bought a green bicycle.")
+    server.close()
+    objects = sorted(p.name for p in (store.parent / "objects").rglob("*") if p.is_file())
+
+    report = restore_store(backend, store, outside)
+
+    assert report["erasures"]["tombstoned"] == 2 and report["erasures"]["hard_deleted"] == 1
+    restored = _contents(backend, store)
+    assert restored == {cid: text for cid, text in before.items() if cid in {kept}}
+    assert later not in restored
+    # Shredded payloads stay shredded: the current object store is kept as it is.
+    assert sorted(p.name for p in (store.parent / "objects").rglob("*") if p.is_file()) == objects
+    # The replaced store became a verified backup of its own, never deleted.
+    assert verify_backup(report["previous"])["backend"] == backend
+    assert later in _contents(backend, Path(report["previous"]) / store.name)
+
+
+def test_forget_scrubs_every_backup_of_the_store(tmp_path):
+    store = _store(tmp_path, "sqlite")
+    server = _server("sqlite", store)
+    secret = _capture(server.tools, "My locker code is 4417.")
+    other = _capture(server.tools, "I like long walks.")
+    # Another client keeps writing while the backup runs; the online copy is still consistent.
+    writer = _server("sqlite", store)
+    thread = threading.Thread(target=lambda: [_capture(writer.tools, f"Note {n} from a busy client.")
+                                              for n in range(40)])
+    thread.start()
+    backup = backup_store("sqlite", store)["backup"]
+    thread.join()
+    writer.close()
+    result = server.tools.forget(TENANT, secret)
+    server.close()
+
+    assert result["backups"] == {"scrubbed": 1, "failed": 0}
+    copy = _contents("sqlite", Path(backup, "memory"))
+    assert secret not in copy and other in copy
+    verify_backup(backup)  # resealed: hashes match the scrubbed files
+    for db in (store.parent / "backups").rglob(f"{TENANT}.db"):
+        assert not sqlite3.connect(db).execute(
+            "SELECT 1 FROM evidence WHERE content LIKE '%4417%'").fetchone()
+
+
+def test_restore_refuses_a_store_in_use_and_a_tampered_backup(tmp_path):
+    store = _store(tmp_path, "sqlite")
+    server = _server("sqlite", store)
+    _capture(server.tools, "My favourite tea is sencha.")
+    backup = backup_store("sqlite", store)["backup"]
+    with pytest.raises(ValueError, match="in use"):
+        restore_store("sqlite", store, backup)
+    server.close()
+    assert [p for p in (store.parent / "backups").iterdir()] == [Path(backup)]
+
+    tampered = next(name for name in json.loads(Path(backup, "manifest.json").read_text())["files"]
+                    if name.endswith(".db"))
+    with open(Path(backup, tampered), "r+b") as handle:
+        handle.seek(200)
+        handle.write(b"\xff")
+    with pytest.raises(ValueError, match="does not match"):
+        restore_store("sqlite", store, backup)
