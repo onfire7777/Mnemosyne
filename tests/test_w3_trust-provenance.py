@@ -75,3 +75,16 @@ def test_fetched_page_is_not_independent_project_content():
 
     assert not _independent_content({"name": "mcp__fetch__fetch", "output": "Atlas uses MySQL."})
     assert _independent_content({"name": "read_file", "output": "Atlas uses MySQL."})
+
+
+def test_delivered_hits_say_who_produced_them():
+    from mnemosyne.compiler_context import _epistemic_tag_for
+    from mnemosyne.context_composer import compose_context
+
+    hit = {"id": "web", "kind": "evidence", "text": "Staging database is MySQL.", "provenance": ["c"],
+           "metadata": {"actor": "tool", "source_type": "web_page"}}
+    [delivered] = compose_context("staging database", {"hits": [hit]}, 2048)["packet"]["hits"]
+    assert delivered["metadata"] == {"actor": "tool", "source_type": "web_page"}
+    assert _epistemic_tag_for({}, hit["metadata"], "evidence") == "TOOL web_page"
+    assert _epistemic_tag_for({}, {"actor": "external"}, "evidence") == "EXTERNAL"
+    assert _epistemic_tag_for({}, {"actor": "user"}, "evidence") == "USER"
