@@ -144,3 +144,34 @@ def test_syncing_one_root_never_retires_another_roots_blocks(tools: MemoryTools,
     _sync(tools, root_a)
 
     assert _active(tools) == {("likes", "jazz")}
+
+
+def test_unrelated_commit_keeps_later_correction_and_adds_no_evidence(tools: MemoryTools, tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    git = _repo(root)
+    _commit(git, root, {"facts.md": _block("lives_in", "Berlin", "home")})
+    _sync(tools, root)
+    tools.correct(TENANT, USER, "user", "lives_in", "Munich", "I moved to Munich", role="operator")
+    _commit(git, root, {"notes.md": "# unrelated\n"})
+
+    again = _sync(tools, root)
+
+    assert again["unchanged"] == 1 and again["applied"] == 0
+    assert _active(tools) == {("lives_in", "Munich")}
+    rows = [e for e in tools.engine.export_tenant(TENANT)["evidence"] if e["source_type"] == "markdown_git"]
+    assert len(rows) == 1
+
+    _commit(git, root, {"facts.md": "# Moved\n\n" + _block("lives_in", "Hamburg", "home")})
+    _sync(tools, root)
+    assert _active(tools) == {("lives_in", "Hamburg")}
+    assert ("lives_in", "Munich", "superseded") in _statuses(tools)
+
+
+def test_reverting_a_block_edit_reapplies_the_old_value(tools: MemoryTools, tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    git = _repo(root)
+    for drink in ("coffee", "tea", "coffee"):
+        _commit(git, root, {"prefs.md": _block("likes", drink, "d")})
+        _sync(tools, root)
+
+    assert _active(tools) == {("likes", "coffee")}

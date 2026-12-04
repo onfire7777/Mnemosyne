@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from mnemosyne.ids import evidence_cid
 from mnemosyne.models import Assertion, Evidence, parse_dt
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.security import TrustTier
@@ -53,6 +54,7 @@ class SourceSyncResult:
     apply: bool
     discovered: int
     applied: int
+    unchanged: int = 0
     evidence_cids: list[str] = field(default_factory=list)
     assertion_ids: list[str] = field(default_factory=list)
     blocks: list[dict[str, Any]] = field(default_factory=list)
@@ -69,6 +71,7 @@ class SourceSyncResult:
             "apply": self.apply,
             "discovered": self.discovered,
             "applied": self.applied,
+            "unchanged": self.unchanged,
             "evidence_cids": self.evidence_cids,
             "assertion_ids": self.assertion_ids,
             "blocks": self.blocks,
@@ -138,35 +141,46 @@ def apply_markdown_git_source(
         if not apply:
             result.blocks.append(row)
             continue
-        changed.add(key)
-        content = _evidence_content(source_identity, block)
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                actor="user",
-                source_type=SOURCE_TRUTH_SOURCE_TYPE,
-                source_identity=source_identity,
-                content=content,
-                metadata={
-                    **block.metadata,
-                    "source_truth": {
-                        "block_id": block.block_id,
-                        "path": block.relative_path,
-                        "start_line": block.start_line,
-                        "end_line": block.end_line,
-                        "git_sha": git_sha,
-                        "git_branch": git_branch,
-                        "root": str(source_root),
-                    },
+        content = _evidence_content(block)
+        ev = Evidence(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            actor="user",
+            source_type=SOURCE_TRUTH_SOURCE_TYPE,
+            source_identity=source_identity,
+            content=content,
+            metadata={
+                **block.metadata,
+                "source_truth": {
+                    "block_id": block.block_id,
+                    "path": block.relative_path,
+                    "start_line": block.start_line,
+                    "end_line": block.end_line,
+                    "git_sha": git_sha,
+                    "git_branch": git_branch,
+                    "root": str(source_root),
                 },
-                trust_tier=source_trust_tier,
-                capability_tags=[SOURCE_TRUTH_CAPABILITY_TAG],
-                sensitivity=block.sensitivity,
-                access_policy={"tenant": tenant_id},
-            ),
-            branch=branch,
+            },
+            trust_tier=source_trust_tier,
+            capability_tags=[SOURCE_TRUTH_CAPABILITY_TAG],
+            sensitivity=block.sensitivity,
+            access_policy={"tenant": tenant_id},
         )
+        cid = evidence_cid(
+            ev.content, tenant_id=ev.tenant_id, user_id=ev.user_id, source_type=ev.source_type,
+            content_pointer=ev.content_pointer, modality=ev.modality, sensitivity=int(ev.sensitivity),
+            document_segment_id=ev.document_segment_id,
+        )
+        entry = prior.get(key)
+        if entry and cid in entry["cids"] and not (entry["live_cids"] - {cid}):
+            # Already synced and not since replaced by another version of this block:
+            # re-asserting it would undo a later correction of the same fact.
+            result.unchanged += 1
+            current_cids.add(cid)
+            result.blocks.append({**row, "cid": cid, "status": "unchanged"})
+            continue
+        changed.add(key)
+        cid = engine.append_evidence(ev, branch=branch)
         assertion = Assertion(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -202,7 +216,7 @@ def apply_markdown_git_source(
         result.applied += 1
         result.evidence_cids.append(cid)
         result.assertion_ids.append(assertion_id)
-        result.blocks.append({**row, "cid": cid, "assertion_id": assertion_id})
+        result.blocks.append({**row, "cid": cid, "assertion_id": assertion_id, "status": "applied"})
     seen = {(block.relative_path, block.block_id) for block in blocks}
     if not apply:
         result.would_retire = [
@@ -260,10 +274,12 @@ def _prior_source_blocks(
         row for row in exported.get("assertions", [])
         if row.get("branch", "main") == branch and row.get("status") in _LIVE_STATUSES
     ]
-    return {
-        key: {"cids": cids, "assertions": [row for row in live if cids & set(row.get("source_evidence_cids") or [])]}
-        for key, cids in cids_by_key.items()
-    }
+    prior: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, cids in cids_by_key.items():
+        assertions = [row for row in live if cids & set(row.get("source_evidence_cids") or [])]
+        live_cids = {cid for row in assertions for cid in row.get("source_evidence_cids") or [] if cid in cids}
+        prior[key] = {"cids": cids, "assertions": assertions, "live_cids": live_cids}
+    return prior
 
 
 def _parse_file(root: Path, path: Path) -> list[SourceTruthBlock]:
@@ -333,13 +349,9 @@ def _string_field(data: dict[str, Any], key: str, *, aliases: tuple[str, ...] = 
     raise ValueError(f"missing required string field {key!r}")
 
 
-def _evidence_content(source_identity: str, block: SourceTruthBlock) -> str:
-    return (
-        f"source_identity = {source_identity!r}\n"
-        f"path = {block.relative_path!r}\n"
-        f"lines = {block.start_line}-{block.end_line}\n\n"
-        f"```{SOURCE_TRUTH_FENCE}\n{block.body}\n```"
-    )
+def _evidence_content(block: SourceTruthBlock) -> str:
+    # Only what the block says: a commit sha or shifted line numbers must not mint a new cid.
+    return f"path = {block.relative_path!r}\nid = {block.block_id!r}\n\n```{SOURCE_TRUTH_FENCE}\n{block.body}\n```"
 
 
 def _resolved_root(root: str | Path) -> Path:
