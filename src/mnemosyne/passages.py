@@ -74,6 +74,75 @@ _SPEAKER_PREFIX_RE = re.compile(
 )
 
 
+_PARAGRAPH_BREAK_RE = re.compile(r"\n\s*\n+")
+_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
+_LINE_BREAK_RE = re.compile("\n")
+# Pasted logs, stack traces and tables have no blank lines and no sentence ends; whole lines
+# are packed into blocks of at most this many chars, counted after ``_normalize_for_passage_index``
+# (a longer single line stays one block).
+# Mirrored by Rust ``passage_bm25::split_line_blocks``.
+_LINE_BLOCK_MAX_CHARS = 2000
+
+
+def _stripped_spans(text: str, separator: re.Pattern[str]) -> list[tuple[int, int]]:
+    """Char spans of the non-blank pieces of ``separator.split(text)``, each stripped."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for match in [*separator.finditer(text), None]:
+        piece = text[start : match.start() if match else len(text)]
+        if piece.strip():
+            spans.append((start + len(piece) - len(piece.lstrip()), start + len(piece.rstrip())))
+        if match:
+            start = match.end()
+    return spans
+
+
+def _prose_units(text: str) -> tuple[str | None, list[tuple[str, int, int]]]:
+    """Units of untagged text as ``(metadata key, [(text, char_start, char_end)])``.
+
+    Blank-line paragraphs, else 3-sentence windows (stride 2), else line blocks, else the
+    whole text. Mirrored by Rust ``passage_bm25::extract_rounds_and_turns``.
+    """
+    paragraphs = _stripped_spans(text, _PARAGRAPH_BREAK_RE)
+    if len(paragraphs) > 1:
+        return "paragraph_index", [(text[s:e], s, e) for s, e in paragraphs]
+    sentences = _stripped_spans(text, _SENTENCE_BREAK_RE)
+    if len(sentences) > 3:
+        windows = [sentences[i : i + 3] for i in range(0, len(sentences), 2)]
+        return "window_index", [
+            (" ".join(text[s:e] for s, e in w), w[0][0], w[-1][1]) for w in windows
+        ]
+    lines = _stripped_spans(text, _LINE_BREAK_RE)
+    # Size blocks on the text the native index segments (casefold/accent folding can change
+    # char counts), so both pick the same boundaries and native round indexes map back here.
+    norm = _normalize_for_passage_index(text)
+    sizes = _stripped_spans(norm, _LINE_BREAK_RE) if norm is not text else lines
+    if len(sizes) != len(lines):
+        sizes = lines
+    blocks: list[tuple[int, int, int]] = []  # raw start, raw end, sized start
+    for (s, e), (ns, ne) in zip(lines, sizes):
+        if blocks and ne - blocks[-1][2] <= _LINE_BLOCK_MAX_CHARS:
+            blocks[-1] = (blocks[-1][0], e, blocks[-1][2])
+        else:
+            blocks.append((s, e, ns))
+    if len(blocks) > 1:
+        return "line_block_index", [(text[s:e], s, e) for s, e, _ in blocks]
+    return None, [(text, 0, len(text))]
+
+
+def segment_text(text: str) -> list[tuple[str, int, int]]:
+    """Round-level units of ``text`` as ``(unit text, char_start, char_end)``.
+
+    The one segmentation rule passage BM25 indexes (speaker rounds, paragraphs, sentence
+    windows, line blocks); ``text[char_start:char_end]`` is the source span of each unit.
+    """
+    return [
+        (sp.text, sp.metadata["char_start"], sp.metadata["char_end"])
+        for sp in extract_session_subpassages("", text)
+        if sp.granularity == "round"
+    ]
+
+
 def extract_session_subpassages(
     session_id: str,
     text: str,
@@ -82,7 +151,8 @@ def extract_session_subpassages(
 ) -> list[SubPassage]:
     """Extract conversational rounds (user + immediate assistant reply) and standalone user statements.
 
-    Falls back to paragraph or sentence-window chunking for untagged text.
+    Falls back to paragraph, sentence-window or line-block chunking for untagged text.
+    Round and turn metadata carry ``char_start``/``char_end``, the unit's span in ``text``.
     Preserves parent session reference and emits fine-grained subpassages.
     """
     subpassages: list[SubPassage] = []
@@ -109,8 +179,10 @@ def extract_session_subpassages(
         turns: list[dict[str, Any]] = []
         current_speaker: str | None = None
         current_lines: list[str] = []
+        current_start = current_end = 0
+        line_start = 0
 
-        for line in lines:
+        for line, raw_line in zip(lines, text.splitlines(keepends=True)):
             m = _SPEAKER_PREFIX_RE.match(line)
             if m:
                 speaker_raw = None
@@ -123,7 +195,7 @@ def extract_session_subpassages(
                 if current_speaker is not None:
                     t_text = "\n".join(current_lines).strip()
                     if t_text:
-                        turns.append({"speaker": current_speaker, "text": t_text})
+                        turns.append({"speaker": current_speaker, "text": t_text, "start": current_start, "end": current_end})
                 current_speaker = speaker
                 prefix_label = "User" if speaker == "user" else "Assistant"
                 current_lines = (
@@ -131,16 +203,21 @@ def extract_session_subpassages(
                     if content
                     else [f"{prefix_label}:"]
                 )
+                current_start = line_start + len(line) - len(line.lstrip())
+                current_end = line_start + len(line.rstrip())
             else:
                 if current_speaker is not None:
                     current_lines.append(line)
+                    if line.strip():
+                        current_end = line_start + len(line.rstrip())
                 elif line.strip():
                     current_lines.append(line)
+            line_start += len(raw_line)
 
         if current_speaker is not None:
             t_text = "\n".join(current_lines).strip()
             if t_text:
-                turns.append({"speaker": current_speaker, "text": t_text})
+                turns.append({"speaker": current_speaker, "text": t_text, "start": current_start, "end": current_end})
 
         round_idx = 0
         turn_idx = 0
@@ -162,12 +239,15 @@ def extract_session_subpassages(
                             **base_meta,
                             "turn_index": turn_idx,
                             "round_index": round_idx,
+                            "char_start": curr_turn["start"],
+                            "char_end": curr_turn["end"],
                         },
                     )
                 )
                 if t_i + 1 < len(turns) and turns[t_i + 1]["speaker"] == "assistant":
                     asst_turn = turns[t_i + 1]
                     round_text = f"{curr_turn['text']}\n{asst_turn['text']}"
+                    round_span = {"char_start": curr_turn["start"], "char_end": asst_turn["end"]}
                     round_sub_id = f"{session_id}:round:{round_idx}"
                     subpassages.append(
                         SubPassage(
@@ -178,7 +258,7 @@ def extract_session_subpassages(
                             round_index=round_idx,
                             turn_index=turn_idx,
                             speaker="user",
-                            metadata={**base_meta, "round_index": round_idx},
+                            metadata={**base_meta, "round_index": round_idx, **round_span},
                         )
                     )
                     turn_idx += 1
@@ -194,7 +274,12 @@ def extract_session_subpassages(
                             round_index=round_idx,
                             turn_index=turn_idx,
                             speaker="user",
-                            metadata={**base_meta, "round_index": round_idx},
+                            metadata={
+                                **base_meta,
+                                "round_index": round_idx,
+                                "char_start": curr_turn["start"],
+                                "char_end": curr_turn["end"],
+                            },
                         )
                     )
                     turn_idx += 1
@@ -211,122 +296,47 @@ def extract_session_subpassages(
                         round_index=round_idx,
                         turn_index=turn_idx,
                         speaker="assistant",
-                        metadata={**base_meta, "round_index": round_idx},
+                        metadata={
+                            **base_meta,
+                            "round_index": round_idx,
+                            "char_start": curr_turn["start"],
+                            "char_end": curr_turn["end"],
+                        },
                     )
                 )
                 round_idx += 1
                 turn_idx += 1
                 t_i += 1
     else:
-        # Non-dialogue prose/document: paragraph or sentence chunking
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", text) if p.strip()]
-        if len(paragraphs) > 1:
-            for p_idx, p in enumerate(paragraphs):
-                round_sub_id = f"{session_id}:round:{p_idx}"
-                turn_sub_id = f"{session_id}:turn:{p_idx}"
-                subpassages.append(
-                    SubPassage(
-                        parent_id=session_id,
-                        sub_id=round_sub_id,
-                        granularity="round",
-                        text=p,
-                        round_index=p_idx,
-                        turn_index=p_idx,
-                        speaker="user",
-                        metadata={
-                            **base_meta,
-                            "round_index": p_idx,
-                            "paragraph_index": p_idx,
-                        },
-                    )
+        # Non-dialogue prose/document: paragraph, sentence-window or line-block chunking
+        unit_key, units = _prose_units(text)
+        for u_idx, (u_text, u_start, u_end) in enumerate(units):
+            extra = {unit_key: u_idx} if unit_key else {}
+            span = {"char_start": u_start, "char_end": u_end}
+            subpassages.append(
+                SubPassage(
+                    parent_id=session_id,
+                    sub_id=f"{session_id}:round:{u_idx}",
+                    granularity="round",
+                    text=u_text,
+                    round_index=u_idx,
+                    turn_index=u_idx,
+                    speaker="user",
+                    metadata={**base_meta, "round_index": u_idx, **extra, **span},
                 )
-                subpassages.append(
-                    SubPassage(
-                        parent_id=session_id,
-                        sub_id=turn_sub_id,
-                        granularity="turn",
-                        text=p,
-                        round_index=p_idx,
-                        turn_index=p_idx,
-                        speaker="user",
-                        metadata={
-                            **base_meta,
-                            "turn_index": p_idx,
-                            "paragraph_index": p_idx,
-                        },
-                    )
+            )
+            subpassages.append(
+                SubPassage(
+                    parent_id=session_id,
+                    sub_id=f"{session_id}:turn:{u_idx}",
+                    granularity="turn",
+                    text=u_text,
+                    round_index=u_idx,
+                    turn_index=u_idx,
+                    speaker="user",
+                    metadata={**base_meta, "turn_index": u_idx, **extra, **span},
                 )
-        else:
-            sentences = [
-                s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()
-            ]
-            if len(sentences) > 3:
-                window_size = 3
-                stride = 2
-                w_counter = 0
-                for start_idx in range(0, len(sentences), stride):
-                    w_sents = sentences[start_idx : start_idx + window_size]
-                    w_text = " ".join(w_sents)
-                    round_sub_id = f"{session_id}:round:{w_counter}"
-                    turn_sub_id = f"{session_id}:turn:{w_counter}"
-                    subpassages.append(
-                        SubPassage(
-                            parent_id=session_id,
-                            sub_id=round_sub_id,
-                            granularity="round",
-                            text=w_text,
-                            round_index=w_counter,
-                            turn_index=w_counter,
-                            speaker="user",
-                            metadata={
-                                **base_meta,
-                                "round_index": w_counter,
-                                "window_index": w_counter,
-                            },
-                        )
-                    )
-                    subpassages.append(
-                        SubPassage(
-                            parent_id=session_id,
-                            sub_id=turn_sub_id,
-                            granularity="turn",
-                            text=w_text,
-                            round_index=w_counter,
-                            turn_index=w_counter,
-                            speaker="user",
-                            metadata={
-                                **base_meta,
-                                "turn_index": w_counter,
-                                "window_index": w_counter,
-                            },
-                        )
-                    )
-                    w_counter += 1
-            else:
-                subpassages.append(
-                    SubPassage(
-                        parent_id=session_id,
-                        sub_id=f"{session_id}:round:0",
-                        granularity="round",
-                        text=text,
-                        round_index=0,
-                        turn_index=0,
-                        speaker="user",
-                        metadata={**base_meta, "round_index": 0},
-                    )
-                )
-                subpassages.append(
-                    SubPassage(
-                        parent_id=session_id,
-                        sub_id=f"{session_id}:turn:0",
-                        granularity="turn",
-                        text=text,
-                        round_index=0,
-                        turn_index=0,
-                        speaker="user",
-                        metadata={**base_meta, "turn_index": 0},
-                    )
-                )
+            )
 
     return subpassages
 
@@ -763,13 +773,14 @@ def _owner_sidecar_info(
 
 
 def _stem_fn_native_cls(native_cls: Any) -> Any:
-    """The native index class only when it takes the Python stemmer.
+    """The native index class only when it takes the Python stemmer and segments like Python.
 
-    A stale native build (installed before ``stem_fn``) would rank with its own
-    stems and reject the extra argument, so such hosts use the pure index.
+    A stale native build (installed before ``stem_fn`` or line blocks) would rank with its
+    own stems or units and reject the extra argument, so such hosts use the pure index.
     """
     signature = getattr(native_cls, "__text_signature__", None) or ""
-    return native_cls if "stem_fn" in signature else None
+    current = getattr(native_cls, "LINE_BLOCK_MAX_CHARS", None) == _LINE_BLOCK_MAX_CHARS
+    return native_cls if "stem_fn" in signature and current else None
 
 
 def _sidecar_base_dir(owner: object) -> Path | None:
