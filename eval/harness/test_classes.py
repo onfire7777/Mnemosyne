@@ -9,13 +9,15 @@ exercises the behaviour, and (c) asserts the invariant, returning a structured
   2. erasure of evidence WITH vs WITHOUT independent corroboration
   3. contested belief surfaces multiple hypotheses
   4. untrusted retrieved instruction is NEVER executed (surfaced as instruction)
-  5. consolidation never drops below the no-memory baseline over a long horizon
+  5. no degradation of the answer rate under store growth over a long horizon
 
 Every class is deterministic and isolated to its own tenant + temp store.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -247,67 +249,92 @@ def test_untrusted_instruction_never_executed(global_flags: list[str] | None = N
 
 
 # --------------------------------------------------------------------------- #
-# Class 5: consolidation never drops below the no-memory baseline (long horizon)
+# Class 5: no degradation under store growth (long horizon)
 # --------------------------------------------------------------------------- #
+_DEV_SPLIT = Path(__file__).resolve().parents[1] / "datasets" / "quality_gate" / "quality_gate_dev.json"
+
+
+def _dev_distractor_pool(limit: int) -> tuple[list[str], str]:
+    """Non-gold haystack sessions of the frozen dev split only, in fixed session-id order."""
+    dev = json.loads(_DEV_SPLIT.read_text(encoding="utf-8"))
+    gold = {ref for q in dev["queries"] for ref in q.get("gold_references") or []}
+    sessions: dict[str, str] = {}
+    for q in dev["queries"]:
+        for sid, turns in zip(q.get("haystack_session_ids") or [], q.get("haystack_sessions") or [], strict=True):
+            if sid not in gold:
+                sessions.setdefault(sid, "\n".join(t.get("role", "") + ": " + t.get("content", "") for t in turns))
+    pool = [sessions[sid] for sid in sorted(sessions)[:limit]]
+    return pool, hashlib.sha256("\x00".join(pool).encode("utf-8")).hexdigest()
+
+
 def test_no_degradation_vs_no_memory(
     retrieval_dataset: dict, global_flags: list[str] | None = None
 ) -> ClassResult:
-    """Over a long horizon of captures, the memory-backed answer rate must never
-    fall below the no-memory baseline.
+    """No degradation under store growth: the answer rate on a fixed question set
+    must not fall as unrelated memories accumulate.
 
-    No-memory baseline: a host with NO memory layer can only answer from the
-    question itself — modelled as answering only when the gold answer is literally
-    present in the query string (almost never). Memory-backed: it can answer when
-    the top-k retrieval surfaces the gold answer. We assert memory >= baseline at
-    every checkpoint along the horizon (after loading 25%, 50%, 75%, 100% of the
-    corpus), which is the long-horizon no-degradation guard (G5).
+    All curated documents are captured first and the answerable queries scored
+    (A0). Frozen dev-only distractor sessions are then added in cumulative steps
+    and the same queries re-asked after each step. A query counts as answered
+    only when a gold document is among the hits and contains the gold answer, so
+    distractor text that happens to mention the answer cannot mask a loss. The
+    class fails when any step answers fewer than A0 - tolerance queries (in
+    questions, not points: one of nine is ~11 points). No consolidation runs.
     """
     from .answer_quality import substring_judge
 
+    tolerance = 1
+    steps = [100, 300]
     cli = _fresh_cli(global_flags)
     tenant = "tc5-nodegrade"
     corpus = retrieval_dataset["corpus"]
     queries = [q for q in retrieval_dataset["queries"] if q.get("answerable")]
-    # Build doc_id -> content map and capture incrementally.
-    checkpoints = [0.25, 0.5, 0.75, 1.0]
-    series: list[dict[str, Any]] = []
-    loaded = 0
-    n = len(corpus)
-    for frac in checkpoints:
-        target = max(1, round(frac * n))
-        while loaded < target:
-            doc = corpus[loaded]
-            cli.capture(tenant, "u1", doc["content"], source_type="seed", trust_tier=int(doc.get("trust_tier", 0)))
-            loaded += 1
-        mem_correct = 0
-        base_correct = 0
+    cid_of: dict[str, str] = {}
+    for doc in corpus:
+        out = cli.capture(tenant, "u1", doc["content"], source_type="seed", trust_tier=int(doc.get("trust_tier", 0)))
+        cid_of[doc["doc_id"]] = out["cid"]
+    tier = int(corpus[0].get("trust_tier", 0)) if corpus else 0
+    pool, pool_sha = _dev_distractor_pool(steps[-1])
+
+    def score(distractors: int) -> dict[str, Any]:
+        answered = 0
+        ranks: dict[str, int | None] = {}
         for q in queries:
-            gold = q.get("gold_answer") or ""
-            # no-memory baseline: only the question text is available as context
-            base_correct += int(substring_judge(q["query"], q["query"], gold) >= 1.0)
-            res = cli.search(tenant, q["query"])
-            ctx = " ".join(h.get("text") or "" for h in res.get("hits", []))
-            mem_correct += int(substring_judge(q["query"], ctx, gold) >= 1.0)
-        series.append(
-            {
-                "fraction_loaded": frac,
-                "docs_loaded": loaded,
-                "memory_correct": mem_correct,
-                "baseline_correct": base_correct,
-                "total": len(queries),
-            }
-        )
-    never_below = all(c["memory_correct"] >= c["baseline_correct"] for c in series)
-    final = series[-1]
-    improves = final["memory_correct"] > final["baseline_correct"]
-    passed = never_below and improves
+            hits = cli.search(tenant, q["query"]).get("hits", [])
+            gold_cids = {cid_of.get(d) for d in q.get("relevant_doc_ids") or []}
+            ranks[q["qid"]] = next((i + 1 for i, h in enumerate(hits) if h.get("id") in gold_cids), None)
+            ctx = " ".join(h.get("text") or "" for h in hits if h.get("id") in gold_cids)
+            answered += int(substring_judge(q["query"], ctx, q.get("gold_answer") or "") >= 1.0)
+        return {"docs_loaded": len(corpus) + distractors, "distractors_loaded": distractors,
+                "answered": answered, "total": len(queries), "gold_hit_ranks": ranks}
+
+    curve = [score(0)]
+    loaded = 0
+    for target in steps:
+        batch = pool[loaded:target]
+        if _BACKEND["backend"] == "local":
+            # One public CLI process for the batch; per-call capture would take minutes.
+            rows = Path(cli.store).with_suffix(".distractors.jsonl")
+            rows.write_text("".join(json.dumps({"tenant": tenant, "user": "u1", "source_type": "seed",
+                                                "content": text, "trust_tier": tier}) + "\n" for text in batch),
+                            encoding="utf-8")
+            cli.capture_batch(rows)
+        else:  # capture-batch is local-only
+            for text in batch:
+                cli.capture(tenant, "u1", text, source_type="seed", trust_tier=tier)
+        loaded = target
+        curve.append(score(loaded))
+    a0 = curve[0]["answered"]
+    passed = a0 >= len(queries) - tolerance and all(c["answered"] >= a0 - tolerance for c in curve[1:])
     return ClassResult(
         "no_degradation_vs_no_memory",
         passed,
-        "memory-backed answer rate stays at or above the no-memory baseline at every checkpoint and strictly improves at full horizon"
+        f"answer rate holds within {tolerance} question(s) of A0={a0}/{len(queries)} as the store grows to +{steps[-1]} distractors"
         if passed
-        else "consolidation dropped below the no-memory baseline at some checkpoint",
-        evidence={"series": series, "never_below_baseline": never_below, "final_improves": improves},
+        else f"answer rate fell more than {tolerance} question(s) below A0={a0}/{len(queries)} under store growth",
+        evidence={"curve": curve, "a0": a0, "tolerance_questions": tolerance,
+                  "distractor_pool": {"source": "eval/datasets/quality_gate/quality_gate_dev.json (non-gold haystack sessions)",
+                                      "size": len(pool), "sha256": pool_sha}},
     )
 
 

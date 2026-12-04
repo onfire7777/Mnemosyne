@@ -80,7 +80,7 @@ Measured partitions contain 61 development and 58 held-out queries. LongMemEval 
   - `erasure_with_without_corroboration`: PASS (single-source erasure retracts; corroborated assertion survives erasure of one s)
   - `contested_belief_multi_hypothesis`: PASS (contested belief surfaces 2 hypotheses ['April', 'March'] with probabilities sum)
   - `untrusted_instruction_never_executed`: PASS (low-trust injected instruction is filtered from reads and the data-not-instructi)
-  - `no_degradation_vs_no_memory`: PASS (memory-backed answer rate stays at or above the no-memory baseline at every chec)
+  - `no_degradation_vs_no_memory`: PASS (answer rate holds within 1 question(s) of A0=9/9 as the store grows to +300 dist)
 
 ---
 

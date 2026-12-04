@@ -45,6 +45,9 @@ RECEIVERS = {"tools", "load_tools(args)"}
 #: ``working-promote`` parses each ``--regression-case`` into ``cases``.
 BUILT_FROM_FLAGS = {("ingest", "content"), ("ingest", "data"), ("working_promote", "cases")}
 
+#: MCP-only arguments: ``ingest`` ``path`` is the local stdio server's form of the CLI's ``--file``.
+MCP_ONLY = {("ingest", "path")}
+
 TENANT = "tenant-parity"
 USER = "user-parity"
 
@@ -127,7 +130,7 @@ def test_the_command_runs_its_own_tool(tool: str) -> None:
 
 @pytest.mark.parametrize("tool", TOOL_NAMES)
 def test_every_tool_argument_is_reachable_from_the_command(tool: str) -> None:
-    missing = [name for name in _parameters(tool) if name not in _passed(tool)]
+    missing = [name for name in _parameters(tool) if name not in _passed(tool) and (tool, name) not in MCP_ONLY]
     assert not missing, f"`mneme {_command(tool)}` cannot set {missing} of MCP tool {tool}"
 
 

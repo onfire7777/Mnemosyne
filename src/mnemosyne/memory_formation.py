@@ -429,6 +429,45 @@ def _durable_direct_fact(fact) -> bool:
     return assertion_predicate_key(fact.predicate)[0] in _DURABLE_PREDICATES
 
 
+# "My/Our <noun phrase> is/are <value>" about the user is durable when the value is a
+# nominal identifier (proper noun, number, email/handle/URL), not an adjective or clause.
+_POSSESSIVE_COPULAR = re.compile(r"^(?:my|our)\s+[a-z][a-z' -]{0,40}?\s+(?:is|are)\s+(?P<value>[^,;!?]+?)[.!]?$", re.I)
+_VALUE_CLAUSE = re.compile(r"\b(?:that|to|keeps?|was|were|been|being|has|have|had|will|would|can|could|should)\b", re.I)
+_VALUE_STATE_ADVERB = re.compile(r"^(?:(?:now|currently|still)\s+)+|(?:\s+(?:now|currently|these days|anymore))+$", re.I)
+# A bare title is a sentence split at "Dr. Okafor", never the whole value.
+_NOT_IDENTIFIER = frozenset({"I", "No", "Yes", "Not", "None", "Okay", "OK", "Dr", "Mr", "Mrs", "Ms", "Prof", "St"})
+# "is at 5 PM" / "is in the shop until Friday" are transient states, not identifiers.
+_VALUE_PREPOSITION = re.compile(
+    r"^(?:at|in|on|until|till|from|by|with|for|near|under|over|off|out|into|onto|about|around|after|before|since|during)\b",
+    re.I,
+)
+# Credentials and government/financial identifiers never become structured durable facts.
+_SENSITIVE_HEAD = re.compile(
+    r"pass(?:word|code|phrase)|\bpin\b|\bssn\b|social.?security|credit.?card|card.?number|account.?number"
+    r"|routing|\bcvv\b|\biban\b|passport|licen[cs]e.?number|secret|token|api.?key|private.?key",
+    re.I,
+)
+
+
+def _possessive_identifier_fact(fact, clause: str) -> bool:
+    match = _POSSESSIVE_COPULAR.match(clause.strip())
+    value = str(fact.object).strip()
+    if match is None or fact.subject != "user" or not value or value.casefold() not in match["value"].casefold():
+        return False
+    if _BARE_ROLE.fullmatch(str(fact.predicate).replace("_", " ")) and re.fullmatch(r"[A-Z][a-z]+", value):
+        return False  # "My manager is Priya": the person projector already stores has_manager
+    if _VALUE_PREPOSITION.match(match["value"].strip()) or _SENSITIVE_HEAD.search(str(fact.predicate).replace("_", " ")):
+        return False
+    tokens = [token.strip(".,'\"()") for token in _VALUE_STATE_ADVERB.sub("", value).split()]
+    if not tokens or len(tokens) > 6 or _VALUE_CLAUSE.search(value):
+        return False
+    return any(
+        (token[:1].isupper() and token not in _NOT_IDENTIFIER) or any(ch.isdigit() for ch in token)
+        or "@" in token or token.lower().startswith(("http://", "https://"))
+        for token in tokens
+    )
+
+
 def _semantic_context(engine, source, snapshot) -> dict:
     from mnemosyne.entity_context import build_entity_context
     return build_entity_context(engine, source, snapshot, eligible=_eligible_user_source)
@@ -491,8 +530,18 @@ def project_direct_user_memory(
             source_evidence_cids=[cid], created_at=source.created_at,
             trust_tier=source.trust_tier, access_policy=policy, speaker_role="user",
         )
+        for fact in facts.assertions:
+            if not _durable_direct_fact(fact) and _possessive_identifier_fact(fact, parser_text):
+                # New class only: no stored identity depends on the uncleaned value.
+                old, fact.object = fact.object, _VALUE_STATE_ADVERB.sub("", fact.object).strip()
+                for relation in facts.relations:
+                    if relation.source == fact.subject and relation.target == old:
+                        relation.target = fact.object
+                fact.calibration["durable_class"] = "possessive_identifier"
         # "My friend Bea lives in Rome" belongs to the semantic projector, never subject "friend Bea".
-        facts.assertions = [fact for fact in facts.assertions if _durable_direct_fact(fact)
+        facts.assertions = [fact for fact in facts.assertions
+                            if (_durable_direct_fact(fact)
+                                or fact.calibration.get("durable_class") == "possessive_identifier")
                             and not _ROLE_NAMED_SUBJECT.fullmatch(fact.subject)]
         for fact in facts.assertions:
             if clause in notes:

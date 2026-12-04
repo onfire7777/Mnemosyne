@@ -189,7 +189,7 @@ def test_dirty_developer_report_labels_actual_source_and_preserves_legacy_fields
     ]) == 0
     report = json.loads(output.read_text())
     meta = report["meta"]
-    assert report["schema_version"] == "1.0.0"
+    assert report["schema_version"] == "1.1.0"
     assert meta["git_commit"] == git(source_repo, "rev-parse", "HEAD")
     assert meta["git_dirty"] is True
     assert meta["source_fingerprint"] == provenance_module().capture_source_provenance(

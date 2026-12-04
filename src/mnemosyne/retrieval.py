@@ -50033,6 +50033,8 @@ def filter_derived_adapter_hits(
     ops: Any, hits: Sequence[Hit], filt: Mapping[str, Any]
 ) -> list[Hit]:
     """Adapters rank IDs; authoritative current rows supply evidence and facts."""
+    from mnemosyne._engine_common import evidence_hit_text  # imports this module
+
     result: list[Hit] = []
     tenant_id = str(filt.get("tenant_id") or "")
     branch = str(filt.get("branch") or "main")
@@ -50074,7 +50076,7 @@ def filter_derived_adapter_hits(
                 kind="evidence",
                 tenant_id=row.tenant_id,
                 branch=row.branch,
-                text=row.content or row.content_pointer or f"{row.modality} evidence",
+                text=evidence_hit_text(row.content, row.content_pointer, row.modality, row.metadata or {}),
                 score=hit.score,
                 channel=hit.channel,
                 provenance=[row.cid],

@@ -512,14 +512,14 @@ Trust is decided by `mnemosyne.provenance.ProvenanceTrustPolicy`. Two subtleties
 of that production code drive how the emitted `trust-policy.json` must be shaped,
 and getting them wrong **quarantines a correctly signed asset**:
 
-- **The signer string is the report's `claim_generator`, not the leaf CN.**
-  `C2paToolVerifier` selects the signer via `provenance._find_first` over
-  `{issuer, signer, claim_generator, claimGenerator, common_name, commonName}` in
-  insertion order, and a real c2patool report exposes the active manifest's
-  `claim_generator` first (e.g. `Mnemosyne-Test-Signer/1.0 c2patool/<ver>`). So
-  `setup-c2pa.sh` extracts that exact surfaced string from the report it just
-  produced and writes it into `trusted_issuers` — listing only the leaf CN
-  `mnemosyne-test-signer` would never match.
+- **The signer string comes from the signature, never from `claim_generator`.**
+  `C2paToolVerifier` (`provenance._report_signer`) reads the active manifest's
+  `signature_info` (`common_name`, else `issuer`); `claim_generator` and assertion
+  data are written by the asset author and are never trusted. Certificate roots
+  are read only from the wrapper's top-level keys, which `c2pa-verify.py` /
+  `c2pa-verify-host.sh` inject only after c2patool validated the chain against
+  `C2PA_TRUST_ROOT` (`trust --trust_anchors`). `setup-c2pa.sh` writes that
+  signature signer into `trusted_issuers`.
 - **`require_trusted_issuer` defaults to `true` at the policy and rule level, and
   rule matches OR-merge.** `ProvenanceTrustPolicy.from_dict` and
   `ProvenanceTrustRule.from_dict` default a missing `require_trusted_issuer` to
@@ -577,7 +577,7 @@ Docker:
 - **KMS**: the Vault provider drives `CommandKeyManager` through a full
   wrap/unwrap/has_key/shred lifecycle; the unwrapped key is byte-identical
   across calls and unrecoverable after shred.
-- **C2PA**: with the emitted `trust-policy.json` (surfaced-`claim_generator`
+- **C2PA**: with the emitted `trust-policy.json` (`signature_info`-signer
   issuer + explicit `require_trusted_issuer: false` on the root-trusted rule),
   the `c2pa-enrich.py` report shape makes `C2paToolVerifier` return
   `valid + trusted`; a tampered payload or an unknown certificate root

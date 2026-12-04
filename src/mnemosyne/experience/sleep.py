@@ -23,6 +23,7 @@ from .candidates import (
     observed_steps,
     expected_steps,
     portable_observed_steps,
+    recovery_pairs,
     has_workspace_template,
 )
 from .revisions import install_revision, score_trials, propagate_children, inherit_library_lineage, recompute_trial
@@ -330,6 +331,10 @@ def _corrected_revisions(state: dict) -> list[dict]:
     return proposals
 
 
+def _idle_archived(item: dict | None) -> bool:
+    return bool(item) and item["state"] == "archived" and item.get("archive_reason") == "idle"
+
+
 def _patch_parent(candidate: dict, artifacts: list[dict]) -> dict | None:
     scope = _scope_identity(candidate.get("scope_match"))
     exact_query = scope and scope.get("kind") == "exact_query"
@@ -458,10 +463,10 @@ def consolidate(runtime, tenant: str) -> dict:
             and episode["reward"] > 0
             and episode["id"] in eligible_episodes
         ]
-        demonstrated = [steps for episode in successes if (steps := observed_steps(episode))]
+        demonstrated = [steps for episode in successes if (steps := observed_steps(episode, succeeded_only=True))]
         if len(demonstrated) >= 2 and (steps := common_sequence(demonstrated)):
             candidates.append(_candidate(task, steps, successes))
-        portable = [portable_observed_steps(episode) for episode in successes]
+        portable = [portable_observed_steps(episode, succeeded_only=True) for episode in successes]
         if (len(portable) >= 2 and all(root for _, root in portable)
                 and len({root for _, root in portable}) >= 2):
             steps = common_sequence([sequence for sequence, _ in portable])
@@ -475,6 +480,13 @@ def consolidate(runtime, tenant: str) -> dict:
                     "This correction is quoted from the linked user feedback."
                 )
                 candidates.append(lesson)
+            if episode["status"] == "resolved" and (episode["reward"] or 0) > 0:
+                for steps in recovery_pairs(episode):
+                    lesson = _candidate(task, steps, [episode], kind="lesson")
+                    lesson["explanation"] = (
+                        "The linked tool results record this failed action and the action that worked after it."
+                    )
+                    candidates.append(lesson)
             if episode["reward"] >= 0:
                 continue
             for event in episode["tool_events"]:
@@ -554,6 +566,15 @@ def consolidate(runtime, tenant: str) -> dict:
             skipped_candidates += 1
             continue
         existing = snapshot["artifacts"].get(candidate["id"])
+        relearned = sorted(set(candidate["source_episode_ids"]) - set(existing.get("source_episode_ids", []))) if existing else []
+        if relearned and _idle_archived(existing) and not existing.get("pinned") and not existing.get("locked"):
+            # Idle archive is not a verdict: new evidence relearns it as a fresh gated revision.
+            candidate.update(
+                id=digest([existing["id"], "relearn", relearned]),
+                revision=existing["revision"] + 1,
+                parent_revision=existing["id"],
+            )
+            existing = snapshot["artifacts"].get(candidate["id"])
         if existing and existing["state"] != "candidate":
             continue
         if not any(
@@ -671,7 +692,9 @@ def consolidate(runtime, tenant: str) -> dict:
                     and not existing.get("pinned")
                 ):
                     parent_id = candidate.get("parent_revision")
-                    if parent_id and candidate["state"] == "probation":
+                    if parent_id and candidate["state"] == "probation" and not _idle_archived(
+                        state["artifacts"].get(parent_id)
+                    ):
                         install_revision(
                             state, candidate, parent_id, candidate["revision"] - 1
                         )
@@ -679,7 +702,10 @@ def consolidate(runtime, tenant: str) -> dict:
                         existing.update(candidate)
                 continue
             parent_id = candidate.get("parent_revision")
-            if parent_id and candidate["state"] == "probation":
+            # A relearned idle archive is an independent candidate; its parent cannot be an A/B incumbent.
+            if parent_id and candidate["state"] == "probation" and not _idle_archived(
+                state["artifacts"].get(parent_id)
+            ):
                 parent = state["artifacts"].get(parent_id)
                 if (
                     not parent
@@ -694,6 +720,12 @@ def consolidate(runtime, tenant: str) -> dict:
             created += 1
         _lifecycle(runtime, state, tenant)
         _compile_knowledge(state)
+        # Earlier unverifiable dream associations: derived, shadow-only and unreferenced.
+        rows = state["policy"].get("hypotheses", {})
+        for key in [key for key, row in rows.items() if key.startswith("dream:")
+                    and row.get("review_contract", {}).get("kind") == "factual"
+                    and row.get("status") not in {"verified", "rejected"}]:
+            rows.pop(key)
         for hypothesis in hypotheses:
             state["policy"].setdefault("hypotheses", {}).setdefault(
                 hypothesis["id"], hypothesis
@@ -730,13 +762,48 @@ def _dream_hypotheses(
     runtime, tenant: str, episodes: list[dict], state: dict | None = None,
     proposal_misses: dict | None = None,
 ) -> list[dict]:
-    from .hypotheses import experiment_proposals, factual_proposals
+    from mnemosyne.dreamer import SandboxedDreamer
+    from .hypotheses import experiment_proposals, factual_proposals, typed_hypothesis
 
+    groups = defaultdict(list)
+    for episode in episodes:
+        groups[(episode["user_id"], episode["task_class"])].append(episode)
+    hypotheses = []
+    for (user, task), rows in groups.items():
+        sources = {}
+        for episode in rows:
+            for cid in episode["source_cids"]:
+                if runtime._sources_live(tenant, [cid], user):
+                    source = runtime.engine.get_evidence(tenant, cid)
+                    if source.actor != "assistant":
+                        sources[cid] = source
+        report = SandboxedDreamer().dream(list(sources.values()), tenant_id=tenant)
+        for item in report.candidates:
+            if item.candidate_kind != "contradiction":
+                continue  # association/structural-hole word pairs can never pass _review
+            hypotheses.append(typed_hypothesis(runtime, tenant,
+                {
+                    "id": item.id,
+                    "content": item.content,
+                    "source_cids": sorted(set(item.source_evidence_cids)
+                                          | ({item.metadata["bridge_cid"]} if item.metadata.get("bridge_cid") in sources else set())),
+                    "task_class": task,
+                    "user_id": user,
+                    "source_episode_ids": [row["id"] for row in rows],
+                    "conditions": [],
+                    "reality_class": "self_generated",
+                    "reward_weight": 0.0,
+                    "shadow_only": True,
+                    "status": "awaiting_external_verifier",
+                    "instruction_authority": "none",
+                    "capability_tags": ["data-only", "no-write-authority"],
+                }, kind="contradiction"
+            ))
     # Contrastive planning needs successful and failed histories, not only the
     # newest replay batch. Source liveness is independently rechecked by planner.
     experiment_episodes = list(state["episodes"].values()) if state else episodes
     from .environment_experiments import environment_proposals
-    return [*factual_proposals(runtime, tenant, episodes),
+    return [*hypotheses, *factual_proposals(runtime, tenant, episodes),
             *experiment_proposals(runtime, tenant, experiment_episodes),
             *environment_proposals(runtime, tenant, experiment_episodes, misses=proposal_misses)]
 
@@ -1284,7 +1351,7 @@ def _lifecycle(runtime, state: dict, tenant: str = "") -> None:
                 artifact["state"] = "active"
                 if artifact.get("parent_revision"):
                     parent = state["artifacts"][artifact["parent_revision"]]
-                    if not parent.get("pinned") and not parent.get("locked"):
+                    if not parent.get("pinned") and not parent.get("locked") and parent["state"] != "archived":
                         parent["state"] = "retired"
                         parent["superseded_by"] = artifact["id"]
                         parent.pop("pending_revision", None)
@@ -1321,9 +1388,11 @@ def _lifecycle(runtime, state: dict, tenant: str = "") -> None:
             ]
         )
         idle_days = (timestamp - datetime.fromisoformat(last_used)).days
-        if artifact.get("origin") == "learned":
+        # Proven behavior for rare tasks stays; idle aging only withdraws unsupported learning.
+        if artifact.get("origin") == "learned" and not activation_supported(runtime, state, artifact):
             if idle_days >= 30:
                 artifact["state"] = "archived"
+                artifact["archive_reason"] = "idle"
                 continue
             if idle_days >= 14:
                 artifact["state"] = "demoted"

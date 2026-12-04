@@ -4389,7 +4389,7 @@ def extract_episodic_facts(
             s_clean,
         )
         if m_move:
-            loc = _clean_location(m_move.group(2))
+            loc = _clean_location(_strip_temporal_affixes(m_move.group(2)))
             dt = (
                 parse_explicit_date(m_move.group(1))
                 or parse_explicit_date(m_move.group(3))
@@ -4420,7 +4420,7 @@ def extract_episodic_facts(
             s_clean,
         )
         if m_live:
-            loc = _clean_location(m_live.group(2))
+            loc = _clean_location(_strip_temporal_affixes(m_live.group(2)))
             dt = (
                 parse_explicit_date(m_live.group(1))
                 or parse_explicit_date(m_live.group(3))
@@ -4441,7 +4441,7 @@ def extract_episodic_facts(
             s_clean,
         )
         if m_living:
-            loc = _clean_location(m_living.group(1))
+            loc = _clean_location(_strip_temporal_affixes(m_living.group(1)))
             dt = parse_explicit_date(m_living.group(2)) or sentence_date
             if (
                 loc

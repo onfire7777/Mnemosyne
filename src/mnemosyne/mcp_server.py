@@ -82,6 +82,7 @@ class MnemosyneMcpServer:
         lean_reads_default: bool = False,
         tool_profile: str | None = None,
         source_timezone: str | None = None,
+        local_file_ingest: bool = False,
     ):
         if backend not in {"local", "postgres", "sqlite"}:
             raise ValueError(f"Unsupported MCP backend: {backend}")
@@ -144,6 +145,7 @@ class MnemosyneMcpServer:
             else _env_flag("MNEMOSYNE_REQUIRE_RUNTIME_RESIDENCY", default=False)
         )
         self.stateless = stateless
+        self.local_file_ingest = local_file_ingest
         self.fresh_local_embeddings = fresh_local_embeddings
         from mnemosyne.retrieval import resolve_query_timezone
 
@@ -400,6 +402,7 @@ class MnemosyneMcpServer:
             from mnemosyne.experience.integration import configure_learning
 
             configure_learning(engine, source_timezone=self.source_timezone)
+            tools.local_file_ingest = self.local_file_ingest
         except BaseException:
             # A partially built bundle is never returned, so close() cannot
             # release it; release the already-claimed resources here without
@@ -2439,6 +2442,7 @@ def main(argv: list[str] | None = None) -> None:
             **config,
         )
         return
+    config["local_file_ingest"] = True  # stdio only: hosted transports returned above
     if args.sdk:
         serve_sdk_stdio(**config)
     else:

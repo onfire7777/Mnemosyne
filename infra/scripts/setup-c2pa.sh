@@ -134,65 +134,29 @@ ASSET_SHA="$(openssl dgst -sha256 -r "${OUT_DIR}/asset.signed.jpg" | awk '{print
 echo "    signed-asset SHA-256: ${ASSET_SHA}"
 
 echo "==> Discovering the signer string the real c2patool report surfaces ..."
-# Mnemosyne's C2paToolVerifier picks the signer via provenance._find_first over
-# the keys {issuer, signer, claim_generator, claimGenerator, common_name,
-# commonName} in *insertion order*. In a real c2patool --json report the active
-# manifest's "claim_generator" is encountered before the signature_info issuer/
-# common_name, so the signer string Mnemosyne actually evaluates against
-# trusted_issuers is the claim_generator (e.g. "Mnemosyne-Test-Signer/1.0
-# c2patool/<ver>"), NOT the leaf CN "mnemosyne-test-signer". We extract that
-# exact string from the report this run produced so issuer trust matches reality.
+# Mnemosyne's C2paToolVerifier (provenance._report_signer) reads the signer only
+# from the active manifest's signature_info (common_name, else issuer), never
+# from claim_generator or assertion data, which the asset author writes. Mirror
+# that here so issuer trust matches what the verifier evaluates.
 SURFACED_SIGNER="$(
   C2PA_REPORT="${OUT_DIR}/c2patool-report.json" python3 - <<'PY'
 import json, os
-keys = {"issuer", "signer", "claim_generator", "claimGenerator", "common_name", "commonName"}
-def find_first(value):
-    if isinstance(value, dict):
-        for k, v in value.items():
-            if k in keys and v:
-                return v
-        for v in value.values():
-            r = find_first(v)
-            if r:
-                return r
-    elif isinstance(value, list):
-        for v in value:
-            r = find_first(v)
-            if r:
-                return r
-    return None
 try:
     report = json.load(open(os.environ["C2PA_REPORT"], encoding="utf-8"))
 except Exception:
     report = {}
-print(find_first(report) or "")
+manifests = report.get("manifests") if isinstance(report.get("manifests"), dict) else {}
+active = manifests.get(report.get("active_manifest") or report.get("activeManifest")) or {}
+info = active.get("signature_info") if isinstance(active.get("signature_info"), dict) else {}
+print(info.get("common_name") or info.get("commonName") or info.get("issuer") or "mnemosyne-test-signer")
 PY
 )"
-# The container path enriches via c2pa-enrich.py, which only injects a fallback
-# "signer" when none of {issuer, signer, common_name} are already present. If the
-# real report exposed nothing, c2pa-enrich falls back to the active_manifest id
-# or the literal "Mnemosyne-Test-Signer"; mirror that fallback here so the policy
-# still matches when the report is sparse.
-if [ -z "${SURFACED_SIGNER}" ]; then
-  SURFACED_SIGNER="$(
-    C2PA_REPORT="${OUT_DIR}/c2patool-report.json" python3 - <<'PY'
-import json, os
-try:
-    report = json.load(open(os.environ["C2PA_REPORT"], encoding="utf-8"))
-except Exception:
-    report = {}
-print(report.get("active_manifest") or report.get("activeManifest") or "Mnemosyne-Test-Signer")
-PY
-  )"
-fi
 echo "    surfaced signer: ${SURFACED_SIGNER}"
 
 echo "==> Writing Mnemosyne trust policy ..."
 # Trust-path correctness (P0 fix):
 #   * trusted_issuers MUST contain the signer string Mnemosyne actually surfaces
-#     (the claim_generator, captured above as SURFACED_SIGNER) -- the old policy
-#     listed only "mnemosyne-test-signer"/"Mnemosyne-Test-Signer", which the
-#     verifier never sees, so the positive path quarantined.
+#     (the signature_info signer, captured above as SURFACED_SIGNER).
 #   * The camera-binary-tenant-a rule MUST set require_trusted_issuer:false
 #     EXPLICITLY. provenance.ProvenanceTrustRule.from_dict defaults a missing
 #     require_trusted_issuer to TRUE, and for_context() OR-merges rule flags into

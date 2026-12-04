@@ -96,3 +96,23 @@ MNEMOSYNE_PURE=1 uv run --locked python eval/latency/perf_e2e_bench.py --json ou
 The latency bench tests exercise fallback-service smoke checks and receipt
 contracts. Passing them verifies those contracts; it does not prove that a
 deployment meets the latency thresholds.
+
+## Prompt-path cells
+
+The 12-document reports under `reports/` (`latency_bench_latest.json`,
+`../latency_warm/reports/warm_latency_latest.md`) time short questions against a
+toy corpus. They are not a measurement of the prompt path an agent waits on.
+`perf_e2e_bench.py --prompt-chars` adds that path: `MemoryTools.search` (owner
+bound, lean) and `MemoryTools.prepare_context` (fresh session per call) at
+prompt lengths of 60, 250, 1000 and 4000 characters, one `cProfile` pass per
+cell (top cumulative functions with `ncalls`, comparable across machines) and a
+`scaling_ratio` of p50 at the longest prompt over p50 at the shortest:
+
+```sh
+uv run --locked python eval/latency/perf_e2e_bench.py --sizes 3000 --prompt-chars 60 250 1000 4000 --json base.json
+```
+
+`--max-scaling-ratio N` exits non-zero when any ratio exceeds `N`. It is off by
+default; switch it on in the change that fixes query-support scaling. Synthetic
+random-token prompts match few documents, so absolute milliseconds understate
+production; gate on ratios and call counts.

@@ -791,6 +791,8 @@ def test_tier1_f10_main_dense_smoke_end_to_end_outputs(
     assert summary["accuracy"] == 1.0
     assert summary["accuracy_ci_method"] == "wilson"
     assert summary["mode"] == "dense"
+    assert summary["context_requested"] == "sessions"
+    assert summary["context_effective"] == "compiled"
     assert summary["abstention"] == {"accuracy": 1.0, "n": 1}
     assert set(summary["by_type"]) == {
         "knowledge-update",

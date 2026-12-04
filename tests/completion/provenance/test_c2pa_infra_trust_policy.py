@@ -13,13 +13,11 @@ Two compounding causes, both in the EMITTED policy (the production
    ``camera-binary-tenant-a`` rule omitted ``require_trusted_issuer``, so issuer
    trust was silently forced ON for that scope even though the top-level policy
    set it ``false``.
-2. ``C2paToolVerifier`` selects the signer via ``provenance._find_first`` over
-   ``{issuer, signer, claim_generator, claimGenerator, common_name, commonName}``
-   in *insertion order* (~line 334). In a real c2patool ``--json`` report the
-   active manifest's ``claim_generator`` is encountered first, so the signer
-   string actually evaluated is the claim_generator
-   (``"Mnemosyne-Test-Signer/1.0 c2patool/<ver>"``) — NOT the leaf CN
-   ``"mnemosyne-test-signer"`` the old policy listed in ``trusted_issuers``.
+2. The emitted ``trusted_issuers`` must name the signer ``C2paToolVerifier``
+   actually evaluates. That is the active manifest's ``signature_info`` signer
+   (``provenance._report_signer``: common_name, else issuer) -- never the
+   ``claim_generator``, which the asset author writes and which an earlier
+   verifier wrongly surfaced first.
 
 The fix (in ``setup-c2pa.sh``) sets the rule's ``require_trusted_issuer`` to
 ``false`` explicitly (root-only trust for that scope, defeating the default +
@@ -49,9 +47,10 @@ from mnemosyne import provenance as prov
 _HERE = Path(__file__).resolve().parent
 _REPORT_TEMPLATE = _HERE / "c2patool_report_camera_tenant_a.json"
 
-# The signer string a real c2patool report surfaces (the active manifest's
-# claim_generator), encountered by _find_first before signature_info issuer/CN.
-SURFACED_SIGNER = "Mnemosyne-Test-Signer/1.0 c2patool/0.9.12"
+# The signer string the verifier surfaces: the active manifest's signature_info CN.
+SURFACED_SIGNER = "mnemosyne-test-signer"
+# Author-written and never trusted as the signer.
+CLAIM_GENERATOR = "Mnemosyne-Test-Signer/1.0 c2patool/0.9.12"
 ROOT_FPR = "a" * 64  # stand-in DER SHA-256 of the test trust root
 PAYLOAD = b"mnemosyne-c2pa-test-asset-bytes"
 
@@ -59,7 +58,8 @@ PAYLOAD = b"mnemosyne-c2pa-test-asset-bytes"
 def _emitted_policy_dict(*, fixed: bool) -> dict:
     """Reproduce the trust-policy.json that setup-c2pa.sh emits.
 
-    ``fixed=False`` is the pre-fix policy that Wave 1 reproduced as broken.
+    ``fixed=False`` trusts only the author-written claim_generator, with issuer
+    trust forced on by the rule's defaulted ``require_trusted_issuer``.
     ``fixed=True`` is the policy the patched setup-c2pa.sh now emits.
     """
     if fixed:
@@ -80,7 +80,7 @@ def _emitted_policy_dict(*, fixed: bool) -> dict:
             ],
         }
     return {
-        "trusted_issuers": ["mnemosyne-test-signer", "Mnemosyne-Test-Signer"],
+        "trusted_issuers": [CLAIM_GENERATOR],
         "trusted_roots": [ROOT_FPR],
         "require_trusted_issuer": False,
         "require_trusted_root": False,
@@ -141,14 +141,10 @@ def _run(tmp_path: Path, *, fixed: bool, root_fpr: str = ROOT_FPR, payload: byte
     return verifier.verify(payload, manifest)
 
 
-def test_surfaced_signer_is_claim_generator():
-    """_find_first surfaces the claim_generator, not the leaf CN."""
+def test_surfaced_signer_is_signature_common_name_not_claim_generator():
+    """The verifier surfaces the signature's leaf CN, never the claim_generator."""
     report = _build_report("/tmp/x.jpg", "0" * 64)
-    signer = prov._find_first(
-        report,
-        {"issuer", "signer", "claim_generator", "claimGenerator", "common_name", "commonName"},
-    )
-    assert signer == SURFACED_SIGNER
+    assert prov._report_signer(report) == SURFACED_SIGNER
 
 
 def test_build_report_handles_windows_asset_path():
@@ -156,10 +152,10 @@ def test_build_report_handles_windows_asset_path():
     assert _build_report(asset_path, "0" * 64)["asset"]["path"] == asset_path
 
 
-def test_old_policy_quarantines_positive_path(tmp_path):
-    """Regression witness: the PRE-FIX emitted policy quarantines the good asset."""
+def test_claim_generator_only_policy_quarantines(tmp_path):
+    """Trusting the author-written claim_generator never trusts the asset."""
     decision = _run(tmp_path, fixed=False)
-    # Valid manifest, bound to the bytes, yet rejected by the (buggy) trust policy.
+    # Valid manifest, bound to the bytes, yet the signature signer is not trusted.
     assert decision.valid is True
     assert decision.trusted is False
     assert decision.quarantine is True

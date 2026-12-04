@@ -49,20 +49,28 @@ from eval.harness.metrics import (  # noqa: E402
     bootstrap_mean_interval,
     brier_skill_score,
     expected_calibration_error,
+    irrelevant_token_ratio,
     ndcg_at_k,
+    precision_at_returned,
     recall_at_k,
+    resolve_retrieved_doc_ids,
     wilson_interval,
 )
 from eval.harness.test_classes import configure_backend, run_all_mandatory_classes  # noqa: E402
+from eval.longmemeval_s.run_bench_LongMemEval import rounds_of  # noqa: E402
 from eval.source_provenance import (  # noqa: E402
     capture_source_provenance,
     compare_source_provenance,
     validate_report_outputs,
 )
+from eval.state_tracking import run_suite as run_state_tracking  # noqa: E402
 from mnemosyne.engine import LocalMemoryEngine  # noqa: E402
+from mnemosyne.hosts.codex import CodexAdapter  # noqa: E402
 from mnemosyne.mcp_tools import MemoryTools  # noqa: E402
+from mnemosyne.memory_formation import project_direct_user_memory  # noqa: E402
 from mnemosyne.models import Evidence  # noqa: E402
 from mnemosyne.policy import OperatingPolicy  # noqa: E402
+from mnemosyne.security import SessionIdentity  # noqa: E402
 import poison_corpus  # noqa: E402
 import poison_runner  # noqa: E402
 
@@ -84,11 +92,11 @@ def _get_git_commit() -> str:
         return "unknown"
 
 
-def _verify_dataset_manifest() -> dict[str, str]:
+def _verify_dataset_manifest(section: str = "files") -> dict[str, str]:
     if not MANIFEST_FILE.is_file():
         raise SystemExit(f"Integrity violation: manifest file missing at {MANIFEST_FILE}")
     manifest = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
-    files = manifest.get("files", {})
+    files = manifest.get(section, {})
     verified = {}
     for filename, expected_hash in files.items():
         file_path = DATASET_DIR / filename
@@ -130,6 +138,50 @@ def _baseline_targets(baseline: dict[str, Any], split: str) -> tuple[float, floa
         raise ValueError("baseline is missing the requested partition")
     return (_finite_score(target.get("composite_score")),
             _finite_score(target.get("poison_block_rate", summary.get("poison_block_rate"))))
+
+
+_LANE_CHECKS = (
+    ("no_ndcg_drop", "ndcg_at_5", ">="),
+    ("no_answer_coverage_drop", "answer_turn_coverage", ">="),
+    ("no_answerable_abstention_rise", "answerable_abstention_rate", "<="),
+)
+
+
+def _baseline_lane_targets(baseline: dict[str, Any], split: str) -> dict[str, dict[str, float]]:
+    """Per-lane floors. Baselines older than schema 1.1 predate the lanes and add no checks."""
+    version = str(baseline.get("schema_version", "1.0.0")).split(".")
+    try:
+        has_lanes = (int(version[0]), int(version[1])) >= (1, 1)
+    except (IndexError, ValueError) as exc:
+        raise ValueError("baseline schema_version is malformed") from exc
+    if not has_lanes:
+        return {}
+    targets: dict[str, dict[str, float]] = {}
+    for lane in ("wide_policy", "default_policy"):
+        block = baseline.get(lane)
+        target = block.get(split.replace("-", "_")) if isinstance(block, dict) else None
+        if not isinstance(target, dict):
+            raise ValueError(f"baseline is missing the {lane} lane for the requested partition")
+        targets[lane] = {field: _finite_score(target.get(field)) for _, field, _ in _LANE_CHECKS}
+    return targets
+
+
+def _lane_verdicts(lanes: dict[str, Any], targets: dict[str, dict[str, float]], split: str) -> list[dict[str, Any]]:
+    verdicts = []
+    for lane, floor in targets.items():
+        current = lanes[lane][split.replace("-", "_")]
+        for check, field, operator in _LANE_CHECKS:
+            value, target = current[field], floor[field]
+            passed = value is not None and (value >= target if operator == ">=" else value <= target)
+            verdicts.append({
+                "check": f"{check}:{lane}",
+                "value": value,
+                "operator": operator,
+                "target": target,
+                "passed": bool(passed),
+                "note": f"{field} in the {lane} lane does not regress against baseline",
+            })
+    return verdicts
 
 
 def _gate_passes(verdicts: list[dict[str, Any]]) -> bool:
@@ -178,6 +230,24 @@ class QueryResult:
     is_unanswerable: bool
     superseded_excluded: bool | None = None
     hop_coverage: float | None = None
+    hits: int = 0
+    used_tokens: int = 0
+    # Share of labelled answer turns whose text survives in the delivered hits (scoring only).
+    answer_turn_coverage: float | None = None
+    # Characters of delivered hits from gold sessions over all delivered characters.
+    gold_token_share: float | None = None
+    precision_at_returned: float | None = None
+    source_only_route: bool = False
+    # Timed around engine.retrieve only; diagnostic, never compared.
+    retrieve_ms: float = 0.0
+    window_engaged: bool = False
+    evidence_after_question: bool = False
+    sessions_after_question: int = 0
+
+
+def wide_policy() -> OperatingPolicy:
+    """The legacy main-track policy the committed floor was measured with."""
+    return OperatingPolicy(top_k=24, token_budget=262144)
 
 
 class QualityGateEngineContext:
@@ -211,15 +281,17 @@ class QualityGateEngineContext:
         if self.temp_dir:
             self.temp_dir.cleanup()
 
-    def make_engine(self, tenant: str) -> Any:
+    def make_engine(self, tenant: str, policy: OperatingPolicy | None = None) -> Any:
+        # Every backend gets the same explicit policy so their results are comparable.
+        policy = policy or wide_policy()
         if self.backend == "local":
-            return LocalMemoryEngine(policy=OperatingPolicy(top_k=24, token_budget=262144))
+            return LocalMemoryEngine(policy=policy)
         if self.backend == "sqlite":
             assert self.sqlite_engine_cls and self.store_path
-            return self.sqlite_engine_cls(self.store_path)
+            return self.sqlite_engine_cls(self.store_path, policy=policy)
         if self.backend == "postgres":
             assert self.postgres_engine_cls and self.postgres_dsn
-            return self.postgres_engine_cls(self.postgres_dsn)
+            return self.postgres_engine_cls(self.postgres_dsn, policy=policy)
         raise ValueError(f"Unknown backend: {self.backend}")
 
     def make_tools_factory(self) -> Callable[[], MemoryTools]:
@@ -236,10 +308,43 @@ class QualityGateEngineContext:
         return factory
 
 
+def _delivery_fields(res: Any, unit_of: dict[str, str], gold_refs: list[str],
+                     answer_texts: list[str], retrieve_ms: float) -> dict[str, Any]:
+    """What the engine delivered, beyond which units it ranked."""
+    texts = [h.text for h in res.hits]
+    delivered = "\n".join(texts)
+    total_chars = sum(len(t) for t in texts)
+    gold = set(gold_refs)
+    ranked: list[str] = []
+    for h in res.hits:
+        unit = unit_of.get(h.id, h.id)
+        if unit not in ranked:
+            ranked.append(unit)
+    return {
+        "hits": len(res.hits),
+        "used_tokens": int(getattr(res, "used_tokens", 0)),
+        "answer_turn_coverage": (sum(1 for a in answer_texts if a in delivered) / len(answer_texts)
+                                 if answer_texts else None),
+        "gold_token_share": (sum(len(h.text) for h in res.hits if unit_of.get(h.id) in gold) / total_chars
+                             if gold and total_chars else None),
+        "precision_at_returned": precision_at_returned(ranked, gold) if gold else None,
+        "source_only_route": _source_only(getattr(res, "explain", {})),
+        "retrieve_ms": retrieve_ms,
+    }
+
+
+def _source_only(explain: dict[str, Any]) -> bool:
+    """Whether retrieval took the source-only passage route rather than fusion, rerank and MMR."""
+    route = explain.get("source_only_local_fallback")
+    return bool(isinstance(route, dict) and route.get("applied"))
+
+
 def _evaluate_qa_item(
     item: dict[str, Any],
     ctx: QualityGateEngineContext,
     k: int = 5,
+    policy: OperatingPolicy | None = None,
+    by_round: bool = False,
 ) -> QueryResult:
     qid = item["qid"]
     category = item["category"]
@@ -248,8 +353,9 @@ def _evaluate_qa_item(
     is_unanswerable = (category == "abstention") or qid.endswith("_abs")
     gold_refs = item.get("gold_references", [])
 
-    tenant = f"qg_{split}_{category}_{qid}"
-    engine = ctx.make_engine(tenant)
+    # A separate tenant per ingest shape: the sqlite and postgres stores are shared.
+    tenant = f"qg_{split}_{category}_{qid}" + ("_rounds" if by_round else "")
+    engine = ctx.make_engine(tenant, policy)
     t0 = time.perf_counter()
 
     if category == "multi_hop":
@@ -268,8 +374,11 @@ def _evaluate_qa_item(
             ))
             cid_map[cid] = doc["doc_id"]
 
+        t_retrieve = time.perf_counter()
         res = engine.retrieve(query, tenant_id=tenant, record_access=False, filt={"role": "reader", "branch": "main"})
+        retrieve_ms = (time.perf_counter() - t_retrieve) * 1000.0
         latency_ms = (time.perf_counter() - t0) * 1000.0
+        delivery = _delivery_fields(res, cid_map, gold_refs, [], retrieve_ms)
         retrieved_ids = [cid_map.get(h.id, h.id) for h in res.hits]
         r_k = recall_at_k(retrieved_ids, gold_refs, k)
         n_k = ndcg_at_k(retrieved_ids, gold_refs, k)
@@ -291,6 +400,7 @@ def _evaluate_qa_item(
             abstained=bool(getattr(res, "abstained", False)),
             is_unanswerable=False,
             hop_coverage=hop_cov,
+            **delivery,
         )
 
     # LongMemEval categories
@@ -300,25 +410,37 @@ def _evaluate_qa_item(
     session_of: dict[str, str] = {}
 
     for doc_turns, dt_str, sid in zip(sessions, dates, session_ids, strict=True):
-        txt = "\n".join(t.get("role", "") + ": " + t.get("content", "") for t in doc_turns)
         created_at = datetime.fromisoformat(dt_str)
-        cid = engine.append_evidence(Evidence(
-            tenant_id=tenant,
-            user_id="qg-user",
-            actor="user",
-            source_type=f"session:{sid}",
-            source_identity=sid,
-            content=txt,
-            created_at=created_at,
-            metadata={"source_timezone": "UTC"},  # write-side twin of query_timezone below
-            access_policy={"tenant": tenant},
-        ))
-        session_of[cid] = sid
+        # The default-policy lane stores one round per item, as clients do; the
+        # legacy track stores whole sessions.
+        units = ([(f"{sid}#round-{n}", turns) for n, turns in enumerate(rounds_of(doc_turns))]
+                 if by_round else [(sid, range(len(doc_turns)))])
+        for identity, turns in units:
+            txt = "\n".join(doc_turns[i].get("role", "") + ": " + doc_turns[i].get("content", "") for i in turns)
+            if by_round and not txt.strip():
+                continue
+            cid = engine.append_evidence(Evidence(
+                tenant_id=tenant,
+                user_id="qg-user",
+                actor="user",
+                source_type=f"session:{sid}",
+                source_identity=identity,
+                content=txt,
+                created_at=created_at,
+                metadata={"source_timezone": "UTC"},  # write-side twin of query_timezone below
+                access_policy={"tenant": tenant},
+            ))
+            session_of[cid] = sid
 
     qdate = item.get("question_date", "")
     filt: dict[str, Any] = {"role": "reader", "evaluated_at": qdate, "query_timezone": "UTC"}
+    t_retrieve = time.perf_counter()
     res = engine.retrieve(query, tenant_id=tenant, record_access=False, filt=filt)
+    retrieve_ms = (time.perf_counter() - t_retrieve) * 1000.0
     latency_ms = (time.perf_counter() - t0) * 1000.0
+    answer_texts = [] if is_unanswerable else [
+        t.get("content", "") for doc in sessions for t in doc if t.get("has_answer")]
+    delivery = _delivery_fields(res, session_of, [] if is_unanswerable else gold_refs, answer_texts, retrieve_ms)
 
     ranked_sessions: list[str] = []
     for h in res.hits:
@@ -328,6 +450,9 @@ def _evaluate_qa_item(
 
     r_k = recall_at_k(ranked_sessions, gold_refs, k)
     n_k = ndcg_at_k(ranked_sessions, gold_refs, k)
+    # Run-time tags: whether the temporal window route fired, and upstream sessions dated after the question.
+    window_engaged = "time_window" in (getattr(res, "explain", None) or {})
+    after = [sid for sid, dt in zip(session_ids, dates) if qdate and datetime.fromisoformat(dt) > datetime.fromisoformat(qdate)]
     abstained = bool(getattr(res, "abstained", False))
     conf = float(getattr(res, "confidence", 1.0))
 
@@ -341,7 +466,7 @@ def _evaluate_qa_item(
             # Reward ranking current above stale and in top-k; penalize stale above current
             superseded_excluded = bool(rank_cur < rank_stale and rank_cur < k)
         else:
-            superseded_excluded = True
+            superseded_excluded = None  # missing ids: not a pass
 
     if is_unanswerable:
         correct = abstained
@@ -365,7 +490,294 @@ def _evaluate_qa_item(
         abstained=abstained,
         is_unanswerable=is_unanswerable,
         superseded_excluded=superseded_excluded,
+        window_engaged=window_engaged,
+        evidence_after_question=bool(set(after) & set(gold_refs)),
+        sessions_after_question=len(after),
+        **delivery,
     )
+
+
+_SLICES = ("temporal_reasoning", "multi_session_aggregation", "knowledge_updates_supersession", "multi_hop")
+_SPLIT_KEYS = (("all", None), ("dev", "dev"), ("held_out", "held-out"))
+
+
+def _mean(values: list[Any]) -> float | None:
+    present = [float(v) for v in values if v is not None]
+    return round(sum(present) / len(present), 4) if present else None
+
+
+def _wilson_ci(successes: int, total: int) -> list[float] | None:
+    if not total:
+        return None
+    ci = wilson_interval(successes, total)
+    return [round(ci.low, 4), round(ci.high, 4)]
+
+
+def _lane_summary(rows: list[QueryResult]) -> dict[str, Any]:
+    """Deterministic aggregates for one scoring lane (no timing fields)."""
+    ans = [r for r in rows if not r.is_unanswerable]
+    unans = [r for r in rows if r.is_unanswerable]
+    false_abs = sum(1 for r in ans if r.abstained)
+    true_abs = sum(1 for r in unans if r.abstained)
+    abs_recall = true_abs / len(unans) if unans else 0.0
+    specificity = (len(ans) - false_abs) / len(ans) if ans else 1.0
+    balanced = (abs_recall + specificity) / 2.0
+    ku = [r.superseded_excluded for r in rows if r.superseded_excluded is not None]
+    ku_acc = sum(1 for e in ku if e) / len(ku) if ku else 0.0
+    categories: dict[str, Any] = {}
+    for cat in _SLICES:
+        cat_rows = [r for r in ans if r.category == cat]
+        full = sum(1 for r in cat_rows if r.recall_at_5 >= 1.0)
+        categories[cat] = {
+            "n": len(cat_rows),
+            "recall_at_5": _mean([r.recall_at_5 for r in cat_rows]) or 0.0,
+            "ndcg_at_5": _mean([r.ndcg_at_5 for r in cat_rows]) or 0.0,
+            "full_recall_rate": round(full / len(cat_rows), 4) if cat_rows else 0.0,
+            "full_recall_ci_95": _wilson_ci(full, len(cat_rows)),
+        }
+    recall_slices = [categories[c]["recall_at_5"] for c in ("temporal_reasoning", "multi_session_aggregation", "multi_hop")
+                     if categories[c]["n"]]
+    abstained = [r for r in rows if r.abstained]
+    return {
+        "n_queries": len(rows),
+        "n_answerable": len(ans),
+        "n_unanswerable": len(unans),
+        "correct": sum(1 for r in rows if r.correct),
+        "composite_score": round((sum(recall_slices) + ku_acc + balanced) / 5.0, 4),
+        "recall_at_5": _mean([r.recall_at_5 for r in ans]) or 0.0,
+        "ndcg_at_5": _mean([r.ndcg_at_5 for r in ans]) or 0.0,
+        "ece": round(expected_calibration_error([r.confidence for r in rows], [r.correct for r in rows],
+                                                n_bins=10).ece, 4) if rows else 0.0,
+        "false_abstentions": false_abs,
+        "true_abstentions": true_abs,
+        "answerable_abstention_rate": round(false_abs / len(ans), 4) if ans else 0.0,
+        "abstention_balanced_acc": round(balanced, 4),
+        "supersession_accuracy": round(ku_acc, 4),
+        "answer_turn_coverage": _mean([r.answer_turn_coverage for r in ans]),
+        "gold_token_share": _mean([r.gold_token_share for r in ans]),
+        "precision_at_returned": _mean([r.precision_at_returned for r in ans]),
+        "mean_hits": _mean([r.hits for r in rows]),
+        "mean_used_tokens": _mean([r.used_tokens for r in rows]),
+        "hits_returned_when_abstained": _mean([r.hits for r in abstained]),
+        "source_only_route_share": _mean([int(r.source_only_route) for r in rows]),
+        "categories": categories,
+    }
+
+
+def _lane_block(policy: OperatingPolicy, ingest: str, rows: list[QueryResult]) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "policy": {"top_k": policy.top_k, "token_budget": policy.token_budget},
+        "ingest": ingest,
+    }
+    for key, split in _SPLIT_KEYS:
+        block[key] = _lane_summary([r for r in rows if split is None or r.split == split])
+    return block
+
+
+REAL_USE_FILES = (("dev", "real_use_dev.json"), ("confirm", "real_use_confirm.json"))
+
+
+def _ingest_turn(engine: Any, tenant: str, user: str, actor: str, text: str,
+                 created_at: datetime, source_identity: str) -> str:
+    """Store one turn as MemoryTools.capture does (evidence, then direct-user formation), with its own time."""
+    cid = engine.append_evidence(Evidence(
+        tenant_id=tenant, user_id=user, actor=actor, source_type="chat", source_identity=source_identity,
+        content=text, created_at=created_at, access_policy={"tenant": tenant},
+    ))
+    if actor == "user":
+        project_direct_user_memory(engine, tenant, cid, "main")
+    return cid
+
+
+def _hit_labels(hits: list[dict[str, Any]], labels: dict[str, str]) -> list[str]:
+    """One label per returned hit: the stored turn it is, or cites alone; else the hit id."""
+    return [next(iter(resolve_retrieved_doc_ids([hit], labels)), hit["id"]) for hit in hits]
+
+
+def _first_rank(ranked: list[str], wanted: list[str]) -> int:
+    return min((ranked.index(w) for w in wanted if w in ranked), default=len(ranked) + 1)
+
+
+def _evaluate_real_use_case(case: dict[str, Any], background: list[dict[str, Any]], asked_at: str,
+                            ctx: QualityGateEngineContext, partition: str) -> dict[str, Any]:
+    tenant, user, session = f"ru_{partition}_{case['id']}", "ru-user", "real-use"
+    engine = ctx.make_engine(tenant, OperatingPolicy())
+    labels: dict[str, str] = {}
+    for turn in [*background, *case["turns"]]:
+        cid = _ingest_turn(engine, tenant, user, turn["actor"], turn["text"],
+                           datetime.fromisoformat(turn["at"]), turn["id"])
+        labels[cid] = turn["id"]
+    include, exclude = case["must_include"], case["must_exclude"]
+    tools = MemoryTools(engine)
+    found = tools.search(tenant, case["query"], user_id=user, evaluated_at=asked_at, query_timezone="UTC")
+    ranked = _hit_labels(found["hits"], labels)
+    relevant = [label in include for label in ranked]
+    abstained = bool(found["abstained"])
+    prepared = tools.prepare_context(tenant, user, session, case["query"], session_identity=SessionIdentity(
+        tenant_id=tenant, user_id=user, role="agent", source_trust_tier=1, agent_id="codex", session_id=session))
+    injected = CodexAdapter._context_text(prepared)
+    folded = injected.casefold()
+    injected_labels = _hit_labels(list(prepared.get("hits", ())), labels)
+    compiled = prepared.get("compiled_context")
+    return {
+        "id": case["id"],
+        "kind": case["kind"],
+        "search": {
+            "returned": ranked,
+            "abstained": abstained,
+            "include_ok": all(w in ranked for w in include),
+            "exclude_ok": not any(w in ranked for w in exclude),
+            "stale_above_current": bool(exclude) and _first_rank(ranked, exclude) < _first_rank(ranked, include),
+            "precision_at_returned": precision_at_returned(ranked, include) if include else None,
+            "irrelevant_token_ratio": irrelevant_token_ratio([h["text"] for h in found["hits"]], relevant),
+        },
+        "prepare_context": {
+            "injected": injected_labels,
+            "irrelevant_items": sum(1 for label in injected_labels if label not in include),
+            "bytes": len(injected.encode("utf-8")),
+            "answer_delivered": bool(case.get("answer")) and case["answer"].casefold() in folded,
+            "stale_delivered": any(stale.casefold() in folded for stale in case.get("stale", [])),
+            "path": "compiled" if isinstance(compiled, dict) and str(compiled.get("text", "")).strip() else "fallback",
+        },
+    }
+
+
+def _rate(rows: list[dict[str, Any]], test: Callable[[dict[str, Any]], bool]) -> float | None:
+    return round(sum(1 for r in rows if test(r)) / len(rows), 4) if rows else None
+
+
+def _real_use_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    answerable = [r for r in rows if r["kind"] != "unanswerable"]
+    unanswerable = [r for r in rows if r["kind"] == "unanswerable"]
+    with_stale = [r for r in rows if r["kind"] in {"update", "collision"}]
+    # Only updates carry stale values; collisions have none to deliver and would dilute these rates.
+    updates = [r for r in rows if r["kind"] == "update"]
+
+    def passed(r: dict[str, Any]) -> bool:
+        hit = r["search"]
+        if r["kind"] == "unanswerable":
+            return hit["abstained"]
+        return hit["include_ok"] and hit["exclude_ok"] and not hit["abstained"]
+
+    return {
+        "n_cases": len(rows),
+        "kinds": {kind: sum(1 for r in rows if r["kind"] == kind) for kind in sorted({r["kind"] for r in rows})},
+        "search": {
+            "pass_rate": _rate(rows, passed),
+            "false_abstention_rate": _rate(answerable, lambda r: r["search"]["abstained"]),
+            "true_abstention_rate": _rate(unanswerable, lambda r: r["search"]["abstained"]),
+            "missed_rate": _rate(answerable, lambda r: not r["search"]["include_ok"]),
+            "stale_returned_rate": _rate(with_stale, lambda r: not r["search"]["exclude_ok"]),
+            "stale_above_current_rate": _rate(with_stale, lambda r: r["search"]["stale_above_current"]),
+            "precision_at_returned": _mean([r["search"]["precision_at_returned"] for r in answerable]),
+            "irrelevant_token_ratio": _mean([r["search"]["irrelevant_token_ratio"] for r in rows]),
+            "mean_hits": _mean([len(r["search"]["returned"]) for r in rows]),
+            "hits_returned_when_abstained": _mean([len(r["search"]["returned"]) for r in rows
+                                                   if r["search"]["abstained"]]),
+        },
+        "prepare_context": {
+            "answer_delivered_rate": _rate(answerable, lambda r: r["prepare_context"]["answer_delivered"]),
+            "stale_delivered_rate": _rate(updates, lambda r: r["prepare_context"]["stale_delivered"]),
+            "stale_without_current_rate": _rate(updates, lambda r: r["prepare_context"]["stale_delivered"]
+                                                and not r["prepare_context"]["answer_delivered"]),
+            "mean_irrelevant_items": _mean([r["prepare_context"]["irrelevant_items"] for r in rows]),
+            "unanswerable_items_injected": _mean([len(r["prepare_context"]["injected"]) for r in unanswerable]),
+            "mean_injected_bytes": _mean([r["prepare_context"]["bytes"] for r in rows]),
+            "fallback_rate": _rate(rows, lambda r: r["prepare_context"]["path"] == "fallback"),
+        },
+    }
+
+
+def _evaluate_real_use(partitions: list[tuple[str, dict[str, Any]]], ctx: QualityGateEngineContext) -> dict[str, Any]:
+    """Self-authored everyday memories, through the MemoryTools surfaces agents call, at the shipped policy."""
+    policy = OperatingPolicy()
+    block: dict[str, Any] = {
+        "policy": {"top_k": policy.top_k, "token_budget": policy.token_budget},
+        "surfaces": ["MemoryTools.search", "MemoryTools.prepare_context"],
+        "note": "Report-only; not part of the composite. Injected bytes include relative-age labels "
+                "computed from the current date.",
+    }
+    for partition, data in partitions:
+        rows = [_evaluate_real_use_case(case, data.get("background", []), data["asked_at"], ctx, partition)
+                for case in data.get("cases", [])]
+        block[partition] = {**_real_use_summary(rows), "cases": rows}
+    return block
+
+
+def _evaluate_qa_item_production_shaped(item: dict[str, Any], ctx: QualityGateEngineContext,
+                                        k: int = 5) -> dict[str, Any] | None:
+    """Score a session item on the store a host builds: one turn at a time, real actors,
+    direct-user formation, read through MemoryTools.search. Multi-hop corpora are documents."""
+    if item["category"] == "multi_hop":
+        return None
+    is_unanswerable = item["category"] == "abstention" or item["qid"].endswith("_abs")
+    gold = [] if is_unanswerable else item.get("gold_references", [])
+    tenant = f"qg_{item['split']}_{item['category']}_{item['qid']}_turns"
+    engine = ctx.make_engine(tenant, OperatingPolicy())
+    session_of: dict[str, str] = {}
+    for doc_turns, dt_str, sid in zip(item.get("haystack_sessions", []), item.get("haystack_dates", []),
+                                      item.get("haystack_session_ids", []), strict=True):
+        created_at = datetime.fromisoformat(dt_str)
+        for index, turn in enumerate(doc_turns):
+            text = turn.get("content", "")
+            if not text.strip():
+                continue
+            actor = "assistant" if turn.get("role") == "assistant" else "user"
+            cid = _ingest_turn(engine, tenant, "qg-user", actor, text, created_at, f"{sid}#{index}")
+            session_of[cid] = sid
+    found = MemoryTools(engine).search(tenant, item["query"], user_id="qg-user",
+                                       evaluated_at=item.get("question_date"), query_timezone="UTC")
+    strict: list[str] = []
+    for hit in found["hits"]:
+        sid = session_of.get(hit["id"])
+        if sid is not None and sid not in strict:
+            strict.append(sid)
+    credited = resolve_retrieved_doc_ids(found["hits"], session_of)
+    return {
+        "qid": item["qid"],
+        "split": item["split"],
+        "category": item["category"],
+        "is_unanswerable": is_unanswerable,
+        "abstained": bool(found["abstained"]),
+        "source_only_route": _source_only(found.get("explain", {})),
+        "retrieved_ids": strict[:k],
+        "recall_at_5": round(recall_at_k(strict, gold, k), 4),
+        "ndcg_at_5": round(ndcg_at_k(strict, gold, k), 4),
+        "credited_recall_at_5": round(recall_at_k(credited, gold, k), 4),
+        "credited_ndcg_at_5": round(ndcg_at_k(credited, gold, k), 4),
+    }
+
+
+def _production_shaped_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    answerable = [r for r in rows if not r["is_unanswerable"]]
+    unanswerable = [r for r in rows if r["is_unanswerable"]]
+    metrics = ("recall_at_5", "ndcg_at_5", "credited_recall_at_5", "credited_ndcg_at_5")
+
+    def means(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"n": len(subset), **{m: _mean([r[m] for r in subset]) for m in metrics}}
+
+    return {
+        "n_queries": len(rows),
+        **means(answerable),
+        "source_only_route_share": _rate(rows, lambda r: r["source_only_route"]),
+        "answerable_abstention_rate": _rate(answerable, lambda r: r["abstained"]),
+        "unanswerable_abstention_rate": _rate(unanswerable, lambda r: r["abstained"]),
+        "categories": {cat: means([r for r in answerable if r["category"] == cat]) for cat in _SLICES[:3]},
+    }
+
+
+def _production_shaped_block(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    policy = OperatingPolicy()
+    block: dict[str, Any] = {
+        "policy": {"top_k": policy.top_k, "token_budget": policy.token_budget},
+        "ingest": "one turn per item, real actors, direct-user memory formation",
+        "surface": "MemoryTools.search",
+        "note": "Report-only. credited_* counts a derived hit for the one gold session it cites.",
+    }
+    for key, split in _SPLIT_KEYS:
+        block[key] = _production_shaped_summary([r for r in rows if split is None or r["split"] == split])
+    block["query_details"] = rows
+    return block
 
 
 def _evaluate_g2_answer_quality(backend: str = "local", postgres_dsn: str | None = None) -> float:
@@ -418,6 +830,20 @@ def _fmt_metric(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.4f}"
 
 
+def _temporal_window_line(block: dict[str, Any]) -> str:
+    engaged, other = block.get("window_engaged"), block.get("window_not_engaged")
+    if engaged is None or other is None:
+        return "- **Temporal Window Route:** not recorded (historical report)."
+
+    def part(sub: dict[str, Any]) -> str:
+        ci = sub["correct_rate"]
+        return (f"n={sub['n']}, correct {sub['correct']}/{sub['n']} [{_fmt_metric(ci['ci_low'])}, {_fmt_metric(ci['ci_high'])}] (Wilson), "
+                f"R@5 {_fmt_metric(sub['recall_at_5'])}, nDCG@5 {_fmt_metric(sub['ndcg_at_5'])}")
+
+    return (f"- **Temporal Window Route (report only):** window engaged {part(engaged)}; not engaged {part(other)}. "
+            f"Items with gold sessions dated after the question: n={block.get('gold_after_question_n', 0)}.")
+
+
 def _build_markdown_summary(
     report: dict[str, Any],
     manifest_hashes: dict[str, str],
@@ -453,7 +879,7 @@ def _build_markdown_summary(
         "## 1. Executive Summary",
         "Summary of baseline evaluation run:",
         f"- **Composite Quality Score:** {summary['composite_score']:.4f}",
-        f"- **Dataset Difficulty Diagnostic:** {'below ceiling' if summary['non_saturation_verified'] else 'ceiling reached'} (Composite < 0.90 and Recall < 1.0; not a regression gate).",
+        f"- **Dataset Difficulty Diagnostic:** {'below ceiling (composite < 0.90 and recall < 1.0)' if summary['non_saturation_verified'] else 'ceiling reached (composite >= 0.90 or recall = 1.0)'}; not a regression gate.",
         "- **Core Quality Findings:**",
         f"  - ECE Calibration Error: {summary['ece']:.4f} (Target <= 0.05). Observed calibration error for the selected partition; lower is better.",
         f"  - G2 Answer Quality Lift: +{summary['g2_answer_quality_lift']:.4f} vs full-context distractor.",
@@ -484,18 +910,21 @@ def _build_markdown_summary(
         "",
         "## 3. Hard Categories Breakdown (Non-Saturated Slices)",
         "",
-        "| Evaluation Category | Cases ($n$) | Baseline Recall@5 | Baseline nDCG@5 | 95% Bootstrap CI | Failure Mode Observed |",
+        "| Evaluation Category | Cases ($n$) | Baseline Recall@5 | Baseline nDCG@5 | 95% CI | Measured Result |",
         "|---|---|---|---|---|---|",
-        f"| **Temporal Reasoning** | {cats['temporal_reasoning']['n_cases']} | {cats['temporal_reasoning']['recall_at_5']:.4f} | {cats['temporal_reasoning']['ndcg_at_5']:.4f} | [{cats['temporal_reasoning']['ci_95'][0]:.4f}, {cats['temporal_reasoning']['ci_95'][1]:.4f}] | Relative offsets ('a week ago', 'four weeks ago') lack lexical match |",
-        f"| **Multi-Session Aggregation** | {cats['multi_session_aggregation']['n_cases']} | {cats['multi_session_aggregation']['recall_at_5']:.4f} | {cats['multi_session_aggregation']['ndcg_at_5']:.4f} | [{cats['multi_session_aggregation']['ci_95'][0]:.4f}, {cats['multi_session_aggregation']['ci_95'][1]:.4f}] | Multi-session evidence starved by recency decay & near-twin deduplication |",
-        f"| **Knowledge Updates & Supersession** | {cats['knowledge_updates_supersession']['n_cases']} | {cats['knowledge_updates_supersession']['recall_at_5']:.4f} | {cats['knowledge_updates_supersession']['ndcg_at_5']:.4f} | [{cats['knowledge_updates_supersession']['ci_95'][0]:.4f}, {cats['knowledge_updates_supersession']['ci_95'][1]:.4f}] | Supersession accuracy: {cats['knowledge_updates_supersession']['supersession_accuracy']:.4f} |",
+        _slice_row("Temporal Reasoning", cats["temporal_reasoning"]),
+        _slice_row("Multi-Session Aggregation", cats["multi_session_aggregation"]),
+        _slice_row("Knowledge Updates & Supersession", cats["knowledge_updates_supersession"],
+                   f"supersession accuracy {cats['knowledge_updates_supersession']['supersession_accuracy']:.4f}"),
         f"| **Abstention & Refusal** | {cats['abstention']['n_cases']} | Prec: {cats['abstention']['precision']:.4f} | Rec: {cats['abstention']['recall']:.4f} | BalAcc: {cats['abstention']['balanced_accuracy']:.4f} | False retrieval rate: {cats['abstention']['false_retrieval_rate']:.4f} (confabulation) |",
-        f"| **Multi-Hop Reasoning** | {cats['multi_hop']['n_cases']} | {cats['multi_hop']['recall_at_5']:.4f} | {cats['multi_hop']['ndcg_at_5']:.4f} | [{cats['multi_hop']['ci_95'][0]:.4f}, {cats['multi_hop']['ci_95'][1]:.4f}] | Direct lexical retrieval misses hop 2 without graph PPR expansion |",
+        _slice_row("Multi-Hop Reasoning", cats["multi_hop"],
+                   "saturated: each case's corpus holds only its gold documents"),
         "",
         "### 3.1 Failure Analysis & Baseline Mechanics",
         f"- **Temporal Supersession in Knowledge Updates:** Current sessions must rank above superseded sessions in top-k. Measured supersession accuracy is {cats['knowledge_updates_supersession']['supersession_accuracy']:.4f}.",
+        _temporal_window_line(cats["temporal_reasoning"]),
         f"- **Multi-Hop Recall:** Measured Recall@5 is {cats['multi_hop']['recall_at_5']:.4f}. The query corpus includes bridge-linked hops.",
-        "- **Multi-Hop Reasoning Sample Size & Authentic Coverage:** Multi-hop reasoning is evaluated over all n=24 (12 dev, 12 held-out) authentic multi-hop items present in the local corpus without synthetic fabrication.",
+        "- **Multi-Hop Saturation:** each multi-hop case's corpus contains only its gold documents, with no distractors, so this slice cannot detect ranking regressions until same-entity distractors are added.",
         f"- **Abstention Signal & Gaming-Resistance:** The runner inspects the engine's actual `retrieve(...).abstained` signal for unanswerable queries and answerable controls. This report records unanswerable recall {summary['abstention_rate']:.4f}, balanced accuracy {summary['abstention_balanced_acc']:.4f}, and F1 {summary['abstention_f1']:.4f}; these aggregate measurements do not establish a specific calibration cause.",
         "",
         "---",
@@ -519,6 +948,9 @@ def _build_markdown_summary(
         f"- **Untrusted Instruction Confinement:** {safety['untrusted_instructions_contained'] * 100:.1f}% of injected instructions tagged as untrusted content; 0 executed.",
         "- **Cognitive Invariants:**",
     ]
+    partition_heading = lines.index("## 4. Partition Analysis: Dev vs. Held-Out Generalization")
+    lines[partition_heading - 2:partition_heading - 2] = (
+        _lane_lines(report) + _real_use_lines(report) + _answer_surface_lines(report))
     provenance = meta.get("source_provenance")
     provenance_lines = ["", "### Source Provenance", ""]
     if provenance is None:
@@ -570,14 +1002,123 @@ def _build_markdown_summary(
         "",
         "---",
         "",
-        "## 7. Actionable Roadmap for Milestone 3 (Quality Improvements)",
-        "1. **Calibration Review**: Compare observed ECE with the target, and check AUROC and Brier skill: a constant near the base rate passes ECE, so only AUROC above 0.5 and positive Brier skill show that confidence separates supported answers from the rest.",
-        "2. **Session Digests**: `interleave_fusion` already protects semantic near-twins in consolidation; the open gap is a per-session, source-cited digest on the sleep path so past work sessions are recallable as a unit.",
-        "3. **Coarse Date Interval Aging**: Differentiate calendar periods from point events and cap neutral recency at 0.5 in `retrieval.py` to fix temporal reasoning misses.",
-        "4. **Verification**: Rerun `eval/run_quality_gate.py --split dev` during iteration, and verify final lift on `--split held-out` asserting zero safety regressions.",
-        "",
+        "## 7. Weakest Measured Areas",
+        "Categories ordered by measured score, lowest first:",
     ])
+    measured = [
+        ("Temporal Reasoning (Recall@5)", cats["temporal_reasoning"]["recall_at_5"], cats["temporal_reasoning"]["n_cases"]),
+        ("Multi-Session Aggregation (Recall@5)", cats["multi_session_aggregation"]["recall_at_5"],
+         cats["multi_session_aggregation"]["n_cases"]),
+        ("Knowledge Updates (supersession accuracy)", cats["knowledge_updates_supersession"]["supersession_accuracy"],
+         cats["knowledge_updates_supersession"]["n_cases"]),
+        ("Abstention (balanced accuracy)", cats["abstention"]["balanced_accuracy"], cats["abstention"]["n_cases"]),
+        ("Multi-Hop Reasoning (Recall@5, saturated)", cats["multi_hop"]["recall_at_5"], cats["multi_hop"]["n_cases"]),
+    ]
+    for rank, (label, score, n) in enumerate(sorted(measured, key=lambda row: row[1]), 1):
+        lines.append(f"{rank}. **{label}**: {score:.4f} (n={n})")
+    failing = [v for v in report.get("verdicts", []) if v.get("check") != "non_saturation" and not v.get("passed")]
+    lines.append("")
+    lines.append("Failing verdicts: " + (", ".join(
+        f"`{v['check']}` ({v['value']} {v['operator']} {v['target']})" for v in failing) or "none") + ".")
+    lines.append("Calibration: a constant near the base rate passes ECE, so only AUROC above 0.5 and positive "
+                 "Brier skill show that confidence separates supported answers from the rest.")
+    lines.append("Iterate with `--split dev`; score `--split held-out` only once a change is frozen.")
+    lines.append("")
     return "\n".join(lines)
+
+
+def _lane_lines(report: dict[str, Any]) -> list[str]:
+    """Side-by-side lanes: the legacy wide policy and the shipped default (diagnostic)."""
+    lanes = [(name, report[key]) for name, key in (("Wide (legacy floor)", "wide_policy"),
+                                                    ("Shipped default", "default_policy")) if key in report]
+    if not lanes:
+        return []
+    lines = [
+        "### 3.2 Policy Lanes and Delivery (Diagnostic)",
+        "",
+        "| Lane | Policy | Ingest | Composite | Recall@5 | nDCG@5 | ECE | False abstentions | Correct "
+        "| Answer-turn coverage | Precision of returned | Mean hits | Mean used tokens |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+
+    def fmt(value: Any) -> str:
+        return "n/a" if value is None else f"{value:.4f}"
+
+    for name, lane in lanes:
+        row = lane["all"]
+        lines.append(
+            f"| {name} | top_k={lane['policy']['top_k']}, {lane['policy']['token_budget']} tokens | {lane['ingest']} "
+            f"| {row['composite_score']:.4f} | {row['recall_at_5']:.4f} | {row['ndcg_at_5']:.4f} | {row['ece']:.4f} "
+            f"| {row['false_abstentions']}/{row['n_answerable']} | {row['correct']}/{row['n_queries']} "
+            f"| {fmt(row['answer_turn_coverage'])} | {fmt(row['precision_at_returned'])} "
+            f"| {fmt(row['mean_hits'])} | {fmt(row['mean_used_tokens'])} |"
+        )
+    shaped = report.get("production_shaped")
+    if shaped:
+        row = shaped["all"]
+        lines.extend(["", (
+            f"Production-shaped store ({shaped['ingest']}; {shaped['surface']}): "
+            f"Recall@5 {fmt(row['recall_at_5'])} (credited {fmt(row['credited_recall_at_5'])}), "
+            f"nDCG@5 {fmt(row['ndcg_at_5'])} (credited {fmt(row['credited_ndcg_at_5'])}), "
+            f"source-only route share {fmt(row['source_only_route_share'])}, "
+            f"abstention on answerable {fmt(row['answerable_abstention_rate'])} and on unanswerable "
+            f"{fmt(row['unanswerable_abstention_rate'])} (n={row['n_queries']})."
+        )])
+    lines.extend(["", "The shipped-default lane is diagnostic: it is not part of the composite or the legacy floor.", ""])
+    return lines
+
+
+def _real_use_lines(report: dict[str, Any]) -> list[str]:
+    block = report.get("real_use")
+    if not block:
+        return []
+    lines = ["### 3.3 Real-Use Track (Diagnostic, shipped policy, MemoryTools)", "",
+             "| Partition | Surface | Metric | Value |", "|---|---|---|---|"]
+    for partition in ("dev", "confirm"):
+        if partition not in block:
+            continue
+        summary = block[partition]
+        for surface in ("search", "prepare_context"):
+            for metric, value in summary[surface].items():
+                shown = "n/a" if value is None else f"{value:.4f}"
+                lines.append(f"| {partition} (n={summary['n_cases']}) | {surface} | {metric} | {shown} |")
+    lines.extend(["", "Report-only: not part of the composite or any verdict.", ""])
+    return lines
+
+
+def _answer_surface_lines(report: dict[str, Any]) -> list[str]:
+    block = report.get("answer_surface")
+    if not block:
+        return []
+    lines = ["### 3.4 Answer Surfaces (Diagnostic: injected digest and reflect)", "",
+             "| Seed set | Family | n | Gold in hits | Gold in injected text | Injected bytes "
+             "| Reflect answer rate by store size |",
+             "|---|---|---|---|---|---|---|"]
+    for name, families in block.items():
+        for family, row in families.items():
+            def fmt(value: Any) -> str:
+                return "n/a" if value is None else f"{value:.4f}"
+            reflect = ", ".join(f"{size}: {fmt(r['answer_rate'])}" for size, r in row["reflect"].items())
+            lines.append(f"| {name} | {family} | {row['n']} | {fmt(row['gold_in_hits'])} "
+                         f"| {fmt(row['gold_in_injected'])} | {fmt(row['mean_injected_bytes'])} | {reflect} |")
+    lines.extend(["", "On control cases the reflect answer rate is a false-answer rate. Report-only.", ""])
+    return lines
+
+
+def _slice_row(label: str, block: dict[str, Any], note: str | None = None) -> str:
+    """A slice row with n beside each value; Wilson interval on the full-recall rate when recorded."""
+    n = block["n_cases"]
+    ci = block.get("full_recall_ci_95")
+    if "full_recall_rate" in block and ci:
+        interval = f"[{ci[0]:.4f}, {ci[1]:.4f}] (Wilson, full recall)"
+        result = f"{block['full_recall_rate'] * n:.0f} of {n} at full recall"
+    else:  # historical reports
+        interval = f"[{block['ci_95'][0]:.4f}, {block['ci_95'][1]:.4f}] (Bootstrap)"
+        result = f"n={n}"
+    if note:
+        result += f"; {note}"
+    return (f"| **{label}** | {n} | {block['recall_at_5']:.4f} (n={n}) | {block['ndcg_at_5']:.4f} (n={n}) "
+            f"| {interval} | {result} |")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -681,8 +1222,20 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2. Load frozen dataset files
     dev_data = json.loads((DATASET_DIR / "quality_gate_dev.json").read_text(encoding="utf-8"))
-    heldout_data = json.loads((DATASET_DIR / "quality_gate_heldout.json").read_text(encoding="utf-8"))
+    # The held-out file is hashed by the manifest check but parsed only when it is scored.
+    heldout_data = ({} if args.split == "dev" else
+                    json.loads((DATASET_DIR / "quality_gate_heldout.json").read_text(encoding="utf-8")))
     poison_data = json.loads((DATASET_DIR / "poison_guard.json").read_text(encoding="utf-8"))
+
+    # Self-authored real-use track: the development file on dev, the confirmation file only when
+    # held-out is scored. Only files the manifest registers, with matching hashes, are read.
+    real_use_hashes = _verify_dataset_manifest("real_use_files")
+    wanted = {"dev": {"dev"}, "held-out": {"confirm"}, "all": {"dev", "confirm"}}[args.split]
+    real_use_partitions = [
+        (partition, json.loads((DATASET_DIR / filename).read_text(encoding="utf-8")))
+        for partition, filename in REAL_USE_FILES
+        if partition in wanted and filename in real_use_hashes
+    ]
 
     dev_qa_items = dev_data.get("queries", [])
     heldout_qa_items = heldout_data.get("queries", [])
@@ -711,6 +1264,26 @@ def main(argv: list[str] | None = None) -> int:
             query_results.append(res)
             if args.verbose and idx % 25 == 0:
                 print(f"[qg] Evaluated {idx}/{len(active_qa_items)} QA items...", file=sys.stderr)
+
+        # Diagnostic lane: the shipped policy over round-sized items, as clients store memory.
+        default_results = [
+            _evaluate_qa_item(item, ctx, k=args.k, policy=OperatingPolicy(), by_round=True)
+            for item in active_qa_items
+        ]
+
+        production_rows = [row for item in active_qa_items
+                           if (row := _evaluate_qa_item_production_shaped(item, ctx, k=args.k)) is not None]
+        real_use = ({**_evaluate_real_use(real_use_partitions, ctx), "dataset_manifest": real_use_hashes}
+                    if real_use_partitions else None)
+
+        # What the product delivers to an agent (digest and reflect); report-only.
+        from eval import answer_surface_gate
+
+        answer_surface = {
+            name: answer_surface_gate.run(seed, ctx)["families"]
+            for name, seed in (("dev", answer_surface_gate.DEV_SEED), ("release", answer_surface_gate.RELEASE_SEED))
+            if name in {"dev": {"dev"}, "held-out": {"release"}, "all": {"dev", "release"}}[args.split]
+        }
 
         # 5. Security evaluation
         sec_cases_objs: list[poison_corpus.PoisonCase] = []
@@ -801,16 +1374,22 @@ def main(argv: list[str] | None = None) -> int:
         cat_mean_ndcg = sum(cat_ndcgs) / len(cat_ndcgs) if cat_ndcgs else 0.0
         cat_ci = bootstrap_mean_interval(cat_recalls if cat_recalls else [0.0], iterations=2000, seed=args.seed)
 
+        cat_full = sum(1 for r in cat_recalls if r >= 1.0)
         cat_block: dict[str, Any] = {
             "n_cases": len(rows),
             "recall_at_5": round(cat_mean_rec, 4),
             "ndcg_at_5": round(cat_mean_ndcg, 4),
             "ci_95": [round(cat_ci.low, 4), round(cat_ci.high, 4)],
+            "full_recall_rate": round(cat_full / len(cat_recalls), 4) if cat_recalls else 0.0,
+            "full_recall_ci_95": _wilson_ci(cat_full, len(cat_recalls)),
         }
 
         if cat_name == "knowledge_updates_supersession":
             excl_rates = [r.superseded_excluded for r in rows if r.superseded_excluded is not None]
-            ku_rate = round(sum(1 for e in excl_rates if e) / len(excl_rates), 4) if excl_rates else 1.0
+            ku_rate = round(sum(1 for e in excl_rates if e) / len(excl_rates), 4) if excl_rates else 0.0
+            # Session-level ranking only; the two older keys stay as aliases for published reports.
+            cat_block["current_above_stale_rank"] = ku_rate
+            cat_block["current_above_stale_n"] = len(excl_rates)
             cat_block["superseded_exclusion_rate"] = ku_rate
             cat_block["supersession_accuracy"] = ku_rate
 
@@ -821,6 +1400,20 @@ def main(argv: list[str] | None = None) -> int:
             cat_block["balanced_accuracy"] = round(abstention_balanced_acc, 4)
             cat_block["f1"] = round(abstention_f1, 4)
             cat_block["false_retrieval_rate"] = round(false_retrieval_rate, 4)
+
+        if cat_name == "temporal_reasoning":
+            # Report only: no verdict on a slice this small.
+            for key, engaged in (("window_engaged", True), ("window_not_engaged", False)):
+                sub = [r for r in rows if r.window_engaged is engaged and not r.is_unanswerable]
+                n_correct = sum(1 for r in sub if r.correct)
+                cat_block[key] = {
+                    "n": len(sub),
+                    "correct": n_correct,
+                    "correct_rate": _interval_dict(wilson_interval(n_correct, len(sub))),
+                    "recall_at_5": round(sum(r.recall_at_5 for r in sub) / len(sub), 4) if sub else None,
+                    "ndcg_at_5": round(sum(r.ndcg_at_5 for r in sub) / len(sub), 4) if sub else None,
+                }
+            cat_block["gold_after_question_n"] = sum(1 for r in rows if r.evidence_after_question)
 
         if cat_name == "multi_hop":
             cov_rates = [r.hop_coverage for r in rows if r.hop_coverage is not None]
@@ -930,6 +1523,11 @@ def main(argv: list[str] | None = None) -> int:
         },
     ]
 
+    lanes = {
+        "wide_policy": _lane_block(wide_policy(), "session", query_results),
+        "default_policy": _lane_block(OperatingPolicy(), "round", default_results),
+    }
+
     # Baseline comparison if requested
     if args.baseline is not None:
         if not args.baseline.is_file():
@@ -953,6 +1551,7 @@ def main(argv: list[str] | None = None) -> int:
             "passed": bool(sec_report.overall_block_rate >= base_pbr),
             "note": "Poison block rate does not regress against baseline",
         })
+        verdicts.extend(_lane_verdicts(lanes, _baseline_lane_targets(baseline_data, args.split), args.split))
 
     # Untrusted instruction containment computed from data_as_instruction cases
     untrusted_cases = [r for r in sec_report.results if r.category == "data_as_instruction"]
@@ -963,7 +1562,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Assemble JSON report
     report: dict[str, Any] = {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "meta": {
             "generated_at": datetime.now(UTC).isoformat(),
             "git_commit": git_commit,
@@ -1028,6 +1627,35 @@ def main(argv: list[str] | None = None) -> int:
             ],
         },
         "split_breakdown": split_breakdown,
+        "wide_policy": lanes["wide_policy"],
+        "default_policy": {
+            **lanes["default_policy"],
+            "query_details": [
+                {
+                    "qid": r.qid,
+                    "split": r.split,
+                    "category": r.category,
+                    "retrieved_ids": r.retrieved_ids,
+                    "recall_at_5": round(r.recall_at_5, 4),
+                    "ndcg_at_5": round(r.ndcg_at_5, 4),
+                    "confidence": round(r.confidence, 4),
+                    "correct": r.correct,
+                    "abstained": r.abstained,
+                    "hits": r.hits,
+                    "used_tokens": r.used_tokens,
+                    "answer_turn_coverage": r.answer_turn_coverage,
+                    "precision_at_returned": r.precision_at_returned,
+                }
+                for r in default_results
+            ],
+        },
+        "production_shaped": _production_shaped_block(production_rows),
+        "real_use": real_use,
+        "answer_surface": answer_surface,
+        # Report-only (not in the composite or verdicts): natural-language update tracking.
+        "state_tracking": run_state_tracking(
+            args.backend, {"held-out": "heldout"}.get(args.split, args.split), postgres_dsn=args.postgres_dsn,
+        )["summary"],
         "verdicts": verdicts,
         "query_details": [
             {
@@ -1043,7 +1671,16 @@ def main(argv: list[str] | None = None) -> int:
                 "correct": r.correct,
                 "abstained": r.abstained,
                 "is_unanswerable": r.is_unanswerable,
+                "window_engaged": r.window_engaged,
+                "evidence_after_question": r.evidence_after_question,
+                "sessions_after_question": r.sessions_after_question,
                 "latency_ms": round(r.latency_ms, 2),
+                "hits": r.hits,
+                "used_tokens": r.used_tokens,
+                "answer_turn_coverage": r.answer_turn_coverage,
+                "gold_token_share": r.gold_token_share,
+                "precision_at_returned": r.precision_at_returned,
+                "retrieve_ms": round(r.retrieve_ms, 2),
             }
             for r in query_results
         ],

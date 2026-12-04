@@ -148,6 +148,7 @@ from mnemosyne.text import SparseCosine, cosine, tokenize
 from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
     metadata_patch_affects_custody,
+    MEDIA_LINEAGE_KEYS,
     RoutePlan as RoutePlan,
     _EngineCommonMixin,
     _shared_or_copy,
@@ -155,6 +156,8 @@ from mnemosyne._engine_common import (
     add_preference_transition,
     apply_retrieval_access_marks,
     assertion_epistemic_metadata,
+    evidence_hit_text,
+    is_textless_media_without_vector,
     register_entity_transition,
     reinstate_after_erasure,
     relation_closed_with,
@@ -6358,7 +6361,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     ):
                         continue
                     ev_text, ev_privacy = apply_text_redactions(
-                        ev.content or ev.content_pointer or f"{ev.modality} evidence",
+                        evidence_hit_text(ev.content, ev.content_pointer, ev.modality, ev.metadata),
                         ev.access_policy,
                         ev_decision,
                     )
@@ -8399,6 +8402,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 continue
             if is_retired_summary_metadata(ev.metadata):
                 continue
+            if is_textless_media_without_vector(ev.content, ev.modality, ev.metadata):
+                continue
             if not derived_evidence_readable(
                 self,
                 ev,
@@ -8409,7 +8414,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             ):
                 continue
             text, privacy_metadata = apply_text_redactions(
-                ev.content or ev.content_pointer or f"{ev.modality} evidence",
+                evidence_hit_text(ev.content, ev.content_pointer, ev.modality, ev.metadata),
                 ev.access_policy,
                 decision,
             )
@@ -8455,6 +8460,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             }
             if isinstance(ev.metadata.get("media_embedding"), dict):
                 metadata["media_embedding"] = dict(ev.metadata["media_embedding"])
+            metadata.update({key: ev.metadata[key] for key in MEDIA_LINEAGE_KEYS if key in ev.metadata})
             if isinstance(ev.metadata.get("summary"), dict):
                 metadata["summary"] = dict(ev.metadata["summary"])
             if isinstance(ev.metadata.get("lifecycle"), dict):
@@ -8464,6 +8470,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 metadata["earned_autonomy"] = dict(ev.metadata["earned_autonomy"])
             if "birth_groundedness" in ev.metadata:
                 metadata["birth_groundedness"] = ev.metadata["birth_groundedness"]
+            if "document_id" in ev.metadata:
+                metadata["document_id"] = ev.metadata["document_id"]
             hits.append(
                 Hit(
                     id=ev.cid or "",

@@ -1840,7 +1840,7 @@ def test_postgres_cli_ingests_file_with_c2pa_verifier(tmp_path) -> None:
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'asset_sha256': '{asset_hash}'}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a', 'asset_sha256': '{asset_hash}'}}))",
             ]
         ),
         encoding="utf-8",

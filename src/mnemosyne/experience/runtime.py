@@ -160,10 +160,50 @@ def _tool_source_content(event: dict) -> str:
 def calibrate_prediction(prediction: float, state: dict) -> float:
     """Apply the same observed calibration to live and evaluated predictions."""
     policy = state.get("policy", {})
-    row = policy.get("calibration_bins", {}).get(str(min(9, int(prediction * 10))), {})
-    if policy.get("calibration_version") == 2 and row.get("n", 0) >= 20:
-        return (row["successes"] + 1) / (row["n"] + 2)
-    return prediction
+    if policy.get("calibration_version") != 3:
+        return prediction
+    # Count-weighted pool-adjacent-violators keeps a higher raw forecast from calibrating lower.
+    blocks = []
+    for key in range(10):
+        row = policy.get("calibration_bins", {}).get(str(key), {})
+        if row.get("n", 0) >= 1:
+            blocks.append([(row["successes"] + 1) / (row["n"] + 2), row["n"], [key]])
+            while len(blocks) > 1 and blocks[-2][0] > blocks[-1][0]:
+                rate, n, keys = blocks.pop()
+                blocks[-1][0] = (blocks[-1][0] * blocks[-1][1] + rate * n) / (blocks[-1][1] + n)
+                blocks[-1][1] += n
+                blocks[-1][2] += keys
+    applied = {key: rate for rate, n, keys in blocks if n >= 20 for key in keys}
+    index = min(9, int(prediction * 10))
+    if index in applied:
+        return applied[index]
+    lower = max((rate for key, rate in applied.items() if key < index), default=0.0)
+    upper = min((rate for key, rate in applied.items() if key > index), default=1.0)
+    return min(max(prediction, lower), upper)
+
+
+def _calibration_row(state: dict, episode: dict) -> tuple[str, float] | None:
+    """Raw-forecast bin and success of a resolved episode, for the same population X5 judges."""
+    if episode["status"] != "resolved" or episode.get("reward") is None or not episode.get("receipt_ids"):
+        return None
+    receipt = state["receipts"].get(episode["receipt_ids"][-1], {})
+    raw = receipt.get("raw_prediction")
+    policy = receipt.get("effective_policy", {})
+    if raw is None or not policy.get("learning_enabled", True) or policy.get("learning_frozen", False):
+        return None
+    if policy.get("learning_modes", {}).get("metacognition", "active") not in {"active", "shadow"}:
+        return None
+    return str(min(9, int(raw * 10))), (episode["reward"] + 1) / 2
+
+
+def _calibration_bins(state: dict) -> dict:
+    bins = {}
+    for episode in state["episodes"].values():
+        if (row := _calibration_row(state, episode)) is not None:
+            target = bins.setdefault(row[0], {"n": 0, "successes": 0.0})
+            target["n"] += 1
+            target["successes"] += row[1]
+    return bins
 
 
 def _posterior(row: dict | None) -> Posterior:
@@ -306,6 +346,12 @@ class LearningRuntime:
             "task_class_method": TASK_CLASS_METHOD,
             "open_defects": sum(
                 row["status"] != "verified" for row in state["defects"].values()
+            ),
+            "pending_effect_approvals": sorted(
+                row["id"] for row in state["artifacts"].values()
+                if row.get("origin") == "learned" and row.get("gate_passed")
+                and row.get("needs_approval") and not row.get("approved")
+                and row["state"] not in {"retired", "archived", "rejected"}
             ),
         }
 
@@ -622,17 +668,23 @@ class LearningRuntime:
                 ):
                     continue
             component = "skills" if item["kind"] in {"skill", "chunk"} else "lessons"
+            # Verified learned procedures are data-only; serving them unapproved (with their
+            # effects listed) lets them earn outcomes. Activation still needs approval.
+            unapproved = item.get("needs_approval") and not item.get("approved")
             if (
                 not self._enabled(state, component)
-                or item.get("needs_approval")
-                and not item.get("approved")
+                or unapproved
+                and not (item.get("origin") == "learned" and item.get("gate_passed")
+                         and item["state"] != "active")
             ):
                 continue
             if not self._sources_live(tenant_id, item.get("source_cids", []), user_id):
                 continue
-            from .candidates import applies_to
+            from .candidates import applies_to, bound_to_other_workspace
 
             if not applies_to(item, task, task_scope_query):
+                continue
+            if bound_to_other_workspace(item.get("steps", []), workspace):
                 continue
             if item.get("strategy_contract"):
                 from .strategies import strategy_applies, validated_strategy
@@ -1229,6 +1281,10 @@ class LearningRuntime:
                 live_enumeration = {**enumeration, "rows": live_rows, "matched": matched,
                                     "shown": len(live_rows), "truncated": len(live_rows) < matched}
             chosen = [row for row in chosen if self._sources_live(tenant_id, row.get("source_cids", []), user_id)]
+            for row in chosen:
+                if row.get("needs_approval") and not row.get("approved"):
+                    from mnemosyne.skills import effects_of
+                    row.update(effects=effects_of([{"content": row["content"]}], []), effects_need_approval=True)
             extra = supplemental_context or {}
             profiles = {key: [row for row in extra.get("user_model", {}).get(key, []) if current_sources(row)]
                         for key in ("authoritative", "inferred", "support_strategies")}
@@ -1608,6 +1664,22 @@ class LearningRuntime:
                 )
             if replies or episode.get("signals"):
                 self.resolve(tenant_id, episode["id"])
+        # A reply that only restates memory served this turn is an echo, not new evidence:
+        # every sentence's content words lie within one served source, with no negation.
+        echo_sources = set()
+        if assistant_text and receipts:
+            import re
+            from mnemosyne.context_composer import _words
+            served = {cid: _words(source.content) for receipt in receipts
+                      for cid in receipt.get("source_cids", ())
+                      if (source := self.engine.get_evidence(tenant_id, cid)) is not None
+                      and not source.erased and source.user_id == user_id}
+            sentences = [words for part in re.split(r"(?<=[.!?])\s+|\n+", assistant_text)
+                         if (words := _words(part))]
+            matches = [[cid for cid, words in served.items() if sentence <= words] for sentence in sentences]
+            if (matches and all(matches)
+                    and not re.search(r"\b(?:not|no|never)\b|n't\b", assistant_text, re.I)):
+                echo_sources = {cid for match in matches for cid in match}
         cids = []
         turn_workspace = receipts[-1].get("workspace") if receipts else None
         from mnemosyne.context_composer import is_conversational_request
@@ -1673,7 +1745,9 @@ class LearningRuntime:
                             else "self_generated",
                             **({"memory_role": "host_generated"} if host_generated
                                else {"memory_role": "phatic"} if is_low_information_turn(text)
-                               else {"memory_role": "conversational_request"} if is_conv_request else {}),
+                               else {"memory_role": "conversational_request"} if is_conv_request
+                               else {"memory_role": "memory_echo", "echo_of": sorted(echo_sources)}
+                               if actor == "assistant" and echo_sources else {}),
                             **({"workspace": turn_workspace} if turn_workspace else {}),
                             **({"prefix_hash": prefix_hash} if prefix_hash else {}),
                             # The writing client, as metadata only: source_identity is the corroboration root.
@@ -2104,29 +2178,19 @@ class LearningRuntime:
             if episode["learning_collected"]:
                 self._credit(state, episode)
             self._update_goal_state(state, episode)
-            if self._collects(state, "metacognition") and any(
-                signal["kind"] in {"verifier", "tests"} for signal in episode["signals"]
-            ):
-                receipt = (
-                    state["receipts"][episode["receipt_ids"][-1]]
-                    if episode["receipt_ids"]
-                    else {}
-                )
-                raw_prediction = receipt.get("raw_prediction")
-                # Earlier bins mixed calibrated outputs with raw inputs. Those
-                # observations cannot be inverted, so rebuild from new receipts.
-                if raw_prediction is not None:
-                    if state["policy"].get("calibration_version") != 2:
-                        state["policy"]["calibration_bins"] = {}
-                        state["policy"]["calibration_version"] = 2
-                    bin_key = str(min(9, int(raw_prediction * 10)))
-                    calibration = (
-                        state["policy"]
-                        .setdefault("calibration_bins", {})
-                        .setdefault(bin_key, {"n": 0, "successes": 0.0})
+            if self._collects(state, "metacognition") and (
+                observed := _calibration_row(state, episode)
+            ) is not None:
+                if state["policy"].get("calibration_version") != 3 or "calibration_bins" not in state["policy"]:
+                    # Older or erased bins are rebuilt from retained raw forecasts, this episode included.
+                    state["policy"]["calibration_bins"] = _calibration_bins(state)
+                    state["policy"]["calibration_version"] = 3
+                else:
+                    calibration = state["policy"]["calibration_bins"].setdefault(
+                        observed[0], {"n": 0, "successes": 0.0}
                     )
                     calibration["n"] += 1
-                    calibration["successes"] += (outcome + 1) / 2
+                    calibration["successes"] += observed[1]
             if self._enabled(state, "skills"):
                 for receipt_id in episode["receipt_ids"]:
                     for item in state["receipts"][receipt_id]["items"]:
@@ -2246,8 +2310,16 @@ class LearningRuntime:
                 return {"reprocessed": 0, "episode_ids": []}
             # Credit is derived, not new evidence. Retract only affected tasks;
             # unrelated learned utility retains its original audited increments.
-            state["credit"] = {key: row for key, row in state["credit"].items()
-                               if row["task_class"] not in tasks}
+            # Pool credit carries the pool label, so match on its episode's class.
+            # Pooled contingencies elsewhere counted these classes' trials, so they go too.
+            touched = {(item["kind"], item["item_id"], item["revision"])
+                       for receipt in state["receipts"].values() if receipt["task_class"] in tasks
+                       for item in [*receipt["items"], *receipt.get("eligible_targets", [])]}
+            retracted = {key: row for key, row in state["credit"].items()
+                         if state["episodes"].get(row["episode_id"], {}).get("task_class", row["task_class"]) in tasks
+                         or row.get("contingency_scope") == "pooled"
+                         and (row["target_kind"], row["target_id"], row["revision"]) in touched}
+            state["credit"] = {key: row for key, row in state["credit"].items() if key not in retracted}
             affected_stats = {stat_key("class", task, 1, task) for task in tasks}
             for receipt in state["receipts"].values():
                 if receipt["task_class"] in tasks:
@@ -2260,6 +2332,11 @@ class LearningRuntime:
                 for row in state["artifacts"].values() if row["task_class"] in tasks
             )
             state["stats"] = {key: row for key, row in state["stats"].items() if key not in affected_stats}
+            for row in retracted.values():
+                # Rows outside the rebuilt classes keep their counts; only the retracted utility resets.
+                kept = state["stats"].get(stat_key(row["target_kind"], row["target_id"], row["revision"], row["task_class"]))
+                if kept is not None and row["task_class"] not in tasks:
+                    kept["utility"] = 1.0
             for episode in sorted(state["episodes"].values(), key=lambda row: (row["created_at"], row["id"])):
                 if (episode["task_class"] in tasks and episode["status"] == "resolved"
                         and episode.get("learning_collected", True)):
@@ -2269,24 +2346,8 @@ class LearningRuntime:
             for key in ("routes", "route_daily"):
                 for task in tasks:
                     state["policy"].get(key, {}).pop(task, None)
-            bins = {}
-            for episode in state["episodes"].values():
-                if episode["status"] != "resolved" or not any(
-                    item["kind"] in {"verifier", "tests"} for item in episode["signals"]
-                ) or not episode.get("receipt_ids"):
-                    continue
-                receipt = state["receipts"][episode["receipt_ids"][-1]]
-                raw = receipt.get("raw_prediction")
-                policy = receipt.get("effective_policy", {})
-                if raw is None or not policy.get("learning_enabled", True) or policy.get("learning_frozen", False):
-                    continue
-                if policy.get("learning_modes", {}).get("metacognition", "active") not in {"active", "shadow"}:
-                    continue
-                row = bins.setdefault(str(min(9, int(raw * 10))), {"n": 0, "successes": 0.0})
-                row["n"] += 1
-                row["successes"] += (episode["reward"] + 1) / 2
-            state["policy"]["calibration_bins"] = bins
-            state["policy"]["calibration_version"] = 2
+            state["policy"]["calibration_bins"] = _calibration_bins(state)
+            state["policy"]["calibration_version"] = 3
             for key in ("policy_outcomes", "policy_replay_pairs"):
                 values = state["policy"].get(key)
                 if isinstance(values, list):
@@ -2320,7 +2381,7 @@ class LearningRuntime:
             )
 
     def _credit(self, state: dict, episode: dict, *, rebuild: bool = False) -> None:
-        from .utility import applied_target, randomized_opportunity
+        from .utility import POOL_PREFIX, applied_target, pool_task_class, pooled_randomized_counts, randomized_opportunity
         task, outcome = episode["task_class"], episode["reward"]
         probability = (outcome + 1) / 2
         receipts = [state["receipts"][key] for key in episode["receipt_ids"]]
@@ -2379,6 +2440,11 @@ class LearningRuntime:
             row[prefix + "_successes"] += target_probability
             if comparable:
                 if opportunity:
+                    # Cross-class pooling needs rows randomized at one propensity.
+                    fresh = not (row.get("randomized_served_n") or row.get("randomized_control_n"))
+                    row["randomized_propensity"] = (
+                        opportunity["propensity"]
+                        if fresh or row.get("randomized_propensity") == opportunity["propensity"] else None)
                     row["randomized_" + prefix + "_n"] = row.get("randomized_" + prefix + "_n", 0) + 1
                     row["randomized_" + prefix + "_successes"] = row.get("randomized_" + prefix + "_successes", 0.0) + target_probability
                     row[prefix + "_ipw_n"] = row.get(prefix + "_ipw_n", 0.0) + opportunity["inverse_propensity"]
@@ -2402,11 +2468,19 @@ class LearningRuntime:
                 row.update(posterior.to_dict())
             comparison_prefix = "randomized_"
             minimum = max(8, getattr(self.engine.policy, "learning_contingency_min_samples", 8))
+            ledger, scope = row, "class"
+            if (kind == "item" and applied and comparable and not rebuild
+                    and min(row.get("randomized_served_n", 0), row.get("randomized_control_n", 0)) < minimum):
+                # Too few randomized trials in this exact class: pool the same
+                # item across classes, at this episode's propensity only.
+                ledger = {"randomized_" + field: value for field, value in pooled_randomized_counts(
+                    state, kind, target, revision, opportunity["propensity"]).items()}
+                scope = "pooled"
             lower = contingency_lower_bound(
-                row.get(comparison_prefix + "served_successes", 0),
-                row.get(comparison_prefix + "served_n", 0),
-                row.get(comparison_prefix + "control_successes", 0),
-                row.get(comparison_prefix + "control_n", 0),
+                ledger.get(comparison_prefix + "served_successes", 0),
+                ledger.get(comparison_prefix + "served_n", 0),
+                ledger.get(comparison_prefix + "control_successes", 0),
+                ledger.get(comparison_prefix + "control_n", 0),
                 minimum=minimum,
             )
             direction = "beneficial"
@@ -2415,10 +2489,10 @@ class LearningRuntime:
                 # Requiring prior benefit before reducing utility otherwise
                 # leaves a consistently harmful memory permanently neutral.
                 harmful = contingency_lower_bound(
-                    row.get(comparison_prefix + "control_successes", 0),
-                    row.get(comparison_prefix + "control_n", 0),
-                    row.get(comparison_prefix + "served_successes", 0),
-                    row.get(comparison_prefix + "served_n", 0), minimum=minimum)
+                    ledger.get(comparison_prefix + "control_successes", 0),
+                    ledger.get(comparison_prefix + "control_n", 0),
+                    ledger.get(comparison_prefix + "served_successes", 0),
+                    ledger.get(comparison_prefix + "served_n", 0), minimum=minimum)
                 if harmful is not None and harmful > 0:
                     lower, direction = harmful, "harmful"
             if rebuild or not applied or not comparable or lower is None or lower <= 0:
@@ -2492,6 +2566,7 @@ class LearningRuntime:
                         if credit["target_id"] == target
                         and credit["target_kind"] == kind
                         and credit["task_class"] != task
+                        and not credit["task_class"].startswith(POOL_PREFIX)
                     ),
                     verified_failure=verified_outcome is not None and verified_outcome < 0,
                 )
@@ -2511,7 +2586,7 @@ class LearningRuntime:
                     and prior.get("resolved_at", "")[:10] == day
                 )
                 remaining = max(0.0, 0.10 - used_budget)
-                step = max(-remaining, min(remaining, step))
+                raw_step, step = step, max(-remaining, min(remaining, step))
             if self._collects(state, "three_factor"):
                 row["utility"] = max(0.8, min(1.2, old_utility + step))
             for route in served.get("routes", []):
@@ -2534,13 +2609,36 @@ class LearningRuntime:
                 "step": row["utility"] - old_utility,
                 "contingency_lb": lower,
                 "contingency_direction": direction,
-                "served_n": row.get(comparison_prefix + "served_n", 0),
-                "control_n": row.get(comparison_prefix + "control_n", 0),
-                "served_successes": row.get(comparison_prefix + "served_successes", 0),
-                "control_successes": row.get(comparison_prefix + "control_successes", 0),
-                "evidence_version": 4,
+                "served_n": ledger.get(comparison_prefix + "served_n", 0),
+                "control_n": ledger.get(comparison_prefix + "control_n", 0),
+                "served_successes": ledger.get(comparison_prefix + "served_successes", 0),
+                "control_successes": ledger.get(comparison_prefix + "control_successes", 0),
+                "evidence_version": 5,
+                "contingency_scope": scope,
                 "propensity": opportunity["propensity"] if opportunity else None,
             }
+            if kind == "item":
+                # Also credit the user's pool, gated on cross-class randomized
+                # counts, so other wordings of the request can use this outcome.
+                pool = pool_task_class(episode.get("user_id"))
+                pooled = pooled_randomized_counts(state, kind, target, revision, opportunity["propensity"])
+                arms = ("control", "served") if direction == "harmful" else ("served", "control")
+                pool_lower = contingency_lower_bound(
+                    pooled[arms[0] + "_successes"], pooled[arms[0] + "_n"],
+                    pooled[arms[1] + "_successes"], pooled[arms[1] + "_n"], minimum=minimum)
+                if pool_lower is not None and pool_lower > 0:
+                    pool_row = state["stats"].setdefault(
+                        stat_key(kind, target, revision, pool),
+                        {**Posterior().to_dict(), "utility": 1.0, "importance": 0.0})
+                    pool_old = pool_row["utility"]
+                    pool_remaining = max(0.0, remaining - abs(row["utility"] - old_utility))
+                    if self._collects(state, "three_factor"):
+                        pool_row["utility"] = max(0.8, min(1.2, pool_old + max(-pool_remaining, min(pool_remaining, raw_step))))
+                    state["credit"][digest([episode["id"], kind, target, revision, pool])] = {
+                        **state["credit"][credit_id], **pooled, "task_class": pool,
+                        "step": pool_row["utility"] - pool_old, "contingency_lb": pool_lower,
+                        "contingency_scope": "pooled", "evidence_version": 5,
+                    }
             artifact = state["artifacts"].get(target)
             if (
                 artifact
@@ -3029,6 +3127,19 @@ class LearningRuntime:
         self._sync_library_revision_states(tenant_id)
         return result
 
+    def approve_artifact_effects(self, tenant_id: str, target: str) -> dict:
+        """Operator approval for a learned artifact's effects; audited like every policy change."""
+        def change(state):
+            artifact = state["artifacts"].get(target)
+            if artifact is None or artifact.get("origin") != "learned":
+                raise ValueError("learned artifact not found")
+            if artifact["state"] in {"retired", "archived", "rejected"}:
+                raise ValueError("terminal revisions cannot be approved")
+            artifact["approved"] = True
+            return artifact
+
+        return self.writer.apply(tenant_id, "approve_effects", change)
+
     def pin(self, tenant_id: str, target: str, pinned: bool = True) -> dict:
         def change(state):
             state["artifacts"][target]["pinned"] = bool(pinned)
@@ -3202,17 +3313,25 @@ class LearningRuntime:
                     credit["task_class"],
                 )
                 row = state["stats"].get(key)
+                ledger = row
+                if credit.get("contingency_scope") == "pooled":
+                    from .utility import pooled_randomized_counts
+                    ledger = {"randomized_" + field: value for field, value in pooled_randomized_counts(
+                        state, credit["target_kind"], credit["target_id"], credit["revision"],
+                        credit.get("propensity")).items()}
                 # Same randomized counts and direction as _credit; the row keeps its issue-time fields.
                 arms = ("control", "served") if credit.get("contingency_direction") == "harmful" else ("served", "control")
                 bound = (
-                    contingency_lower_bound(*(row.get("randomized_" + arm + field, 0)
+                    contingency_lower_bound(*(ledger.get("randomized_" + arm + field, 0)
                                               for arm in arms for field in ("_successes", "_n")))
-                    if row
+                    if ledger
                     else None
                 )
                 if bound is None or bound <= 0:
                     del state["credit"][credit_id]
                     continue
+                # Pool rows hold utility only; rebuilt episodes never write them.
+                row = state["stats"].setdefault(key, {**Posterior().to_dict(), "utility": 1.0, "importance": 0.0})
                 row["utility"] = max(
                     0.8, min(1.2, row.get("utility", 1) + credit.get("step", 0))
                 )

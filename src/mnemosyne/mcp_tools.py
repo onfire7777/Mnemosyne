@@ -19,10 +19,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
+import mimetypes
+import os
 from collections import defaultdict
 from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal, assert_never
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -44,7 +48,7 @@ from mnemosyne.ids import canonical_json, evidence_cid, new_id, stable_uuid
 from mnemosyne.ingestion import IngestRequest, IngestionPipeline
 from mnemosyne.gate import Candidate, GATING_CASE_ORIGINS, PromotionGate, RegressionCase
 from mnemosyne.learning import LearningSystem, Trajectory, counterfactual_replay_score
-from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit
+from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, ensure_file_within_limit
 from mnemosyne.models import Assertion, Evidence, Preference, Relation, parse_dt
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.parametric import ParametricTier, protected_suite_is_gating, protected_suite_report
@@ -278,6 +282,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
             "source_type",
             "content",
             "data",
+            "path",
             "media_type",
             "modality",
             "signed_provenance",
@@ -809,7 +814,7 @@ TOOL_SPEC.extend([
     {'name': 'learning_rollback', 'description': 'Rollback one auditable learning change as operator.', 'arguments': ['tenant_id', 'audit_id']},
     {'name': 'learning_pause', 'description': 'Pause tenant learning as operator.', 'arguments': ['tenant_id']},
     {'name': 'learning_resume', 'description': 'Resume tenant learning after all defects are verified.', 'arguments': ['tenant_id']},
-    {'name': 'learning_pin', 'description': 'Pin an artifact with operator authority.', 'arguments': ['tenant_id', 'target']},
+    {'name': 'learning_pin', 'description': 'Pin an artifact with operator authority; approve_effects also approves a learned artifact\'s effects so it may activate.', 'arguments': ['tenant_id', 'target']},
     {'name': 'learning_lock', 'description': 'Lock an artifact with operator authority.', 'arguments': ['tenant_id', 'target']},
     {'name': 'learning_mode', 'description': 'Change one learning component mode with operator authority.', 'arguments': ['tenant_id', 'component', 'mode']},
     {'name': 'learning_defects', 'description': 'List release-blocking learning defects as operator.', 'arguments': ['tenant_id']},
@@ -822,6 +827,9 @@ TOOL_SPEC.extend([
 ])
 
 class MemoryTools:
+    # set only by local stdio servers: lets ingest read a file by path
+    local_file_ingest: bool = False
+
     def __init__(
         self,
         engine: LocalMemoryEngine,
@@ -1327,6 +1335,73 @@ class MemoryTools:
             trust_tier=trust_tier,
             access_policy={"tenant": tenant_id},
         )
+        cid, created, idempotent, formation = self._capture_evidence(
+            evidence, branch, session_id, session_identity
+        )
+
+        working_item_id: str | None = None
+        if mirror_turn:
+            if not isinstance(session_identity, SessionIdentity):
+                raise PermissionError("working memory turn mirroring requires verified session identity")
+            target_session = session_id or session_identity.session_id
+            if not target_session or session_identity.session_id != target_session:
+                raise PermissionError("working memory turn mirroring session mismatch")
+            if session_identity.tenant_id != tenant_id:
+                raise PermissionError("working memory turn mirroring tenant mismatch")
+
+            turn_created = datetime.now(UTC)
+            if idempotent:
+                active_working = self.engine.list_working(tenant_id, target_session, as_of=turn_created)
+                matching = [
+                    it for it in active_working
+                    if cid in it.evidence_ids and it.kind == "conversation_turn"
+                    and getattr(it, "status", "active") == "active"
+                ]
+                if matching:
+                    working_item_id = matching[0].item_id
+
+            if working_item_id is None:
+                working_item = WorkingMemoryItem(
+                    item_id=new_id(),
+                    tenant_id=tenant_id,
+                    session_id=target_session,
+                    user_id=user_id,
+                    agent_id=session_identity.agent_id or actor,
+                    kind="conversation_turn",
+                    task_id=str((metadata or {}).get("task_id", "conversation")),
+                    content=content,
+                    created_at=turn_created,
+                    expires_at=turn_created + timedelta(seconds=3600),
+                    evidence_ids=[cid],
+                    trust_tier=trust_tier,
+                    access_policy={"tenant": tenant_id},
+                    metadata={"branch": branch, "actor": actor, "source_type": source_type},
+                    salience=0.5,
+                )
+                self.engine.put_working(working_item)
+                working_item_id = working_item.item_id
+
+        return {
+            "cid": cid,
+            "branch": branch,
+            "created": created,
+            "idempotent": idempotent,
+            "working_item_id": working_item_id,
+            "memory_formation": formation,
+        }
+
+    def _capture_evidence(
+        self,
+        evidence: Evidence,
+        branch: str,
+        session_id: str | None,
+        session_identity: SessionIdentity | None,
+    ) -> tuple[str, bool, bool, Any]:
+        """Store a built Evidence and run memory formation, as `capture` does after its checks.
+
+        Separate so an offline replay can store a pre-dated Evidence through the same path."""
+        tenant_id, user_id, actor = evidence.tenant_id, evidence.user_id, evidence.actor
+        source_type, content = evidence.source_type, evidence.content
         # `append_evidence` returns a cid even when it stores nothing. An
         # erased-replay block and a self-generation budget deferral both hand
         # back the expected cid and leave no live row; `get_evidence` hides
@@ -1389,57 +1464,7 @@ class MemoryTools:
                 agent_id=session_identity.agent_id if session_identity else "codex",
                 session_id=session_id,
             )
-
-        working_item_id: str | None = None
-        if mirror_turn:
-            if not isinstance(session_identity, SessionIdentity):
-                raise PermissionError("working memory turn mirroring requires verified session identity")
-            target_session = session_id or session_identity.session_id
-            if not target_session or session_identity.session_id != target_session:
-                raise PermissionError("working memory turn mirroring session mismatch")
-            if session_identity.tenant_id != tenant_id:
-                raise PermissionError("working memory turn mirroring tenant mismatch")
-
-            turn_created = datetime.now(UTC)
-            if idempotent:
-                active_working = self.engine.list_working(tenant_id, target_session, as_of=turn_created)
-                matching = [
-                    it for it in active_working
-                    if cid in it.evidence_ids and it.kind == "conversation_turn"
-                    and getattr(it, "status", "active") == "active"
-                ]
-                if matching:
-                    working_item_id = matching[0].item_id
-
-            if working_item_id is None:
-                working_item = WorkingMemoryItem(
-                    item_id=new_id(),
-                    tenant_id=tenant_id,
-                    session_id=target_session,
-                    user_id=user_id,
-                    agent_id=session_identity.agent_id or actor,
-                    kind="conversation_turn",
-                    task_id=str((metadata or {}).get("task_id", "conversation")),
-                    content=content,
-                    created_at=turn_created,
-                    expires_at=turn_created + timedelta(seconds=3600),
-                    evidence_ids=[cid],
-                    trust_tier=trust_tier,
-                    access_policy={"tenant": tenant_id},
-                    metadata={"branch": branch, "actor": actor, "source_type": source_type},
-                    salience=0.5,
-                )
-                self.engine.put_working(working_item)
-                working_item_id = working_item.item_id
-
-        return {
-            "cid": cid,
-            "branch": branch,
-            "created": created,
-            "idempotent": idempotent,
-            "working_item_id": working_item_id,
-            "memory_formation": formation,
-        }
+        return cid, created, idempotent, formation
 
     def ingest(
         self,
@@ -1459,8 +1484,20 @@ class MemoryTools:
         capability_tags: list[str] | None = None,
         sensitivity: int = 0,
         session_identity: SessionIdentity | None = None,
+        path: str | None = None,
     ) -> dict[str, Any]:
         self._deny_reader("ingest", session_identity)
+        if path is not None:
+            if data is not None or content is not None:
+                raise ValueError("ingest takes one of path, data or content")
+            resolved = self._local_ingest_path(path)
+            data = resolved.read_bytes()
+            if media_type == "text/plain" and modality == "text":
+                media_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+                major = media_type.split("/", 1)[0]
+                modality = major if major in {"image", "audio", "video"} else "binary"
+            # the file name only: the absolute path stays out of stored evidence
+            source_identity = source_identity or f"file:{resolved.name}"
         if isinstance(data, str):
             max_bytes = getattr(self.ingestion, "max_ingest_bytes", DEFAULT_MAX_INGEST_BYTES)
             try:
@@ -1505,6 +1542,28 @@ class MemoryTools:
         if result["created"]:
             self._index_later(tenant_id, branch, user_id)
         return result
+
+    def _local_ingest_path(self, path: str) -> Path:
+        if not self.local_file_ingest:
+            raise PermissionError("path ingest is only available on local stdio servers")
+        resolved = Path(path).expanduser().resolve(strict=True)  # symlinks followed before the root check
+        configured = os.environ.get("MNEMOSYNE_INGEST_ROOTS")
+        roots = (
+            [Path(item).expanduser() for item in configured.split(os.pathsep) if item]
+            if configured
+            else [Path.home() / name for name in ("Desktop", "Downloads", "Documents", "Pictures")]
+        )
+        root = next((r.resolve() for r in roots if r.exists() and resolved.is_relative_to(r.resolve())), None)
+        if root is None:
+            raise PermissionError("path is outside the allowed ingest roots (MNEMOSYNE_INGEST_ROOTS)")
+        if any(part.startswith(".") for part in resolved.relative_to(root).parts) or not resolved.is_file():
+            raise PermissionError("path must be a regular file outside hidden directories")
+        ensure_file_within_limit(
+            str(resolved),
+            limit=getattr(self.ingestion, "max_ingest_bytes", DEFAULT_MAX_INGEST_BYTES),
+            label="ingest file",
+        )
+        return resolved
 
     def residency_policy(self) -> dict[str, object]:
         return self.ingestion.residency_policy()
@@ -4613,8 +4672,9 @@ class MemoryTools:
             try:
                 from mnemosyne.mental_models import MentalModelService
 
-                raw_models = MentalModelService(engine).list(read_ctx)
+                raw_models = MentalModelService(engine).deliverable(read_ctx)
             except Exception:
+                logging.getLogger(__name__).warning("mental model delivery failed", exc_info=True)
                 raw_models = []
             cand_models: list[dict[str, Any]] = []
             model_texts: list[str] = []
@@ -5200,8 +5260,11 @@ class MemoryTools:
         return self._learning_runtime().resume(tenant_id)
 
     def learning_pin(self, tenant_id: str, target: str, pinned: bool = True,
-                     role: WriteRole = "reader", source_trust_tier: int = 1) -> dict[str, Any]:
+                     role: WriteRole = "reader", source_trust_tier: int = 1,
+                     approve_effects: bool = False) -> dict[str, Any]:
         self._learning_access("learning_pin", role, source_trust_tier, administrative=True)
+        if approve_effects:
+            self._learning_runtime().approve_artifact_effects(tenant_id, target)
         return self._learning_runtime().pin(tenant_id, target, pinned)
 
     def learning_lock(self, tenant_id: str, target: str, locked: bool = True,
@@ -5401,6 +5464,7 @@ class MemoryTools:
             except Exception:
                 continue
             skills.sources_read(row["skill_id"], row["revision"], cids)
+            self._forget_older_skill_memory(skills, row, where, "source_cids")
         for row in skills.unread_passages():
             where = json.loads(row["memory"])
             try:
@@ -5412,6 +5476,10 @@ class MemoryTools:
             except Exception:  # noqa: BLE001 - the next skill call tries again
                 continue
             skills.passages_read(row["skill_id"], row["revision"], cids)
+            # a book's passages are its source custody; ingesting units twice duplicates every hit
+            skills.sources_read(row["skill_id"], row["revision"], cids)
+            self._forget_older_skill_memory(skills, row, where, "passages")
+            self._forget_older_skill_memory(skills, row, where, "source_cids")
         for row in skills.unremembered():
             where = json.loads(row["memory"])
             try:
@@ -5428,6 +5496,11 @@ class MemoryTools:
                 unshared = {**old, **{key: [cid for cid in old.get(key, []) if cid not in live_cids]
                                     for key in ("cids", "passages", "source_cids")}}
                 self._forget_skill_memory(unshared)
+
+    def _forget_older_skill_memory(self, skills: Any, row: dict[str, Any], where: dict[str, Any], key: str) -> None:
+        """An edited skill's superseded text leaves memory; a cid another revision still lists stays."""
+        doomed, live = skills.release_older(row["skill_id"], row["revision"], key)
+        self._forget_skill_memory({"tenant": where["tenant"], key: sorted(set(doomed) - live)})
 
     def _forget_skill_memory(self, where: dict[str, Any]) -> None:
         for cid in [*(where.get("cids") or []), *(where.get("passages") or []), *(where.get("source_cids") or [])]:
@@ -5574,8 +5647,7 @@ class MemoryTools:
         return bool(cids)
 
     def lesson_search(self, signature: str, tenant_id: str | None = None, status: str | None = None,
-                      user_id: str | None = None, role: WriteRole = "reader") -> dict[str, Any]:
-        query = signature.lower()
+                      user_id: str | None = None, role: WriteRole = "reader", limit: int = 10) -> dict[str, Any]:
         lessons = []
         for lesson in self.learning.lessons.values():
             if tenant_id and lesson.tenant_id != tenant_id:
@@ -5584,14 +5656,11 @@ class MemoryTools:
                 continue
             if not self._learning_record_readable(lesson, self._read_context(lesson.tenant_id, user_id=user_id, role=role)):
                 continue
-            haystack = f"{lesson.failure_signature} {lesson.content}".lower()
-            if query in haystack:
-                lessons.append(lesson.to_dict())
-        return {"lessons": lessons}
+            lessons.append(lesson)
+        return {"lessons": self._rank_learning(signature, lessons, lambda r: f"{r.failure_signature} {r.content}", limit)}
 
     def procedure_search(self, query: str, tenant_id: str | None = None, status: str | None = None,
-                         user_id: str | None = None, role: WriteRole = "reader") -> dict[str, Any]:
-        needle = query.lower()
+                         user_id: str | None = None, role: WriteRole = "reader", limit: int = 10) -> dict[str, Any]:
         procedures = []
         for procedure in self.learning.procedures.values():
             if tenant_id and procedure.tenant_id != tenant_id:
@@ -5600,10 +5669,26 @@ class MemoryTools:
                 continue
             if not self._learning_record_readable(procedure, self._read_context(procedure.tenant_id, user_id=user_id, role=role)):
                 continue
-            haystack = f"{procedure.name} {procedure.body} {procedure.signature}".lower()
-            if needle in haystack:
-                procedures.append(procedure.to_dict())
-        return {"procedures": procedures}
+            procedures.append(procedure)
+        return {"procedures": self._rank_learning(query, procedures, lambda r: f"{r.name} {r.body} {r.signature}", limit)}
+
+    @staticmethod
+    def _rank_learning(query: str, records: list[Any], text: Any, limit: int) -> list[dict[str, Any]]:
+        """Readable records ranked by words, so a reworded query still finds them; an exact phrase ranks first."""
+        import re
+
+        from mnemosyne.passages import PassageIndex
+        from mnemosyne.skills import STOPWORDS
+
+        q = query.lower().strip()
+        if not q:  # an empty query lists every readable record, as before
+            return [record.to_dict() for record in records]
+        docs = tuple(text(record).lower() for record in records)
+        words = " ".join(w for w in re.findall(r"\w+", q) if w not in STOPWORDS)
+        bm25 = PassageIndex(docs).scores(words) if words and docs else {}
+        scored = [(1e6 * (q in doc) + bm25.get(i, 0.0), i) for i, doc in enumerate(docs)]
+        ranked = [records[i].to_dict() for score, i in sorted(scored, key=lambda p: (-p[0], p[1])) if score > 0]
+        return ranked[: max(1, min(int(limit), 50))]
 
     def procedure_rollback(self, procedure_id: str, role: WriteRole, source_trust_tier: int) -> dict[str, Any]:
         decision = self._authorize(

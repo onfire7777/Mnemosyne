@@ -9,6 +9,8 @@ are delivered (#202/#205), development-only and PROPOSED. Earlier status
 paragraphs below are historical snapshots. Protected QA, official benchmarks,
 provider evidence, physical 8 GiB acceptance, REPRO-002 and publication remain
 open; development fixtures do not close those gates.
+`eval/public/` now lives in the sibling Mnemetric repository (see
+`docs/benchmark/MNEMETRIC-REPOSITORY.md`); no BEAM or MemoryAgentBench score exists.
 
 ## Goal: prove Mnemosyne's results credibly, and build the field's neutral memory-benchmark leaderboard
 

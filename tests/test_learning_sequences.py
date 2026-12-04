@@ -120,7 +120,8 @@ def test_forgetting_a_candidate_only_note_keeps_other_learning():
             trust_tier=1, access_policy={"tenant": "t", "allow_principals": ["u"]}))
 
     used = note("The deploy command for the billing service is make ship-billing.")
-    other = note("My favourite pizza topping is mushrooms.")
+    # Retrieved through the identifier's sub-terms, but shares no whole word with the query, so never delivered.
+    other = note("Ask ops about the billing-service.")
     query = "what is the deploy command for the billing service"
     for index in range(60):
         context = runtime.prepare_context("t", "u", f"s{index}", query)

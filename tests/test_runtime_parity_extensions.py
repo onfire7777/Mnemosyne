@@ -598,7 +598,7 @@ def test_c2pa_tool_verifier_trusts_configured_issuer_and_quarantines_failures(tm
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'asset_sha256': '{asset_hash}'}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a', 'asset_sha256': '{asset_hash}'}}))",
             ]
         ),
         encoding="utf-8",
@@ -657,7 +657,7 @@ def test_c2pa_tool_verifier_enforces_required_trusted_issuer_policy(tmp_path) ->
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-b', 'asset_sha256': '{asset_hash}'}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-b', 'signer': 'issuer-b', 'asset_sha256': '{asset_hash}'}}))",
             ]
         ),
         encoding="utf-8",
@@ -700,7 +700,7 @@ def test_c2pa_tool_verifier_enforces_certificate_root_policy(tmp_path) -> None:
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'asset_sha256': '{asset_hash}', 'certificate_chain': [{{'root_fingerprint': '{trusted_root}'}}]}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a', 'asset_sha256': '{asset_hash}', 'certificate_chain': [{{'root_fingerprint': '{trusted_root}'}}]}}))",
             ]
         ),
         encoding="utf-8",
@@ -748,7 +748,7 @@ def test_c2pa_tool_verifier_requires_explicit_root_only_policy(tmp_path) -> None
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'asset_sha256': '{asset_hash}', 'certificate_chain': [{{'root_fingerprint': '{trusted_root}'}}]}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a', 'asset_sha256': '{asset_hash}', 'certificate_chain': [{{'root_fingerprint': '{trusted_root}'}}]}}))",
             ]
         ),
         encoding="utf-8",
@@ -790,7 +790,7 @@ def test_c2pa_tool_verifier_enforces_scoped_trust_policy(tmp_path) -> None:
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-b', 'asset_sha256': '{asset_hash}'}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-b', 'signer': 'issuer-b', 'asset_sha256': '{asset_hash}'}}))",
             ]
         ),
         encoding="utf-8",
@@ -870,7 +870,7 @@ def test_c2pa_tool_verifier_quarantines_asset_hash_mismatch(tmp_path) -> None:
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'asset_sha256': '{wrong_hash}'}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a', 'asset_sha256': '{wrong_hash}'}}))",
             ]
         ),
         encoding="utf-8",
@@ -900,7 +900,7 @@ def test_c2pa_tool_verifier_quarantines_unbound_reports(tmp_path) -> None:
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                "print(json.dumps({'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a'}))",
+                "print(json.dumps({'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a'}))",
             ]
         ),
         encoding="utf-8",

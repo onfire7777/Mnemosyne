@@ -27,6 +27,7 @@ def _strip_nondeterministic_fields(report: dict) -> dict:
     meta.pop("runtime_seconds", None)
     for query in cleaned.get("query_details", []):
         query.pop("latency_ms", None)
+        query.pop("retrieve_ms", None)
     return cleaned
 
 

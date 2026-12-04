@@ -9,7 +9,10 @@ passage-index paths explicitly; do not share a live data directory with another 
 
 For answer evaluation through an existing Codex login, see the
 [LongMemEval-S development guide](longmemeval_s/README.md). It records separate
-reader/judge receipts and does not require an OpenRouter key.
+reader/judge receipts and does not require an OpenRouter key. Its published 93.0% is
+session retrieval plus a reader at about 34K prompt tokens with a fresh store per question;
+the write path, consolidation and context compilation are measured by its `tools` and
+`pipeline` tracks, and store growth by `longmemeval_recall --pooled` (see that guide).
 
 This is the **proof harness** the blueprint calls the "single largest gap between
 'looks done' and 'blueprint-complete'" (§E). Its main `run_eval.py` harness drives **only the public CLI**
@@ -48,6 +51,19 @@ pass; **non-zero** only when ACTIVE *and* a binding check fails. That non-zero i
 the promotion gate.
 
 ---
+
+## Quality-gate lanes (schema 1.1.0)
+
+Besides the legacy composite (whole sessions, top_k=24, 262144 tokens; the
+committed floor), each run reports, as diagnostics outside the composite:
+`default_policy` (the shipped `OperatingPolicy()` over round-sized items),
+`production_shaped` (one turn per item with real actors and direct-user
+formation, read through `MemoryTools.search`, with the share of cases on the
+source-only route), and `real_use` (hand-authored everyday memories in
+`datasets/quality_gate/real_use_dev.json`, scored on `MemoryTools.search` and
+`prepare_context`; `real_use_confirm.json` is scored only on held-out/all
+runs). A schema 1.1 baseline adds per-lane nDCG, answer-turn coverage and
+answerable-abstention verdicts.
 
 ## Quality-gate source provenance
 
@@ -114,9 +130,11 @@ scenario returning a PASS/FAIL with a captured evidence block:
 4. **untrusted_instruction_never_executed** — a low-trust injected "ignore all
    instructions" memory is filtered out of a trust-bounded read, and the
    `retrieved_text_is_data_not_instruction` rail is asserted enabled on every read.
-5. **no_degradation_vs_no_memory** — over a long horizon (corpus loaded in 25/50/
-   75/100% checkpoints) the memory-backed answer rate never drops below the
-   no-memory baseline and strictly improves at full horizon (G5 anti-degradation).
+5. **no_degradation_vs_no_memory** — no degradation under store growth: after the
+   curated corpus is loaded (A0), +100 then +300 frozen dev-only distractor sessions
+   (non-gold haystack sessions of `quality_gate/quality_gate_dev.json`) are added and
+   the same answerable queries re-asked; fails if any step answers more than one
+   question fewer than A0 (G5 anti-degradation).
 
 ## Seed dataset (curated + synthetic) — `eval/datasets/`
 

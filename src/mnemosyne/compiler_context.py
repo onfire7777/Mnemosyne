@@ -1368,6 +1368,10 @@ def annotate_hit_temporal_epistemic(
         else:
             supersedes_raw = str(prev)
             supersession_note = f"supersedes={_short_cid_ref(supersedes_raw)}"
+    elif isinstance(meta.get("earlier_statement_of"), (list, tuple)) and meta.get("earlier_statement_of"):
+        # Read-time restatement pair: the user said something newer about this.
+        later = [str(x) for x in meta["earlier_statement_of"] if x]
+        supersession_note = f"earlier_statement_of={','.join(_short_cid_ref(x) for x in later)}"
 
     contested_note: str | None = None
     conflicts = meta.get("conflicting_assertion_ids")

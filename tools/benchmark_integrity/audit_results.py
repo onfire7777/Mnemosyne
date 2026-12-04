@@ -128,6 +128,11 @@ def main() -> None:
     task_avg = sum(k / m for k, m in base_types.values()) / len(base_types) if base_types else 0.0
     abst = [(k, m) for t, (k, m) in by_type.items() if t.endswith("/abstention")]
 
+    # Context size belongs on every receipt: a score at 34K prompt tokens is not one at 4K.
+    summary_path = Path(a.results).with_suffix(".summary.json")
+    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+    tokens = [r["prompt_tokens_est"] for r in rows if isinstance(r.get("prompt_tokens_est"), (int, float))]
+
     lines = [
         f"# Benchmark receipt — {manifest['dataset']} ({scope})", "",
         f"**Score: {correct}/{n} = {correct / n:.1%}** (Wilson 95% CI {lo:.1%}–{hi:.1%}); "
@@ -139,6 +144,8 @@ def main() -> None:
         f"| Dataset sha256 | `{manifest['dataset_sha256']}` |",
         f"| Reader / judge | {manifest['reader']} / {manifest['judge']} |",
         f"| Settings | {json.dumps(manifest['params'])} |",
+        f"| Context / top_k / prompt tokens per item (est.) | {summary.get('context', 'n/a')} / "
+        f"{summary.get('top_k', 'n/a')} / {round(sum(tokens) / len(tokens)) if tokens else 'n/a'} |",
         f"| Pinned files | {', '.join(f'{k} `{v[:12]}`' for k, v in manifest['hashed_files'].items()) or 'none'} |",
         f"| Leak check before run | {manifest['leak_check']} |",
         f"| Command | `{manifest['command']}` |",

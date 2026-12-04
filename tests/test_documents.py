@@ -327,7 +327,8 @@ def test_pii_created_by_reordering_replaces_lower_sensitivity_sources(store):
     ctx = replace(ctx, role="consolidator")
     low = replace(ctx, max_sensitivity=0)
     # Neither occurrence contains an SSN on its own; only their new order does.
-    first = "amber " + " " * 54 + "123-"
+    # No whitespace before the SSN prefix, so splitter v2 must cut at the exact boundary.
+    first = "amber" + "-" * 55 + "123-"
     second = "45-6789" + " " * 57
     assert len(first) == len(second) == 64
     assert detect_pii_tags(second + first) == []
@@ -444,7 +445,7 @@ def test_source_revoked_during_read_is_never_returned(store):
 
 @pytest.mark.parametrize("field,value", [
     ("chunk_chars", 0), ("trust_tier", -99), ("sensitivity", "invalid"),
-    ("capability_tags", {"unsupported": "object"}), ("splitter_version", 2), ("chunk_chars", True),
+    ("capability_tags", {"unsupported": "object"}), ("splitter_version", 3), ("chunk_chars", True),
 ])
 def test_invalid_document_settings_are_rejected_before_storage(store, field, value):
     engine, service, ctx = store

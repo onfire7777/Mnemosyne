@@ -77,10 +77,10 @@ def test_duplicate_filler_sessions_keep_dates_by_occurrence(tmp_path, monkeypatc
     monkeypatch.setattr(runner, "LocalMemoryEngine", RecordingEngine)
     _run(tmp_path, monkeypatch, [question], "--modes", "passages")
 
-    assert seen == [
-        ("session-1", datetime(2024, 8, 12, 12, tzinfo=UTC)),
-        ("filler#occurrence-0", datetime(2024, 8, 10, 12, tzinfo=UTC)),
-        ("filler#occurrence-1", datetime(2024, 8, 11, 12, tzinfo=UTC)),
+    assert seen == [  # the engine sees only hashed session ids
+        (runner._opaque("session-1"), datetime(2024, 8, 12, 12, tzinfo=UTC)),
+        (runner._opaque("filler#occurrence-0"), datetime(2024, 8, 10, 12, tzinfo=UTC)),
+        (runner._opaque("filler#occurrence-1"), datetime(2024, 8, 11, 12, tzinfo=UTC)),
     ]
 
 
