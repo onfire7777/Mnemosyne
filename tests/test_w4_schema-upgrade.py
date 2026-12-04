@@ -115,3 +115,85 @@ def test_sqlite_anchor_freshness_is_per_row_and_never_downgrades(tmp_path):
     # One wildcard change for the re-anchored row; version-only stamps add none.
     assert conn.execute("SELECT count(*) FROM memory_source_changes").fetchone()[0] - changes == 1
     engine.close()
+
+
+def _store_shape() -> str:
+    """Field names of every persisted row type, the policy, and _persist's top-level keys."""
+    import dataclasses
+    import hashlib
+    import inspect
+    import json
+    import re
+
+    from mnemosyne import engine as local
+    from mnemosyne.policy import OperatingPolicy
+
+    models = (local.Evidence, local.Assertion, local.Relation, local.Preference, local.Justification,
+              local.Contradiction, local.CalibrationSet, local.Intention, local.WorkingMemoryItem, OperatingPolicy)
+    source = inspect.getsource(local.LocalMemoryEngine._persist)
+    shape = {m.__name__: sorted(f.name for f in dataclasses.fields(m)) for m in models}
+    shape["_persist"] = sorted(set(re.findall(r'^\s+"(\w+)": ', source, re.M)) | set(re.findall(r'data\["(\w+)"\]', source)))
+    return hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
+
+
+def test_local_store_shape_is_pinned_to_its_format_version():
+    from mnemosyne.engine import STORE_FORMAT_VERSION
+
+    # A persisted field or store key changed: bump STORE_FORMAT_VERSION, then re-pin this hash.
+    assert (STORE_FORMAT_VERSION, _store_shape()) == (1, "bcf448ca1816d360ab0a49adf0b33af9a0abca6a79d4e7f8440ba0837ce543fb")
+
+
+def test_local_store_refuses_newer_format_and_stamps_older(tmp_path):
+    import hashlib
+    import json
+
+    import pytest
+
+    from mnemosyne import LocalMemoryEngine
+    from mnemosyne.engine import STORE_FORMAT_VERSION
+
+    store = tmp_path / "store.json"
+    engine = LocalMemoryEngine(store_path=store)
+    engine.append_evidence(_evidence("I went to the dentist yesterday.", "seed"))
+    engine.close()
+    data = json.loads(store.read_text())
+    assert data["format_version"] == STORE_FORMAT_VERSION
+
+    # Unstamped (pre-version) stores still open, and their next write stamps them.
+    del data["format_version"]
+    store.write_text(json.dumps(data))
+    engine = LocalMemoryEngine(store_path=store)
+    engine.append_evidence(_evidence("Lunch with Ana tomorrow.", "other"))
+    engine.close()
+    assert json.loads(store.read_text())["format_version"] == STORE_FORMAT_VERSION
+
+    data = json.loads(store.read_text())
+    store.write_text(json.dumps({**data, "format_version": STORE_FORMAT_VERSION + 1}))
+    before = hashlib.sha256(store.read_bytes()).hexdigest()
+    for read_only in (False, True):
+        with pytest.raises(RuntimeError, match="newer Mnemosyne"):
+            LocalMemoryEngine(store_path=store, read_only=read_only)
+    assert hashlib.sha256(store.read_bytes()).hexdigest() == before
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("store.json")) == ["store.json", "store.json.lock"]
+
+
+def test_sqlite_store_refuses_newer_schema_version(tmp_path):
+    import hashlib
+
+    import pytest
+
+    from mnemosyne.sqlite_schema import SCHEMA_VERSION
+
+    engine = SqliteEngine(tmp_path / "sq")
+    engine.append_evidence(_evidence("I went to the dentist yesterday.", "seed"))
+    path = engine._tenant_db_path("t")
+    engine.close()
+    raw = _raw(path)
+    with raw:
+        raw.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(SCHEMA_VERSION + 1),))
+    raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    raw.close()
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(RuntimeError, match="newer Mnemosyne"):
+        SqliteEngine(tmp_path / "sq")._connect("t")
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before

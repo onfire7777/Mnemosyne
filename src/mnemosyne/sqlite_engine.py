@@ -1032,6 +1032,17 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     @staticmethod
     def _ensure_schema(conn: sqlite3.Connection, tenant_id: str) -> None:
+        # Refuse a store a newer release wrote before touching it: older code could
+        # drop or misread its erasure, trust or history fields.
+        try:
+            stored = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        except sqlite3.OperationalError:
+            stored = None
+        if stored is not None and not (str(stored[0]).isdigit() and int(stored[0]) <= SCHEMA_VERSION):
+            raise RuntimeError(
+                f"sqlite store was written by a newer Mnemosyne (schema {stored[0]!r} > {SCHEMA_VERSION}); "
+                "upgrade or restore a backup"
+            )
         # Fast read-only check: when our schema stamp matches SQLite's own
         # schema_version (which bumps automatically on any DDL) and the main
         # branch exists, avoid acquiring a BEGIN IMMEDIATE write lock on open.
@@ -1288,7 +1299,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if name not in relation_columns:
                     conn.execute(statement)
             conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                "WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
                 (str(SCHEMA_VERSION),),
             )
             conn.execute(

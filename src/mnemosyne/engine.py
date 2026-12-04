@@ -538,6 +538,9 @@ def _row_snapshot(item: Any, times: tuple[str, ...]) -> dict[str, Any]:
 # ---------------------------------------------------------------- compact store encoding
 
 _SHARED_VALUES_KEY = "shared_values"
+#: Bump when a persisted row field, policy field or top-level store key is added,
+#: renamed or removed; a store with a higher format is refused, never partly read.
+STORE_FORMAT_VERSION = 1
 _SHARED_CIDS_REF = "$mnemosyne:shared_cids"
 _SHARED_MAP_REF = "$mnemosyne:shared_map"
 #: Wrapper for a user value that would otherwise read back as a reference (see encode).
@@ -3100,6 +3103,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             parent.chmod(0o700)
         encoder = _SharedValueEncoder()
         data = {
+            "format_version": STORE_FORMAT_VERSION,
             "policy": self.policy.to_dict(),
             "learning_state": getattr(self, "_learning_data", {}),
             "branches": self.branches,
@@ -3211,7 +3215,14 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 data = json.loads(handle.read())
         except FileNotFoundError:
             disk_stamp, data = None, {}  # deleted by another process: start empty, never write it back
-        shared = data.pop(_SHARED_VALUES_KEY, None) if isinstance(data, dict) else None
+        found = data.pop("format_version", 0) if isinstance(data, dict) else 0
+        if type(found) is not int or found > STORE_FORMAT_VERSION:
+            # Older code could drop or misread newer erasure, trust or history fields.
+            raise RuntimeError(
+                f"local memory store {self.store_path} was written by a newer Mnemosyne "
+                f"(format {found!r} > {STORE_FORMAT_VERSION}); upgrade or restore a backup"
+            )
+        shared =data.pop(_SHARED_VALUES_KEY, None) if isinstance(data, dict) else None
         # Advisory records are plain JSON, never shared-value encoded. Keep
         # arbitrary scope/answer keys out of the core ledger's marker decoder.
         mental_models = data.pop("mental_models", [])
