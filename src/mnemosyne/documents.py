@@ -297,7 +297,7 @@ class DocumentService:
         self, context: AnswerReadContext, document_id: str, content: str, *,
         operation_id: str, chunk_chars: int = 2048, sensitivity: int = 0,
         access_policy: dict[str, Any] | None = None,
-        auto_extract: bool = False,
+        auto_extract: bool = False, actor: str | None = None,
     ) -> DocumentReceipt:
         self._scope(context, document_id, write=True)
         if type(sensitivity) is not int or not 0 <= sensitivity <= 3:
@@ -312,16 +312,37 @@ class DocumentService:
                     "access_policy": policy, "capability_tags": list(context.capability_tags)}
         return self._publish(context, document_id, content, operation_id=operation_id,
                              action="create", expected_revision=None, settings=settings,
-                             auto_extract=auto_extract)
+                             auto_extract=auto_extract, actor=actor)
 
     def replace(
         self, context: AnswerReadContext, document_id: str, content: str, *,
         operation_id: str, expected_revision: int,
-        auto_extract: bool = False,
+        auto_extract: bool = False, actor: str | None = None,
     ) -> DocumentReceipt:
         return self._publish(context, document_id, content, operation_id=operation_id,
                              action="replace", expected_revision=expected_revision,
-                             auto_extract=auto_extract)
+                             auto_extract=auto_extract, actor=actor)
+
+    def delete(
+        self, context: AnswerReadContext, document_id: str, *,
+        operation_id: str, expected_revision: int,
+    ) -> DocumentReceipt:
+        """Soft delete: retire every current segment from active recall and mark
+        the path deleted. Nothing is erased; hard erasure stays with forget."""
+        return self._publish(context, document_id, "", operation_id=operation_id,
+                             action="delete", expected_revision=expected_revision)
+
+    def list(self, context: AnswerReadContext, prefix: str = "") -> list[tuple[str, int, int]]:
+        """(document_id, revision, UTF-8 byte size) of the caller's live documents under prefix."""
+        self._scope(context, prefix or "list")
+        result = []
+        for record in self.engine.list_document_records(context.tenant_id, context.branch):
+            if record["owner_id"] != context.user_id or record["deleted"] or not record["document_id"].startswith(prefix):
+                continue
+            rows = self._rows(context, record)
+            result.append((record["document_id"], record["revision"],
+                           sum(len(row.content.encode("utf-8")) for row in rows)))
+        return result
 
     def append(
         self, context: AnswerReadContext, document_id: str, suffix: str, *,
@@ -340,7 +361,7 @@ class DocumentService:
     def _publish(
         self, context: AnswerReadContext, document_id: str, content: str, *, operation_id: str,
         action: str, expected_revision: int | None, settings: dict[str, Any] | None = None,
-        auto_extract: bool = False,
+        auto_extract: bool = False, actor: str | None = None,
     ) -> DocumentReceipt:
         self._scope(context, document_id, write=True)
         opaque_id(operation_id, "operation_id")
@@ -363,10 +384,9 @@ class DocumentService:
         # transaction makes source admission, CAS, retirement and receipt atomic.
         with self.engine.source_transaction(context.tenant_id, context.branch):
             current = self.engine.get_document_record(context.tenant_id, context.user_id, document_id, context.branch)
+            deleted = current is not None and current["deleted"]
             if current is not None:
                 self._authorize_record(context, current)
-                if current["deleted"]:
-                    raise DocumentConflict("document was deleted and cannot be recreated")
                 prior = next((r for r in current["receipts"] if r["operation_id"] == operation_id), None)
                 if prior is not None:
                     if prior["request_hash"] != request_hash:
@@ -375,11 +395,16 @@ class DocumentService:
                     self._rows(context, current)
                     return self._receipt(document_id, prior)
             if action == "create":
-                if current is not None:
+                if current is not None and not deleted:
                     raise DocumentConflict("document already exists")
+                if deleted:
+                    # Reuse a deleted path as a fresh document; its revisions keep counting.
+                    expected_revision = current["revision"]
                 selected_settings = settings
                 old_rows: list[Evidence] = []
             else:
+                if deleted:
+                    raise DocumentConflict("document was deleted")
                 if current is None or current["revision"] != expected_revision:
                     raise DocumentConflict("document revision conflict")
                 selected_settings = current["settings"]
@@ -435,7 +460,7 @@ class DocumentService:
                     continue
                 row = Evidence(
                     tenant_id=context.tenant_id, user_id=context.user_id,
-                    actor="user" if source_tier <= 1 else "external",
+                    actor=actor or ("user" if source_tier <= 1 else "external"),
                     source_type="document", content=text, document_segment_id=f"segment-{uuid4().hex}",
                     source_identity=context.source_identity,
                     branch=context.branch, trust_tier=selected_settings["trust_tier"],
@@ -463,8 +488,8 @@ class DocumentService:
             record = {
                 "schema_version": 1, "tenant_id": context.tenant_id, "owner_id": context.user_id,
                 "branch": context.branch, "document_id": document_id, "revision": revision,
-                "created_at": current["created_at"] if current else now, "updated_at": now,
-                "deleted": False, "settings": selected_settings, "segments": segments,
+                "created_at": current["created_at"] if current and not deleted else now, "updated_at": now,
+                "deleted": action == "delete", "settings": selected_settings, "segments": segments,
                 "retired_segments": (current["retired_segments"] if current else []) + removed,
                 "receipts": (current["receipts"] if current else []) + [receipt],
             }

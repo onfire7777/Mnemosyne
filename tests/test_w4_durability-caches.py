@@ -193,18 +193,21 @@ def test_hermes_late_or_mismatched_prefetch_is_never_credited(monkeypatch):
     late = adapter.sync_turn("compute value", "done")
     assert runtime.episode("t", late["episode_id"])["receipt_ids"] == []
     monkeypatch.setattr(hermes, "_PREFETCH_DEADLINE_S", 6.0)
-    assert adapter.prefetch("first question")
+    adapter.prefetch("first question")
+    assert adapter._pending["s"]
     other = adapter.sync_turn("second question", "done")  # interrupted turn, then a prompt that skipped prefetch
     assert runtime.episode("t", other["episode_id"])["receipt_ids"] == []
     adapter.shutdown()
 
 
 def test_hermes_subagent_gets_memory_without_a_pending_receipt():
-    import json
+    from mnemosyne.models import Evidence
 
-    _, adapter = _hermes()
+    runtime, adapter = _hermes()
+    runtime.engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="note",
+                                            content="The compute value is 42.", access_policy={"tenant": "t"}))
     adapter.initialize("s", agent_context="subagent")
-    assert json.loads(adapter.prefetch("compute value"))["context"]
+    assert "42" in adapter.prefetch("what is the compute value")
     assert adapter._pending == {}
     adapter.shutdown()
 

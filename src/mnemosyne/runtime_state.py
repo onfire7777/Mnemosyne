@@ -261,6 +261,8 @@ class RuntimeState:
 
     def save_queue(self, queue: InProcessQueue) -> None:
         self.data["queue"] = queue.to_dict()
+        if self.data == self._baseline:
+            return  # nothing to write: skip the lock, re-read and fsync on read-only calls
         merged = self.save()["queue"]
         # Adopt other processes' jobs in place (workers and pipelines hold this object), and the baseline
         # with them. This run's finished jobs stay in memory only, for its own report.

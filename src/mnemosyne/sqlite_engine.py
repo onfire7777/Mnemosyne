@@ -3399,6 +3399,32 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
             return True
 
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
+    ) -> bool:
+        """Close a live source's transaction time; its text stays readable as history."""
+        with self._source_operation(tenant_id, branch), self._lock:
+            conn = self._connect(tenant_id)
+            with self._source_write(conn):
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                ev = self._fetch_evidence(tenant_id, cid, branch)
+                if ev is None or ev.erased or ev.retired_at is not None:
+                    return False
+                conn.execute(
+                    "UPDATE evidence SET retired_at = ? WHERE tenant_id = ? AND branch = ? "
+                    "AND cid = ? AND erased = 0 AND retired_at IS NULL",
+                    (dt_to_json(utc_now()), tenant_id, branch, cid),
+                )
+                self._scrub_automatic_knowledge(conn, tenant_id, branch, {cid})
+                self._invalidate_mental_models(conn, tenant_id, branch)
+                self._audit_row(conn, tenant_id, actor, "retire_evidence", cid, {"branch": branch},
+                                source="evidence_revision", trust_tier=ev.trust_tier,
+                                capability_tags=ev.capability_tags)
+            self._passage_bm25_index = None
+            self._retrieval_result_cache_nonce = secrets.token_hex(16)
+            return True
+
     @contextmanager
     def embedding_transaction(self, tenant_id: str):
         """Commit an offline batch of embedding updates and its cache invalidation together."""
@@ -9816,8 +9842,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             conn = self._connect(tenant_id)
             self._require_branch(conn, tenant_id, branch)
             row = conn.execute(
-                "SELECT * FROM observations WHERE tenant_id = ? AND branch = ? AND subject = ? AND topic = ? AND status = 'active'",
-                (tenant_id, branch, obs.subject, obs.topic),
+                "SELECT * FROM observations WHERE tenant_id = ? AND branch = ? AND subject = ? AND topic = ? "
+                "AND user_id = ? AND status = 'active'",
+                (tenant_id, branch, obs.subject, obs.topic, obs.user_id),
             ).fetchone()
             if row is not None:
                 existing_obs = _observation_from_row(row)
@@ -10203,6 +10230,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if status != "all":
                 query += " AND status = ?"
                 params.append(status)
+            # Filter before LIMIT so other pages never take the slots (Local parity).
+            for tag in tags or []:
+                query += " AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)"
+                params.append(tag)
+            prefix = folder or path_prefix
+            if prefix is not None and prefix.isascii():
+                exact = prefix.strip().lower()
+                like = (exact.rstrip("/") + "/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                query += " AND (lower(path) LIKE ? ESCAPE '\\' OR lower(path) = ?)"
+                params += [like + "%", exact]
             query += " ORDER BY path ASC LIMIT ?"
             params.append(limit)
             rows = conn.execute(query, tuple(params)).fetchall()

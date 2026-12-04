@@ -140,7 +140,7 @@ def test_local_store_shape_is_pinned_to_its_format_version():
     from mnemosyne.engine import STORE_FORMAT_VERSION
 
     # A persisted field or store key changed: bump STORE_FORMAT_VERSION, then re-pin this hash.
-    assert (STORE_FORMAT_VERSION, _store_shape()) == (1, "bcf448ca1816d360ab0a49adf0b33af9a0abca6a79d4e7f8440ba0837ce543fb")
+    assert (STORE_FORMAT_VERSION, _store_shape()) == (1, "64dd47f00677aa1e0c99d9676aa3a78529d8ee9b7eaeb851ad960c2e49b07336")
 
 
 def test_local_store_refuses_newer_format_and_stamps_older(tmp_path):

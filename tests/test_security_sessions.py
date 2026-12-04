@@ -512,20 +512,29 @@ def test_oidc_jwt_verifier_refreshes_expired_jwks_cache() -> None:
 
 def test_oidc_jwt_verifier_fails_closed_when_jwks_refresh_fails() -> None:
     jwks, token = signed_oidc_token(oidc_payload())
+    idp_up = True
 
-    def fail_refresh() -> dict[str, object]:
-        raise RuntimeError("network unavailable")
+    def load_jwks() -> dict[str, object]:
+        if not idp_up:
+            raise RuntimeError("network unavailable")
+        return jwks
 
     verifier = OidcJwtVerifier(
         jwks,
         issuer=ISSUER,
         audience=AUDIENCE,
-        jwks_loader=fail_refresh,
+        jwks_loader=load_jwks,
         jwks_cache_ttl_seconds=0,
+        jwks_max_stale_seconds=3600,
     )
+    now = 1_900_000_000
+    verifier.verify(token, now=now)
+    idp_up = False
 
+    # An IdP blip keeps the last good keys until the max-stale bound, then fails closed.
+    assert verifier.verify(token, now=now + 60).user_id == "user-a"
     with pytest.raises(SessionAuthError, match="JWKS refresh failed"):
-        verifier.verify(token, now=1_900_000_000)
+        verifier.verify(token, now=now + 3600)
 
 
 def test_oidc_authorization_policy_maps_claims_without_raw_role_or_trust() -> None:

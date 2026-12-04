@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import anyio
 from mcp.server.auth.middleware.bearer_auth import (
     AuthenticatedUser,
     BearerAuthBackend,
@@ -24,7 +25,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route, request_response
 
 from mnemosyne.oidc_jwks import load_oidc_jwks, oidc_jwks_loader
-from mnemosyne.owner_mcp import READ_SCOPE, WRITE_SCOPE
+from mnemosyne.owner_mcp import _WRITE_TOOLS, DELETE_SCOPE, READ_SCOPE, WRITE_SCOPE
 from mnemosyne.security import OidcJwtVerifier, SessionAuthError, SessionIdentity
 from mnemosyne.shared_profile import SharedProfile
 
@@ -155,7 +156,7 @@ class HostedOAuth:
             audience=str(self.resource_url),
             jwks_loader=oidc_jwks_loader(**jwks),
             jwks_cache_ttl_seconds=300,
-            refresh_on_unknown_kid=False,
+            refresh_on_unknown_kid=True,
             leeway_seconds=0,
         )
 
@@ -201,8 +202,9 @@ class HostedOAuth:
         async def source(request: Any) -> Any:
             identity = self.request_identity(request, "fetch")
             try:
-                value = sdk_server.mnemosyne_fetch_source(
-                    identity, request.path_params["id"]
+                value = await anyio.to_thread.run_sync(
+                    sdk_server.mnemosyne_fetch_source, identity, request.path_params["id"],
+                    limiter=sdk_server.mnemosyne_limiter,
                 )
             except KeyError:
                 return JSONResponse(
@@ -211,7 +213,7 @@ class HostedOAuth:
             return JSONResponse(value, headers={"Cache-Control": "private, no-store"})
 
         routes = create_protected_resource_routes(
-            self.resource_url, [self.issuer_url], [READ_SCOPE, WRITE_SCOPE], "Mnemosyne"
+            self.resource_url, [self.issuer_url], [READ_SCOPE, WRITE_SCOPE, DELETE_SCOPE], "Mnemosyne"
         )
         routes.append(
             Route(
@@ -230,12 +232,17 @@ class HostedOAuth:
         if not isinstance(user, AuthenticatedUser):
             raise PermissionError("OAuth authentication is required.")
         token = user.access_token
-        if tool_name == "capture" and WRITE_SCOPE not in token.scopes:
-            raise PermissionError("Saving a memory requires memory:write.")
+        if tool_name == "forget":
+            if DELETE_SCOPE not in token.scopes:
+                raise PermissionError("Erasing a memory requires memory:delete.")
+        elif tool_name in _WRITE_TOOLS and tool_name != "memory" and WRITE_SCOPE not in token.scopes:
+            raise PermissionError("Changing memory requires memory:write.")
         owner = self.owners[token.subject]
         return SessionIdentity(
             **owner,
-            role="agent" if tool_name == "capture" else "reader",
+            # forget passed the delete-scope check above; memory without write scope stays read-only.
+            role="agent" if tool_name == "forget" or (tool_name in _WRITE_TOOLS and WRITE_SCOPE in token.scopes)
+            else "reader",
             source_trust_tier=1,
             agent_id=self.clients[token.client_id],
             session_id=token.claims["connection_id"],

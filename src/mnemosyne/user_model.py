@@ -41,6 +41,7 @@ _INTERNAL_SCOPE_KEYS = frozenset({
     "graduated_from",
     "drift_history",
     "_learning_source_cids",
+    "_preference_id",
 })
 
 
@@ -132,8 +133,8 @@ def _corroboration_count(entry: UserModelEntry) -> int:
         if isinstance(sessions_raw, (list, tuple, set))
         else 0
     )
-    stored_count = int((entry.scope or {}).get("corroboration_count", 0) or 0)
-    return max(unique_cids, unique_sessions, stored_count)
+    # Evidence ids from one session are not independent: they reach the two-source tier at most.
+    return max(min(unique_cids, 2), unique_sessions)
 
 
 def corroborate_entry(
@@ -147,10 +148,11 @@ def corroborate_entry(
 
     Tracks independent ``source_evidence_cids`` and ``scope["independent_sessions"]``.
     When an ``INFERRED_PREFERENCE`` or ``SITUATIONAL_PREFERENCE`` is corroborated
-    across ``>= 3`` independent sources/sessions, ``confidence`` increases
+    across ``>= 3`` independent sessions, ``confidence`` increases
     monotonically (up to ``0.95``) and ``effective_authority(entry)`` graduates
-    toward ``EXPLICIT_PREFERENCE`` authority (or promotes ``entry.kind`` to
-    ``EXPLICIT_PREFERENCE`` when ``auto_graduate=True``).
+    toward, but stays below, ``EXPLICIT_PREFERENCE`` authority. The kind never
+    changes: only the user stating it makes an entry explicit. ``auto_graduate``
+    is accepted for compatibility and ignored.
     """
 
     if entry.scope is None:
@@ -158,7 +160,6 @@ def corroborate_entry(
     if entry.source_evidence_cids is None:
         entry.source_evidence_cids = []
 
-    prev_count = _corroboration_count(entry)
     added_new_source = False
 
     clean_cid = (evidence_cid or "").strip()
@@ -179,11 +180,7 @@ def corroborate_entry(
     if sessions or clean_session:
         entry.scope["independent_sessions"] = sessions
 
-    count = max(
-        len(dict.fromkeys(c for c in entry.source_evidence_cids if c)),
-        len(dict.fromkeys(sessions)),
-        prev_count + (1 if added_new_source and prev_count == 0 else 0),
-    )
+    count = _corroboration_count(entry)
     entry.scope["corroboration_count"] = count
 
     # Monotonic confidence increase with each corroboration up to 0.95
@@ -197,14 +194,6 @@ def corroborate_entry(
         entry.confidence = round(min(0.95, max(entry.confidence + increment, target_conf)), 4)
     elif added_new_source:
         entry.confidence = round(min(0.95, max(entry.confidence, 0.72)), 4)
-
-    if (
-        auto_graduate
-        and count >= 3
-        and entry.kind in (UserMemoryKind.INFERRED_PREFERENCE, UserMemoryKind.SITUATIONAL_PREFERENCE)
-    ):
-        entry.scope.setdefault("graduated_from", entry.kind.value if hasattr(entry.kind, "value") else str(entry.kind))
-        entry.kind = UserMemoryKind.EXPLICIT_PREFERENCE
 
     return entry
 
@@ -227,7 +216,8 @@ def effective_authority(entry: UserModelEntry) -> float:
             conf_factor = min(1.0, max(0.85, entry.confidence / 0.85))
             extra_sources = min(4, count - 3)
             grad_progress = min(1.0, (0.88 + 0.03 * extra_sources) * conf_factor)
-            return round(base + (explicit_auth - base) * grad_progress, 4)
+            # An inference never outranks what the user stated outright.
+            return round(min(base + (explicit_auth - base) * grad_progress, explicit_auth - 0.1), 4)
         if count == 2:
             conf_factor = min(1.0, max(0.5, entry.confidence / 0.85))
             return round(base + (explicit_auth - base) * 0.42 * conf_factor, 4)
@@ -375,11 +365,20 @@ def _same_domain_family(val_a: str, val_b: str) -> str | None:
         if hit_a and hit_b and hit_a != hit_b:
             return sorted(family)[0]
     # Check morphological substring relation for tool variants (e.g., vim vs neovim, mysql vs mariadb/sqlite)
+    def stem(word: str) -> str:
+        # "answer" and "answers" are one word, not two related values.
+        return re.sub(r"(?:es|ed|ing|s)$", "", word) if len(word) > 4 else word
+
     for a in toks_a:
         for b in toks_b:
-            if a != b and len(a) >= 3 and len(b) >= 3 and (a in b or b in a):
+            if (a != b and len(a) >= 3 and len(b) >= 3 and (a in b or b in a)
+                    and stem(a) != stem(b)):
                 return a if len(a) <= len(b) else b
     return None
+
+
+_DRIFT_TEXT_LIMIT = 512
+_DRIFT_HISTORY_LIMIT = 8
 
 
 def detect_preference_drift(
@@ -498,8 +497,10 @@ def detect_preference_drift(
             "new_evidence_cid": new_evidence_cid,
         }
         history = list(entry.scope.get("drift_history", []))
-        history.append(dict(drift_record))
-        entry.scope["drift_history"] = history
+        # An audit hint: the source cid is kept, so bound what each record repeats.
+        history.append({**drift_record, "old_statement": str(entry.statement).strip()[:_DRIFT_TEXT_LIMIT],
+                        "new_statement": new_statement.strip()[:_DRIFT_TEXT_LIMIT]})
+        entry.scope["drift_history"] = history[-_DRIFT_HISTORY_LIMIT:]
 
         drifts.append(drift_record)
 
@@ -741,7 +742,8 @@ class UserModel:
                     history = (current.scope or {}).get("drift_history", [])
                     already_recorded = isinstance(history, list) and any(
                         isinstance(rec, dict)
-                        and str(rec.get("new_statement", "")).strip().lower() == normalized_stmt
+                        and str(rec.get("new_statement", "")).strip().lower()[:_DRIFT_TEXT_LIMIT].strip()
+                        == normalized_stmt[:_DRIFT_TEXT_LIMIT].strip()
                         and rec.get("new_evidence_cid") == new_evidence_cid
                         for rec in history
                     )

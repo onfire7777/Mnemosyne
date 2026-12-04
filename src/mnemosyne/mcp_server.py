@@ -617,6 +617,9 @@ class MnemosyneMcpServer:
             if not identity.agent_id:
                 raise PermissionError("session agent identity required")
             self._bind_string_claim(arguments, "agent_id", identity.agent_id, "agent")
+        if name in ("capture", "ingest") and identity.agent_id and isinstance(arguments.get("metadata"), dict):
+            # Search hits show metadata.agent_id as the writer, so a session may only record its own.
+            self._bind_string_claim(arguments["metadata"], "agent_id", identity.agent_id, "agent")
         if "session_id" in parameter_names and not (
             name in _SESSION_OPT_IN_TOOLS and arguments.get("session_id") in (None, "")
         ):
@@ -712,10 +715,26 @@ _SESSION_OPT_IN_TOOLS = frozenset({"search", "deep_search", "capture"})
 #: Reads that answer lean by default on a server built with ``lean_reads_default``.
 _LEAN_READ_TOOLS = frozenset({"search", "deep_search"})
 
+#: MCP tool annotations: reads that change no memory state, and tools that erase or
+#: retire (the operations MemoryTools authorizes as destructive, plus hard deletes).
+_READ_ONLY_TOOLS = frozenset({
+    "search", "deep_search", "get", "explain", "reflect", "export", "list_intentions", "list_memories",
+    "working_query", "mental_model_get", "mental_model_list", "mental_model_history",
+    "profile_context", "profile_get_relevant", "graph_neighbors", "graph_query",
+    "graph_timeline", "graph_as_of", "procedure_search", "lesson_search", "skill_search",
+    "skill_get", "framework_status", "document_get", "observation_get", "observation_list",
+    "knowledge_page_get", "knowledge_page_list", "knowledge_page_render_markdown",
+    "residency_policy",
+})
+_DESTRUCTIVE_TOOLS = frozenset({
+    "forget", "discard", "working_expire", "profile_retire", "profile_retire_support_strategy",
+    "procedure_rollback", "parametric_rollback", "skill_forget", "mental_model_delete",
+})
+
 #: Tools ``tool_profile="agent"`` lists. Listing only: every tool stays callable by name.
 _AGENT_TOOLS = frozenset({
     "search", "deep_search", "get", "capture", "correct", "supersede", "forget", "reflect", "explain",
-    "schedule_intention", "list_intentions", "cancel_intention", "profile_record_explicit",
+    "schedule_intention", "list_intentions", "cancel_intention", "profile_record_explicit", "list_memories",
 })
 
 #: Left out of the agent listing under ``require_session``: the session binds the first
@@ -729,6 +748,7 @@ _AGENT_HIDDEN_ARGUMENTS = frozenset({
 
 _AGENT_ARGUMENT_DESCRIPTIONS = {
     "query": "What to recall, in plain language.",
+    "user_id": "The person whose memory to read or write; without it their first-person memories are invisible.",
     "question": "The question to answer from memory.",
     "branch": "Memory branch; keep the default unless working on a proposal branch.",
     "min_trust_tier": "Least-trusted source tier to admit (0 = the user said it, 5 = untrusted external).",
@@ -737,7 +757,8 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "evaluated_at": "ISO 8601 instant the question is asked at; relative dates resolve against it.",
     "query_timezone": "IANA timezone for relative dates in the query, e.g. America/New_York.",
     "id": "Id or cid of the memory record.",
-    "cid": "Id or cid of the memory to erase.",
+    "cid": ("Evidence cid, or the id of an assertion, relation or preference hit; a hit id erases the source "
+            "memories it came from (other facts from the same source are retracted too)."),
     "source_type": "Where the content came from: conversation, chat, document, tool, ...",
     "content": "The memory to save, self-contained and in plain language.",
     "trust_tier": "Source trust tier (0 = the user said it, 5 = untrusted external); prefer setting actor.",
@@ -776,6 +797,8 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "cancelled_by": "User or agent cancelling it; the session user when omitted.",
     "expected_revision": "Optional revision guard; the call fails if the record changed since.",
     "include_revision": "Include each intention's revision for a later guarded update.",
+    "limit": "Most items per page, default 50.",
+    "cursor": "next_cursor from the previous page.",
 }
 
 #: Server instructions every MCP client receives at initialize.
@@ -937,6 +960,11 @@ def _to_mcp_tool_spec(spec: dict[str, Any]) -> dict[str, Any]:
             "properties": properties,
             "required": required,
             "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": spec["name"] in _READ_ONLY_TOOLS,
+            "destructiveHint": spec["name"] in _DESTRUCTIVE_TOOLS,
+            "openWorldHint": spec["name"] == "reflect",
         },
     }
 
@@ -1105,12 +1133,16 @@ def build_sdk_server(**kwargs: Any) -> Any:
     """Build an official MCP SDK server around the Mnemosyne tool facade."""
 
     try:
+        import anyio
         import mcp_types as types
         from mcp.server.lowlevel import Server
     except ImportError as exc:  # pragma: no cover - exercised when optional extra is absent.
         raise RuntimeError("Official MCP SDK mode requires `mnemosyne-memory[mcp]`.") from exc
 
     facade = MnemosyneMcpServer(**kwargs)
+    # Facade work runs off the event loop (health, OAuth and pings stay live) but one call at a
+    # time, as the stdlib transport's facade_lock does: the stateful facade is not thread-safe.
+    limiter = anyio.CapacityLimiter(1)
     try:
         tool_specs = facade.tool_specs
         schemas_by_name = {item["name"]: item["inputSchema"] for item in tool_specs}
@@ -1157,7 +1189,7 @@ def build_sdk_server(**kwargs: Any) -> Any:
             except ValueError as exc:
                 return _sdk_tool_error(types, str(exc))
             try:
-                return facade.call_tool(name, raw_arguments)
+                return await anyio.to_thread.run_sync(facade.call_tool, name, raw_arguments, limiter=limiter)
             except Exception as exc:  # noqa: BLE001 - SDK tool calls report failures as tool results.
                 return _sdk_tool_error(types, str(exc))
 
@@ -1173,24 +1205,28 @@ def build_sdk_server(**kwargs: Any) -> Any:
                 return tools._skills()
 
         async def list_prompts(_ctx: Any, _params: Any) -> Any:
+            found = await anyio.to_thread.run_sync(lambda: skills().search("")["skills"], limiter=limiter)
             return types.ListPromptsResult(prompts=[types.Prompt(name=s["name"], description=s["applicability"] or None)
-                                                    for s in skills().search("")["skills"]])
+                                                    for s in found])
 
         async def get_prompt(_ctx: Any, params: Any) -> Any:
             # shortcut: the first 20000 characters; a longer document is read on with skill_get.
-            got = skills().get(params.name, section="document", limit=20000)
+            got = await anyio.to_thread.run_sync(
+                lambda: skills().get(params.name, section="document", limit=20000), limiter=limiter)
             return types.GetPromptResult(description=f"The skill {got['name']}", messages=[types.PromptMessage(
                 role="user", content=types.TextContent(type="text", text=got["text"]))])
 
         async def list_resources(_ctx: Any, _params: Any) -> Any:
-            store = skills()
-            return types.ListResourcesResult(resources=[
-                types.Resource(uri=f"skill://{s['skill_id']}/{f}", name=f"{s['name']}/{f}")
-                for s in store.search("")["skills"] for f in store.files(s["skill_id"])])
+            def listed() -> list[Any]:
+                store = skills()
+                return [types.Resource(uri=f"skill://{s['skill_id']}/{f}", name=f"{s['name']}/{f}")
+                        for s in store.search("")["skills"] for f in store.files(s["skill_id"])]
+            return types.ListResourcesResult(resources=await anyio.to_thread.run_sync(listed, limiter=limiter))
 
         async def read_resource(_ctx: Any, params: Any) -> Any:
             skill_id, _, path = str(params.uri).removeprefix("skill://").partition("/")
-            got = skills().get(skill_id, attachment=path, limit=20000)
+            got = await anyio.to_thread.run_sync(
+                lambda: skills().get(skill_id, attachment=path, limit=20000), limiter=limiter)
             return types.ReadResourceResult(contents=[types.TextResourceContents(
                 uri=str(params.uri), text=got["text"], mime_type="text/plain")])
 
@@ -1200,6 +1236,7 @@ def build_sdk_server(**kwargs: Any) -> Any:
                         on_list_resources=list_resources, on_read_resource=read_resource)
         server.mnemosyne_call_tool = call_tool  # the dispatch itself, for in-process callers and tests
         server.mnemosyne_mcp_facade = facade
+        server.mnemosyne_limiter = limiter
     except BaseException:
         # Release without masking the construction error.
         with suppress(Exception):

@@ -160,6 +160,7 @@ from mnemosyne._engine_common import (
     relation_closed_with,
     route as route,
     upsert_assertion_transition,
+    writer_metadata,
 )
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
@@ -1636,6 +1637,11 @@ class MemoryEngine(Protocol):
         *,
         actor: str = "consolidation",
         source: str = "metadata_update",
+    ) -> bool:
+        raise NotImplementedError
+
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
     ) -> bool:
         raise NotImplementedError
 
@@ -3877,6 +3883,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     and b == branch
                     and row.get("subject") == obs.subject
                     and row.get("topic") == obs.topic
+                    and row.get("user_id") == obs.user_id
                     and row.get("status") == "active"
                 ):
                     existing_row = row
@@ -5189,6 +5196,31 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 self._persist_source_change((tenant_id, "evidence", branch, cid))
             return True
 
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
+    ) -> bool:
+        """Close a live source's transaction time; its text stays readable as history."""
+        with self._source_operation(tenant_id, branch), self._lock:
+            key = self._evidence_key(tenant_id, branch, cid)
+            ev = self.evidence.get(key)
+            if ev is None or ev.erased or ev.retired_at is not None:
+                return False
+            with self._evidence_mutation_guard(key):
+                ev.retired_at = utc_now()
+                try:
+                    self._scrub_automatic_knowledge(tenant_id, branch, {cid})
+                    for model_id, model in list(self.mental_models.items()):
+                        if model_id[:2] == (tenant_id, branch):
+                            self.mental_models[model_id] = invalidate_model_record(model)
+                    self._audit(tenant_id, actor, "retire_evidence", cid, {"branch": branch},
+                                source="evidence_revision", trust_tier=ev.trust_tier,
+                                capability_tags=ev.capability_tags)
+                    self._persist_source_change((tenant_id, "evidence", branch, cid))
+                except BaseException:
+                    ev.retired_at = None
+                    raise
+            return True
+
     def backfill_evidence_privacy(
         self,
         tenant_id: str,
@@ -6338,6 +6370,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         "reality_class": self._classify_evidence_reality(ev),
                         "graph_lifted_from_relation": rel.id,
                         "privacy": ev_privacy,
+                        **writer_metadata(ev.metadata),
                         **_candidate_time_metadata(
                             ev.created_at,
                             ev.metadata,
@@ -8409,6 +8442,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     access_policy=ev.access_policy,
                 ),
                 "privacy": privacy_metadata,
+                **writer_metadata(ev.metadata),
                 **_candidate_time_metadata(
                     ev.created_at,
                     ev.metadata,
@@ -8551,9 +8585,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     },
                 )
             )
+        if include_preferences:
+            from mnemosyne.consolidation import _allowed_owner_ids
+
+            pref_readers = _allowed_owner_ids(str(filt.get("user_id") or ""))
         for pref in self.preferences.values() if include_preferences else ():
             if pref.tenant_id != tenant_id or pref.status != "active":
                 continue
+            if pref.user_id and pref.user_id not in pref_readers:
+                continue  # a preference is one person's standing directive, not tenant knowledge
             if not readable_sources(pref.source_evidence_cids):
                 continue
             decision = may_read_item(

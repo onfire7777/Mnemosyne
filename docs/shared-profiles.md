@@ -16,7 +16,7 @@ mneme profile connect gemini-cli
 mneme profile doctor
 ```
 
-Choose the clients you use, then reopen their sessions. The doctor opens a new MCP connection, discovers its tools and performs a read against the selected store. In a connected chat, ask the assistant to use Mnemosyne to remember a fictional detail. From a second chat, ask for the detail and the evidence ID. Opening a session in a different project directory still selects the registered store.
+Choose the clients you use, then reopen their sessions. The doctor opens a new MCP connection, discovers its tools and performs a read against the selected store. It also lists the profile launchers registered in each client's default settings file and exits with status 1 when one runs a missing interpreter or names a missing profile file. Settings files passed with `--config` are not discovered. In a connected chat, ask the assistant to use Mnemosyne to remember a fictional detail. From a second chat, ask for the detail and the evidence ID. Opening a session in a different project directory still selects the registered store.
 
 ### Existing memories
 
@@ -53,7 +53,7 @@ Without `--yes` the command only describes what it would do. With it, the model 
 | Windows | `%LOCALAPPDATA%\mnemosyne\profile.json` |
 | Linux | `$XDG_DATA_HOME/mnemosyne/profile.json`, defaulting to `~/.local/share/mnemosyne/profile.json` |
 
-`mneme profile show` prints the actual paths. The registered launcher uses the absolute Python interpreter in your installation. If you move the installation, regenerate the registration in the client settings.
+`mneme profile show` prints the actual paths. The registered launcher uses the absolute Python interpreter in your installation. If you move the installation, rerun `mneme profile connect <client>` from the new installation; it updates its own entry for the same profile and keeps the entry's writer label and client settings.
 
 ## More than one account
 
@@ -92,7 +92,7 @@ For a desktop or command-line app with MCP stdio support, print a generic regist
 mneme profile connect generic --agent my-agent --preview
 ```
 
-The local MCP connection provides `capture`, `search`, `deep_search`, `get`, `reflect` and `list_intentions`, which lists the dated reminders and commitments formed from what the user said. Capture accepts content and an optional actor. The server fills in the owner and writer. Hosted MCP also supports the search-and-fetch citation format. Reflection requires a configured grounded-answer provider. Dedicated native integrations can forward completed turns and tool outcomes through the learning APIs.
+The local MCP connection provides `capture`, `search`, `deep_search`, `get`, `reflect`, `list_intentions`, `supersede` and `forget`. `list_intentions` lists the dated reminders and commitments formed from what the user said. Capture accepts content and an optional actor. `supersede` replaces an outdated memory by ID and keeps the old value as history: pass corrected `content` for a memory cid, or `object_value` with actor `user` for an assertion ID. A writer cannot replace a memory saved at a more trusted actor level. `forget` is a real erasure of one owned memory and everything derived from it, on every branch; clients mark it destructive so the user confirms it. Operators can also run the full CLI's `correct`, `supersede` and `forget` commands against the profile store. The server fills in the owner and writer. Hosted MCP also supports the search-and-fetch citation format. Reflection requires a configured grounded-answer provider. Dedicated native integrations can forward completed turns and tool outcomes through the learning APIs.
 
 An agent that can launch a process can call those same local tools by passing a UTF-8 JSON object on standard input. Standard output contains the JSON result. The process exits nonzero and writes diagnostics to standard error on failure. For example, run `mneme profile call capture --agent my-agent` with the following input.
 

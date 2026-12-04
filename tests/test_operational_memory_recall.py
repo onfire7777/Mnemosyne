@@ -27,6 +27,12 @@ def test_operational_trace_does_not_crowd_out_durable_memory(tmp_path, backend):
     assert LearningRuntime(engine)._sources_live("t", traces, "u")
     explicit = engine.retrieve(query, tenant_id="t", filt={"user_id": "u", "include_operational": True}, record_access=False)
     assert set(traces) & {hit.id for hit in explicit.hits}
-    history = engine.retrieve(query, tenant_id="t", deep=True, filt={"user_id": "u"}, record_access=False)
+    deep = engine.retrieve(query, tenant_id="t", deep=True, filt={"user_id": "u"}, record_access=False)
+    assert not set(traces) & {hit.id for hit in deep.hits}
+    history = engine.retrieve(query, tenant_id="t", deep=True,
+        filt={"user_id": "u", "include_operational": True}, record_access=False)
     assert set(traces) & {hit.id for hit in history.hits}
+    ordered = engine.retrieve("which project release checklist came first", tenant_id="t",
+        filt={"user_id": "u"}, record_access=False)
+    assert not set(traces) & {hit.id for hit in ordered.hits}
     engine.close()

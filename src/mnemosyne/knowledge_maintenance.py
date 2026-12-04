@@ -33,6 +33,9 @@ from mnemosyne.security import SecurityPolicy
 
 SCHEMA = "mnemosyne.automatic-knowledge/v1"
 _TAG = "automatic-knowledge"
+# Every automatic page is read: a cap would hide the topics whose paths sort last.
+# shortcut: one bound instead of paging, raise it (or page by path) past this many pages.
+_ALL_PAGES = 1_000_000
 _PRONOUNS = {"i", "me", "my", "we", "our", "you", "your", "it", "this", "that", "they", "he", "she"}
 _SECTIONS = ("Decisions", "Preferences and constraints", "Known failure modes", "Pending commitments",
              "Established facts", "Observed configuration", "Observed facts",
@@ -484,7 +487,7 @@ def _cached_knowledge_pages(engine: Any, tenant_id: str, branch: str) -> list[tu
         entry = cache.get(cache_key)
         if entry is not None and entry[0] == watermark:
             return entry[1]
-    pages = engine.knowledge_page_list(tenant_id, branch, tags=[_TAG], status="all", limit=1000)
+    pages = engine.knowledge_page_list(tenant_id, branch, tags=[_TAG], status="all", limit=_ALL_PAGES)
     prepared: list[tuple[Any, set[str], set[str]]] = []
     for page in pages:
         content = " ".join(str(c.get(key, "")) for c in page.maintenance.get("claims", [])
@@ -655,6 +658,7 @@ class KnowledgeMaintenanceWorker:
         self._scan_revision: Any = None
         self._scanning = False
         self._offset = 0
+        self._dirty_revision: Any = None  # Source changes up to here have been rebuilt.
         self._checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self._collection = "assertions"
         self._requests: dict[str, list[str]] = {}
@@ -671,7 +675,8 @@ class KnowledgeMaintenanceWorker:
             if data.get("schema") != SCHEMA or data.get("scope") != _digest(asdict(self.context)):
                 return
             for name in ("cursor", "index", "discovering", "last_revision", "scan_revision",
-                         "scanning", "offset", "collection", "requests", "discovering_requests"):
+                         "scanning", "offset", "collection", "requests", "discovering_requests",
+                     "dirty_revision"):
                 if name in data:
                     setattr(self, "_" + name, data[name])
         except (OSError, ValueError, TypeError):
@@ -682,7 +687,8 @@ class KnowledgeMaintenanceWorker:
             return
         data = {"schema": SCHEMA, "scope": _digest(asdict(self.context))}
         for name in ("cursor", "index", "discovering", "last_revision", "scan_revision",
-                     "scanning", "offset", "collection", "requests", "discovering_requests"):
+                     "scanning", "offset", "collection", "requests", "discovering_requests",
+                     "dirty_revision"):
             data[name] = getattr(self, "_" + name)
         self._checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._checkpoint_path.with_suffix(self._checkpoint_path.suffix + f".{os.getpid()}.tmp")
@@ -799,7 +805,7 @@ class KnowledgeMaintenanceWorker:
             deadline = monotonic() + self.max_seconds
             report["discovery_complete"] = self._discover(deadline)
             pages = [p for p in self.engine.knowledge_page_list(self.context.tenant_id, self.context.branch,
-                      tags=[_TAG], status="all", limit=1000) if p.user_id == self.context.user_id]
+                      tags=[_TAG], status="all", limit=_ALL_PAGES) if p.user_id == self.context.user_id]
             existing, report["merged"] = self._coalesce(pages, deadline)
             topics: dict[str, list[str]] = defaultdict(list)
             titles = {}
@@ -814,11 +820,38 @@ class KnowledgeMaintenanceWorker:
                     else:
                         topics.setdefault(key, [])
                     titles.setdefault(key, page.title)
-            ordered = sorted(topics, key=lambda k: (0 if k in existing and existing[k].status == "stale" else 1,
-                                                      -len(topics[k]) - len(set(self._requests.get(k, []))), k))
-            if ordered:
-                self._offset %= len(ordered)
-                ordered = ordered[self._offset:] + ordered[:self._offset]
+            # Topics whose sources changed since the last complete pass go first,
+            # so a fact update does not wait for the rotation to come round.
+            revision_now, dirty = self._revision(), set()
+            changes_fn = getattr(self.engine, "mental_model_source_changes", None)
+            if (callable(changes_fn) and type(self._dirty_revision) is int and type(revision_now) is int
+                    and revision_now > self._dirty_revision):
+                try:
+                    changes = changes_fn(self.context.tenant_id, self.context.branch, self._dirty_revision)
+                except NotImplementedError:
+                    changes = [("*", "*", "*")]
+                if ("*", "*", "*") not in changes:
+                    aids = [i for c, _, i in changes if c == "assertions"]
+                    changed_cids = {i for c, _, i in changes if c == "evidence"}
+                    # The index is stale during rediscovery: name topics from the changed rows.
+                    for row in _source_rows(self.engine, self.context, aids[:4096]) if aids else []:
+                        if row.get("user_id") != self.context.user_id:
+                            continue
+                        for named in _topics(row, self.context.user_id or ""):
+                            dirty.add(_digest(named))
+                            if row["id"] not in topics[_digest(named)]:
+                                topics[_digest(named)].append(row["id"])
+                    dirty |= {k for aid in aids for k in self._index.get(aid, {})}
+                    dirty |= {k for k, p in existing.items() if changed_cids & set(p.source_evidence_cids)}
+            dirty &= topics.keys()
+            rest = [k for k in sorted(topics, key=lambda k: (0 if k in existing and existing[k].status == "stale" else 1,
+                                                             -len(topics[k]) - len(set(self._requests.get(k, []))), k))
+                    if k not in dirty]
+            if rest:
+                self._offset %= len(rest)
+                rest = rest[self._offset:] + rest[:self._offset]
+            ordered = sorted(dirty) + rest
+            visited, pending = 0, set(dirty)
             processed = report["merged"]
             provider = getattr(getattr(self.engine, "adapters", None), "embedding", None)
             inner_provider = getattr(provider, "provider", provider)
@@ -831,6 +864,8 @@ class KnowledgeMaintenanceWorker:
             for key in ordered:
                 if processed >= self.max_batch or monotonic() >= deadline or report["tokens"] >= self.max_tokens:
                     break
+                pending.discard(key)
+                visited += key not in dirty
                 previous = existing.get(key)
                 if previous and previous.status in {"archived", "retired"}:
                     continue  # An explicit deletion is a regeneration tombstone.
@@ -903,12 +938,8 @@ class KnowledgeMaintenanceWorker:
                 if not claims and not previous:
                     continue
                 if monotonic() >= deadline:
+                    pending.add(key)
                     break
-                if claims:
-                    if report["tokens"] + page_tokens > self.max_tokens:
-                        break
-                    report["tokens"] += page_tokens
-                processed += 1
                 neighbors = {other for aid in topics[key] for other in self._index.get(aid, {}) if other != key}
                 links = [{"path": existing[n].path, "title": existing[n].title,
                           "source_evidence_cids": existing[n].source_evidence_cids} for n in sorted(neighbors)
@@ -946,6 +977,13 @@ class KnowledgeMaintenanceWorker:
                         report["unchanged"] += 1
                         continue
                     page = KnowledgePage.from_dict(scrub_automatic_pages([previous.to_dict()])[0])
+                # Unchanged pages above cost neither the page budget nor the token budget.
+                if claims:
+                    if report["tokens"] + page_tokens > self.max_tokens:
+                        pending.add(key)
+                        break
+                    report["tokens"] += page_tokens
+                processed += 1
                 try:
                     with self.engine.mental_model_guard(self.context.tenant_id):
                         # A source change, newer writer, or revocation wins over this build.
@@ -970,7 +1008,9 @@ class KnowledgeMaintenanceWorker:
                         existing[key] = page
                 except KnowledgePageConflict:
                     report["conflicts"] += 1
-            self._offset += processed
+            self._offset += visited
+            if not (pending & dirty) and not report["conflicts"] or type(self._dirty_revision) is not int:
+                self._dirty_revision = revision_now
             self._save_checkpoint()
             return report
         finally:

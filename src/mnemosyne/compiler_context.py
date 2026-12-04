@@ -208,6 +208,12 @@ _STATE_UPDATE_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ORDERED_SPAN_CUE_RE = re.compile(
+    r"\b(?:how\s+many|how\s+much|how\s+long|total|combined|all\s+the|across|between|before|after|"
+    r"first|last|order|chronological|days?|weeks?|months?|ago|since|compare|difference)\b",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class SessionInput:
@@ -1247,6 +1253,7 @@ def annotate_hit_temporal_epistemic(
     kind_hint: str | None = None,
     resolve_inline_dates: bool = True,
     tz: tzinfo | None = UTC,
+    reader_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Compute compact temporal, epistemic, and supersession annotations for one memory item.
 
@@ -1334,6 +1341,10 @@ def annotate_hit_temporal_epistemic(
                     break
 
     epistemic_tag = _epistemic_tag_for(row, meta, kind)
+    # Another client's USER/ASSISTANT line names its writer, so a relayed statement is not read as the user's own.
+    writer = re.sub(r"[^\w.-]", "", str(meta.get("agent_id") or ""))[:32]
+    if epistemic_tag not in {"USER", "ASSISTANT"} or writer == (reader_agent_id or ""):
+        writer = ""
     supersession_note: str | None = None
     superseded_by_raw: list[str] = []
     supersedes_raw: str | list[str] | None = None
@@ -1404,6 +1415,12 @@ def annotate_hit_temporal_epistemic(
         annotation["supersedes"] = supersedes_raw
     if conflicting_raw:
         annotation["conflicting_assertion_ids"] = conflicting_raw
+    if writer:
+        annotation["written_by"] = writer
+    if meta.get("other_project"):
+        annotation["other_project"] = str(meta["other_project"])
+    if meta.get("missing_workspace_paths"):
+        annotation["missing_workspace_paths"] = [str(path) for path in meta["missing_workspace_paths"]]
     annotation["header_tag"] = format_compiled_hit_prefix(annotation)
     return annotation
 
@@ -1411,6 +1428,8 @@ def annotate_hit_temporal_epistemic(
 def format_compiled_hit_prefix(annotation: Mapping[str, Any]) -> str:
     """Render a compact bracketed temporal-epistemic prefix for a single memory."""
     parts: list[str] = [str(annotation.get("epistemic_tag") or "EVIDENCE")]
+    if annotation.get("written_by"):
+        parts[0] += f" via {annotation['written_by']}"
     created_date = annotation.get("created_date")
     delta_days = annotation.get("calendar_delta_days")
     if created_date:
@@ -1428,6 +1447,10 @@ def format_compiled_hit_prefix(annotation: Mapping[str, Any]) -> str:
         parts.append(str(annotation["supersession_note"]))
     if annotation.get("contested_note"):
         parts.append(str(annotation["contested_note"]))
+    if annotation.get("other_project"):
+        parts.append(f"other project: {annotation['other_project']}")
+    if annotation.get("missing_workspace_paths"):
+        parts.append(f"not found in workspace: {', '.join(annotation['missing_workspace_paths'])}")
     return "[" + " | ".join(parts) + "]"
 
 
@@ -1486,11 +1509,11 @@ def compact_host_fallback(context, sections, citations):
 
     references = context.get("reporting_references") or {}
     for section in ("hits", "observations", "mental_models", "knowledge_pages",
-                    "lessons", "procedures", "skills", "verification_requests", "user_model"):
+                    "lessons", "procedures", "skills", "verification_requests", "user_model", "last_session", "due"):
         if section not in packet:
             continue
         packet[section] = compact(packet[section], section)
-        if section in {"user_model", "verification_requests"}:
+        if section in {"user_model", "verification_requests", "last_session"}:
             continue
         for row in packet[section]:
             if not isinstance(row, dict):
@@ -1528,6 +1551,10 @@ def compile_host_sections(context: Mapping[str, Any], citations: Mapping[str, st
         selected = {key: [with_handles(row) for row in rows] for key, rows in profile.items() if rows}
         if selected:
             sections["user_model"] = selected
+    if isinstance(context.get("last_session"), Mapping):
+        sections["last_session"] = with_handles(context["last_session"])
+    if context.get("due"):
+        sections["due"] = [with_handles(row) for row in context["due"]]
     requests = [with_handles(row) for row in (context.get("verification_requests") or ())
                 if isinstance(row, Mapping) and row.get("kind") != "policy_variant"]
     if requests:
@@ -1551,6 +1578,7 @@ def compile_retrieved_context(
     max_bytes: int | None = None,
     tz: tzinfo | None = UTC,
     enumeration: Mapping[str, Any] | None = None,
+    reader_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Compile retrieved memory records into a lightweight temporal-epistemic digest.
 
@@ -1586,6 +1614,7 @@ def compile_retrieved_context(
                 kind_hint=hint,
                 resolve_inline_dates=True,
                 tz=tz,
+                reader_agent_id=reader_agent_id,
             )
             key = (ann["kind"], ann["id"] or ann["text"][:64])
             if key in seen or not ann["text"]:
@@ -1597,7 +1626,9 @@ def compile_retrieved_context(
     if temporal_query and len(entries) > 1:
         dated = [e for e in entries if e["created_at"]]
         undated = [e for e in entries if not e["created_at"]]
-        dated.sort(key=lambda e: str(e["created_at"]))
+        # Current-state questions read the newest fact first, so it survives the byte budget and host head-truncation.
+        newest_first = bool(_STATE_UPDATE_CUE_RE.search(query or "")) and not _ORDERED_SPAN_CUE_RE.search(query or "")
+        dated.sort(key=lambda e: str(e["created_at"]), reverse=newest_first)
         entries = dated + undated
 
     cid_to_handle: dict[str, str] = {}

@@ -62,6 +62,7 @@ from mnemosyne._engine_common import (
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
     reinstate_after_erasure,
     relation_closed_with,
+    writer_metadata,
 )
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
@@ -4661,6 +4662,32 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
         return True
 
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
+    ) -> bool:
+        """Close a live source's transaction time; its text stays readable as history."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._source_operation_scope(tenant_id, branch), self._source_connection(tenant_id, branch) as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                self._acquire_tenant_source_write_lock(cur, db_tenant_id)
+                cur.execute(
+                    "UPDATE evidence SET retired_at = now() WHERE tenant_id = %s AND branch = %s "
+                    "AND cid = %s AND erased = false AND retired_at IS NULL "
+                    "RETURNING trust_tier, capability_tags",
+                    (db_tenant_id, branch, _cid_to_bytes(cid)),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return False
+                self._scrub_automatic_knowledge(cur, db_tenant_id, branch, {cid})
+                self._invalidate_mental_models(cur, db_tenant_id, branch)
+                self._audit(cur, db_tenant_id, actor, "retire_evidence", cid, {"branch": branch},
+                            source="evidence_revision", trust_tier=row["trust_tier"],
+                            capability_tags=list(row["capability_tags"] or []))
+        self._passage_bm25_index = None
+        return True
+
     def backfill_evidence_privacy(
         self,
         tenant_id: str,
@@ -6158,6 +6185,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 row, metadata
                             ),
                             "privacy": privacy_metadata,
+                            **writer_metadata(metadata),
                             **time_meta,
                         }
                         if isinstance(metadata.get("summary"), dict):
@@ -6566,6 +6594,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             row, metadata
                         ),
                         "privacy": privacy_metadata,
+                        **writer_metadata(metadata),
                         **_candidate_time_metadata(
                             row.get("created_at"),
                             metadata,
@@ -6731,6 +6760,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             row, metadata
                         ),
                         "privacy": privacy_metadata,
+                        **writer_metadata(metadata),
                         **_candidate_time_metadata(
                             row.get("created_at"),
                             metadata,
@@ -9959,6 +9989,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 row, metadata
                             ),
                             "privacy": privacy_metadata,
+                            **writer_metadata(metadata),
                             **time_meta,
                         }
                         if isinstance(metadata.get("summary"), dict):
@@ -11414,8 +11445,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 self._ensure_observations_schema(cur)
                 cur.execute(
-                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND subject = %s AND topic = %s AND status = 'active' FOR UPDATE",
-                    (db_tenant_id, branch, obs.subject, obs.topic),
+                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND subject = %s AND topic = %s "
+                    "AND user_id = %s AND status = 'active' FOR UPDATE",
+                    (db_tenant_id, branch, obs.subject, obs.topic, obs.user_id),
                 )
                 row = cur.fetchone()
                 if row is not None:
@@ -11866,6 +11898,16 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if status != "all":
                     query += " AND status = %s"
                     params.append(status)
+                # Filter before LIMIT so other pages never take the slots (Local parity).
+                if tags:
+                    query += " AND tags @> %s::jsonb"
+                    params.append(json.dumps(list(tags)))
+                prefix = folder or path_prefix
+                if prefix is not None and prefix.isascii():
+                    exact = prefix.strip().lower()
+                    like = (exact.rstrip("/") + "/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    query += " AND (lower(path) LIKE %s ESCAPE '\\' OR lower(path) = %s)"
+                    params += [like + "%", exact]
                 query += " ORDER BY path ASC LIMIT %s"
                 params.append(limit)
                 cur.execute(query, tuple(params))

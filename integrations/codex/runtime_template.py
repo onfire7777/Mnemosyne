@@ -719,6 +719,7 @@ def _warm_socket_read(name, clean, session_id=None, *, timeout=6.5, embed_deadli
         'arguments': clean,
         'session_id': session_id or clean.get('session_id'),
         'agent_id': AGENT if AGENT in allowed_agents else 'codex',
+        'budget_seconds': timeout,
     }
     if embed_deadline is not None:
         request['embed_deadline'] = embed_deadline

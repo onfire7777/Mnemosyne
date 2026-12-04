@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from mnemosyne.client_catalog import CLIENTS, client_recipe, install_client
+from mnemosyne.client_catalog import CLIENTS, client_recipe, install_client, registered_agent, registrations
 from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner, default_profile_path, initialize_profile
 from mnemosyne.storage import _atomic_write_bytes
@@ -105,7 +105,8 @@ def _maintenance_trigger(profile: SharedProfile, interval_seconds: float = 600.0
 
 def launcher(path: Path, agent: str) -> tuple[str, list[str]]:
     # Resolving a venv's Python symlink would lose its installed packages.
-    return os.path.abspath(sys.executable), ["-m", "mnemosyne.profile_cli", "serve",
+    # -P: clients start servers in the session's project, whose files must not shadow imports.
+    return os.path.abspath(sys.executable), ["-P", "-m", "mnemosyne.profile_cli", "serve",
                                              "--profile", str(path.resolve()), "--agent", agent]
 
 
@@ -124,6 +125,77 @@ async def _doctor(path: Path) -> dict:
                     raise ValueError("The MCP server started but its memory search failed")
                 return {"status": "connected", "server": hello.server_info.name,
                         "transport": "stdio", "tools": [tool.name for tool in tools.tools]}
+
+
+def _registrations(path: Path) -> list[dict]:
+    """Client registrations of profile launchers, each with a status for this profile."""
+    checked = []
+    for entry in registrations():
+        if "command" in entry:
+            command, profile = entry["command"], entry["profile"]
+            if not (isinstance(command, str) and os.path.isfile(command) and os.access(command, os.X_OK)):
+                entry["status"] = "dead-command"
+            elif not profile or not Path(profile).is_file():
+                entry["status"] = "missing-profile"
+            else:
+                # Separately named registrations for other profiles are a documented setup, not an error.
+                entry["status"] = "ok" if Path(profile).resolve() == path else "other-profile"
+        checked.append(entry)
+    return checked
+
+
+def _selects_mnemosyne(config: Path) -> bool:
+    try:
+        text = config.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        from ruamel.yaml import YAML
+
+        memory = (YAML(typ="safe").load(text) or {}).get("memory")
+        return isinstance(memory, dict) and memory.get("provider") == "mnemosyne"
+    except Exception:  # ruamel is optional (mcp extra); unparseable YAML gets the same line check
+        return any(line.strip() == "provider: mnemosyne" for line in text.splitlines())
+
+
+def _hermes_health(profile_path: Path) -> list[dict]:
+    """Report each Hermes home that selects Mnemosyne: which store it uses and whether the provider loads."""
+    import shutil
+    import subprocess
+
+    base = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+    hermes = shutil.which("hermes")
+    report = []
+    for home in [base, *sorted(base.glob("profiles/*"))]:
+        if not _selects_mnemosyne(home / "config.yaml"):
+            continue
+        link = home / "mnemosyne-profile.json"
+        if not link.exists():
+            store = ("profile-local (not shared with your other clients; run `hermes memory setup` "
+                     "and enter the path from `mneme profile show`)")
+        else:
+            try:
+                linked = Path(json.loads(link.read_text(encoding="utf-8"))["profile"]).expanduser().resolve()
+                store = "shared" if linked == profile_path else "other-profile"
+            except (OSError, ValueError, KeyError, TypeError):
+                store = "invalid-link"
+        entry = {"home": str(home), "store": store, "status": "unverified"}
+        if hermes:
+            try:
+                done = subprocess.run([hermes, "memory", "status"], capture_output=True, text=True, timeout=20,
+                                      env={**os.environ, "HERMES_HOME": str(home)})
+                output = (done.stdout or "") + (done.stderr or "")
+                entry.update(exit_code=done.returncode, output=output.strip().splitlines()[-5:])
+                lowered = output.lower()
+                if "failed to load" in lowered or "no provider instance" in lowered:
+                    entry.update(status="broken", fix="install this checkout or wheel into Hermes's Python "
+                                 "(the hermes_agent.memory_providers entry point), then restart Hermes")
+                elif done.returncode == 0:
+                    entry["status"] = "active"
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                entry["output"] = [type(exc).__name__]
+        report.append(entry)
+    return report
 
 
 def _run(args: argparse.Namespace) -> dict | None:
@@ -178,7 +250,9 @@ def _run(args: argparse.Namespace) -> dict | None:
             raise ValueError("Semantic recall needs fastembed in this environment: uv pip install fastembed") from exc
         return {"profile": str(path), **enable_semantic_embeddings(profile, args.model, provider)}
     if command == "connect":
-        agent = args.agent if args.agent is not None else CLIENTS[args.client].agent_id
+        # Reconnecting after a move keeps the existing writer label rather than relabelling future captures.
+        agent = args.agent if args.agent is not None else (
+            registered_agent(args.client, path, name=args.name, path=args.config) or CLIENTS[args.client].agent_id)
         profile.session(agent)  # reject unusable provenance before changing settings
         executable, argv = launcher(path, agent)
         recipe = client_recipe(args.client, executable, argv, name=args.name)
@@ -196,12 +270,15 @@ def _run(args: argparse.Namespace) -> dict | None:
         return {**installed, "profile": str(path), "agent": agent}
     if command == "doctor":
         from mnemosyne import capability
+        from mnemosyne.buildinfo import build_version
 
         facts = capability.probe()  # same venv as the server the doctor just launched
         native = facts["native"] and not facts["pure_forced"]
         report = {**asyncio.run(_doctor(path)), "profile": str(path),
                   "kernels": "native" if native else "pure-python",
-                  "tier": capability.resolve_tier(facts)[0], "retrieval": _retrieval(profile)}
+                  "tier": capability.resolve_tier(facts)[0], "retrieval": _retrieval(profile),
+                  "registrations": _registrations(path),
+                  "hosts": {"mnemosyne_version": build_version(), "hermes": _hermes_health(path)}}
         if not native:
             report["hint"] = ("Native kernels are missing, so recall runs the slower pure-Python path. "
                               "With a Rust toolchain, run 'uv sync --locked --extra mcp --extra native'.")
@@ -281,6 +358,8 @@ def run(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
     if result is not None:
         print(json.dumps(result, indent=2, ensure_ascii=True))
+        if any(entry.get("status") in ("dead-command", "missing-profile") for entry in result.get("registrations", [])):
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -330,11 +330,15 @@ def test_erasure_scrubs_current_and_retired_refs_and_deletion_marker_blocks_recr
     engine.forget(TENANT, second["cid"], requested_by="legal", erasure_mode=mode)
     deleted = engine.get_document_record(TENANT, OWNER, "observatory")
     assert deleted["deleted"] and deleted["segments"] == []
-    with pytest.raises(DocumentConflict, match="deleted"):
-        with engine.source_transaction(TENANT):
-            fresh = append(engine, "doc/reborn", "New private content")
-            save(engine, manifest([fresh], current=deleted), expected=deleted["revision"])
-    assert engine.get_evidence(TENANT, fresh["cid"]) is None
+    # By design a deleted path can be published again as a fresh document whose
+    # revisions keep counting; the erased sources stay gone.
+    with engine.source_transaction(TENANT):
+        fresh = append(engine, "doc/reborn", "New private content")
+        reborn = manifest([fresh], current=deleted)
+        reborn["created_at"] = reborn["updated_at"] = datetime.now(UTC).isoformat()
+        saved = save(engine, reborn, expected=deleted["revision"])
+    assert saved["revision"] == deleted["revision"] + 1 and saved["segments"] == [fresh] and not saved["deleted"]
+    assert first["cid"] not in str(saved) and second["cid"] not in str(saved)
 
 
 def test_erasure_manifest_scrub_rolls_back_with_source(engine):

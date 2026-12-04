@@ -115,7 +115,7 @@ def validate_document_record(record: dict[str, Any]) -> dict[str, Any]:
         if receipt["operation_id"] in seen_operations:
             raise ValueError("document operation IDs cannot be reused")
         seen_operations.add(receipt["operation_id"])
-        if receipt.get("action") not in {"create", "replace", "append"}:
+        if receipt.get("action") not in {"create", "replace", "append", "delete"}:
             raise ValueError("invalid document operation action")
         revision = receipt.get("revision")
         if type(revision) is not int or not previous_revision < revision <= row["revision"]:
@@ -144,8 +144,8 @@ def prepare_document_save(
         revision = 1
     else:
         current = validate_document_record(current)
-        if current["deleted"]:
-            raise DocumentConflict("document was deleted and cannot be recreated")
+        if current["deleted"] and record.get("deleted"):
+            raise DocumentConflict("document is already deleted")
         if expected_revision is None or current["revision"] != expected_revision:
             raise DocumentConflict("document revision conflict")
         revision = expected_revision + 1
@@ -167,7 +167,9 @@ def prepare_document_save(
         # Retire old request hashes rather than retain a hash oracle for replaced
         # private text. A consumed old operation can never run again.
         new["request_hash"] = None
-    if current:
+    # A deleted path may be created again: a fresh document that keeps counting
+    # revisions and keeps its retired history and consumed receipts.
+    if current and not current["deleted"]:
         for name in ("created_at",):
             if copied[name] != current[name]:
                 raise ValueError(f"document {name} is immutable")
@@ -176,6 +178,7 @@ def prepare_document_save(
                 != {k: v for k, v in new_settings.items() if k != "sensitivity"}
                 or new_settings.get("sensitivity", 0) < old_settings.get("sensitivity", 0)):
             raise ValueError("document settings are immutable except for increasing sensitivity")
+    if current:
         if parse_dt(copied["updated_at"]) < parse_dt(current["updated_at"]):
             raise ValueError("document time cannot move backwards")
         old_current = {x["segment_id"]: x for x in current["segments"]}

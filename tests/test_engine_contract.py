@@ -1271,7 +1271,7 @@ def test_retrieve_tags_matching_preference_as_preference_channel() -> None:
             access_policy={"tenant": TENANT},
         )
     )
-    result = engine.retrieve("cite evidence CIDs", TENANT)
+    result = engine.retrieve("cite evidence CIDs", TENANT, filt={"user_id": USER})
     pref_hits = [hit for hit in result.hits if hit.kind == "preference"]
     assert pref_hits, "expected preference hit in retrieve results"
     # Channel may be fused/annotated (e.g. preference+rerank) but must remain preference-rooted.
