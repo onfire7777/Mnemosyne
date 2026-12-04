@@ -5,7 +5,7 @@ Verifies:
 2. rank_passages currency query boost prioritizes latest session on currency cues.
 3. query_time_window avoids false calendar-day windows on between-event queries.
 4. query_time_window avoids false monthly windows on target-date questions.
-5. query_time_window correctly parses 'N weeks ago' into the corresponding calendar week.
+5. query_time_window parses 'N weeks ago' into a week centred on the target day.
 6. schema_fast_path_rerank applies currency schema support to recent hits on currency queries.
 """
 
@@ -102,7 +102,7 @@ def test_query_time_window_what_was_the_date_returns_none() -> None:
     assert window is None
 
 
-def test_query_time_window_n_weeks_ago_parses_calendar_week() -> None:
+def test_query_time_window_n_weeks_ago_centres_on_target_day() -> None:
     query = "I mentioned visiting a farm stand two weeks ago. Which one was it?"
     # Saturday July 1, 2023
     local_now = datetime(2023, 7, 1, 12, 0, 0, tzinfo=UTC)
@@ -112,9 +112,9 @@ def test_query_time_window_n_weeks_ago_parses_calendar_week() -> None:
     assert "two weeks ago" in window.label
     assert window.axis == "source"
     # Target date 2 weeks ago: Saturday June 17, 2023
-    # Window spans Monday June 12 to Monday June 19
-    assert window.start.astimezone(UTC) == datetime(2023, 6, 12, 0, 0, 0, tzinfo=UTC)
-    assert window.end.astimezone(UTC) == datetime(2023, 6, 19, 0, 0, 0, tzinfo=UTC)
+    # Window spans June 14 to June 21, centred on the target
+    assert window.start.astimezone(UTC) == datetime(2023, 6, 14, 0, 0, 0, tzinfo=UTC)
+    assert window.end.astimezone(UTC) == datetime(2023, 6, 21, 0, 0, 0, tzinfo=UTC)
 
 
 def test_current_currency_hit_id_identifies_latest_match() -> None:
