@@ -154,6 +154,12 @@ def test_cjk_questions_are_gated_by_support(query: str, hit_text: str, supported
     assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
 
 
+def test_korean_particle_stripped_before_question_mark() -> None:
+    from mnemosyne.retrieval import _cjk_query_terms
+
+    assert _cjk_query_terms("내 차는 무슨 색이야?") == ["내", "차", "색"]
+
+
 def test_cjk_near_miss_abstains_end_to_end() -> None:
     from mnemosyne.engine import LocalMemoryEngine
     from mnemosyne.models import Evidence

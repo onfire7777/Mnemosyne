@@ -25193,7 +25193,8 @@ def _cjk_query_terms(query: str) -> list[str]:
     single characters or adjacent bigrams, after dropping question words and Korean particles."""
     out: list[str] = []
     for word in _CJK_QUESTION_WORDS_RE.sub(" ", query).split():
-        for run in CJK_RUN_RE.findall(_HANGUL_TRAILING_PARTICLE_RE.sub("", word)):
+        for run in CJK_RUN_RE.findall(word):
+            run = _HANGUL_TRAILING_PARTICLE_RE.sub("", run)  # per run, so "색이야?" still drops "이야"
             out.extend([run] if len(run) == 1 else [run[i:i + 2] for i in range(len(run) - 1)])
     return [t for t in dict.fromkeys(out) if not re.fullmatch(r"[\u3040-\u309f]+", t)]
 
