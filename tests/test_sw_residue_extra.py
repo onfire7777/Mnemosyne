@@ -119,3 +119,33 @@ def test_stale_extractions_withdraw_what_the_regex_extractor_no_longer_reads(eng
     assert engine.observation_get("t", "obs-redis").status == "active"
     edges = engine.export_tenant("t")["relations"]  # the fact's own edge closed with it, no second edge
     assert [row["valid_to"] is not None for row in edges if row["source"] == "assert response"] == [True]
+
+
+def test_backfill_pages_evidence_in_time_order_without_a_tenant_export(engine, monkeypatch):
+    import importlib.util
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    path = Path(__file__).parents[1] / "integrations" / "codex" / "backfill.py"
+    spec = importlib.util.spec_from_file_location("residue_extra_backfill", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    cids = [engine.append_evidence(Evidence("t", user, "user", "chat", text, trust_tier=1, access_policy=POLICY,
+                                            created_at=start + timedelta(hours=hour)))
+            for user, text, hour in [("alice", "I live in Paris.", 2), ("bob", "I live in Rome.", 0),
+                                     ("alice", "I work at Acme.", 1), ("alice", "My dog is Rex.", 3)]]
+    monkeypatch.setattr(engine, "export_tenant", lambda *a, **k: pytest.fail("backfill read the whole tenant"))
+    # Selection only: the per-source preview is memory_formation's and reads its own context.
+    empty = {"reason": "previewed", "assertions": [], "relations": [], "intentions": [], "unresolved": [],
+             "obsolete_assertion_ids": [], "obsolete_relation_ids": []}
+    monkeypatch.setattr(module, "preview_direct_user_memory", lambda *a, **k: empty)
+    seen, cursor = [], None
+    for expect_more in (True, True, False):
+        report = module.run_backfill(SimpleNamespace(engine=engine), "t", "alice", cursor=cursor, limit=1)
+        assert report["has_more"] is expect_more and report["processed"] == 1
+        seen.append(report["sources"][0]["source_cid"])
+        cursor = report["next_cursor"]
+    assert seen == [cids[2], cids[0], cids[3]]  # created_at order, bob's row never offered
+    assert module.run_backfill(SimpleNamespace(engine=engine), "t", "alice", cursor=cursor)["processed"] == 0
