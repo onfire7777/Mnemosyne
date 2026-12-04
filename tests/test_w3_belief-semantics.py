@@ -281,3 +281,45 @@ def test_inflected_predicates_share_one_semantic_key():
     for spelling, base in (("requires", "require"), ("loves", "love"), ("studied", "study"), ("depends_on", "depend_on")):
         assert assertion_predicate_key(spelling) == assertion_predicate_key(base)
 
+
+# --- [deeper-retrieval-temporal:3] bounded present states end and keep the lasting value
+
+
+@pytest.mark.parametrize("text,days", [
+    ("I live in Tokyo for the next two weeks while on a work trip.", 14),
+    ("I live in Rome until March 10.", 9),
+    ("I live in Oslo this month.", 30),
+    ("I live in Tokyo for the next chapter of my life.", None),
+    ("I've lived in Tokyo for two years.", None),
+    ("I live in Tokyo temporarily.", None),
+])
+def test_bounded_present_window_resolves_only_stated_ends(text, days):
+    from mnemosyne.episodic_facts import _bounded_present_window
+
+    end = _bounded_present_window(text, T2)
+    assert (end is None) if days is None else (end.date() - T2.date()).days == days
+
+
+def test_temporary_residence_ends_without_retiring_the_lasting_one(engine):
+    from mnemosyne.episodic_facts import build_episodic_user_digest
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.models import Assertion
+
+    project_direct_user_memory(engine, TENANT, _user_source(engine, "I live in Lisbon.", T1))
+    project_direct_user_memory(engine, TENANT, _user_source(
+        engine, "I live in Tokyo for the next two weeks while on a work trip.", T2))
+    rows = _residences(engine)
+    assert set(rows) == {"Lisbon", "Tokyo"}
+    assert rows["Lisbon"]["status"] == rows["Tokyo"]["status"] == "active"
+    assert rows["Lisbon"]["valid_to"] is None
+    assert parse_dt(rows["Tokyo"]["valid_to"]) == T2 + timedelta(days=14)
+
+    facts = [Assertion.from_dict(row) for row in rows.values()]
+
+    def current(as_of):
+        digest = build_episodic_user_digest(facts, as_of=as_of)
+        return {fact.value for fact in digest.facts if fact.category == "residence" and fact.is_current}
+
+    assert current(T2 + timedelta(days=3)) == {"Tokyo"}
+    assert current(T2 + timedelta(days=90)) == {"Lisbon"}
+    assert current(None) == {"Lisbon"}  # the trip ended long before today
