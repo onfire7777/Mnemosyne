@@ -150,3 +150,51 @@ def test_residue_rescrubs_tombstone_metadata_an_older_forget_left(tmp_path) -> N
     assert residue_cleanup(tools.engine)["counts"]["erased_rows"] == 1
     assert residue_cleanup(tools.engine, apply=True)["after"]["erased_rows"] == 0
     assert CANARY not in str(_raw_metadata(tools.engine, "t", cid))
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "local"])
+def test_forget_purges_embedding_cache_after_commit_only(kind, tmp_path) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    tools = _tools(kind, tmp_path)
+    engine = tools.engine
+    cids = [
+        (r.get("cid") or r["evidence"]["cid"])
+        for r in (tools.ingest("t", "u", "user", "chat", content=f"note {n}", trust_tier=0) for n in (1, 2))
+    ]
+    calls: list[int] = []
+    engine.adapters = replace(engine.adapters, embedding=SimpleNamespace(purge_cache=lambda: calls.append(1)))
+
+    with pytest.raises(ValueError, match="rollback"):
+        with engine.source_transaction("t"):
+            engine.forget("t", cids[0])
+            raise ValueError("rollback")
+    assert calls == []
+    with engine.source_transaction("t"):
+        engine.forget("t", cids[1])
+        assert calls == []
+    assert calls == [1]
+
+
+def test_sqlite_forget_empties_the_durable_http_embedding_cache(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from mnemosyne import retrieval
+    from mnemosyne.retrieval import HttpEmbeddingProvider
+
+    monkeypatch.setattr(retrieval, "_post_json", lambda url, payload, api_key, timeout: {"embedding": [1.0, 0.0, 0.0, 0.0]})
+    provider = HttpEmbeddingProvider(
+        url="http://embedder.test/embed", dims=4, cache_path=str(tmp_path / "c.sqlite3"), cache_scope="w4-erasure-purge"
+    )
+    tools = _tools("sqlite", tmp_path)
+    result = tools.ingest("t", "u", "user", "chat", content=f"door pin {CANARY}", trust_tier=0)
+    tools.engine.adapters = replace(tools.engine.adapters, embedding=provider)
+    provider.embed(f"door pin {CANARY}")
+    assert provider.cache_report()["durable_entries"] == 1
+
+    tools.forget("t", result.get("cid") or result["evidence"]["cid"])
+
+    assert provider.cache_report()["durable_entries"] == 0
+    with retrieval._HTTP_EMBEDDING_CACHE_LOCK:
+        assert not [key for key in retrieval._HTTP_EMBEDDING_CACHE if key[0] == "w4-erasure-purge"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -68,6 +69,7 @@ from mnemosyne.security import (
 )
 from mnemosyne.standing import standing, standing_abstention_report, standing_observability_record
 
+logger = logging.getLogger(__name__)
 
 def _to_utc_opt(dt: datetime | None) -> datetime | None:
     if dt is None:
@@ -742,6 +744,16 @@ class _EngineCommonMixin:
     """Shared retrieval, calibration, reality-monitoring, and convenience methods."""
 
     _rrf_annotate_channel_scores: bool = False
+
+    def _purge_erased_embedding_cache(self: Any) -> None:
+        purge = getattr(self.adapters.embedding, "purge_cache", None)
+        if purge is not None:
+            try:
+                purge()
+            except Exception:  # Cache cleanup cannot undo durable erasure.
+                logger.warning(
+                    "embedding cache purge failed after source erasure", exc_info=True
+                )
 
     def __enter__(self: Any) -> Any:
         return self

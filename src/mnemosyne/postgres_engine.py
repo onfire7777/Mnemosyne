@@ -8365,16 +8365,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
             return result
 
-    def _purge_erased_embedding_cache(self) -> None:
-        purge = getattr(self.adapters.embedding, "purge_cache", None)
-        if purge is not None:
-            try:
-                purge()
-            except Exception:  # Cache cleanup cannot undo durable erasure.
-                logger.warning(
-                    "embedding cache purge failed after source erasure", exc_info=True
-                )
-
     def _forget(
         self,
         tenant_id: str,

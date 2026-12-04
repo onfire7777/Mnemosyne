@@ -7056,6 +7056,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         with self.source_transaction(tenant_id, branch):
             result = self._forget_scoped(tenant_id, cid, branch, requested_by, erasure_mode)
             if result.get("erased"):
+                self._after_source_commit(self._purge_erased_embedding_cache)
                 from mnemosyne.mental_model_sources import purge_source_snapshot_caches
                 self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
             return result

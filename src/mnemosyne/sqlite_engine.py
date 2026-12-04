@@ -8344,6 +8344,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 from mnemosyne.experience.runtime import LearningRuntime
                 LearningRuntime(self).erase(tenant_id, cid)
             if result.get("erased"):
+                self._after_source_commit(self._purge_erased_embedding_cache)
                 from mnemosyne.mental_model_sources import purge_source_snapshot_caches
                 self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
 
