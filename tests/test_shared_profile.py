@@ -39,6 +39,10 @@ def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_p
         installed = json.loads(settings.read_text(encoding="utf-8"))
         assert installed["theme"] == "dark"
         entry = installed["mcpServers"]["mnemosyne"]
+        assert entry["args"][0] == "-P"
+        # Clients start servers in the project directory; its modules must not shadow the server's imports.
+        (settings.parent / "mcp").mkdir()
+        (settings.parent / "mcp" / "__init__.py").write_text('raise RuntimeError("project module shadowed the server")')
         launchers.append(StdioServerParameters(command=entry["command"], args=entry["args"], cwd=settings.parent))
 
     async def exercise():

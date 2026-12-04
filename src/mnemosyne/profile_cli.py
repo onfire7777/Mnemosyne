@@ -86,7 +86,8 @@ def _maintenance_trigger(profile: SharedProfile, interval_seconds: float = 600.0
 
 def launcher(path: Path, agent: str) -> tuple[str, list[str]]:
     # Resolving a venv's Python symlink would lose its installed packages.
-    return os.path.abspath(sys.executable), ["-m", "mnemosyne.profile_cli", "serve",
+    # -P: clients start servers in the session's project, whose files must not shadow imports.
+    return os.path.abspath(sys.executable), ["-P", "-m", "mnemosyne.profile_cli", "serve",
                                              "--profile", str(path.resolve()), "--agent", agent]
 
 
