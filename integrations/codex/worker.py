@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -40,6 +41,14 @@ def main():
     try:
         report["stage"] = "completed_turns"
         report["completions"] = adapter().recover_completed(max_sessions=8)
+        claude_hook = ROOT / "claude" / "hook.py"
+        if claude_hook.exists():  # a subprocess: this worker already imports the Codex module named `hook`
+            try:
+                report["claude_completions"] = subprocess.run(
+                    [sys.executable, str(claude_hook), "recover"], stdin=subprocess.DEVNULL, capture_output=True,
+                    timeout=120, env={**os.environ, "MNEMOSYNE_AGENT_ID": "claude"}).returncode
+            except subprocess.TimeoutExpired:
+                report["claude_completions"] = "timeout"
         with open_facade() as facade:
             report["stage"] = "working_memory_expiry"
             if hasattr(facade.engine, "expire_working"):
