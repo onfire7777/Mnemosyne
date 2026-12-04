@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from mnemosyne.client_catalog import CLIENTS, client_recipe, install_client
+from mnemosyne.client_catalog import CLIENTS, client_recipe, install_client, registered_agent, registrations
 from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner, default_profile_path, initialize_profile
 from mnemosyne.storage import _atomic_write_bytes
@@ -86,7 +86,8 @@ def _maintenance_trigger(profile: SharedProfile, interval_seconds: float = 600.0
 
 def launcher(path: Path, agent: str) -> tuple[str, list[str]]:
     # Resolving a venv's Python symlink would lose its installed packages.
-    return os.path.abspath(sys.executable), ["-m", "mnemosyne.profile_cli", "serve",
+    # -P: clients start servers in the session's project, whose files must not shadow imports.
+    return os.path.abspath(sys.executable), ["-P", "-m", "mnemosyne.profile_cli", "serve",
                                              "--profile", str(path.resolve()), "--agent", agent]
 
 
@@ -105,6 +106,23 @@ async def _doctor(path: Path) -> dict:
                     raise ValueError("The MCP server started but its memory search failed")
                 return {"status": "connected", "server": hello.server_info.name,
                         "transport": "stdio", "tools": [tool.name for tool in tools.tools]}
+
+
+def _registrations(path: Path) -> list[dict]:
+    """Client registrations of profile launchers, each with a status for this profile."""
+    checked = []
+    for entry in registrations():
+        if "command" in entry:
+            command, profile = entry["command"], entry["profile"]
+            if not (isinstance(command, str) and os.path.isfile(command) and os.access(command, os.X_OK)):
+                entry["status"] = "dead-command"
+            elif not profile or not Path(profile).is_file():
+                entry["status"] = "missing-profile"
+            else:
+                # Separately named registrations for other profiles are a documented setup, not an error.
+                entry["status"] = "ok" if Path(profile).resolve() == path else "other-profile"
+        checked.append(entry)
+    return checked
 
 
 def _run(args: argparse.Namespace) -> dict | None:
@@ -139,7 +157,9 @@ def _run(args: argparse.Namespace) -> dict | None:
     if command == "show":
         return {"profile": str(path), **profile.as_dict()}
     if command == "connect":
-        agent = args.agent if args.agent is not None else CLIENTS[args.client].agent_id
+        # Reconnecting after a move keeps the existing writer label rather than relabelling future captures.
+        agent = args.agent if args.agent is not None else (
+            registered_agent(args.client, path, name=args.name, path=args.config) or CLIENTS[args.client].agent_id)
         profile.session(agent)  # reject unusable provenance before changing settings
         executable, argv = launcher(path, agent)
         recipe = client_recipe(args.client, executable, argv, name=args.name)
@@ -156,7 +176,7 @@ def _run(args: argparse.Namespace) -> dict | None:
         installed = install_client(args.client, executable, argv, name=args.name, path=args.config)
         return {**installed, "profile": str(path), "agent": agent}
     if command == "doctor":
-        return {**asyncio.run(_doctor(path)), "profile": str(path)}
+        return {**asyncio.run(_doctor(path)), "profile": str(path), "registrations": _registrations(path)}
     if command == "maintain":
         bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
         return {**_profile_tick(profile), "profile": str(path)}
@@ -223,6 +243,8 @@ def run(args: argparse.Namespace) -> None:
         raise SystemExit(str(exc)) from exc
     if result is not None:
         print(json.dumps(result, indent=2, ensure_ascii=True))
+        if any(entry.get("status") in ("dead-command", "missing-profile") for entry in result.get("registrations", [])):
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

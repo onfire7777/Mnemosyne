@@ -115,6 +115,9 @@ class OperatingPolicy:
     deep_top_k: int = 24
     token_budget: int = 4096
     delivery_byte_budget: int = 16384
+    # Injected digest cap: Claude Code's additionalContext limit is 10,000 chars (no override) and Codex's
+    # default additionalContextLimit ~2,500 tokens (~4 bytes each); UTF-8 bytes >= UTF-16 units, so CJK-safe.
+    host_injection_byte_budget: int = 9500
     rrf_k: int = 60
     rerank_width: int = 32
     mmr_lambda: float = 0.72

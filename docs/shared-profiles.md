@@ -16,7 +16,7 @@ mneme profile connect gemini-cli
 mneme profile doctor
 ```
 
-Choose the clients you use, then reopen their sessions. The doctor opens a new MCP connection, discovers its tools and performs a read against the selected store. In a connected chat, ask the assistant to use Mnemosyne to remember a fictional detail. From a second chat, ask for the detail and the evidence ID. Opening a session in a different project directory still selects the registered store.
+Choose the clients you use, then reopen their sessions. The doctor opens a new MCP connection, discovers its tools and performs a read against the selected store. It also lists the profile launchers registered in each client's default settings file and exits with status 1 when one runs a missing interpreter or names a missing profile file. Settings files passed with `--config` are not discovered. In a connected chat, ask the assistant to use Mnemosyne to remember a fictional detail. From a second chat, ask for the detail and the evidence ID. Opening a session in a different project directory still selects the registered store.
 
 ### Existing memories
 
@@ -39,7 +39,7 @@ Shared-profile retrieval computes its text similarities locally so clients can s
 | Windows | `%LOCALAPPDATA%\mnemosyne\profile.json` |
 | Linux | `$XDG_DATA_HOME/mnemosyne/profile.json`, defaulting to `~/.local/share/mnemosyne/profile.json` |
 
-`mneme profile show` prints the actual paths. The registered launcher uses the absolute Python interpreter in your installation. If you move the installation, regenerate the registration in the client settings.
+`mneme profile show` prints the actual paths. The registered launcher uses the absolute Python interpreter in your installation. If you move the installation, rerun `mneme profile connect <client>` from the new installation; it updates its own entry for the same profile and keeps the entry's writer label and client settings.
 
 ## More than one account
 

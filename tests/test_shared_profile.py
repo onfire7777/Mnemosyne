@@ -22,7 +22,7 @@ def profile_cli(*args, cwd=None):
     return json.loads(run.stdout)
 
 
-def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_path):
+def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_path, monkeypatch):
     mcp = pytest.importorskip("mcp")
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
@@ -39,6 +39,10 @@ def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_p
         installed = json.loads(settings.read_text(encoding="utf-8"))
         assert installed["theme"] == "dark"
         entry = installed["mcpServers"]["mnemosyne"]
+        assert entry["args"][0] == "-P"
+        # Clients start servers in the project directory; its modules must not shadow the server's imports.
+        (settings.parent / "mcp").mkdir()
+        (settings.parent / "mcp" / "__init__.py").write_text('raise RuntimeError("project module shadowed the server")')
         launchers.append(StdioServerParameters(command=entry["command"], args=entry["args"], cwd=settings.parent))
 
     async def exercise():
@@ -64,13 +68,20 @@ def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_p
                 recalled = (await peer.call_tool("get", {"id": cid})).structured_content["record"]
                 assert (recalled["content"], recalled["user_id"], recalled["source_identity"]) == (fact, "lee", writer)
                 hits = (await peer.call_tool("search", {"query": query, "lean": True})).structured_content["hits"]
-                assert any(hit["id"] == cid and cid in hit["provenance"] for hit in hits)
+                assert any(hit["id"] == cid and cid in hit["provenance"] and hit["metadata"]["agent_id"] == writer
+                           for hit in hits)
             wrong_owner = await sessions[0].call_tool("capture", {"content": "blocked", "user_id": "other"})
             assert wrong_owner.is_error
             repeated = await sessions[0].call_tool("capture", {"content": facts[0], "actor": "user"})
             assert repeated.structured_content["idempotent"]
 
     asyncio.run(exercise())
+    # doctor also reads client registrations; keep it away from the real home's settings files.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "HERMES_HOME", "XDG_CONFIG_HOME", "APPDATA",
+                 "USERPROFILE", "CLINE_MCP_SETTINGS_PATH", "CLINE_DIR", "CONTINUE_GLOBAL_DIR", "OPENCLAW_CONFIG_PATH",
+                 "OPENCLAW_STATE_DIR", "COPILOT_HOME", "OPENCODE_CONFIG"):
+        monkeypatch.delenv(name, raising=False)
     assert profile_cli("doctor", "--profile", profile)["status"] == "connected"
 
 

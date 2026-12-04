@@ -285,8 +285,34 @@ def _distinct_keys(pairs: list[tuple]) -> dict:
     return result
 
 
-def _check_entry(entries: dict, name: str, desired: dict) -> bool:
-    """Return True when already present. Additional host policies stay in force."""
+def _launcher_target(entry) -> tuple[str | None, str | None] | None:
+    """(--profile, --agent) of a `mnemosyne.profile_cli serve` launcher entry, else None."""
+    if not isinstance(entry, dict):
+        return None
+    argv = entry["command"][1:] if isinstance(entry.get("command"), list) else entry.get("args")
+    if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+        return None
+    if not any(argv[i:i + 2] == ["mnemosyne.profile_cli", "serve"] for i in range(len(argv))):
+        return None
+    values = dict(zip(argv, argv[1:]))
+    return values.get("--profile"), values.get("--agent")
+
+
+def _same_launcher(actual, desired) -> bool:
+    """Both are profile launchers for the same profile file and writer label."""
+    old, new = _launcher_target(actual), _launcher_target(desired)
+    return bool(old and new and old[0] and new[0] and old[1] == new[1]
+                and Path(old[0]).resolve() == Path(new[0]).resolve())
+
+
+def _transport(actual: dict, desired: dict) -> dict:
+    """The existing entry with only its launch fields updated; host policy keys stay."""
+    return {**actual, **{key: value for key, value in desired.items() if key in ("command", "args")}}
+
+
+def _check_entry(entries: dict, name: str, desired: dict) -> bool | str:
+    """Return True when already present, "replace" for our own launcher of the same profile and agent
+    (a moved installation). Additional host policies stay in force."""
     if not isinstance(entries, dict):
         raise ValueError("The existing MCP server configuration must be an object.")
     if name not in entries:
@@ -296,6 +322,8 @@ def _check_entry(entries: dict, name: str, desired: dict) -> bool:
     if (isinstance(actual, dict) and transport_fields.intersection(actual) == transport_fields.intersection(desired)
             and all(actual.get(k) == v for k, v in desired.items() if k != "tools")):
         return True
+    if _same_launcher(actual, desired):
+        return "replace"
     raise ValueError(f"An MCP server named {name!r} already has a different configuration. "
                      "Keep it and choose another server name, or update it in the client.")
 
@@ -337,12 +365,28 @@ def _json_insert(source: str, client: str, name: str, desired: dict) -> str:
             start = clean.index(",", end) + 1
         current = current[key]
         depth += 1
-    if depth == len(keys) and _check_entry(current, name, desired):
+    present = depth == len(keys) and _check_entry(current, name, desired)
+    if present is True:
         return source
+    newline = "\r\n" if "\r\n" in source else "\n"
+    if present == "replace":
+        # Find the named member's value span and splice in the updated entry.
+        start = offset + 1
+        while True:
+            start = _SPACE.match(clean, start).end()
+            member, end = decoder.raw_decode(clean, start)
+            value = _SPACE.match(clean, clean.index(":", end) + 1).end()
+            _, stop = decoder.raw_decode(clean, value)
+            if member == name:
+                break
+            start = clean.index(",", stop) + 1
+        text = json.dumps(_transport(current[name], desired), indent=2, ensure_ascii=False)
+        result = source[:value] + text.replace("\n", newline + "  " * (depth + 1)) + source[stop:]
+        decoder.decode(_clean_jsonc(result) if jsonc else result)
+        return result
     addition = _nested((*keys[depth:], name), desired)
     indent = "  " * depth
     lines = json.dumps(addition, indent=2, ensure_ascii=False).splitlines()[1:-1]
-    newline = "\r\n" if "\r\n" in source else "\n"
     fragment = newline + newline.join(indent + line for line in lines)
     if current:
         fragment += ","
@@ -368,12 +412,16 @@ def _yaml_insert(source: str, name: str, desired: dict, snippet: str) -> str:
         if not isinstance(data, dict):
             raise ValueError("The Hermes configuration must contain a YAML mapping.")
         servers = data.setdefault("mcp_servers", {})
-        if _check_entry(servers, name, desired):
+        present = _check_entry(servers, name, desired)
+        if present is True:
             return source
         inherited = "mcp_servers" not in dict(data.non_merged_items())
         if inherited or getattr(getattr(servers, "anchor", None), "value", None):
             raise ValueError("The Hermes mcp_servers mapping uses a YAML alias. Add the setup snippet manually.")
-        servers[name] = desired
+        if present == "replace":
+            servers[name].update(_transport(servers[name], desired))
+        else:
+            servers[name] = desired
         output = io.StringIO()
         yaml.dump(data, output)
         return output.getvalue()
@@ -381,9 +429,80 @@ def _yaml_insert(source: str, name: str, desired: dict, snippet: str) -> str:
         raise ValueError("Unable to parse the Hermes YAML configuration. Check its syntax before installing.") from exc
 
 
+def _toml_replace(source: str, name: str, merged: dict) -> str:
+    """Rewrite single-line command/args keys of a standard [mcp_servers.<name>] table; refuse other layouts."""
+    header = re.compile(rf'^\[mcp_servers\.(?:{re.escape(name)}|"{re.escape(name)}")\][ \t]*(?:#.*)?$', re.M)
+    if match := header.search(source):
+        following = re.compile(r"^[ \t]*\[", re.M).search(source, match.end())
+        stop = following.start() if following else len(source)
+        body = source[match.end():stop]
+        for key in ("command", "args"):
+            line = f"{key} = {json.dumps(merged[key], ensure_ascii=False)}"
+            body = re.sub(rf"^{key}[ \t]*=.*$", lambda _, line=line: line, body, count=1, flags=re.M)
+        updated = source[:match.end()] + body + source[stop:]
+        try:
+            if tomllib.loads(updated)["mcp_servers"][name] == merged:
+                return updated
+        except (tomllib.TOMLDecodeError, KeyError):
+            pass
+    raise ValueError(f"The MCP server named {name!r} uses a layout this installer cannot update. "
+                     "Update its command and args in the client.")
+
+
+def _entries(client: str, source: str) -> dict:
+    """The client's MCP server entries parsed from its settings text."""
+    descriptor = CLIENTS[client]
+    if descriptor.format == "toml":
+        data = tomllib.loads(source)
+    elif descriptor.format == "yaml":
+        from ruamel.yaml import YAML
+
+        data = YAML(typ="safe").load(source)
+    else:
+        data = json.loads(_clean_jsonc(source)) if source.strip() else {}
+    for key in descriptor.keys:
+        data = data.get(key) if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def registered_agent(client: str, profile: Path, *, name: str = "mnemosyne", path: Path | None = None) -> str | None:
+    """--agent of this client's own launcher for the same profile, so reconnecting keeps the writer label."""
+    destination = path or _config_path(client, _platform(None))
+    try:
+        target = _launcher_target(_entries(client, Path(destination).expanduser().read_text(encoding="utf-8-sig")).get(name))
+    except Exception:  # missing or unreadable settings: the installer reports them
+        return None
+    if target and target[0] and Path(target[0]).resolve() == profile.resolve():
+        return target[1]
+    return None
+
+
+def registrations(platform: str | None = None) -> list[dict]:
+    """Profile launchers in each client's default settings file. Custom --config files are not discovered."""
+    platform = _platform(platform)
+    found, seen = [], set()
+    for client, descriptor in CLIENTS.items():
+        destination = _config_path(client, platform)
+        if destination is None or (destination, descriptor.keys) in seen or not Path(destination).is_file():
+            continue
+        seen.add((destination, descriptor.keys))
+        try:
+            entries = _entries(client, Path(destination).read_text(encoding="utf-8-sig"))
+        except Exception:  # a diagnostic must report, not crash on, a broken or YAML-without-ruamel file
+            found.append({"client": client, "path": str(destination), "status": "unreadable"})
+            continue
+        for name, entry in entries.items():
+            if target := _launcher_target(entry):
+                command = entry["command"][0] if isinstance(entry.get("command"), list) else entry.get("command")
+                found.append({"client": client, "path": str(destination), "name": name, "command": command,
+                              "profile": target[0], "agent": target[1]})
+    return found
+
+
 def install_client(client: str, command: str, args: list[str], *, name: str = "mnemosyne",
                    path: Path | None = None) -> dict:
-    """Merge one server into a native configuration. A different existing binding is never replaced."""
+    """Merge one server into a native configuration. A different existing binding is never replaced;
+    our own launcher for the same profile and agent gets the new command and args."""
     recipe = client_recipe(client, command, args, name=name)
     return _install_recipe(recipe, name, path)
 
@@ -419,7 +538,10 @@ def _install_recipe(recipe: dict, name: str, path: Path | None) -> dict:
         elif descriptor.format == "toml":
             data = tomllib.loads(source)
             updated = source
-            if not _check_entry(data.get("mcp_servers", {}), name, desired):
+            present = _check_entry(data.get("mcp_servers", {}), name, desired)
+            if present == "replace":
+                updated = _toml_replace(source, name, _transport(data["mcp_servers"][name], desired))
+            elif not present:
                 updated = source + ("\n\n" if source else "") + recipe["snippet"]
                 # Fail safely when inline TOML tables disallow adding a subtable.
                 if tomllib.loads(updated)["mcp_servers"][name] != desired:
@@ -437,6 +559,7 @@ def _install_recipe(recipe: dict, name: str, path: Path | None) -> dict:
                                  f"at line {exc.lineno}, column {exc.colno}.") from exc
         status = "already-configured"
         if updated != source:
+            replaced = name in _entries(client, source)
             data = updated.encode("utf-8")
             if original and original.startswith(b"\xef\xbb\xbf"):
                 data = b"\xef\xbb\xbf" + data
@@ -464,5 +587,5 @@ def _install_recipe(recipe: dict, name: str, path: Path | None) -> dict:
                     os.replace(temp_path, destination)
             finally:
                 temp_path.unlink(missing_ok=True)
-            status = "configured"
+            status = "updated" if replaced else "configured"
     return {"client": client, "path": str(destination), "status": status, "name": name}

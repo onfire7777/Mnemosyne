@@ -240,6 +240,12 @@ def apply_retrieval_access_marks(
     return {"assertions": touched_assertions, "evidence": touched_evidence}
 
 
+def writer_metadata(metadata: Mapping[str, Any] | None) -> dict[str, str]:
+    """The recorded writing client's label, so search hits name who wrote them."""
+    writer = (metadata or {}).get("agent_id")
+    return {"agent_id": writer} if isinstance(writer, str) and writer.strip() else {}
+
+
 def normalise_reality_class(value: object) -> str | None:
     if value is None:
         return None

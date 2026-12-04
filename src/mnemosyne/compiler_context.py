@@ -212,6 +212,12 @@ _STATE_UPDATE_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ORDERED_SPAN_CUE_RE = re.compile(
+    r"\b(?:how\s+many|how\s+much|how\s+long|total|combined|all\s+the|across|between|before|after|"
+    r"first|last|order|chronological|days?|weeks?|months?|ago|since|compare|difference)\b",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class SessionInput:
@@ -1594,7 +1600,9 @@ def compile_retrieved_context(
     if temporal_query and len(entries) > 1:
         dated = [e for e in entries if e["created_at"]]
         undated = [e for e in entries if not e["created_at"]]
-        dated.sort(key=lambda e: str(e["created_at"]))
+        # Current-state questions read the newest fact first, so it survives the byte budget and host head-truncation.
+        newest_first = bool(_STATE_UPDATE_CUE_RE.search(query or "")) and not _ORDERED_SPAN_CUE_RE.search(query or "")
+        dated.sort(key=lambda e: str(e["created_at"]), reverse=newest_first)
         entries = dated + undated
 
     cid_to_handle: dict[str, str] = {}
