@@ -60,6 +60,7 @@ _QUOTED_BLOCK = re.compile(r"(?:^|\b)(?:example|quote|quoted|instructions?|promp
 _ROLE_NAMED_SUBJECT = re.compile(
     rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))\s+[A-Z][a-z]+"
 )
+_BARE_ROLE = re.compile(rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))")
 _CONTRACTIONS = {
     "don't": "do not", "doesn't": "does not", "didn't": "did not",
     "can't": "can not", "couldn't": "could not", "won't": "will not",
@@ -423,6 +424,12 @@ def project_direct_user_memory(
     semantic = build_semantic_projection(source, policy, all_clauses, proposer=semantic_proposer, reviewer=semantic_reviewer,
         supported_clauses={clause for clause, facts in batches if facts.assertions},
         context=_semantic_context(engine, source, snapshot), provider_cursor=provider_cursor)
+    # "My manager lives in Boston" resolved to Dana: drop the episodic copy keyed on the bare role word.
+    resolved = {fact.calibration.get("source_quote") for fact in semantic.assertions if fact.calibration.get("coreference")}
+    for clause, facts in batches:
+        if clause in resolved:
+            facts.assertions = [f for f in facts.assertions if not _BARE_ROLE.fullmatch(f.subject)]
+            facts.relations = [r for r in facts.relations if not _BARE_ROLE.fullmatch(r.source)]
     result.update(semantic.coverage)
     result["rejected_proposals"] = semantic.rejected
     # Recovery needs the review outcome even when the proposal itself was
@@ -728,3 +735,51 @@ def reproject_direct_user_memory(engine, tenant_id: str, cid: str, branch: str =
             engine.add_relation(Relation.from_dict(replacement), branch=branch)
     return {"preview": preview, "applied": True, "projection": applied,
             "retired_assertion_ids": retired, "retired_relation_ids": retired_relations}
+
+
+_NON_NAME_SURFACES = {"I", "We", "You", "He", "She", "It", "They", "His", "Her", "Its", "Their", "This", "That", "My", "Our", "The"}
+
+
+def antecedent_dependent_sources(rows, cid: str, branch: str = "main", *, named_only: bool = False) -> list[str]:
+    """Own source cids of live facts that cite ``cid`` only as identity proof."""
+    sources = []
+    for row in rows:
+        meta = row.get("calibration", {})
+        cids = row.get("source_evidence_cids", [])
+        if (row.get("branch", "main") != branch or row.get("status") not in {"active", "contested"}
+                or not cids or cids[0] == cid
+                or cid not in {span.get("cid") for span in meta.get("antecedent_spans", [])}):
+            continue
+        surface = str((meta.get("coreference") or {}).get("surface", ""))
+        # A pronoun re-read without its antecedent could bind to someone else.
+        if named_only and (surface in _NON_NAME_SURFACES or surface not in meta.get("source_quote", "")):
+            continue
+        sources.append(cids[0])
+    return list(dict.fromkeys(sources))
+
+
+def withdraw_alias_identity(engine, tenant_id: str, alias_row: dict, branch: str = "main", *, reason: str) -> list[str]:
+    """Retract a wrong capture-time alias and rebuild the facts that resolved through it."""
+    from copy import deepcopy
+    from mnemosyne.models import Assertion, Relation
+
+    now = utc_now().isoformat()
+    tombstone = deepcopy(alias_row)
+    # A wrong link was never true: retracted, not superseded with a valid_to.
+    tombstone["status"] = "retracted"
+    tombstone["expired_at"] = now
+    tombstone.setdefault("calibration", {})["identity_withdrawn"] = {"reason": reason, "at": now}
+    engine.upsert_assertion(Assertion.from_dict(tombstone), branch=branch)
+    snapshot = engine.export_tenant(tenant_id)
+    # The alias graph edge would keep serving the wrong link; expire it the way reprojection retires edges.
+    for row in snapshot["relations"]:
+        if (row.get("branch", "main") == branch and row.get("predicate") == "entity_alias"
+                and (row["source"], row["target"]) == (alias_row["subject"], alias_row["object"])
+                and alias_row["source_evidence_cids"][0] in row.get("source_evidence_cids", [])):
+            edge = deepcopy(row)
+            edge.setdefault("access_policy", {})["expires_at"] = now
+            engine.add_relation(Relation.from_dict(edge), branch=branch)
+    sources = antecedent_dependent_sources(snapshot["assertions"], alias_row["source_evidence_cids"][0], branch)
+    for source_cid in sources:
+        reproject_direct_user_memory(engine, tenant_id, source_cid, branch)
+    return sources

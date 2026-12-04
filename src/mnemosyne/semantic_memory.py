@@ -22,6 +22,20 @@ from mnemosyne.models import Assertion, Relation
 
 DERIVATION_VERSION = "semantic-memory-v3"
 _NAME = r"[A-Z][\w.-]*(?:\s+[A-Z][\w.-]*){0,3}"
+# Lowercase identifiers need a separator or digit so ordinary words never become entities.
+_IDENT = r"(?=[a-z][\w.-]*[-_.\d])[a-z][\w.-]*\w"
+_ENTITY = r"(?:" + _NAME + r"|" + _IDENT + r")"
+_KIND = r"(?: project| service| repo| repository| app| server)?"
+# (pattern, person-only guard) -- every phrasing writes the same entity_alias row.
+_RENAMES = [(re.compile(p.replace("OLD", _ENTITY).replace("NEW", _ENTITY).replace("KIND", _KIND)), swap) for p, swap in (
+    (r"(?:I|We) (?:renamed|rebranded) (?:the )?(OLD)KIND (?:to|as) (NEW)", False),
+    (r"(?:I|We) changed the name of (?:the )?(OLD)KIND to (NEW)", False),
+    (r"(?:The )?(OLD)KIND (?:was|has been|got) (?:renamed|rebranded) (?:to|as) (NEW)", False),
+    (r"(OLD) is now (?:called|named|known as) (NEW)", False),
+    (r"(OLD) (?:is also (?:known as|called)|aka) (NEW)", False),
+    (r"(OLD) goes by (NEW)", "person"),
+    (r"(NEW) is short for (OLD)", "person_swap"),
+)]
 _ASSET = r"(?:[\w-]+\s+){0,2}(?:server|project|repository|repo|service|application|app|database|website|team|company|workspace|API)"
 _STATE_VERBS = {"runs", "run", "uses", "use", "depends_on", "hosts", "host", "belongs_to", "connects_to", "deploys_to", "is", "are", "stores", "serves", "supports", "requires", "maintains", "owns"}
 _PET_ROLES = frozenset(_PET_SPECIES.split("|"))
@@ -443,11 +457,13 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             known.pop(alias, None)
             antecedents = [canonical]
             continue
-        rename = re.fullmatch(r"(?:I|We) renamed (" + _NAME + r") to (" + _NAME + r")", text)
-        if rename is None:
-            rename = re.fullmatch(r"(" + _NAME + r") is now (?:called|named) (" + _NAME + r")", text)
+        rename = next(((match, swap) for pattern, swap in _RENAMES if (match := pattern.fullmatch(text))), None)
         if rename:
-            old, new = rename.groups()
+            old, new = rename[0].groups()[::-1] if rename[1] == "person_swap" else rename[0].groups()
+            if rename[1] in ("person", "person_swap") and aliases.get(old, old) not in persons:
+                result.rejected.append({"reason": "ambiguous_or_unknown_rename", "source_span": span.to_dict()})
+                antecedents = []
+                continue
             canonical = aliases.get(old, old)
             if old not in known or old in context.get("ambiguous_names", []) or (new in aliases and aliases[new] != canonical):
                 result.rejected.append({"reason": "ambiguous_or_unknown_rename", "source_span": span.to_dict()})
@@ -488,7 +504,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                 antecedents = names
                 continue
         introduction = re.fullmatch(r"([A-Z][a-z]+) is (?:my|our) (" + _PERSON_ROLE + r")", text)
-        role_name = re.fullmatch(r"(?:My|Our) (" + _PERSON_ROLE + r")(?:'s name)? is ([A-Z][a-z]+)", text)
+        role_name = re.fullmatch(r"(?:My|Our) (?:new )?(" + _PERSON_ROLE + r")(?:'s name)? is ([A-Z][a-z]+)", text)
         if introduction or role_name:
             name, role = introduction.groups() if introduction else role_name.groups()[::-1]
             introduce(span, role, name)
@@ -520,7 +536,9 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             if proposer is not None:
                 unsupported.append(span)
             continue
-        named_asset = re.fullmatch(r"(?:My|Our)\s+(project|server|repository|service|app|application)\s+(" + _NAME + r")\s+(.+)", text)
+        named_asset = re.fullmatch(r"(?:My|Our)\s+(project|server|repository|service|app|application)\s+(" + _ENTITY + r")\s+(.+)", text)
+        if named_asset and named_asset[2][0].islower() and named_asset[3].split()[0] not in _STATE_VERBS:
+            named_asset = None  # "Our service end-to-end latency ..." is a modifier, not a name.
         if named_asset:
             role, name, rest = named_asset.groups()
             add(_fact(source, policy, span, "user", "has_" + role, name,
@@ -542,6 +560,8 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                                  for piece in split_episodic_clauses(name + " " + rest))
         antecedent = None
         role_reference = re.fullmatch(r"(?:My|Our|The|This)\s+(" + _ASSET + r")\s+(.+)", text, re.I)
+        if role_reference is None and not named_person:
+            role_reference = re.fullmatch(r"(?:My|Our)\s+(?:pet\s+)?(" + _PERSON_ROLE + r")\s+([a-z].+)", text)
         if role_reference and not apposition and not named_asset:
             role, rest = role_reference.groups()
             candidates = set(context.get("roles", {}).get(role.lower(), []))
@@ -582,6 +602,12 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
         # from a paste is not silently turned into project knowledge.
         subject_owned = re.match(r"^(?:My|Our)\s+" + _ASSET + r"\s+", resolved, re.I)
         mentioned = next((name for name in sorted(known, key=len, reverse=True) if resolved.startswith(name + " ")), None)
+        if mentioned is None:  # "ATLAS"/"atlas" for a known "Atlas", only when one known name folds to it.
+            # Compare equal-length prefixes: casefold can change length ("ß" -> "ss") and misalign the rewrite.
+            folded = [name for name in known if resolved[:len(name) + 1].casefold() == name.casefold() + " "]
+            if len(folded) == 1:
+                mentioned = folded[0]
+                resolved = mentioned + resolved[len(mentioned):]
         if mentioned in context.get("ambiguous_names", []):
             result.rejected.append({"reason": "ambiguous_entity_reference", "source_span": span.to_dict()})
             antecedents = []
@@ -595,11 +621,16 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             mentioned = explicit[1]
             known[mentioned] = span
         if subject_owned or mentioned:
-            facts = extract_episodic_facts(resolved, tenant_id=source.tenant_id,
+            head = aliases.get(mentioned, mentioned) if mentioned else ""
+            # The extractor only reads capitalised subjects; lift a lowercase identifier and restore it below.
+            lifted = head[:1].upper() + head[1:] if re.fullmatch(_IDENT, head) and resolved.startswith(head + " ") else None
+            facts = extract_episodic_facts(lifted + resolved[len(head):] if lifted else resolved, tenant_id=source.tenant_id,
                 user_id=source.user_id, branch=source.branch, source_evidence_cids=[source.cid],
                 created_at=source.created_at, trust_tier=source.trust_tier, access_policy=policy)
             accepted = False
             for fact in facts.assertions:
+                if lifted and fact.subject == lifted:
+                    fact.subject = head
                 pred = re.sub(r"^(?:do_not_|does_not_|not_|no_longer_)", "", fact.predicate)
                 person_key = assertion_predicate_key(fact.predicate)[0]
                 person_state = person_key in _PERSON_STATE and (fact.subject in persons or person_key == "allergic_to")

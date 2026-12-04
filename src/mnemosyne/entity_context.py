@@ -103,7 +103,14 @@ def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
         for name in meta.get("entity_mentions", []):
             if not isinstance(name, str) or not name or name in {"user", "I", "We"}:
                 continue
-            if name not in context["entities"]:
+            introduction = row["subject"] == "user" and row["object"] == name and meta.get("entity_kind")
+            animate = meta.get("entity_kind") in {"person", "pet"}
+            if (introduction and context["kinds"].get(name) and name not in context["ambiguous_names"]
+                    and animate != (context["kinds"][name] in {"person", "pet"})):
+                context["ambiguous_names"].append(name)  # A person and a server never share identity.
+            # The latest preceding introduction is the identity proof, so one
+            # homonym's erasure or custody never reaches another's facts.
+            if name not in context["entities"] or introduction:
                 context["entities"][name] = spans[0]
                 context["dependencies"][name] = spans
                 context["policies"][name] = policies
@@ -113,7 +120,8 @@ def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
             if row["subject"] == "user" and row["object"] == name:
                 if meta.get("entity_kind"):
                     context["kinds"][name] = meta["entity_kind"]
-                role = row["predicate"].removeprefix("has_").replace("_", " ")
+                role = (row.get("scope", {}).get("relation") or row.get("scope", {}).get("species")
+                        or row["predicate"].removeprefix("has_").replace("_", " "))
                 context["roles"].setdefault(role, set()).add(name)
     # Alias evidence is independently retained and checked. A shared spelling
     # never silently unifies two entities.
