@@ -511,7 +511,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261205
+_SCHEMA_FAST_STAMP = 20261206
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -978,6 +978,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         self._run_integrity_check(conn, path)
                         self._integrity_checked.add(key)
                     self._ensure_schema(conn, tenant_id)
+                    self._backfill_temporal_anchors(conn, tenant_id)
                 except sqlite3.DatabaseError as exc:
                     raise RuntimeError(
                         f"sqlite store failed to open cleanly at {path}: {exc}"
@@ -1035,7 +1036,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         # branch exists, avoid acquiring a BEGIN IMMEDIATE write lock on open.
         try:
             schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-            expected_stamp = f"{_SCHEMA_FAST_STAMP}:{schema_ver}:{TEMPORAL_ANCHOR_VERSION}"
+            expected_stamp = f"{_SCHEMA_FAST_STAMP}:{schema_ver}"
             stamp_row = conn.execute(
                 "SELECT value FROM meta WHERE key = 'schema_fast_stamp'"
             ).fetchone()
@@ -1069,21 +1070,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 conn.execute(
                     "ALTER TABLE evidence ADD COLUMN temporal_anchors TEXT NOT NULL DEFAULT ''"
                 )
-                existing_rows = conn.execute(
-                    "SELECT rowid, content, created_at, actor FROM evidence "
-                    f"WHERE source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND erased = 0 AND content != ''"
-                ).fetchall()
-                for erow in existing_rows:
-                    anchors = extract_write_time_temporal_anchors(
-                        erow["content"] or "",
-                        created_at=erow["created_at"],
-                        actor=erow["actor"] or "user",
-                    )
-                    if anchors:
-                        conn.execute(
-                            "UPDATE evidence SET temporal_anchors = ? WHERE rowid = ?",
-                            (format_temporal_anchor_index_text(anchors), erow["rowid"]),
-                        )
+                # The batched backfill after open fills the new column.
+                conn.execute("DELETE FROM meta WHERE key = 'temporal_anchor_version'")
             # Migrate legacy evidence_fts triggers so metadata-only updates do not
             # re-index content and learning_tool_result/erased rows stay excluded.
             fts_triggers = {
@@ -1176,39 +1164,6 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = ? AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND erased = 0
                     """,
                     (tenant_id,),
-                )
-            # One recompute per anchor-resolver version: rows written by an older
-            # resolver keep their stored dates otherwise. Erased rows are never
-            # re-derived; evidence_fts_au reindexes only the rows that change.
-            anchor_ver = conn.execute(
-                "SELECT value FROM meta WHERE key = 'temporal_anchor_version'"
-            ).fetchone()
-            if anchor_ver is None or anchor_ver[0] != str(TEMPORAL_ANCHOR_VERSION):
-                anchor_updates: list[tuple[str, int]] = []
-                for erow in conn.execute(
-                    "SELECT rowid, content, created_at, actor, metadata, temporal_anchors FROM evidence "
-                    "WHERE source_type != 'learning_tool_result' AND erased = 0 AND content != ''"
-                ):
-                    try:
-                        source_tz = json.loads(erow["metadata"] or "{}").get("source_timezone")
-                    except (ValueError, AttributeError):
-                        source_tz = None
-                    anchor_text = format_temporal_anchor_index_text(
-                        extract_write_time_temporal_anchors(
-                            erow["content"] or "",
-                            created_at=erow["created_at"],
-                            actor=erow["actor"] or "user",
-                            tz=source_tz,
-                        )
-                    )
-                    if anchor_text != (erow["temporal_anchors"] or ""):
-                        anchor_updates.append((anchor_text, erow["rowid"]))
-                conn.executemany(
-                    "UPDATE evidence SET temporal_anchors = ? WHERE rowid = ?", anchor_updates
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('temporal_anchor_version', ?)",
-                    (str(TEMPORAL_ANCHOR_VERSION),),
                 )
             # Migrate legacy memory_source_relations_update trigger to skip no-op rewrites.
             rel_upd_row = conn.execute(
@@ -1331,8 +1286,92 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_fast_stamp', ?)",
-                (f"{_SCHEMA_FAST_STAMP}:{schema_ver}:{TEMPORAL_ANCHOR_VERSION}",),
+                (f"{_SCHEMA_FAST_STAMP}:{schema_ver}",),
             )
+
+    @staticmethod
+    def _backfill_temporal_anchors(
+        conn: sqlite3.Connection, tenant_id: str, budget_s: float = 0.5, batch: int = 500
+    ) -> None:
+        """Re-derive anchors an older resolver wrote, one short transaction per batch.
+
+        A meta cursor keeps progress across interrupted opens, and other processes
+        wait for one batch at most. Rows not yet reached keep their old anchors.
+        """
+        version = str(TEMPORAL_ANCHOR_VERSION)
+        marker_sql = "SELECT value FROM meta WHERE key = 'temporal_anchor_version'"
+        marker = conn.execute(marker_sql).fetchone()
+        if marker is not None and marker[0] == version:
+            return
+        deadline = time.monotonic() + budget_s
+        while True:
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    marker = conn.execute(marker_sql).fetchone()
+                    if marker is not None and marker[0] == version:
+                        return
+                    cursor = conn.execute(
+                        "SELECT value FROM meta WHERE key = 'temporal_anchor_backfill'"
+                    ).fetchone()
+                    cursor_version, _, last = (cursor[0] if cursor else "").partition(":")
+                    last_rowid = int(last) if cursor_version == version and last.isdigit() else 0
+                    # Erasure is re-checked inside each transaction, so a forget always wins.
+                    rows = conn.execute(
+                        "SELECT rowid, content, created_at, actor, metadata, temporal_anchors FROM evidence "
+                        f"WHERE rowid > ? AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} "
+                        "AND erased = 0 AND content != '' ORDER BY rowid LIMIT ?",
+                        (last_rowid, batch),
+                    ).fetchall()
+                    updates: list[tuple[str, int]] = []
+                    for erow in rows:
+                        try:
+                            source_tz = json.loads(erow["metadata"] or "{}").get("source_timezone")
+                        except (ValueError, AttributeError):
+                            source_tz = None
+                        anchor_text = format_temporal_anchor_index_text(
+                            extract_write_time_temporal_anchors(
+                                erow["content"] or "",
+                                created_at=erow["created_at"],
+                                actor=erow["actor"] or "user",
+                                tz=source_tz,
+                            )
+                        )
+                        if anchor_text != (erow["temporal_anchors"] or ""):
+                            updates.append((anchor_text, erow["rowid"]))
+                    if updates:
+                        conn.executemany(
+                            "UPDATE evidence SET temporal_anchors = ? WHERE rowid = ?", updates
+                        )
+                        # One wildcard source change per batch (anchor updates skip the row trigger).
+                        conn.execute(
+                            "INSERT INTO memory_source_revisions VALUES (?, 1) "
+                            "ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1",
+                            (tenant_id,),
+                        )
+                        conn.execute(
+                            "INSERT INTO memory_source_changes SELECT tenant_id, revision, '*', '*', '*' "
+                            "FROM memory_source_revisions WHERE tenant_id = ?",
+                            (tenant_id,),
+                        )
+                    if len(rows) < batch:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES ('temporal_anchor_version', ?)",
+                            (version,),
+                        )
+                        conn.execute("DELETE FROM meta WHERE key = 'temporal_anchor_backfill'")
+                        return
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('temporal_anchor_backfill', ?)",
+                        (f"{version}:{rows[-1]['rowid']}",),
+                    )
+            except sqlite3.OperationalError as exc:
+                # Another process is writing or backfilling; the next open resumes.
+                if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    return
+                raise
+            if time.monotonic() >= deadline:
+                return
 
     def close(self) -> None:
         """Close every cached tenant connection (tests / shutdown)."""
