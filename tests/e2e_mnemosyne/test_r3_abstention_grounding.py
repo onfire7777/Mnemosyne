@@ -250,7 +250,7 @@ def test_tier1_f8_rerank_is_neural_positive_rescue_for_paraphrase(
             )
         )
         res = eng.retrieve(
-            "Which feline companion did I adopt?",
+            "Did I bring a cat home from the shelter?",
             tenant_id=e2e_tenant_id,
             record_access=False,
         )

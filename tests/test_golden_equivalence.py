@@ -78,6 +78,12 @@ reranker scores its lexical half with candidate-pool BM25, evidence activation r
 ledger time on a 60-day recency scale, and relations restating an assertion fold into it
 (``fact_restatements_collapsed``).
 
+synthetic-growth and synthetic-conflicts were refreshed on 4 Dec 2026 for the wh answer-type
+slot in query support (thin/full outputs identical): "What colour is X?" and "Which city did X
+visit?" no longer need the type noun in the evidence when a sentence about X names an instance,
+so their support is pinned at the threshold. Only query-support scores and the derived
+confidence moved; the conflicts colour question now answers instead of abstaining.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json

@@ -21,6 +21,7 @@ import urllib.request
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from threading import RLock
 from typing import Any, Callable, Mapping, Protocol, Sequence
 from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezones
@@ -29,7 +30,6 @@ from mnemosyne._temporal_anchors import (
     _MONTH_MAP as _ANCHOR_MONTH_MAP,
     _CLAUSE_FINITE_PAST_VERBS,
     _IRREGULAR_PAST_TO_BASE,
-    _NUMBER_WORDS,
     _parse_num_word,
     _shift_months,
     extract_write_time_temporal_anchors,
@@ -470,6 +470,19 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
 
 QUERY_SUPPORT_STOPWORDS = (
     set(QUERY_SUPPORT_STOPWORDS) | QUERY_SUPPORT_QUESTION_STOPWORDS
+)
+
+# Content words on the lists above. Query-support scoring counts them as terms,
+# so evidence about a different thing cannot fully support the question.
+# shortcut: only the support term loop un-stops them; the other readers of the
+# list are unchanged. Delete the entries outright once the full suite covers it.
+# "drink" keeps its own factual-verb rule and "user" stays deictic for the owner.
+_QUERY_SUPPORT_CONTENT_STOPWORDS = frozenset(
+    {
+        "capital", "fast", "film", "films", "movie", "movies", "movi", "song", "songs",
+        "language", "travel", "level", "style", "procedure", "memory",
+        "own", "owned", "owns", "spent", "produce",
+    }
 )
 
 _SCHEMA_NAME_RE = r"([A-Z][A-Za-z0-9_-]*)"
@@ -1143,6 +1156,8 @@ _SINGULAR_AS_OS_WORDS = frozenset(
 )
 
 
+# Pure over its argument and module constants; support scoring repeats it per hit token.
+@lru_cache(maxsize=65_536)
 def normalise_query_term(token: str) -> str:
     token = token.lower()
     if token in _IRREGULAR_PAST_TO_BASE:
@@ -1300,6 +1315,8 @@ _SYNONYM_SETS = (
 )
 
 
+# Pure over (left, right) and module constants; support scoring repeats most pairs.
+@lru_cache(maxsize=131_072)
 def similar_query_terms(left: str, right: str) -> bool:
     if left == right:
         return True
@@ -1410,6 +1427,8 @@ def similar_query_terms(left: str, right: str) -> bool:
                 len(stem) >= (5 if stem != w_base else 6)
                 and w_der.startswith(stem)
                 and w_der[len(stem) :] in {"al", "ion", "ation", "ition", "ment", "ance", "ence"}
+                # -ic + al is a loose adjective (politics/political), not a restatement.
+                and not (stem.endswith("ic") and w_der[len(stem) :] == "al")
             ):
                 return True
     _dl_s, _dl_l = (left, right) if len(left) <= len(right) else (right, left)
@@ -4502,6 +4521,20 @@ _ANCHOR_SENTENCE_START = (
     )
     | _FRONTED_DATE_MODIFIERS
     | _FRONTED_DATE_PREPOSITIONS
+)
+# Sentence-initial interrogatives of other Latin-script languages (es/de/fr/pt/it/nl).
+_ANCHOR_SENTENCE_START_INTERROGATIVES = frozenset(
+    {
+        "qué", "que", "cuál", "cual", "cuáles", "cuales", "quién", "quien", "quiénes", "quienes",
+        "dónde", "donde", "cuándo", "cuando", "cómo", "como", "cuánto", "cuanto", "cuánta", "cuanta",
+        "cuántos", "cuantos", "cuántas", "cuantas",
+        "was", "wer", "wen", "wem", "wessen", "wo", "wann", "wie", "warum", "weshalb", "wieso",
+        "welche", "welcher", "welches", "welchen", "welchem", "woher", "wohin",
+        "quoi", "qui", "où", "quand", "comment", "pourquoi", "quel", "quelle", "quels", "quelles", "combien",
+        "quê", "qual", "quais", "quem", "onde", "quando", "porque", "quanto", "quanta", "quantos", "quantas",
+        "che", "cosa", "chi", "dove", "come", "perché", "perche", "quale", "quali", "quanti", "quante",
+        "wat", "waar", "wanneer", "hoe", "waarom", "welk", "welke", "hoeveel",
+    }
 )
 
 _LOW_WEIGHT_PREDICATES = frozenset(
@@ -24530,94 +24563,6 @@ def _parse_comparative_sides(
     return parsed_sides
 
 
-def _scoped_conversation_count(query: str, texts: Sequence[str]) -> bool | None:
-    """Check a recalled quantity in the exchange about the explicitly named topic."""
-    request = re.search(
-        r"\b(?:previous|earlier|last|our)\s+(?:conversation|chat|discussion)\s+about\s+"
-        r"(?P<topic>[^,;.!?\n]{3,160})[,;].*?\bhow many\s+(?P<items>[^,;.!?\n]{1,65}?)"
-        r"\s+did you\s+(?:say|recommend|suggest|mention)\b",
-        query, re.I,
-    )
-    if not request or not texts or not all(re.search(r"^\s*(?:user|assistant):", t, re.I | re.M) for t in texts):
-        return None
-    topic = re.sub(r"^\w+ing\s+(?:a|an|the)\s+", "", request["topic"], flags=re.I)
-    topic_terms = [normalise_query_term(w) for w in tokenize(topic) if w not in QUERY_SUPPORT_STOPWORDS]
-    item_terms = [normalise_query_term(w) for w in tokenize(request["items"]) if w not in QUERY_SUPPORT_STOPWORDS]
-    if not topic_terms or not item_terms:
-        return None
-
-    def covers(terms: Sequence[str], text: str) -> bool:
-        words = {normalise_query_term(w) for w in tokenize(text)}
-        return all(any(similar_query_terms(term, w) for w in words) for term in terms)
-
-    for text in texts:
-        previous_user = ""
-        for turn in re.finditer(r"^\s*(user|assistant):[ \t]*(.*?)(?=^\s*(?:user|assistant):|\Z)", text, re.I | re.M | re.S):
-            body = turn[2]
-            if turn[1].lower() == "user":
-                previous_user = body
-                continue
-            if covers(topic_terms, previous_user + " " + body):
-                for sentence in re.split(r"[.!?;\n]", body):
-                    words = tokenize(sentence)
-                    numbers = {w for w in words if w.isdecimal() or w in {"zero", "dozen"}
-                               or (w not in {"a", "an"} and w in _NUMBER_WORDS)}
-                    if not numbers:
-                        continue
-                    if covers(item_terms, sentence):
-                        return True
-                    quantity_only = set(words) - numbers <= {"about", "approximately", "exactly", "total", "roughly"}
-                    if quantity_only and covers(item_terms, previous_user):
-                        return True
-            previous_user = ""
-    return False
-
-
-def _attested_event_list(query: str, hits: Sequence[Hit]) -> bool:
-    """Allow separate dated sources to support an explicitly enumerated chronology."""
-    frame, separator, listing = query.partition(":")
-    if not separator or not re.search(r"\b(?:chronological order|first to last|earliest to latest)\b", frame, re.I):
-        return False
-    clauses = re.split(r"\s*[,;]\s*(?:and\s+)?(?=the (?:day|time) I\b)", listing.strip(), flags=re.I)
-    if not 2 <= len(clauses) <= 8:
-        return False
-
-    def event_words(text: str) -> list[str]:
-        return [word for word in tokenize(text) if word not in {"a", "an", "the", "some", "just"}]
-
-    events = []
-    for clause in clauses:
-        statement = re.fullmatch(r"the (?:day|time) (I\b[^?;:]{3,300})\??", clause.strip(), re.I)
-        if statement is None:
-            return False
-        events.append(event_words(statement[1]))
-
-    dates: list[set[date]] = [set() for _ in events]
-    for hit in hits[:5]:
-        if hit.kind != "evidence" or hit.metadata.get("actor") == "assistant":
-            continue
-        raw_time = hit.metadata.get("event_start") or hit.metadata.get("created_at")
-        if not isinstance(raw_time, (str, date)):
-            continue
-        try:
-            timestamp = parse_dt(raw_time)
-        except (ValueError, TypeError):
-            continue
-        if timestamp is None:
-            continue
-        for match in re.finditer(r"([^.!?;\n]+)([.!?;\n]|$)", _extract_user_grounding_text(hit.text, require_user=True)):
-            sentence = match[1]
-            if match[2] == "?" or re.search(r"\b(?:if|unless|not|never|might|would|could)\b|n['’]t\b", sentence, re.I):
-                continue
-            if not hit.metadata.get("event_start") and not re.search(r"\b(?:just|today)\b", sentence, re.I):
-                continue
-            words = event_words(sentence)
-            for i, event in enumerate(events):
-                if any(words[j:j + len(event)] == event for j in range(len(words) - len(event) + 1)):
-                    dates[i].add(timestamp.date())
-    return all(len(days) == 1 for days in dates) and len(set.union(*dates)) == len(events)
-
-
 def _attested_wh_subject(question: str, statements: Sequence[str]) -> bool:
     """Recognize a subject question repeated in a single affirmative statement."""
     words = tokenize(question.casefold())
@@ -24634,13 +24579,6 @@ def _attested_wh_subject(question: str, statements: Sequence[str]) -> bool:
                 continue
             if tokens[:len(phrase)] == phrase:
                 return True
-            # A named or numbered member can answer a question about its type,
-            # e.g. "station unit 4 reports ..." for "which station reports ...".
-            for i in range(1, len(phrase) - 1):
-                if (len(tokens) >= len(phrase) + 2 and tokens[:i] == phrase[:i]
-                        and tokens[i + 1].isdigit()
-                        and tokens[i + 2:len(phrase) + 2] == phrase[i:]):
-                    return True
     return False
 
 
@@ -24652,9 +24590,13 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
     match across speakers, sentence boundaries, negation, or subordinate clauses.
     """
     q = tokenize(question.lower())
-    if not q or q[0] not in {"did", "does", "do"}:
+    aux_i = next((i for i, word in enumerate(q[:4]) if word in {"did", "does", "do"}), -1)
+    if aux_i < 0 or (
+        aux_i > 0 and q[0] not in {"what", "when", "where", "why", "how", "who", "whom", "which"}
+    ):
         return False
-    q = q[1:]
+    wh = aux_i > 0
+    q = q[aux_i + 1:]
     positions = [i for i, word in enumerate(q) if normalise_query_term(word) == predicate]
     if len(positions) != 1 or positions[0] == 0:
         return False
@@ -24667,12 +24609,16 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
         if not tokens:
             return True
         return (
-            tokens[0] in {"in", "on", "at", "with", "of"}
+            tokens[0] in _NON_SUBORD_PREPS - {"to"}
             and 2 <= len(tokens) <= 7
             and all(
                 word not in _CLAUSE_AUXILIARIES | _CLAUSE_SUBORDINATORS
+                # "s" and "t" are tokenizer fragments of possessives and contractions.
+                and word not in {"and", "or", "but", "who", "whom", "whose", "which", "where", "when",
+                                 "why", "how", "what", "no", "i", "he", "she", "they", "we", "you", "it", "s", "t"}
                 and not _is_finite_past_tok(word)
-                for word in tokens[1:]
+                and not (_is_3sg_s_verb_tok(word) and prev not in _NP_PP_PREPOSITIONS | _CLAUSE_DETERMINERS)
+                for prev, word in zip(tokens, tokens[1:])
             )
         )
 
@@ -24680,14 +24626,34 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
         for match in re.finditer(r"([^.!?;\n]+)([.!?;\n]|$)", statement):
             if match.group(2) == "?":
                 continue
-            words = tokenize(re.sub(r"^\s*user:\s*", "", match.group(1), flags=re.I).lower())
+            body = re.sub(r"^\s*user:\s*", "", match.group(1), flags=re.I)
+            words = tokenize(body.lower())
             if words[:pivot] != subject or any(w in {"not", "never", "if", "unless", "might", "maybe"} for w in words):
                 continue
+            cased = re.findall(r"[^\W_]+", body)
             for i in range(pivot, min(pivot + 8, len(words))):
                 if predicate not in _normalise_token_variants(words[i]) or not noun_modifier(words[pivot:i]):
                     continue
+                # Reduced relative: "with the team Omar manages" names another subject.
+                # shortcut: skipped when hyphens make the cased split differ from tokenize.
+                if (
+                    len(cased) == len(words)
+                    and i - pivot >= 3
+                    and cased[i - 1][:1].isupper()
+                    and cased[i - 2][:1].islower()
+                    and words[i - 2] not in _NP_PP_PREPOSITIONS | _CLAUSE_DETERMINERS
+                ):
+                    continue
                 rest = words[i + 1:]
                 if rest == tail:
+                    return True
+                # A wh-question takes any continuation (the answer); a yes/no
+                # question only a trailing prepositional adjunct.
+                if (
+                    len(rest) > len(tail)
+                    and rest[: len(tail)] == tail
+                    and (wh or rest[len(tail)] in _CLAUSE_PREPOSITIONS)
+                ):
                     return True
                 # A temporal adjunct can follow an unmentioned direct object.
                 if tail and tail[0] in {"in", "on", "during"} and rest[-len(tail):] == tail:
@@ -24700,54 +24666,6 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
                     ):
                         return True
     return False
-
-
-_ACHIEVEMENT_NOUNS = frozenset({"achievement", "breakthrough", "milestone", "accomplishment"})
-_FIRST_ACHIEVEMENT_RE = re.compile(
-    r"\bI\s+(?:(?:just|finally|recently|successfully)\s+)*"
-    r"(?:signed|won|earned|completed|finished|published|sold|secured|landed|opened|launched|built)"
-    r"\b[^.!?;\n]{0,65}\b(?:my|our|the)\s+first\s+[a-z]+", re.I
-)
-_NONFACTUAL_ACHIEVEMENT_RE = re.compile(
-    r"\b(?:if|unless|whether|wish|suppose|imagine|pretend|not|never|might|would)\b", re.I
-)
-
-
-def _personal_summary_support(query_terms, term_texts, missing_terms):
-    """Resolve descriptive query terms against a speaker's explicit examples."""
-    supported = set()
-    # A derivational adjective can describe an attested category. Require both
-    # the root and another substantive query term within the same user passage.
-    for term in missing_terms:
-        if len(term) < 6 or not term.endswith("ical"):
-            continue
-        root = term[:-2]
-        peers = set(query_terms) - {term} - QUERY_SUPPORT_STOPWORDS
-        for passage in term_texts:
-            for sentence in re.split(r"[.!?;\n]", passage):
-                tokens = {normalise_query_term(token) for token in tokenize(sentence)}
-                if root in tokens and peers.intersection(tokens):
-                    supported.add(term)
-                    break
-            if term in supported:
-                break
-
-    event_nouns = set(query_terms) & _ACHIEVEMENT_NOUNS
-    if event_nouns:
-        modifiers = {"significant", "important", "major", "notable", "big"}
-        topics = set(query_terms) - event_nouns - modifiers
-        for passage in term_texts:
-            for sentence in re.split(r"(?<=[.!?;])\s+|\n", passage):
-                if (sentence.endswith("?") or not _FIRST_ACHIEVEMENT_RE.search(sentence)
-                        or _NONFACTUAL_ACHIEVEMENT_RE.search(sentence)):
-                    continue
-                # Use the surrounding first-person account to disambiguate the
-                # domain, retaining the ordinary matcher for inflection and spelling.
-                words = {normalise_query_term(w) for w in tokenize(passage)}
-                if all(any(similar_query_terms(topic, word) for word in words) for topic in topics):
-                    supported.update(event_nouns | (modifiers & set(query_terms)))
-                    return supported
-    return supported
 
 
 # Fixed grammar vocabularies are shared by every grounding check.
@@ -25236,7 +25154,7 @@ def _compute_query_support(
     """Specificity-weighted query support with proper-noun, compound-noun, and focal-object grounding."""
     norm_query_apos = query.replace("’", "'")
     word_matches = list(
-        re.finditer(r"[A-Za-z0-9]+(?:[\x27\x2D][A-Za-z0-9]+)*", norm_query_apos)
+        re.finditer(r"[A-Za-z0-9À-ÖØ-öø-ɏ]+(?:[\x27\x2D][A-Za-z0-9À-ÖØ-öø-ɏ]+)*", norm_query_apos)
     )
     words = [m.group(0) for m in word_matches]
     query_ies_alts: dict[str, str] = {}
@@ -25264,6 +25182,13 @@ def _compute_query_support(
             if variants is None:
                 variants = variants_by_token[t] = _normalise_token_variants(t)
             out.extend(variants)
+        # Identifier parts ("API_PORT", "retry.maxAttempts") also ground plain words.
+        # Alphabetic parts only, so "3.14", "v1.2" or "10:30" never ground a number.
+        for raw in re.findall(r"[A-Za-z0-9_./:]+", text):
+            if re.search(r"[A-Za-z0-9][_./:][A-Za-z0-9]|[a-z][A-Z]", raw):
+                for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", raw):
+                    if len(part) >= max(2, min_len):
+                        out.extend(_normalise_token_variants(part.lower()))
         hit_token_cache[key] = out
         return out
 
@@ -25443,6 +25368,61 @@ def _compute_query_support(
     _WEEKDAY_DAYPART_NEXT = frozenset({"morning", "afternoon", "evening", "night"})
     skip_daypart_idx: set[int] = set()
 
+    def _english_verb_follows(k: int) -> bool:
+        """The next word is an English auxiliary or finite verb ("Omar is", "Chi moved")."""
+        if k + 1 >= len(words) or k + 1 in sentence_start_indices:
+            return False
+        nxt = words[k + 1].lower()
+        return nxt in _CLAUSE_AUXILIARIES or _is_finite_past_tok(nxt) or _is_3sg_s_verb_tok(nxt)
+
+    def _lead_word_unnamed(k: int) -> bool:
+        """A sentence-initial word of a clause, with no name evidence in the query or the hits."""
+        wk = re.sub(r"['’](?:s|m|d|ve|ll|re)$", "", words[k])
+        wk_norm = normalise_query_term(wk.lower())
+        sent_end = min((j for j in sentence_start_indices if j > k), default=len(words))
+        return (
+            k in sentence_start_indices
+            # The framing cue follows at once ("Shall I", "Curious what", "Quick question:
+            # what"). A keyword query ("Tokyo trip dates") or a name followed by its verb
+            # ("Omar is allergic to shellfish?") keeps the capital as a name.
+            and any(
+                w.lower() in _WH_WORDS | {"which", "whom", "whose", "i", "we", "you", "he", "she", "they"}
+                for w in words[k + 1 : min(k + 3, sent_end)]
+            )
+            and not _english_verb_follows(k)
+            and not any(c.isupper() or c.isdigit() for c in wk[1:])
+            and not re.search(r"['’]s$", words[k], re.I)
+            and wk.lower() not in _WEEKDAYS
+            and wk.lower() not in _MONTHS
+            and not any(
+                not (word_matches[k].end() <= sp[0] or word_matches[k].start() >= sp[1])
+                for sp, *_ in query_date_specs
+            )
+            and not any(
+                re.sub(r"['’](?:s|m|d|ve|ll|re)$", "", w) == wk
+                for j, w in enumerate(words)
+                if j not in sentence_start_indices
+            )
+            and not any(
+                _term_matches_cands(wk_norm, _hit_toks_with_variants(t)) or wk_norm in t.lower()
+                for t in user_hit_texts
+            )
+        )
+
+    # A lead word before a wh-word ("Curious what ...") or an inverted pronoun
+    # ("Shall I ...", "Might we ...") frames the question rather than naming anything.
+    _lead_framing_norms = {
+        normalise_query_term(words[k].lower())
+        for k in sentence_start_indices
+        if k + 1 < len(words)
+        and not norm_query_apos[word_matches[k].end() : word_matches[k + 1].start()].strip()
+        and (
+            words[k + 1].lower() in {"what", "which", "who", "whom", "whose", "when", "where", "why", "how"}
+            or (words[k + 1].lower() in {"i", "we", "he", "she", "they"} and k + 2 < len(words))
+        )
+        and _lead_word_unnamed(k)
+    }
+
     for i, w in enumerate(words):
         if i > 0 and current_mw:
             gap = norm_query_apos[word_matches[i - 1].end() : word_matches[i].start()]
@@ -25474,7 +25454,17 @@ def _compute_query_support(
         is_poss_tok = bool(re.search(r"['’]s$", w, re.IGNORECASE))
         # "Didn't"/"Isn't" are capitalised but never names.
         if is_cap and not norm.endswith("n't"):
-            if i in sentence_start_indices and norm in _ANCHOR_SENTENCE_START:
+            # A capital only by position is not name evidence ("Quick question", "Shall I").
+            if clean_w[0].isupper() and norm not in _ANCHOR_SENTENCE_START and _lead_word_unnamed(i):
+                if len(current_mw) >= 2:
+                    multiword_proper.append(list(current_mw))
+                current_mw = []
+                continue
+            if i in sentence_start_indices and (
+                norm in _ANCHOR_SENTENCE_START
+                # "Chi", "Wen", "Dove" are also names: "Chi moved to Denver?" keeps its anchor.
+                or (norm in _ANCHOR_SENTENCE_START_INTERROGATIVES and not _english_verb_follows(i))
+            ):
                 skip_sentence_start = True
                 if norm == "may":
                     if is_poss_tok:
@@ -28780,11 +28770,12 @@ def _compute_query_support(
             pp_toks += 1
         return -1
 
+    # Read later even when no Latin-script word was found (Cyrillic, Greek queries).
+    _is_yesno_qa = False
+    _is_perf_qa_aux = False
+    _is_subj_wh_finite_qa = False
+    _wh_obj_heads: list[int] = []
     if _qa_orig:
-        _is_yesno_qa = False
-        _is_perf_qa_aux = False
-        _is_subj_wh_finite_qa = False
-        _wh_obj_heads: list[int] = []
         if _is_qa_aux_at(0) and len(_qa_orig) >= 3:
             _qa_aux_tok_i = 0
             _qa_v_idx = _consume_qa_subj(1, out_ambig_pairs=_wh_ambig_pair_groups)
@@ -30185,6 +30176,63 @@ def _compute_query_support(
         r"\b(?:how (?:many|much|often)|in addition to|or)\b", query, re.I
     )
     boost_action_terms = not has_than_vs_comp and (not personal_dialogue or bool(aggregate_or_alternative))
+    # Answer-type slot: the noun phrase a wh-determiner governs ("which database
+    # does ...") or the adjective after "how" names the kind of answer wanted and
+    # rarely recurs in evidence that states the answer. It is down-weighted only
+    # when a sentence sharing the rest of the question names a new instance.
+    # shortcut: the instance test is lexical (a capitalised or numeric token absent
+    # from the query), so lowercase answers ("uses pnpm") still abstain and an
+    # unrelated capitalised token passes at the threshold; upgrade to a semantic
+    # answer-type check when a reranker verdict is available here.
+    _slot_end_qa = next(
+        (
+            k
+            for k in range(1, min(len(_qa_low), 8))
+            if _is_qa_aux_at(k) or _qa_low[k] in {"is", "are", "was", "were"}
+        ),
+        0,
+    )
+    _slot_norms: set[str] = set()
+    if (_qa_low[:1] in (["what"], ["which"]) and _slot_end_qa > 1) or (
+        _qa_low[:1] == ["how"] and _slot_end_qa == 2
+    ):
+        _slot_norms = {normalise_query_term(t) for t in _qa_low[1:_slot_end_qa]}
+    _slot_instance_present = False
+    if _slot_norms:
+        _slot_rest = [normalise_query_term(t) for t in _q_toks_clean_low]
+        _slot_share = {
+            t
+            for t in _slot_rest
+            if len(t) > 2
+            and t not in _slot_norms
+            and (t not in QUERY_SUPPORT_STOPWORDS or t in _QUERY_SUPPORT_CONTENT_STOPWORDS)
+        } or {
+            # A slot-only question ("What editor do I use?") is tied to its verb.
+            t
+            for t in (normalise_query_term(w) for w in _qa_low[_slot_end_qa + 1 :])
+            if len(t) > 2
+        }
+        _slot_q_words = set(_qa_low) | {w.lower() for w in words}
+        _slot_non_instances = {*_WEEKDAYS, *(d + "s" for d in _WEEKDAYS), *_MONTHS, "user", "assistant"}
+        for _slot_text in term_texts if _slot_share else ():
+            for _slot_sent in re.split(r"(?<=[.!?])\s+|\n+", _QS_ISO_DATE_RE.sub(" ", _slot_text)):
+                _slot_words = re.findall(r"[^\W_]+", _slot_sent)
+                if not any(
+                    (
+                        (_sw_i > 0 and len(_sw) > 1 and _sw[0].isupper())
+                        or any(c.isdigit() for c in _sw)
+                    )
+                    and _sw.lower() not in _slot_q_words
+                    and _sw.lower() not in _slot_non_instances
+                    for _sw_i, _sw in enumerate(_slot_words)
+                ):
+                    continue
+                _slot_cands = _hit_toks_with_variants(_slot_sent)
+                if 2 * sum(_term_matches_cands(t, _slot_cands) for t in _slot_share) >= len(_slot_share):
+                    _slot_instance_present = True
+                    break
+            if _slot_instance_present:
+                break
     for tok_i, token in enumerate(q_toks_clean):
         if token.lower() == "does":
             continue
@@ -30200,6 +30248,7 @@ def _compute_query_support(
             len(term) <= 2
             or (
                 term in QUERY_SUPPORT_STOPWORDS
+                and term not in _QUERY_SUPPORT_CONTENT_STOPWORDS
                 and not (term in {"tell", "told"} and _has_factual_tell)
                 and not (term == "drink" and _has_factual_drink)
                 and not (term == "find" and _has_factual_find)
@@ -30234,9 +30283,11 @@ def _compute_query_support(
             and (norm != "conversation" or _conv_noun_is_framing)
             and not (norm == "tell" and _has_factual_tell)
             and not (norm == "ask" and _has_factual_ask)
-        )
+        ) or norm in _lead_framing_norms
         if norm in proper_noun_norms_set:
             base_w = 3.5
+        elif _slot_instance_present and norm in _slot_norms:
+            base_w = 0.15
         elif boost_action_terms and norm in _q_action_verb_norms:
             base_w = 12.0
         elif boost_action_terms and norm in _q_wh_obj_norms:
@@ -30379,14 +30430,6 @@ def _compute_query_support(
         if _term_matches_cands(term, evidence_terms)
     ]
     missing_terms = [term for term in query_terms if term not in matched_terms]
-    inferred: set[str] = set()
-    if personal_recall and missing_terms and (
-        _ACHIEVEMENT_NOUNS.intersection(query_terms) or any(t.endswith("ical") for t in missing_terms)
-    ):
-        inferred = _personal_summary_support(query_terms, user_hit_texts, missing_terms)
-        if inferred:
-            matched_terms = [t for t in query_terms if t in matched_terms or t in inferred]
-            missing_terms = [t for t in missing_terms if t not in inferred]
 
     _matched_act_set = {t.lower() for t in matched_terms}
     _or_satisfied_terms = {
@@ -46668,9 +46711,6 @@ def _compute_query_support(
             if not co_supported_0:
                 missing_arguments.append("date_entity_co_support")
 
-    if allow_assistant and not extra_texts and _scoped_conversation_count(query, hit_texts) is False:
-        missing_arguments.append("quantity_in_referenced_exchange")
-
     # 6c. Single-Hit Topical Coherence (preventing cross-session bag-of-words scatter):
     # When a query references a specific past conversation or specifies >= 4 domain terms
     # without multi-hop bridge context, at least one candidate hit must cover a coherent
@@ -46737,7 +46777,7 @@ def _compute_query_support(
                 )
                 best_single_cov = max(best_single_cov, covered_w / max(_eff_domain_w, 0.001))
             req_cov = 0.55 if single_conv_ref else 0.45
-            if best_single_cov < req_cov and not _attested_event_list(query, hits):
+            if best_single_cov < req_cov:
                 missing_arguments.append(
                     f"topical_coherence({best_single_cov:.2f}<{req_cov:.2f})"
                 )
@@ -46956,11 +46996,6 @@ def _compute_query_support(
         missing_arguments.clear()
         missing_focal.clear()
 
-    if inferred and _ACHIEVEMENT_NOUNS.intersection(inferred):
-        # A signed first contract or a first publication grounds the event's
-        # significance even when the speaker did not call it "significant".
-        missing_focal = [term for term in missing_focal if term not in inferred]
-
     # 7. Enforce Anchor Grounding Gating Rule
     anchor_satisfied = not (
         missing_proper
@@ -46971,6 +47006,14 @@ def _compute_query_support(
         or missing_conjunctions
     )
     final_score = min(weighted_score, 0.35) if not anchor_satisfied else weighted_score
+    if (
+        _slot_instance_present
+        and anchor_satisfied
+        and missing_terms
+        and all(t.lower() in _slot_norms for t in missing_terms)
+    ):
+        # The answer's type was never literally confirmed: support, without confidence.
+        final_score = QUERY_SUPPORT_THRESHOLD
 
     date_specs_matched = (
         all(

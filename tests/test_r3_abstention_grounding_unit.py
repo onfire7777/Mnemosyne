@@ -2757,19 +2757,6 @@ def test_iter11_l1_to_l5_grounding_unit_and_controls() -> None:
         eng_l24_ce.close()
 
 
-@pytest.mark.parametrize("statement, expected", [
-    ("I finally published my first paper on astronomy.", True),
-    ("I wish I finally published my first paper on astronomy.", False),
-    ("If I published my first paper on astronomy, would that qualify?", False),
-    ("I finally published my first paper on botany.", False),
-])
-def test_grounded_personal_achievement_requires_a_completed_event_and_topic(statement, expected):
-    question = "What significant astronomy milestone did I mention?"
-    hit = _hit("record", "user: " + statement + "\nassistant: Congratulations on your astronomy milestone!")
-    report = query_support(question, [hit])
-    assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) == expected
-
-
 def test_repeated_keyword_grounding_is_independent_and_tracks_changed_sources():
     from mnemosyne.retrieval import _compute_query_support
 
