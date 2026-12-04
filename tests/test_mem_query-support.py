@@ -116,3 +116,46 @@ def test_directly_attested_predicate_rejects_other_clauses(query: str, predicate
     from mnemosyne.retrieval import _directly_attested_predicate
 
     assert not _directly_attested_predicate(query, predicate, [evidence])
+
+
+# Residual: comma/period-delimited interjections ("Hey,", "Thanks.", "Quick question:")
+# still fail lexical coverage; they only stop blocking the semantic rescue.
+_FIRST_WORD_EVIDENCE = [
+    _hit("I am allergic to shellfish and I use pnpm with GitHub Actions for CI.", "a"),
+    _hit("I moved to a standing desk last month.", "b"),
+]
+_GENERIC_PREFIXES = ["Quick question: ", "Curious ", "Honestly ", "Hey, ", "Please check ", "Remind me ",
+                     "So ", "Then ", "But ", "Okay so ", "Actually, "]
+
+
+@pytest.mark.parametrize("prefix", _GENERIC_PREFIXES)
+def test_generic_first_word_is_never_a_missing_name(prefix: str) -> None:
+    res = query_support(prefix + "what am I allergic to?", _FIRST_WORD_EVIDENCE)
+    assert res["anchor_grounding"]["missing_proper"] == []
+
+
+@pytest.mark.parametrize("prefix", _GENERIC_PREFIXES)
+def test_generic_first_word_never_creates_support(prefix: str) -> None:
+    assert query_support(prefix + "what is my cat's name?", _FIRST_WORD_EVIDENCE)["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    "query", ["Shall I use pnpm?", "Might I be allergic to shellfish?", "Curious what I am allergic to"]
+)
+def test_modal_pronoun_and_lead_wh_recasts_stay_supported(query: str) -> None:
+    assert query_support(query, _FIRST_WORD_EVIDENCE)["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "evidence"),
+    [
+        ("Zelda's dentist is who?", "My dentist is Dr. Park."),
+        ("In Lisbon, what am I allergic to?", "I am allergic to shellfish."),
+        ("Shall Marcus visit on Friday?", "Dana will visit on Friday."),
+        ("Marcus, when does he visit?", "He visits on Friday."),
+        ("Peanuts. Am I allergic?", "I am allergic to shellfish."),
+        ("Tokyo trip dates", "The trip dates for my Lisbon trip are May 3 to May 10."),
+    ],
+)
+def test_first_word_pinned_negatives_stay_unsupported(query: str, evidence: str) -> None:
+    assert query_support(query, [_hit(evidence)])["score"] < QUERY_SUPPORT_THRESHOLD

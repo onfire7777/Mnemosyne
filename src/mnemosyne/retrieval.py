@@ -25480,6 +25480,51 @@ def _compute_query_support(
     _WEEKDAY_DAYPART_NEXT = frozenset({"morning", "afternoon", "evening", "night"})
     skip_daypart_idx: set[int] = set()
 
+    def _lead_word_unnamed(k: int) -> bool:
+        """A sentence-initial word of a clause, with no name evidence in the query or the hits."""
+        wk = re.sub(r"['’](?:s|m|d|ve|ll|re)$", "", words[k])
+        wk_norm = normalise_query_term(wk.lower())
+        sent_end = min((j for j in sentence_start_indices if j > k), default=len(words))
+        return (
+            k in sentence_start_indices
+            # A telegraphic keyword query ("Tokyo trip dates") capitalises on purpose.
+            and any(
+                w.lower() in _CLAUSE_AUXILIARIES | _WH_WORDS | {"which", "whom", "whose", "i", "we", "you", "he", "she", "they"}
+                for w in words[k + 1 : sent_end]
+            )
+            and not any(c.isupper() or c.isdigit() for c in wk[1:])
+            and not re.search(r"['’]s$", words[k], re.I)
+            and wk.lower() not in _WEEKDAYS
+            and wk.lower() not in _MONTHS
+            and not any(
+                not (word_matches[k].end() <= sp[0] or word_matches[k].start() >= sp[1])
+                for sp, *_ in query_date_specs
+            )
+            and not any(
+                re.sub(r"['’](?:s|m|d|ve|ll|re)$", "", w) == wk
+                for j, w in enumerate(words)
+                if j not in sentence_start_indices
+            )
+            and not any(
+                _term_matches_cands(wk_norm, _hit_toks_with_variants(t)) or wk_norm in t.lower()
+                for t in user_hit_texts
+            )
+        )
+
+    # A lead word before a wh-word ("Curious what ...") or an inverted pronoun
+    # ("Shall I ...", "Might we ...") frames the question rather than naming anything.
+    _lead_framing_norms = {
+        normalise_query_term(words[k].lower())
+        for k in sentence_start_indices
+        if k + 1 < len(words)
+        and not norm_query_apos[word_matches[k].end() : word_matches[k + 1].start()].strip()
+        and (
+            words[k + 1].lower() in {"what", "which", "who", "whom", "whose", "when", "where", "why", "how"}
+            or (words[k + 1].lower() in {"i", "we", "he", "she", "they"} and k + 2 < len(words))
+        )
+        and _lead_word_unnamed(k)
+    }
+
     for i, w in enumerate(words):
         if i > 0 and current_mw:
             gap = norm_query_apos[word_matches[i - 1].end() : word_matches[i].start()]
@@ -25511,6 +25556,12 @@ def _compute_query_support(
         is_poss_tok = bool(re.search(r"['’]s$", w, re.IGNORECASE))
         # "Didn't"/"Isn't" are capitalised but never names.
         if is_cap and not norm.endswith("n't"):
+            # A capital only by position is not name evidence ("Quick question", "Shall I").
+            if clean_w[0].isupper() and norm not in _ANCHOR_SENTENCE_START and _lead_word_unnamed(i):
+                if len(current_mw) >= 2:
+                    multiword_proper.append(list(current_mw))
+                current_mw = []
+                continue
             if i in sentence_start_indices and norm in _ANCHOR_SENTENCE_START:
                 skip_sentence_start = True
                 if norm == "may":
@@ -30329,7 +30380,7 @@ def _compute_query_support(
             and (norm != "conversation" or _conv_noun_is_framing)
             and not (norm == "tell" and _has_factual_tell)
             and not (norm == "ask" and _has_factual_ask)
-        )
+        ) or norm in _lead_framing_norms
         if norm in proper_noun_norms_set:
             base_w = 3.5
         elif _slot_instance_present and norm in _slot_norms:
