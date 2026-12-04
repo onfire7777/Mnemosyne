@@ -212,3 +212,31 @@ def test_book_passages_are_ingested_once(tmp_path, monkeypatch):
         assert [r["source_type"] for r in rows] == ["book-passage"]
         memory = json.loads(tools.skill_store._skill(imported["skill_id"])["memory"])
         assert memory["source_cids"] == memory["passages"] and len(memory["passages"]) >= 1
+
+
+def test_skill_search_reuses_its_index_until_any_store_writes(tmp_path, monkeypatch):
+    import mnemosyne.passages as passages
+    from mnemosyne.skills import SkillStore
+
+    built = []
+    real = passages.PassageIndex
+
+    class Counting(real):
+        def __init__(self, *args, **kwargs):
+            built.append(1)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(passages, "PassageIndex", Counting)
+    store = SkillStore(str(tmp_path / "skills.sqlite"))
+    deploy = _skill(store, tmp_path, "deploy-billing", "Deploy the billing service with liquibase migrations.")
+    _skill(store, tmp_path, "garden", "Plant tomatoes and water seedlings.")
+    assert store.search("liquibase migrations")["skills"][0]["skill_id"] == deploy
+    assert store.search("water the seedlings")["skills"][0]["name"] == "garden"
+    assert len(built) == 1
+    other = SkillStore(str(tmp_path / "skills.sqlite"))  # a second process on the same file
+    with other._sql() as conn:
+        conn.execute("UPDATE skill_revisions SET name = 'erased skill', applicability = '', units = '[]', "
+                     "state = 'retired' WHERE skill_id = ?", (deploy,))
+    assert store.search("liquibase migrations")["skills"] == []
+    assert store.search("deploy-billing")["skills"] == []
+    assert len(built) == 2
