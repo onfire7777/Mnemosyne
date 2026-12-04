@@ -6,7 +6,7 @@ import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from mnemosyne.ids import evidence_cid
@@ -81,13 +81,41 @@ class SourceSyncResult:
         }
 
 
-def parse_markdown_git_blocks(root: str | Path) -> list[SourceTruthBlock]:
+def parse_markdown_git_blocks(root: str | Path, rev: str = "HEAD") -> list[SourceTruthBlock]:
+    """Parse the Markdown files committed at ``rev`` (never the working tree, ignored or untracked files)."""
     source_root = _resolved_root(root)
-    blocks: list[SourceTruthBlock] = []
-    for path in sorted(source_root.rglob("*.md")):
-        if ".git" in path.parts:
+    git_root = Path(_git_output(source_root, "rev-parse", "--show-toplevel")).resolve()
+    pathspec = _git_pathspec(git_root, source_root)
+    files: list[tuple[str, str]] = []
+    for entry in _git_output(git_root, "ls-tree", "-r", "-z", "--full-tree", rev, "--", pathspec).split("\0"):
+        info, _, git_path = entry.partition("\t")
+        mode, kind, sha = (info.split() + ["", "", ""])[:3]
+        # Regular files only: symlinks (120000) and submodules (commit) are never followed.
+        if kind != "blob" or mode not in {"100644", "100755"} or not git_path.endswith(".md"):
             continue
-        blocks.extend(_parse_file(source_root, path))
+        files.append((git_path if pathspec == "." else git_path[len(pathspec) + 1 :], sha))
+    if not files:
+        return []
+    batch = subprocess.run(
+        ["git", "-C", str(git_root), "cat-file", "--batch"],
+        input="\n".join(sha for _, sha in files).encode() + b"\n",
+        check=True,
+        capture_output=True,
+    ).stdout
+    texts: dict[str, bytes] = {}
+    offset = 0
+    for _, sha in files:
+        header_end = batch.index(b"\n", offset)
+        size = int(batch[offset:header_end].split()[2])
+        texts[sha] = batch[header_end + 1 : header_end + 1 + size]
+        offset = header_end + 1 + size + 1
+    blocks: list[SourceTruthBlock] = []
+    for relative_path, sha in sorted(files):
+        try:
+            text = texts[sha].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{relative_path}: not valid UTF-8: {exc}") from exc
+        blocks.extend(_parse_text(source_root, relative_path, text))
     return blocks
 
 
@@ -112,7 +140,8 @@ def apply_markdown_git_source(
         if dirty:
             raise ValueError("markdown/git source root must be clean; commit source changes or pass allow_dirty")
 
-    blocks = parse_markdown_git_blocks(source_root)
+    # Committed content only, so git_sha is exactly what was compiled (allow_dirty ignores uncommitted edits).
+    blocks = parse_markdown_git_blocks(source_root, git_sha)
     result = SourceSyncResult(
         root=str(source_root),
         git_sha=git_sha,
@@ -282,8 +311,8 @@ def _prior_source_blocks(
     return prior
 
 
-def _parse_file(root: Path, path: Path) -> list[SourceTruthBlock]:
-    lines = path.read_text(encoding="utf-8").splitlines()
+def _parse_text(root: Path, relative_path: str, text: str) -> list[SourceTruthBlock]:
+    lines = text.splitlines()
     blocks: list[SourceTruthBlock] = []
     index = 0
     while index < len(lines):
@@ -298,32 +327,35 @@ def _parse_file(root: Path, path: Path) -> list[SourceTruthBlock]:
             body_lines.append(lines[index])
             index += 1
         if index >= len(lines):
-            raise ValueError(f"unclosed {SOURCE_TRUTH_FENCE} block in {path}:{start}")
+            raise ValueError(f"unclosed {SOURCE_TRUTH_FENCE} block in {relative_path}:{start}")
         end = index + 1
-        blocks.append(_parse_block(root, path, start, end, "\n".join(body_lines).strip()))
+        try:
+            block = _parse_block(root, relative_path, start, end, "\n".join(body_lines).strip())
+        except ValueError as exc:  # TOMLDecodeError included: name the file and line
+            raise ValueError(f"{relative_path}:{start}: {exc}") from exc
+        blocks.append(block)
         index += 1
     return blocks
 
 
-def _parse_block(root: Path, path: Path, start_line: int, end_line: int, body: str) -> SourceTruthBlock:
+def _parse_block(root: Path, relative_path: str, start_line: int, end_line: int, body: str) -> SourceTruthBlock:
     data = tomllib.loads(body)
-    block_id = _string_field(data, "id", default=f"{path.stem}-{start_line}")
+    block_id = _string_field(data, "id", default=f"{PurePosixPath(relative_path).stem}-{start_line}")
     subject = _string_field(data, "subject")
     predicate = _string_field(data, "predicate")
     object_value = _string_field(data, "object", aliases=("object_value", "value"))
     confidence = float(data.get("confidence", 0.95))
     if not 0 <= confidence <= 1:
-        raise ValueError(f"confidence must be between 0 and 1 in {path}:{start_line}")
+        raise ValueError("confidence must be between 0 and 1")
     scope = data.get("scope", {})
     metadata = data.get("metadata", {})
     if not isinstance(scope, dict):
-        raise ValueError(f"scope must be a TOML table in {path}:{start_line}")
+        raise ValueError("scope must be a TOML table")
     if not isinstance(metadata, dict):
-        raise ValueError(f"metadata must be a TOML table in {path}:{start_line}")
-    relative_path = path.relative_to(root).as_posix()
+        raise ValueError("metadata must be a TOML table")
     return SourceTruthBlock(
         block_id=block_id,
-        path=path,
+        path=root / relative_path,
         relative_path=relative_path,
         start_line=start_line,
         end_line=end_line,

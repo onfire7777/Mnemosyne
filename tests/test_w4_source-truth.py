@@ -175,3 +175,37 @@ def test_reverting_a_block_edit_reapplies_the_old_value(tools: MemoryTools, tmp_
         _sync(tools, root)
 
     assert _active(tools) == {("likes", "coffee")}
+
+
+def test_sync_reads_committed_blobs_not_the_working_tree(tools: MemoryTools, tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    git = _repo(root)
+    outside = tmp_path / "outside.md"
+    outside.write_text(_block("likes", "outside"), encoding="utf-8")
+    (root / "linked.md").symlink_to(outside)
+    git("add", "linked.md")
+    _commit(git, root, {".gitignore": "private/\n", "me.md": _block("lives_in", "Berlin", "c")})
+    (root / "private").mkdir()
+    (root / "private" / "secret.md").write_text(_block("likes", "secret"), encoding="utf-8")
+    (root / "untracked.md").write_text(_block("likes", "untracked"), encoding="utf-8")
+    (root / "me.md").write_text(_block("lives_in", "Paris", "c"), encoding="utf-8")
+
+    synced = tools.source_sync(TENANT, USER, str(root), apply=True, role="operator", source_trust_tier=0, allow_dirty=True)
+
+    assert [block["object"] for block in synced["blocks"]] == ["Berlin"]
+    assert _active(tools) == {("lives_in", "Berlin")}
+
+
+def test_malformed_block_error_names_file_and_line(tmp_path: Path) -> None:
+    from mnemosyne.source_truth import parse_markdown_git_blocks
+
+    root = tmp_path / "repo"
+    git = _repo(root)
+    (root / "docs").mkdir()
+    _commit(git, root, {"docs/howto.md": "```mnemosyne-assertion\nsubject = user\n```\n"})
+
+    with pytest.raises(ValueError, match="docs/howto.md:1"):
+        parse_markdown_git_blocks(root / "docs" / "..")
+    blocks_root = root / "docs"
+    with pytest.raises(ValueError, match="howto.md:1"):
+        parse_markdown_git_blocks(blocks_root)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -305,6 +306,12 @@ def test_compose_file_mounts_schema_for_postgres_parity() -> None:
     assert "./sql/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro" in compose
 
 
+def _commit_all(root: Path) -> None:
+    # Source-truth blocks are read from the commit, not the working tree.
+    for args in (("init", "-q"), ("add", "-A"), ("-c", "user.email=t@example.test", "-c", "user.name=t", "commit", "-qm", "x")):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+
 def test_markdown_git_source_blocks_parse_with_provenance_fields(tmp_path: Path) -> None:
     # Human-authored source-of-truth blocks must parse losslessly with the
     # subject/predicate/object triple and stable git-line provenance identity.
@@ -320,6 +327,7 @@ def test_markdown_git_source_blocks_parse_with_provenance_fields(tmp_path: Path)
         "```\n",
         encoding="utf-8",
      newline="\n")
+    _commit_all(tmp_path)
 
     blocks = parse_markdown_git_blocks(tmp_path)
 
@@ -340,6 +348,7 @@ def test_markdown_git_source_rejects_unclosed_assertion_block(tmp_path: Path) ->
         f"```{SOURCE_TRUTH_FENCE}\nsubject = \"user\"\n",
         encoding="utf-8",
      newline="\n")
+    _commit_all(tmp_path)
 
     with pytest.raises(ValueError, match="unclosed"):
         parse_markdown_git_blocks(tmp_path)
