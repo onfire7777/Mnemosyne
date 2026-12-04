@@ -103,3 +103,22 @@ def test_owner_forget_erases_own_memory_and_refuses_foreign_ids(tmp_path):
         assert _call(server, "forget", {"cid": foreign}).is_error
     finally:
         server.mnemosyne_mcp_facade.close()
+
+
+def test_owner_supersede_replaces_an_assertion_only_for_user_stated_corrections(tmp_path):
+    server = _owner(tmp_path)
+    try:
+        engine = server.mnemosyne_mcp_facade.engine
+        tenant = server.identity.tenant_id
+        _call(server, "capture", {"content": "I live in Lisbon.", "actor": "user"})
+        old = next(row for row in engine.export_tenant(tenant)["assertions"] if row["object"] == "Lisbon")
+        assert _call(server, "supersede", {"id": old["id"], "object_value": "Porto"}).is_error
+        assert _call(server, "supersede", {"id": old["id"], "object_value": "Porto", "content": "x",
+                                           "actor": "user"}).is_error
+        replaced = _call(server, "supersede", {"id": old["id"], "object_value": "Porto", "actor": "user"})
+        assert not replaced.is_error, replaced.content
+        rows = {row["object"]: row for row in engine.export_tenant(tenant)["assertions"]}
+        assert rows["Porto"]["status"] == "active"
+        assert rows["Lisbon"]["status"] == "superseded" and rows["Lisbon"]["valid_to"] is not None
+    finally:
+        server.mnemosyne_mcp_facade.close()

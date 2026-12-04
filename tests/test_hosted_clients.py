@@ -109,6 +109,7 @@ def test_hosted_clients_share_only_their_linked_owner(tmp_path, installation):
                 assert response.json()["scopes_supported"] == [
                     "memory:read",
                     "memory:write",
+                    "memory:delete",
                 ]
                 for overrides in (
                     {"exp": int(time.time()) - 10},
@@ -192,6 +193,11 @@ def test_hosted_clients_share_only_their_linked_owner(tmp_path, installation):
                 assert (
                     denied.is_error
                     and "memory:write" in denied.meta["mcp/www_authenticate"][0]
+                )
+                denied = await reader.call_tool("forget", {"cid": cid})
+                assert (
+                    denied.is_error
+                    and 'scope="memory:read memory:delete"' in denied.meta["mcp/www_authenticate"][0]
                 )
                 denied = await reader.call_tool("supersede", {"id": cid, "content": "moved"})
                 assert (

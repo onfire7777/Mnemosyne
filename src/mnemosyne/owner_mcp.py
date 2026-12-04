@@ -18,6 +18,7 @@ from mnemosyne.security import SessionIdentity
 
 READ_SCOPE = "memory:read"
 WRITE_SCOPE = "memory:write"
+DELETE_SCOPE = "memory:delete"
 
 _FIELDS = {
     "capture": ("content", "actor"),
@@ -25,11 +26,17 @@ _FIELDS = {
     "deep_search": ("query", "token_budget", "lean", "multi_hop"),
     "get": ("id",),
     "reflect": ("question",),
-    "supersede": ("id", "content", "actor"),
+    "supersede": ("id", "content", "actor"),  # object_value is added below
     "forget": ("cid",),
 }
 _ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
 _WRITE_TOOLS = {"capture", "supersede", "forget"}
+
+
+def _scopes(name: str) -> list[str]:
+    if name == "forget":
+        return [READ_SCOPE, DELETE_SCOPE]
+    return [READ_SCOPE, WRITE_SCOPE] if name in _WRITE_TOOLS else [READ_SCOPE]
 
 
 def build_owner_sdk_server(
@@ -81,10 +88,12 @@ def build_owner_sdk_server(
                 )
             if name == "supersede":
                 schema["properties"]["content"] = {"type": "string"}
-                schema["required"] = ["id", "content"]
+                schema["properties"]["object_value"] = {"type": "string"}
+                schema["required"] = ["id"]
                 description = (
-                    "Replace a saved memory (a cid from search or capture) that the user says is outdated or wrong "
-                    "with corrected text; the old text stays in history and stops being recalled."
+                    "Replace a saved memory that the user says is outdated or wrong; the old value stays in history "
+                    "and stops being recalled. For a memory cid pass corrected content. For an assertion id pass "
+                    "object_value, with actor user: only a correction the user stated replaces an assertion."
                 )
             if name == "forget":
                 description = (
@@ -102,9 +111,7 @@ def build_owner_sdk_server(
                 },
             }
             if oauth_metadata_url:
-                scopes = (
-                    [READ_SCOPE, WRITE_SCOPE] if name in _WRITE_TOOLS else [READ_SCOPE]
-                )
+                scopes = _scopes(name)
                 tool["_meta"] = {
                     "securitySchemes": [{"type": "oauth2", "scopes": scopes}]
                 }
@@ -174,6 +181,16 @@ def build_owner_sdk_server(
                         session_id=identity.session_id,
                         metadata={"agent_id": identity.agent_id},
                     )
+                if name == "supersede":
+                    if ("content" in args) == ("object_value" in args):
+                        raise ValueError("Pass content for a memory cid or object_value for an assertion id.")
+                    if "object_value" in args:
+                        if args["actor"] != "user":
+                            raise PermissionError("Only a correction the user stated can replace an assertion.")
+                        args["new"] = {"object_value": args.pop("object_value")}
+                        del args["actor"]
+                        # A user-stated correction on the owner's connection carries correction authority.
+                        identity = replace(identity, source_trust_tier=0)
                 if name == "forget":
                     record = facade.engine.get_evidence(identity.tenant_id, args["cid"])
                     if record is None or record.user_id != identity.user_id:
@@ -210,11 +227,7 @@ def build_owner_sdk_server(
             except PermissionError as exc:
                 meta = None
                 if oauth_metadata_url:
-                    scopes = (
-                        f"{READ_SCOPE} {WRITE_SCOPE}"
-                        if name in _WRITE_TOOLS
-                        else READ_SCOPE
-                    )
+                    scopes = " ".join(_scopes(name))
                     challenge = f'Bearer error="insufficient_scope", resource_metadata="{oauth_metadata_url}", scope="{scopes}"'
                     meta = {"mcp/www_authenticate": [challenge]}
                 return types.CallToolResult(
