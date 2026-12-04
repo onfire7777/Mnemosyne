@@ -11664,7 +11664,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         db_tenant_id = _stable_uuid("tenant", tenant_id)
         session_clause, args = "", [db_tenant_id, branch, _stable_uuid("user", user_id)]
         if session_only:
-            session_clause = " AND e.session_id IS NOT DISTINCT FROM %s"
+            session_clause = " AND e.session_id IS NOT DISTINCT FROM %s::uuid"
             args.append(_stable_uuid("session", session_id) if session_id else None)
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
