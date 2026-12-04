@@ -12,7 +12,8 @@ from mnemosyne.access_policy import (
 )
 from mnemosyne.models import Assertion, parse_dt
 from mnemosyne.retrieval import (
-    HashingEmbeddingProvider, evidence_current_for_context, projection_sources_readable,
+    HashingEmbeddingProvider, evidence_current_for_context, is_hashing_embedding_provider,
+    projection_sources_readable,
 )
 
 
@@ -69,16 +70,22 @@ def _embed_text_for_partition(provider: Any, text: str, partition: str, *, force
 
 def _embedding_input_chars(provider: Any) -> int | None:
     # Neural encoders truncate at ~512 tokens (~2000 chars); hashing reads the whole text.
-    if type(provider) is HashingEmbeddingProvider:
+    if is_hashing_embedding_provider(provider):  # unwraps host/cache wrappers around hashing
         return None
     return getattr(provider, "max_input_chars", 2000)
+
+
+# shortcut: very long rows (documents up to 2M chars) get evenly spaced, non-overlapping
+# windows past this count instead of full coverage; upgrade with multi-vector storage (step 2).
+_MAX_EMBEDDING_WINDOWS = 32
 
 
 def _embedding_windows(text: str, max_chars: int | None) -> list[str]:
     """Query-independent fixed-width windows with ~15% overlap; the last one reaches the end."""
     if not max_chars or len(text) <= max_chars:
         return [text]
-    step = max(1, max_chars * 85 // 100)
+    # Widen the step so a row never costs more than _MAX_EMBEDDING_WINDOWS provider inputs.
+    step = max(1, max_chars * 85 // 100, -(-(len(text) - max_chars) // (_MAX_EMBEDDING_WINDOWS - 1)))
     return [text[start:start + max_chars] for start in range(0, len(text) - max_chars + step, step)]
 
 

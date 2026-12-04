@@ -49,6 +49,19 @@ def test_embedding_windows_overlap_and_reach_the_end():
     assert windows[0] == text[:2000] and text.endswith(windows[-1])
     assert _embedding_windows("short", 2000) == ["short"]
     assert _embedding_windows(text, None) == [text]
+    huge = "x" * 2_000_000 + "END"
+    capped = _embedding_windows(huge, 2000)
+    assert len(capped) <= 32 and capped[0] == huge[:2000] and capped[-1].endswith("END")
+
+
+def test_wrapped_hashing_provider_is_not_windowed():
+    from types import SimpleNamespace
+
+    from mnemosyne.retrieval import HashingEmbeddingProvider
+    from mnemosyne.retrieval_maintenance import _embedding_input_chars
+
+    assert _embedding_input_chars(SimpleNamespace(provider=HashingEmbeddingProvider())) is None
+    assert _embedding_input_chars(SimpleNamespace(name="neural")) == 2000
 
 
 def test_http_document_prefix_applies_to_documents_only(monkeypatch):
