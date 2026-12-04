@@ -4015,7 +4015,32 @@ def _is_multi_period_or_comparative_query(query: str) -> bool:
     return False
 
 
-def query_time_window(
+_AGO_COUNT_PATTERN = r"(?:\d+|a couple(?: of)?|a few|an|" + _SMALL_NUMS_PATTERN + r")"
+# Heads that can only lie in the past: safe to read "before <head>" as an open past range.
+_BOUNDARY_PAST_HEAD = (
+    r"(?:the )?day before yesterday|yesterday|last night|last (?:week|month|year)|"
+    + _AGO_COUNT_PATTERN
+    + r" (?:hours?|days?|weeks?|months?|years?) ago|(?:last|this past) (?:"
+    + _WEEKDAYS_PATTERN
+    + r")|\d{4}-\d{2}-\d{2}"
+)
+_BOUNDARY_RE = re.compile(
+    r"(?<![\w'-])(ever since|since|starting from|starting|after|before|until|till|prior to|"
+    r"up to|up until|by) (?:("
+    + _BOUNDARY_PAST_HEAD
+    + r")|today|tonight|this (?:morning|afternoon|evening|week|month|year)|(?:"
+    + _WEEKDAYS_PATTERN
+    + r"))(?![\w'-])"
+)
+_BOUNDARY_SINCE_PREPS = frozenset({"since", "ever since", "starting", "starting from"})
+# "the day before yesterday" / "the week after Monday" name a point, not a range.
+_BOUNDARY_UNIT_BEFORE = frozenset(
+    {"day", "days", "week", "weeks", "night", "nights", "month", "months", "year", "years",
+     "morning", "evening", "weekend"}
+)
+
+
+def _point_time_window(
     query: str,
     now: datetime,
     *,
@@ -4172,6 +4197,52 @@ def query_time_window(
             )
         except (ValueError, OverflowError):
             return None
+    elif found := re.search(
+        r"\b(?:in|during|over|within|for|throughout|across)\s+the\s+(?:past|last)\s+(\d+|"
+        + "|".join(_SMALL_NUMBERS)
+        + r")\s+(hours?|days?|weeks?|months?|years?)\b(?!\s+of\b)",
+        text,
+    ):
+        num_str, unit = found.group(1), found.group(2)
+        try:
+            n = int(num_str) if num_str.isdigit() else _SMALL_NUMBERS[num_str]
+            if unit.startswith("hour"):
+                start = local - timedelta(hours=n)
+            elif unit.startswith("day"):
+                start = today - timedelta(days=n)
+            elif unit.startswith("week"):
+                start = today - timedelta(days=7 * n)
+            elif unit.startswith("month"):
+                start = today - timedelta(days=30 * n)
+            else:  # year
+                start = today - timedelta(days=365 * n)
+            return make_window(
+                start, local, found.group(0), rest_without(found), cased_rest_without(found)
+            )
+        except (ValueError, OverflowError):
+            return None
+    elif found := re.search(
+        r"\b(?:in|during|over|within|for|throughout|across)\s+the\s+(?:past|last)\s+"
+        r"(hour|day|week|month|year)\b(?!\s+of\b)",
+        text,
+    ):
+        unit = found.group(1)
+        try:
+            if unit == "hour":
+                start = local - timedelta(hours=1)
+            elif unit == "day":
+                start = today - timedelta(days=1)
+            elif unit == "week":
+                start = today - timedelta(days=7)
+            elif unit == "month":
+                start = today - timedelta(days=30)
+            else:  # year
+                start = today - timedelta(days=365)
+            return make_window(
+                start, local, found.group(0), rest_without(found), cased_rest_without(found)
+            )
+        except (ValueError, OverflowError):
+            return None
     elif found := re.search(r"\blast week\b", text):
         start = today - timedelta(days=today.weekday() + 7)
         return make_window(
@@ -4189,46 +4260,6 @@ def query_time_window(
             rest_without(found),
             cased_rest_without(found),
         )
-    elif found := re.search(
-        r"\b(?:in|during|over)\s+the\s+(?:past|last)\s+(\d+|"
-        + "|".join(_SMALL_NUMBERS)
-        + r")\s+(days?|weeks?|months?|years?)\b",
-        text,
-    ):
-        num_str, unit = found.group(1), found.group(2)
-        try:
-            n = int(num_str) if num_str.isdigit() else _SMALL_NUMBERS[num_str]
-            if unit.startswith("day"):
-                start = today - timedelta(days=n)
-            elif unit.startswith("week"):
-                start = today - timedelta(days=7 * n)
-            elif unit.startswith("month"):
-                start = today - timedelta(days=30 * n)
-            else:  # year
-                start = today - timedelta(days=365 * n)
-            return make_window(
-                start, local, found.group(0), rest_without(found), cased_rest_without(found)
-            )
-        except (ValueError, OverflowError):
-            return None
-    elif found := re.search(
-        r"\b(?:in|during|over)\s+the\s+(?:past|last)\s+(day|week|month|year)\b", text
-    ):
-        unit = found.group(1)
-        try:
-            if unit == "day":
-                start = today - timedelta(days=1)
-            elif unit == "week":
-                start = today - timedelta(days=7)
-            elif unit == "month":
-                start = today - timedelta(days=30)
-            else:  # year
-                start = today - timedelta(days=365)
-            return make_window(
-                start, local, found.group(0), rest_without(found), cased_rest_without(found)
-            )
-        except (ValueError, OverflowError):
-            return None
     elif found := re.search(r"\bsince\s+the\s+start\s+of\s+the\s+year\b", text):
         try:
             start = today.replace(month=1, day=1)
@@ -4336,6 +4367,50 @@ def query_time_window(
             cased_rest,
         )
     return make_window(day, day + timedelta(days=1), label, rest, cased_rest)
+
+
+def query_time_window(
+    query: str,
+    now: datetime,
+    *,
+    query_timezone: str | None = None,
+) -> TimeWindow | None:
+    """``_point_time_window`` plus open ranges: "since / after <point>" runs to ``now``,
+    "before / until <past point>" is everything up to it. A deadline ("by Friday",
+    "before Friday") names no past span and gets no window."""
+    raw_toks = list(re.finditer(r"[a-z0-9'-]+", query.replace("\u2019", "'").lower()))
+    toks = [m.group(0) for m in raw_toks]
+    text = " ".join(toks)
+    for bound in _BOUNDARY_RE.finditer(text):
+        first = text[: bound.start(1)].count(" ")
+        last = first + bound.group(1).count(" ")
+        if first and toks[first - 1] in _BOUNDARY_UNIT_BEFORE:
+            continue
+        if query[raw_toks[last].end() : raw_toks[last + 1].start()].strip():
+            continue  # punctuation between the preposition and the time phrase
+        prep = bound.group(1)
+        opens_forward = prep in _BOUNDARY_SINCE_PREPS or prep == "after"
+        if prep == "by" or (not opens_forward and bound.group(2) is None):
+            return None
+        if not _has_query_past_cue(toks, text):
+            return None
+        point = _point_time_window(
+            query[: raw_toks[first].start()] + query[raw_toks[last].end() :],
+            now,
+            query_timezone=query_timezone,
+        )
+        if point is None:
+            return None
+        if opens_forward:
+            start = point.end if prep == "after" else point.start
+            end = now.astimezone(point.end.tzinfo)
+        else:
+            start = datetime(1970, 1, 1, tzinfo=point.start.tzinfo)
+            end = point.start if prep in {"before", "prior to"} else point.end
+        if start >= end:
+            return None
+        return replace(point, start=start, end=end, label=f"{prep} {point.label}")
+    return _point_time_window(query, now, query_timezone=query_timezone)
 
 
 _ANCHOR_SENTENCE_START = (

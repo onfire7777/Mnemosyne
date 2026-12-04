@@ -147,7 +147,7 @@ def test_exact_iso_day_has_local_dst_boundaries():
 
 @pytest.mark.parametrize("phrase", ["on 2026-02-30", "in 0000", "in 9999", "on 9999-12-31",
     "on 2026-10-07-extra", "on 2026-10-07-2026-10-09", "on 2026-10-07 or 2026-10-08",
-    "on 2026-10-07-extra yesterday", "before 2026-10-07", "after 2026-10-07",
+    "on 2026-10-07-extra yesterday",
     "in 2024 and in 2025", "in August 2024 and in 2025"])
 def test_invalid_or_unrepresentable_windows_fail_without_partial_date_fallback(phrase):
     assert query_time_window(f"What happened {phrase}?", datetime(2026, 10, 8, tzinfo=UTC), query_timezone="UTC") is None

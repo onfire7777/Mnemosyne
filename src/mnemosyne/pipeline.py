@@ -1368,7 +1368,10 @@ def _time_window_route(
             inside.sort(key=lambda item: item[0], reverse=True)
         explain["order"] = "latest_first"
     allow_soft_fallback = (window.axis == "event") or (effective_filter.get("query_mode") == "passages")
-    is_relative_ago = "ago" in window.label.lower()
+    # "since three days ago" is an open range, not a point to rank by proximity.
+    is_relative_ago = "ago" in window.label.lower() and window.label.split(" ", 1)[0] not in {
+        "since", "ever", "starting", "after", "before", "until", "till", "prior", "up",
+    }
     # An unrelated passage made in the span must not hide a memory whose subject carries the date.
     answered = query_support(
         window_support_query(window), [hit for _m, hit in inside[:k]]
