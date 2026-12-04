@@ -4494,6 +4494,11 @@ class ConsolidationWorker:
             generated_at=generated_at,
             raptor_level=raptor_level,
             mutation_budget=mutation_budget,
+            session_digest_of=(
+                (str(first.user_id or ""), str(summary.get("session_id") or ""))
+                if summary.get("kind") == "session_digest"
+                else None
+            ),
         )
         relation_ids: list[str] = []
         for source_cid in relation_source_cids:
@@ -4559,6 +4564,7 @@ class ConsolidationWorker:
         generated_at: str,
         raptor_level: int = 1,
         mutation_budget: MutationRailBudget | None = None,
+        session_digest_of: tuple[str, str] | None = None,
     ) -> list[str]:
         export_tenant = getattr(self.engine, "export_tenant", None)
         update_metadata = getattr(self.engine, "update_evidence_metadata", None)
@@ -4585,7 +4591,11 @@ class ConsolidationWorker:
             existing_level = _positive_int(summary_meta.get("raptor_level"), default=1)
             existing_sources = summary_meta.get("source_evidence_cids") or metadata.get("source_evidence_cids") or []
             existing_fingerprint = str(summary_meta.get("source_fingerprint") or "")
-            if existing_fingerprint:
+            if session_digest_of is not None and summary_meta.get("kind") == "session_digest" and (
+                str(row.get("user_id") or ""), str(summary_meta.get("session_id") or "")
+            ) == session_digest_of:
+                pass  # A session's new digest replaces its old one even though the session grew.
+            elif existing_fingerprint:
                 if existing_fingerprint != source_fingerprint:
                     continue
             elif _summary_source_fingerprint([str(item) for item in existing_sources], level=existing_level) != source_fingerprint:

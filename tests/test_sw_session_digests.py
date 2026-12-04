@@ -154,3 +154,36 @@ def test_sleep_writes_one_cited_session_digest(tmp_path, backend):
             assert any(sentence.rstrip(".") in item.content for item in sources), sentence
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_growing_session_keeps_one_active_digest_over_all_turns(tmp_path, backend):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    engine = _engine(backend, tmp_path / backend)
+    try:
+        runtime = LearningRuntime(engine)
+        for text in SESSION_TURNS:
+            runtime.observe_turn(TENANT, USER, "s1", text, "Noted.")
+        first_cids = _user_turn_cids(engine, "s1")
+        _sleep(engine, first_cids, T0)
+        [first] = _digests(engine)
+
+        for text in MORE_TURNS:
+            runtime.observe_turn(TENANT, USER, "s1", text, "Noted.")
+        new_cids = [cid for cid in _user_turn_cids(engine, "s1") if cid not in first_cids]
+        assert len(new_cids) == 6
+        result = _sleep(engine, new_cids, T0 + timedelta(hours=1))
+
+        [second] = _digests(engine)
+        assert second["cid"] != first["cid"]
+        assert sorted(second["metadata"]["summary"]["source_evidence_cids"]) == sorted(first_cids + new_cids)
+        assert result.sleep_receipt["session_digests"]["retired"] == [first["cid"]]
+        retired = next(row for row in _digests(engine, active_only=False) if row["cid"] == first["cid"])
+        assert retired["metadata"]["summary"]["superseded_by"] == second["cid"]
+
+        again = _sleep(engine, new_cids, T0 + timedelta(hours=2))
+        assert again.sleep_receipt["session_digests"]["written"] == []
+        assert again.sleep_receipt["session_digests"]["unchanged"] == 1
+    finally:
+        engine.close()
