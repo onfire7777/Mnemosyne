@@ -1535,6 +1535,7 @@ def compile_retrieved_context(
     max_items: int = 16,
     max_bytes: int | None = None,
     tz: tzinfo | None = UTC,
+    enumeration: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compile retrieved memory records into a lightweight temporal-epistemic digest.
 
@@ -1678,6 +1679,40 @@ def compile_retrieved_context(
             for d in entry["inline_dates"]:
                 inline_anchors.append({"item_id": entry["id"], **d})
             lines.append(line)
+
+    # Enumeration questions: further matching records after the prose, oldest first, each cited,
+    # inside the same byte budget. The agent counts; nothing here asserts a total.
+    enum_rows: list[tuple[str, Mapping[str, Any]]] = []
+    seen_rows: set[Any] = set()
+    for row in sorted((enumeration or {}).get("rows") or (), key=lambda r: str(r.get("event_start") or r.get("created_at") or "")):
+        day = str(row.get("event_start") or row.get("created_at") or "")[:10]
+        snippet = " ".join(str(row.get("snippet") or "").split())
+        if snippet.count("[") > snippet.count("]"):
+            snippet = snippet[: snippet.rfind("[")].rstrip()
+        keys = {(snippet.casefold(), day), tuple(row.get("source_cids") or ())}
+        if not snippet or keys & seen_rows:
+            continue
+        seen_rows |= keys
+        enum_rows.append((day, {**row, "snippet": snippet}))
+    enum_lines: list[str] = []
+    matched = max(int((enumeration or {}).get("matched") or 0), len(enum_rows))
+
+    def enum_title(count: int) -> str:
+        return f"Further matching records ({count} of {matched} matched; may be incomplete):"
+
+    if enum_rows and admitted_entries:
+        for day, row in enum_rows:
+            cand_c2h, cand_h2c = dict(cid_to_handle), dict(handle_to_cid)
+            handles = list(dict.fromkeys(_register_citation(cand_c2h, cand_h2c, cid) for cid in row["source_cids"] if cid))
+            line = f"{len(enum_lines) + 1}. [{day or 'undated'}] {row['snippet']}" + (
+                f" (sources: {', '.join(handles)})" if handles else "")
+            trial = [*lines, enum_title(len(enum_lines) + 1), *enum_lines, line]
+            if byte_budget is not None and len("\n".join(trial).encode("utf-8")) > byte_budget:
+                break
+            cid_to_handle, handle_to_cid = cand_c2h, cand_h2c
+            enum_lines.append(line)
+        if enum_lines:
+            lines.extend([enum_title(len(enum_lines)), *enum_lines])
 
     return {
         "reference_date": _format_date_with_wd(query_d),

@@ -751,6 +751,45 @@ def _asked_speaker(question: str) -> str | None:
     return speakers[0] if len(speakers) == 1 else None
 
 
+# Enumeration questions ("how many", "list every") need coverage beyond the top-k prose hits.
+_ENUMERATION_CUE_RE = re.compile(
+    r"\b(?:how\s+many|how\s+much\s+total|how\s+often|all\s+the|every\s+time|list\s+(?:all|every|each))\b",
+    re.I,
+)
+
+
+def _enumeration_rows(query: str, shown: list[Hit], candidates: list[Hit], floor: float,
+                      budget_tokens: int, cap: int = 48) -> dict[str, Any] | None:
+    """Compact cited rows for further candidates that match the question; ranking is untouched."""
+    stems = {_norm_stem(normalise_query_term(t)) for t in tokenize(query)
+             if len(t) > 2 and t not in QUERY_SUPPORT_STOPWORDS}
+    shown_keys = {(hit.kind, hit.id) for hit in shown}
+    rows: list[dict[str, Any]] = []
+    matched = 0
+    for hit in candidates:
+        if (hit.kind, hit.id) in shown_keys or float(hit.score or 0.0) < floor:
+            continue
+        if not stems & {_norm_stem(normalise_query_term(t)) for t in tokenize(hit.text) if len(t) > 2}:
+            continue
+        shown_keys.add((hit.kind, hit.id))
+        matched += 1
+        snippet = " ".join(hit.text.split())[:160]
+        if len(rows) >= cap or approx_tokens(snippet) > budget_tokens:
+            continue
+        budget_tokens -= approx_tokens(snippet)
+        interval = _event_time_interval(hit)
+        rows.append({
+            "id": hit.id, "kind": hit.kind,
+            "created_at": hit.metadata.get("created_at") or hit.metadata.get("_candidate_created_at"),
+            "event_start": interval[0].isoformat() if interval else None,
+            "event_end": interval[1].isoformat() if interval else None,
+            "snippet": snippet, "source_cids": list(hit.provenance or [hit.id]),
+        })
+    if not matched:
+        return None
+    return {"rows": rows, "matched": matched, "shown": len(rows), "truncated": len(rows) < matched}
+
+
 def _event_time_interval(hit: Hit) -> tuple[datetime, datetime] | None:
     """Only authorized event metadata can establish an occurrence; creation time is not a substitute."""
     start_value = hit.metadata.get("event_start") or hit.metadata.get("occurred_start")
@@ -1853,6 +1892,9 @@ def lean_retrieval_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     """
 
     lean = {key: value for key, value in payload.items() if key != "explain"}
+    enumeration = (payload.get("explain") or {}).get("enumeration")
+    if enumeration:
+        lean["enumeration"] = enumeration
     hits: list[Any] = []
     for hit in payload.get("hits") or []:
         if not isinstance(hit, Mapping):
@@ -3594,6 +3636,10 @@ def run_retrieval_pipeline(
         budgeted, used = _fit_budget_packed(ops, deduped_hits, token_budget, query=query)
     else:
         budgeted, used = _fit_budget_packed(ops, ordered, token_budget, query=query)
+    enumeration = None
+    if window is None and not semantic and not passage_mode and diversified and _ENUMERATION_CUE_RE.search(query):
+        enumeration = _enumeration_rows(query, budgeted, reranked, 0.55 * float(diversified[-1].score or 0.0),
+                                        max(0, token_budget - used))
     if (query.lower().startswith("how ") and _is_default_local_adapters(ops.adapters)
             and not chronological_order and not (window_explain or {}).get("order")
             and workspace_retrieval_advisory.get("status") != "applied"):
@@ -3938,6 +3984,8 @@ def run_retrieval_pipeline(
         explain["temporal_bucket_spread"] = temporal_spread_explain
     if observation_dedup_report is not None:
         explain["observation_dedup"] = observation_dedup_report
+    if enumeration is not None:
+        explain["enumeration"] = enumeration
     result = RetrievalResult(
         query=query,
         hits=budgeted,

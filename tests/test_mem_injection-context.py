@@ -233,3 +233,50 @@ def test_weak_tail_hits_are_pruned_and_punctuation_variants_collapse():
         ["Atlas has backups.", "Atlas has backups", "Atlas has no backups.", "Atlas had backups in 2023."])]
     kept = [row["text"] for row in compose_context("Atlas backups", {"hits": facts}, 4096)["packet"]["hits"]]
     assert kept == ["Atlas has backups.", "Atlas has no backups.", "Atlas had backups in 2023."]
+
+
+def _trip_store():
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    places = ["Lisbon", "Oslo", "Kyoto", "Denver", "Cairo", "Lima", "Quebec", "Hanoi", "Perth",
+              "Austin", "Bergen", "Cusco", "Dakar", "Graz", "Izmir", "Jaipur", "Krakow", "Leeds"]
+    phrasing = ["I took a trip to {}.", "My trip to {} was great.", "Back from a weekend trip to {}."]
+    policy = {"tenant": "t", "allow_principals": ["u"]}
+    start = datetime(2026, 1, 5, 12, tzinfo=UTC)
+
+    def add(text, day):
+        return engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+            content=text, trust_tier=1, access_policy=policy, created_at=start + timedelta(days=day)))
+    gold = [add(phrasing[i % 3].format(place), i * 9) for i, place in enumerate(places)]
+    add(phrasing[0].format(places[0]), 0)
+    for i in range(40):
+        add(f"Unrelated note {i}: the kettle descaler needs refilling in room {i}.", i * 4 + 1)
+    return engine, gold
+
+
+def test_enumeration_questions_get_cited_rows_beyond_top_k_without_changing_hits():
+    from mnemosyne.pipeline import lean_retrieval_payload
+
+    engine, gold = _trip_store()
+    result = engine.retrieve("How many trips did I take?", tenant_id="t", filt={"user_id": "u"})
+    enumeration = result.explain["enumeration"]
+    covered = {hit.id for hit in result.hits} | {cid for row in enumeration["rows"] for cid in row["source_cids"]}
+    assert len(covered & set(gold)) >= 17
+    assert all(engine.get_evidence("t", cid) for row in enumeration["rows"] for cid in row["source_cids"])
+    assert all("kettle" not in row["snippet"] for row in enumeration["rows"])
+    lean = lean_retrieval_payload(result.to_dict() if hasattr(result, "to_dict") else vars(result))
+    assert "explain" not in lean and lean["enumeration"]["rows"]
+    negative = engine.retrieve("Can you count on me being there?", tenant_id="t", filt={"user_id": "u"})
+    assert "enumeration" not in negative.explain
+    tools = MemoryTools(engine)
+    erased = next(cid for cid in gold if cid in {c for row in enumeration["rows"] for c in row["source_cids"]})
+    engine.forget("t", erased)
+    prepared = tools.prepare_context("t", "u", "s", "List every trip I took.", session_identity=_identity("s"))
+    text = prepared["compiled_context"]["text"]
+    assert "Further matching records" in text and text.count("[") == text.count("]")
+    assert erased not in {c for row in prepared["enumeration"]["rows"] for c in row["source_cids"]}
+    assert len(text.encode()) <= prepared["context_delivery"]["delivery_byte_budget"]
+    engine.close()

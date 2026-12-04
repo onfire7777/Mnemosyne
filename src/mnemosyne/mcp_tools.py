@@ -4291,6 +4291,7 @@ class MemoryTools:
                     evaluated_at=datetime.now(UTC),
                     max_bytes=max_bytes,
                     tz=zone,
+                    enumeration=prepared.get("enumeration"),
                 )
 
             prepared["compiled_context"] = digest(int(delivery_budget) if delivery_budget is not None else None)

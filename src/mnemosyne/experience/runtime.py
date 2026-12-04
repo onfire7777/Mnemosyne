@@ -605,6 +605,7 @@ class LearningRuntime:
             # Coverage abstention fires on most task prompts and is ignored here; low grounding
             # (self-generated, gist-only support) is annotated, never dropped.
             explain = retrieval.explain or {}
+            enumeration = explain.get("enumeration")
             grounding_note = retrieval.uncertainty_note if (
                 ((explain.get("standing") or {}).get("abstention_gate") or {}).get("active")
                 or (explain.get("answer_grounding_floor") or {}).get("active")
@@ -677,7 +678,7 @@ class LearningRuntime:
                     reverse=True,
                 )
         else:
-            hits, eligible_hits, grounding_note = [], [], None
+            hits, eligible_hits, grounding_note, enumeration = [], [], None, None
         selection_probabilities = {hit["id"]: 1.0 for hit in hits}
         configured_rate = max(
             getattr(self.engine.policy, "learning_exploration_floor", 0.02),
@@ -1063,6 +1064,13 @@ class LearningRuntime:
                 return projection_sources_readable(self.engine, cids, tenant_id=tenant_id,
                     branch=row.get("branch", "main"), filt=retrieval_filter, policy=self.engine.policy)
             current_hits = [row for row in hits if current_sources(row)]
+            live_enumeration = None
+            if enumeration:
+                # Enumeration rows pass the same post-retrieval liveness filter as hits.
+                live_rows = [row for row in enumeration["rows"] if current_sources(row)]
+                matched = enumeration["matched"] - (len(enumeration["rows"]) - len(live_rows))
+                live_enumeration = {**enumeration, "rows": live_rows, "matched": matched,
+                                    "shown": len(live_rows), "truncated": len(live_rows) < matched}
             chosen = [row for row in chosen if self._sources_live(tenant_id, row.get("source_cids", []), user_id)]
             extra = supplemental_context or {}
             profiles = {key: [row for row in extra.get("user_model", {}).get(key, []) if current_sources(row)]
@@ -1184,6 +1192,8 @@ class LearningRuntime:
                 "inferred": [row for row in profiles if row.get("kind") == "inferred_preference"],
                 "support_strategies": [row for row in profiles if row.get("kind") == "support_strategy"],
             }
+            if live_enumeration and live_enumeration["rows"]:
+                result["enumeration"] = live_enumeration
             if rendered.get("uncertainty_note"):
                 result["uncertainty_note"] = rendered["uncertainty_note"]
             if rendered.get("memory_use_reporting"):
