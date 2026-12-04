@@ -1490,6 +1490,8 @@ def compile_host_sections(context: Mapping[str, Any], citations: Mapping[str, st
         return compact
 
     sections = {}
+    if context.get("uncertainty_note"):
+        sections["uncertainty_note"] = context["uncertainty_note"]
     if context.get("memory_use_reporting") and context.get("receipt_id"):
         sections.update(receipt_id=context["receipt_id"], memory_use_reporting=context["memory_use_reporting"])
     profile = context.get("user_model")

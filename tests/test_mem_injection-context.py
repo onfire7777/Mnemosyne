@@ -129,3 +129,34 @@ def test_injected_digest_keeps_the_answer_sentence_of_long_turns(tmp_path):
     assert "### Compiled Memory Context" in text
     assert text.count(answer) == 3 and len(text.encode()) <= budget and text.count("[") == text.count("]")
     engine.close()
+
+
+def test_function_words_alone_do_not_admit_memories():
+    rows = [{"id": str(i), "kind": "evidence", "text": text, "provenance": ["c"]} for i, text in enumerate(
+        ["I did not enjoy the opera.", "Call mum after dinner.", "Its colour is teal.", "But the train was late.",
+         "The release checklist lives in docs."])]
+    result = compose_context("Did the release go out after the fix, or is its checklist not done but pending?",
+                             {"hits": rows}, 4096)
+    assert [row["id"] for row in result["packet"]["hits"]] == ["4"]
+
+
+def test_low_grounded_recall_is_annotated_not_dropped():
+    from mnemosyne.hosts.codex import CodexAdapter
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="assistant", source_type="chat",
+        content="The Atlas cache flush runs nightly at 02:00.", trust_tier=3,
+        metadata={"reality_class": "self_generated"}, access_policy={"tenant": "t", "allow_principals": ["u"]}))
+    prepared = tools.prepare_context("t", "u", "s", "Atlas cache flush schedule", session_identity=_identity("s"))
+    assert "02:00" in prepared["_context_text"] and "self_generated" in prepared["_context_text"]
+    assert prepared["uncertainty_note"] in prepared["_context_text"]
+    assert prepared["uncertainty_note"] in CodexAdapter._context_text(prepared)
+    engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+        content="The billing deploy script lives in ops/deploy.sh.", trust_tier=1,
+        access_policy={"tenant": "t", "allow_principals": ["u"]}))
+    task = tools.prepare_context("t", "u", "s2", "Fix the billing deploy script, then rerun the release checks",
+                                 session_identity=_identity("s2"))
+    assert "ops/deploy.sh" in task["_context_text"] and "uncertainty_note" not in task
+    engine.close()

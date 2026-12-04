@@ -602,6 +602,14 @@ class LearningRuntime:
                 query, tenant_id=tenant_id, filt=retrieval_filter, record_access=True
             )
             hits = [hit.to_dict() for hit in retrieval.hits]
+            # Coverage abstention fires on most task prompts and is ignored here; low grounding
+            # (self-generated, gist-only support) is annotated, never dropped.
+            explain = retrieval.explain or {}
+            grounding_note = retrieval.uncertainty_note if (
+                ((explain.get("standing") or {}).get("abstention_gate") or {}).get("active")
+                or (explain.get("answer_grounding_floor") or {}).get("active")
+                or (explain.get("gist_support") or {}).get("applied")
+            ) else None
             unhydrated = [
                 hit for hit in hits
                 if hit.get("kind") == "evidence"
@@ -669,7 +677,7 @@ class LearningRuntime:
                     reverse=True,
                 )
         else:
-            hits, eligible_hits = [], []
+            hits, eligible_hits, grounding_note = [], [], None
         selection_probabilities = {hit["id"]: 1.0 for hit in hits}
         configured_rate = max(
             getattr(self.engine.policy, "learning_exploration_floor", 0.02),
@@ -1077,6 +1085,8 @@ class LearningRuntime:
                 "goal_checked": mode == "fast", "exploration": chosen_exploration,
                 "capability_gated": capability_gated,
             }
+            if grounding_note:
+                packet["uncertainty_note"] = grounding_note
             if comparison_sample:
                 packet["verification_requests"] = requests + [{"kind": "goal_comparison",
                     "receipt_id": receipt["id"], "query": query,
@@ -1173,6 +1183,8 @@ class LearningRuntime:
                 "inferred": [row for row in profiles if row.get("kind") == "inferred_preference"],
                 "support_strategies": [row for row in profiles if row.get("kind") == "support_strategy"],
             }
+            if rendered.get("uncertainty_note"):
+                result["uncertainty_note"] = rendered["uncertainty_note"]
             if rendered.get("memory_use_reporting"):
                 result["memory_use_reporting"] = rendered["memory_use_reporting"]
                 result["reporting_references"] = reporting_references(receipt["items"])
