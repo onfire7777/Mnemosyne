@@ -1069,6 +1069,8 @@ def verification_requests(
         if (
             item.get("status") in {"verified", "rejected"}
             or item.get("user_id") != user
+            # A finished content-only review has nothing left for the host to do.
+            or item.get("review_exhausted") and item.get("review_complete") and not item.get("steps")
         ):
             continue
         if not applicable(item) or not runtime._sources_live(

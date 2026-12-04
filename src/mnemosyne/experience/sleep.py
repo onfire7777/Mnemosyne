@@ -701,6 +701,12 @@ def consolidate(runtime, tenant: str) -> dict:
             created += 1
         _lifecycle(runtime, state, tenant)
         _compile_knowledge(state)
+        # Earlier unverifiable dream associations: derived, shadow-only and unreferenced.
+        rows = state["policy"].get("hypotheses", {})
+        for key in [key for key, row in rows.items() if key.startswith("dream:")
+                    and row.get("review_contract", {}).get("kind") == "factual"
+                    and row.get("status") not in {"verified", "rejected"}]:
+            rows.pop(key)
         for hypothesis in hypotheses:
             state["policy"].setdefault("hypotheses", {}).setdefault(
                 hypothesis["id"], hypothesis
@@ -754,6 +760,8 @@ def _dream_hypotheses(
                         sources[cid] = source
         report = SandboxedDreamer().dream(list(sources.values()), tenant_id=tenant)
         for item in report.candidates:
+            if item.candidate_kind != "contradiction":
+                continue  # association/structural-hole word pairs can never pass _review
             hypotheses.append(typed_hypothesis(runtime, tenant,
                 {
                     "id": item.id,
@@ -770,7 +778,7 @@ def _dream_hypotheses(
                     "status": "awaiting_external_verifier",
                     "instruction_authority": "none",
                     "capability_tags": ["data-only", "no-write-authority"],
-                }, kind="contradiction" if item.candidate_kind == "contradiction" else "factual"
+                }, kind="contradiction"
             ))
     # Contrastive planning needs successful and failed histories, not only the
     # newest replay batch. Source liveness is independently rechecked by planner.

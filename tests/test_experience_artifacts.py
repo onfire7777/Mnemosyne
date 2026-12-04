@@ -669,7 +669,8 @@ def test_dreamer_outputs_only_unrewarded_data_hypotheses():
     runtime.consolidate("t")
     state = runtime.writer.read("t")
     hypotheses = list(state["policy"].get("hypotheses", {}).values())
-    assert hypotheses
+    # Word-pair associations can never pass review, so only contradictions are queued.
+    assert not any("may relate to" in row["content"] for row in hypotheses)
     assert all(
         row["reward_weight"] == 0
         and row["shadow_only"]

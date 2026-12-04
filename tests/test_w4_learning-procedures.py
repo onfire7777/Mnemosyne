@@ -199,3 +199,36 @@ def test_restated_served_memory_is_tagged_as_echo_and_not_reinjected(tmp_path, b
     )):
         _, row = _ask(runtime, f"m{index}", reply)
         assert row.metadata.get("memory_role") != "memory_echo"
+
+
+def test_unverifiable_dream_associations_are_not_queued_purged_or_reinjected():
+    from mnemosyne.experience.hypotheses import typed_hypothesis
+
+    runtime = LearningRuntime(LocalMemoryEngine())
+    query = "The server is healthy in region 0."
+    for index in range(2):
+        row = runtime.observe_turn("t", "u", f"dream-{index}", f"The server is healthy in region {index}.", "",
+                                   tool_events=[{"name": "benchmark_verifier", "success": True,
+                                                 "output": f"The server is healthy and reachable in region {index}."}])
+        runtime.record_signal("t", episode_id=row["episode_id"], kind="verifier", value=1, final=True)
+    runtime.consolidate("t")
+    state = runtime.writer.read("t")
+    assert not any("may relate to" in row["content"] for row in state["policy"].get("hypotheses", {}).values())
+    episode = next(row for row in state["episodes"].values() if row["user_text"] == query)
+    base = {"source_cids": episode["source_cids"][:1], "source_episode_ids": [episode["id"]],
+            "task_class": episode["task_class"], "user_id": "u", "conditions": []}
+    legacy = typed_hypothesis(runtime, "t", {**base, "id": "dream:legacy",
+                                             "content": "Sandbox replay hypothesis: server may relate to region."},
+                              kind="factual")
+    finished = typed_hypothesis(runtime, "t", {**base, "id": "finished", "content": "server healthy"},
+                                kind="factual")
+    finished.update(review_exhausted=True, review_complete=True, status="inconclusive")
+    runtime.writer.apply("t", "queue_review", lambda current: current["policy"].setdefault(
+        "hypotheses", {}).update({"dream:legacy": legacy, "finished": finished}))
+    requests = runtime.prepare_context("t", "u", "q0", query, [])["verification_requests"]
+    assert "dream:legacy" in {row.get("id") for row in requests}
+    assert "finished" not in {row.get("id") for row in requests}
+    runtime.consolidate("t")
+    assert "dream:legacy" not in runtime.writer.read("t")["policy"]["hypotheses"]
+    context = runtime.prepare_context("t", "u", "q1", query, [])
+    assert "may relate to" not in json.dumps(context["verification_requests"])
