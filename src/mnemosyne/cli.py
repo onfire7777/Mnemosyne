@@ -3347,6 +3347,18 @@ def cmd_export(args: argparse.Namespace) -> None:
     emit(tools.export(args.tenant, **_read_context_kwargs(args)))
 
 
+def cmd_backup(args: argparse.Namespace) -> None:
+    from mnemosyne.backup import backup_store
+
+    emit(backup_store(args.backend, Path(args.store), args.to))
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    from mnemosyne.backup import restore_store
+
+    emit(restore_store(args.backend, Path(args.store), args.backup, replay_erasures=not args.skip_erasure_replay))
+
+
 def cmd_list_memories(args: argparse.Namespace) -> None:
     tools = load_tools(args)
     emit(tools.list_memories(
@@ -19514,16 +19526,10 @@ def _sqlite_bundle_bytes(path: Path) -> dict[str, int]:
 
 
 def _backup_sqlite_file(src: Path, stamp: str) -> Path:
-    import sqlite3
+    from mnemosyne.backup import sqlite_online_backup
 
     backup_path = src.parent / f"{src.name}.bak-{stamp}"
-    src_conn = sqlite3.connect(str(src), timeout=30.0)
-    dst_conn = sqlite3.connect(str(backup_path), timeout=30.0)
-    try:
-        src_conn.backup(dst_conn)
-    finally:
-        dst_conn.close()
-        src_conn.close()
+    sqlite_online_backup(src, backup_path)
     if not backup_path.exists() or backup_path.stat().st_size == 0:
         raise RuntimeError(f"failed to create non-empty SQLite backup at {backup_path}")
     return backup_path
@@ -21960,6 +21966,16 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     forget_matching.add_argument("--source-trust-tier", type=int, default=0)
     forget_matching.add_argument("--erasure-mode", default="tombstone_recompute", choices=["tombstone_recompute", "hard_delete_legal"])
     forget_matching.set_defaults(func=cmd_forget_matching)
+
+    backup = sub.add_parser("backup", help="Copy the whole local or SQLite store, consistently, while clients keep running")
+    backup.add_argument("--to", type=Path, help="New backup directory (default: beside the store, in backups/<UTC stamp>)")
+    backup.set_defaults(func=cmd_backup)
+
+    restore = sub.add_parser("restore", help="Replace the store with a backup, re-applying erasures made since")
+    restore.add_argument("backup", type=Path, help="Backup directory from 'mneme backup'")
+    restore.add_argument("--skip-erasure-replay", action="store_true",
+                         help="Restore even when the current store is unreadable, so later erasures cannot be re-applied")
+    restore.set_defaults(func=cmd_restore)
 
     export = sub.add_parser("export")
     export.add_argument("--tenant", required=True)

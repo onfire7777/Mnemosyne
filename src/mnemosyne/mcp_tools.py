@@ -3630,6 +3630,13 @@ class MemoryTools:
         result["branches_erased"] = erased_branches
         result["reprojected_sources"] = reprojected_sources
         result["branch_results"] = per_branch
+        if erased_branches:
+            from mnemosyne.backup import scrub_backups
+
+            # A local backup is a copy too: the erasure reaches it, or the report says it did not.
+            backups = scrub_backups(self.engine, tenant_id, cid, erased_branches, mode.value, requested_by)
+            if backups is not None:
+                result["backups"] = backups
         result["security"] = decision
         return result
 

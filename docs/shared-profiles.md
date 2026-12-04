@@ -55,6 +55,14 @@ Without `--yes` the command only describes what it would do. With it, the model 
 
 `mneme profile show` prints the actual paths. The registered launcher uses the absolute Python interpreter in your installation. If you move the installation, rerun `mneme profile connect <client>` from the new installation; it updates its own entry for the same profile and keeps the entry's writer label and client settings.
 
+## Backups
+
+`mneme profile backup` copies the whole memory store into `<profile>.data/backups/<UTC time>/` while clients keep running: every SQLite file through SQLite's online backup, plus runtime state and stored payloads, with a `manifest.json` of SHA-256 hashes. The folder is readable only by you. `--to DIR` writes elsewhere. `mneme profile doctor` reports the newest backup and suggests one when it is older than seven days.
+
+`mneme profile restore BACKUP_DIR` checks every hash and SQLite file first, and refuses while any client still has the store open: close your agents and `mneme profile serve` processes. The store you replace becomes `backups/pre-restore-<time>/`, so a restore can itself be undone. Erasures made after the backup stay erased: restore re-applies every `forget` and branch discard the current store records, and keeps the current payload store, so shredded payloads stay shredded. A store too damaged to read cannot supply that record; `--skip-erasure-replay` restores anyway.
+
+Forgetting a memory also erases it from every backup in `backups/`, and its report counts them (`"backups": {"scrubbed": n, "failed": n}`). A backup you copied somewhere else is outside that reach, so delete such copies when you erase something from memory.
+
 ## More than one account
 
 Two subscriptions used by the same person can attach to the same profile. For clients with separate settings files, point each registration at its own file and choose a descriptive writer label.

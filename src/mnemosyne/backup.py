@@ -1,0 +1,435 @@
+"""Consistent backups of a Local or SQLite memory store, and restores that keep later erasures.
+
+A backup copies every file the store's memory lives in: the store itself (a JSON file, or a
+directory of per-tenant SQLite files with its skill library), its runtime state and its object
+store. Restore re-applies, from the current store, every erasure made after the backup; and
+forgetting memory scrubs every backup of the store, so neither a copy nor a restore brings
+back what the owner asked to forget.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+from contextlib import ExitStack
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from mnemosyne._file_lock import exclusive_file_lock
+from mnemosyne.storage import _atomic_write_bytes
+
+SCHEMA = "mnemosyne.backup.v1"
+MANIFEST = "manifest.json"
+_SCRUB_LOCK = "scrub.lock"
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+# Per-process side files: SQLite rebuilds its journals from a consistent snapshot.
+_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp")
+
+
+def data_paths(backend: str, store: Path) -> list[Path]:
+    """Every live path holding this store's memory, in the order a consistent copy takes them."""
+    if backend not in {"local", "sqlite"}:
+        raise ValueError("Back up a Postgres store with pg_dump or point-in-time recovery")
+    store = Path(store).expanduser().resolve()
+    for name, default in (("MNEMOSYNE_OBJECT_STORE", store.parent / "objects"),
+                          ("MNEMOSYNE_SKILLS_DB", None)):
+        configured = os.environ.get(name)
+        if configured and Path(configured).expanduser().resolve() != default:
+            raise ValueError(f"{name} keeps part of this memory outside {store.parent}; unset it to back up "
+                             "and restore the whole store")
+    names = [store.name, store.name + ".runtime.json"]
+    if backend == "local":  # a SQLite store keeps its skill library inside its own directory
+        names += ["skills.sqlite", "frameworks.sqlite", "skill-sources", "framework-cache"]
+    # Objects last: one written after the store snapshot is unreferenced, never missing.
+    return [store.parent / name for name in [*names, "objects"]]
+
+
+def _files(path: Path) -> list[Path]:
+    found = sorted(path.rglob("*")) if path.is_dir() else [path]
+    return [item for item in found
+            if item.is_file() and not item.is_symlink() and not item.name.endswith(_TRANSIENT_SUFFIXES)]
+
+
+def _is_sqlite(path: Path) -> bool:
+    with path.open("rb") as handle:
+        return handle.read(16) == _SQLITE_MAGIC
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _check_integrity(conn: sqlite3.Connection, path: Path) -> None:
+    if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+        raise ValueError(f"SQLite integrity check failed for {path}")
+
+
+def sqlite_online_backup(source: Path, destination: Path, conn: sqlite3.Connection | None = None) -> None:
+    """Copy a SQLite file through the online backup API: consistent while other processes write it."""
+    os.close(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+    reader = conn or sqlite3.connect(str(source), timeout=30.0)
+    target = sqlite3.connect(str(destination), timeout=30.0)
+    try:
+        reader.backup(target)
+        _check_integrity(target, destination)
+    finally:
+        target.close()
+        if conn is None:
+            reader.close()
+
+
+def _private(directory: Path) -> None:
+    directory.chmod(0o700)
+    for path in directory.rglob("*"):
+        path.chmod(0o700 if path.is_dir() else 0o600)
+
+
+def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
+    _atomic_write_bytes(directory / MANIFEST, (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def _seal(directory: Path, backend: str, store: Path, owner: dict | None, created_at: datetime,
+          files: dict[str, str]) -> dict[str, Any]:
+    from mnemosyne.buildinfo import build_version
+
+    _private(directory)
+    manifest = {"schema": SCHEMA, "backend": backend, "store": str(store), "owner": owner,
+                "created_at": created_at.isoformat(), "mnemosyne_version": build_version(), "files": files}
+    _write_manifest(directory, manifest)
+    return {"backup": str(directory), "created_at": manifest["created_at"], "files": len(files)}
+
+
+def backup_store(backend: str, store: Path, destination: Path | None = None, *,
+                 owner: dict | None = None) -> dict[str, Any]:
+    """Snapshot the store into ``destination`` (default ``<store dir>/backups/<UTC stamp>``)."""
+    store = Path(store).expanduser().resolve()
+    paths = data_paths(backend, store)
+    if not store.exists():
+        raise ValueError(f"No memory store at {store}")
+    created_at = datetime.now(UTC)
+    target = (Path(destination).expanduser().resolve() if destination is not None
+              else store.parent / "backups" / created_at.strftime("%Y%m%dT%H%M%S%fZ"))
+    if any(target == path or path in target.parents for path in paths):
+        raise ValueError("Choose a backup location outside the memory store")
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target.mkdir(mode=0o700)  # an existing backup is never overwritten
+    files: dict[str, str] = {}
+    # Listed (provisional manifest) and locked before the first copy: a forget that lands mid-copy
+    # waits on the lock, then scrubs the sealed backup, so the copy cannot keep what it erased. A failed
+    # copy is removed under the same lock, so no scrub ever sees it half made.
+    with exclusive_file_lock(target / _SCRUB_LOCK):
+        try:
+            _write_manifest(target, {"schema": SCHEMA, "backend": backend, "store": str(store),
+                                     "created_at": created_at.isoformat(), "files": {}})
+            for path in paths:
+                for source in _files(path):
+                    relative = source.relative_to(store.parent)
+                    copy = target / relative
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        if _is_sqlite(source):
+                            sqlite_online_backup(source, copy)
+                        else:
+                            shutil.copyfile(source, copy)
+                    except FileNotFoundError:  # shredded while the backup ran
+                        copy.unlink(missing_ok=True)
+                        continue
+                    files[relative.as_posix()] = _sha256(copy)
+            return _seal(target, backend, store, owner, created_at, files)
+        except BaseException:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+
+
+def list_backups(backend: str, store: Path) -> list[Path]:
+    """This store's backups beside it, oldest first."""
+    store = Path(store).expanduser().resolve()
+    found = []
+    for manifest in (store.parent / "backups").glob(f"*/{MANIFEST}"):
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("backend") == backend and Path(str(data.get("store"))).name == store.name:
+            found.append((str(data.get("created_at")), manifest.parent))
+    return [path for _, path in sorted(found)]
+
+
+def verify_backup(directory: Path) -> dict[str, Any]:
+    """The backup's manifest, once every listed file matches its hash and every SQLite copy is intact."""
+    directory = Path(directory).expanduser().resolve()
+    try:
+        manifest = json.loads((directory / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"No readable backup manifest in {directory}") from exc
+    if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA or not isinstance(manifest.get("files"), dict):
+        raise ValueError(f"Unsupported backup manifest in {directory}")
+    for relative, digest in manifest["files"].items():
+        path = (directory / relative).resolve()
+        if directory not in path.parents or not path.is_file() or _sha256(path) != digest:
+            raise ValueError(f"Backup file {relative} is missing or does not match its manifest")
+        if _is_sqlite(path):
+            conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+            try:
+                _check_integrity(conn, path)
+            finally:
+                conn.close()
+    return manifest
+
+
+def _quiesce(backend: str, store: Path, paths: list[Path], stack: ExitStack) -> dict[Path, sqlite3.Connection]:
+    """Hold every live SQLite file of the store, refusing while any client has one open."""
+    if backend == "local":
+        from mnemosyne.engine import LocalMemoryEngine
+
+        stack.enter_context(LocalMemoryEngine.store_lock(store))
+    locks = {}
+    for path in paths:
+        for file in _files(path):
+            if not _is_sqlite(file):
+                continue
+            conn = sqlite3.connect(str(file), timeout=0, isolation_level=None)
+            stack.callback(conn.close)
+            try:
+                conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+                # Leaving WAL needs sole access, so this fails while any client has the file open. A memory
+                # journal also means closing this handle after the swap leaves the restored files untouched.
+                if conn.execute("PRAGMA journal_mode=MEMORY").fetchone()[0] != "memory":
+                    raise sqlite3.OperationalError("journal mode unchanged")
+                conn.execute("BEGIN EXCLUSIVE")
+                conn.execute("COMMIT")
+            except sqlite3.OperationalError as exc:
+                raise ValueError(f"{file} is in use. Stop every Mnemosyne client of this store (MCP servers, "
+                                 "'mneme profile serve', workers), then restore again.") from exc
+            locks[file] = conn
+    return locks
+
+
+def _export(backend: str, store: Path) -> dict[str, Any]:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(store) if backend == "sqlite" else LocalMemoryEngine(store_path=store)
+    try:
+        return engine.export_all()
+    finally:
+        engine.close()
+
+
+def _tools(backend: str, store: Path, objects: Path):
+    from mnemosyne.mcp_server import MnemosyneMcpServer
+
+    return MnemosyneMcpServer(backend=backend, store_path=str(store), object_store=str(objects))
+
+
+def _reapply(tools: Any, live: dict[str, Any], since: datetime) -> dict[str, int]:
+    """Repeat on the restored store each erasure and branch discard the current store records."""
+    from mnemosyne.security import TrustTier
+
+    present = {(row["tenant_id"], row.get("branch") or "main", row["cid"])
+               for row in live["evidence"] if not row.get("erased")}
+    tenants = {key[0] for key in present} | {row.get("tenant_id") for row in live["deletion_log"]}
+    branches = {(row.get("tenant_id"), row.get("name")) for row in live["branches"]}
+    # A tombstone's record keeps its cid; a legal hard delete keeps only an unlinkable id, so a
+    # missing row counts as hard-deleted only in a tenant that hard-deleted since the backup.
+    tombstoned_by = {(row.get("tenant_id"), row.get("evidence_cid")): row.get("requested_by") or "user"
+                     for row in live["deletion_log"] if row.get("erasure_mode") != "hard_delete_legal"}
+    hard_by: dict[str, set[str]] = {}
+    for row in live["deletion_log"]:
+        if row.get("erasure_mode") == "hard_delete_legal" and datetime.fromisoformat(str(row.get("at"))) >= since:
+            hard_by.setdefault(row.get("tenant_id"), set()).add(row.get("requested_by") or "user")
+    restored = tools.engine.export_all()
+    report = {"discarded_branches": 0, "tombstoned": 0, "hard_deleted": 0, "kept_missing_from_current": 0}
+    for row in restored["branches"]:
+        tenant, name = row.get("tenant_id"), row.get("name")
+        if tenant in tenants and name != "main" and (tenant, name) not in branches:
+            tools.discard(name, role="operator", source_trust_tier=int(TrustTier.USER_AUTHORED), tenant_id=tenant)
+            report["discarded_branches"] += 1
+    for row in restored["evidence"]:
+        tenant, branch, cid = row["tenant_id"], row.get("branch") or "main", row["cid"]
+        if tools.engine.get_evidence(tenant, cid, branch) is None:  # erased, discarded, or cascaded above
+            continue
+        if (tenant, branch, cid) in present:
+            continue
+        if (tenant, cid) in tombstoned_by:
+            mode, requested_by = "tombstone_recompute", tombstoned_by[(tenant, cid)]
+        elif tenant in hard_by:
+            mode, requested_by = "hard_delete_legal", "legal" if "legal" in hard_by[tenant] else min(hard_by[tenant])
+        else:  # no erasure explains it: the current store lost it, so the backup's copy is kept
+            report["kept_missing_from_current"] += 1
+            continue
+        outcome = tools.forget(tenant, cid, branch=branch, requested_by=requested_by, erasure_mode=mode,
+                               all_branches=False)
+        if not outcome.get("erased"):
+            raise ValueError(f"Could not re-apply the erasure of {cid} on branch {branch}: {outcome.get('reason')}")
+        report["tombstoned" if mode == "tombstone_recompute" else "hard_deleted"] += 1
+    return report
+
+
+def _skill_ids(conn: sqlite3.Connection) -> set[str] | None:
+    try:
+        return {row[0] for row in conn.execute("SELECT skill_id FROM skill_revisions")}
+    except sqlite3.OperationalError:
+        return None
+
+
+def _replay(backend: str, store: Path, staging: Path, locks: dict[Path, sqlite3.Connection],
+            since: datetime) -> dict[str, Any]:
+    if not store.exists():
+        return {"current_store": "absent"}
+    snapshot = staging / ".current" / store.name
+    snapshot.parent.mkdir(mode=0o700)
+    if backend == "sqlite":
+        snapshot.mkdir(mode=0o700)
+        for file, conn in locks.items():
+            if file.parent == store and file.suffix == ".db":
+                sqlite_online_backup(file, snapshot / file.name, conn)
+    else:
+        shutil.copyfile(store, snapshot)
+    try:
+        live = _export(backend, snapshot)
+    except Exception as exc:
+        raise ValueError("The current store cannot be read, so erasures made after this backup cannot be "
+                         "re-applied. Restore with --skip-erasure-replay to proceed anyway.") from exc
+    server = _tools(backend, staging / store.name, staging / "objects")
+    try:
+        report: dict[str, Any] = _reapply(server.tools, live, since)
+    finally:
+        server.close()
+    skills = store / "skills.sqlite" if backend == "sqlite" else store.parent / "skills.sqlite"
+    staged = staging / skills.relative_to(store.parent)
+    keep = _skill_ids(locks[skills]) if skills in locks else None
+    if keep is not None and staged.is_file():
+        from mnemosyne.skills import SkillStore
+
+        conn = sqlite3.connect(staged)
+        try:
+            forgotten = _skill_ids(conn) or set()
+        finally:
+            conn.close()
+        for skill_id in sorted(forgotten - keep):
+            SkillStore.at(staged).forget(skill_id)
+        report["forgotten_skills"] = len(forgotten - keep)
+    return report
+
+
+def restore_store(backend: str, store: Path, backup: Path, *, owner: dict | None = None,
+                  replay_erasures: bool = True) -> dict[str, Any]:
+    """Replace the store with ``backup``; the current files become a backup of their own, never deleted."""
+    store, backup = Path(store).expanduser().resolve(), Path(backup).expanduser().resolve()
+    paths = data_paths(backend, store)
+    stamp = datetime.now(UTC)
+    staging = store.parent / f".restore-{stamp.strftime('%Y%m%dT%H%M%S%fZ')}"
+    store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staging.mkdir(mode=0o700)
+    try:
+        with exclusive_file_lock(backup / _SCRUB_LOCK):
+            manifest = verify_backup(backup)
+            if manifest.get("backend") != backend:
+                raise ValueError(f"This backup holds a {manifest.get('backend')} store, not {backend}")
+            if owner is not None and manifest.get("owner") not in (None, owner):
+                raise ValueError("This backup belongs to another profile owner")
+            original = Path(str(manifest["store"])).name
+            for relative in manifest["files"]:
+                head, _, rest = relative.partition("/")
+                if head in (original, original + ".runtime.json"):  # the store may have a new name
+                    head = store.name + head[len(original):]
+                copy = staging / head / rest if rest else staging / head
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(backup / relative, copy)
+        _private(staging)
+        since = datetime.fromisoformat(str(manifest["created_at"]))
+        with ExitStack() as stack:
+            locks = _quiesce(backend, store, paths, stack)
+            report = (_replay(backend, store, staging, locks, since) if replay_erasures
+                      else {"erasure_replay": "skipped"})
+            aside = _swap(backend, store, paths, staging, owner, stamp)
+        return {"restored": str(backup), "store": str(store), "previous": aside, "erasures": report}
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _swap(backend: str, store: Path, paths: list[Path], staging: Path, owner: dict | None,
+          stamp: datetime) -> str | None:
+    """Install the staged files; the current ones become ``backups/pre-restore-<stamp>``."""
+    aside = store.parent / "backups" / f"pre-restore-{stamp.strftime('%Y%m%dT%H%M%S%fZ')}"
+    aside.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    moves: list[tuple[Path, Path]] = []
+    try:
+        for live in paths:
+            # The current object store is the record of every shred since the backup, so it stays.
+            if live.name == "objects" and live.exists():
+                continue
+            if live.exists():
+                aside.mkdir(mode=0o700, exist_ok=True)
+                live.rename(aside / live.name)
+                moves.append((aside / live.name, live))
+            staged = staging / live.name
+            if staged.exists():
+                staged.rename(live)
+                moves.append((live, staged))
+    except BaseException:
+        for current, previous in reversed(moves):
+            current.rename(previous)
+        raise
+    if not aside.exists():
+        return None
+    files = {path.relative_to(aside).as_posix(): _sha256(path) for path in _files(aside)}
+    return _seal(aside, backend, store, owner, stamp, files)["backup"]
+
+
+def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], erasure_mode: str,
+                  requested_by: str) -> dict[str, int] | None:
+    """Apply one erasure to every backup of the engine's store; None when it has none."""
+    root = getattr(engine, "root_dir", None)
+    backend, store = ("sqlite", root) if root is not None else ("local", getattr(engine, "store_path", None))
+    if store is None:
+        return None
+    store = Path(store).expanduser().resolve()
+    backups = list_backups(backend, store)
+    if not backups:
+        return None
+    report = {"scrubbed": 0, "failed": 0}
+    for backup in backups:
+        try:
+            with exclusive_file_lock(backup / _SCRUB_LOCK):
+                manifest = json.loads((backup / MANIFEST).read_text(encoding="utf-8"))
+                try:
+                    if (backup / store.name).exists():
+                        server = _tools(backend, backup / store.name, backup / "objects")
+                        try:
+                            for branch in branches:
+                                try:
+                                    outcome = server.tools.forget(tenant_id, cid, branch=branch,
+                                                                  requested_by=requested_by,
+                                                                  erasure_mode=erasure_mode, all_branches=False)
+                                except ValueError as exc:  # a branch made after this backup holds nothing here
+                                    if not str(exc).startswith("unknown branch"):
+                                        raise
+                                    continue
+                                if not outcome.get("erased") and outcome.get("reason") != "evidence_not_found":
+                                    raise ValueError(outcome.get("reason"))
+                        finally:
+                            server.close()
+                finally:
+                    # Reseal even after a failed scrub: opening the engine may have rewritten files, and an
+                    # unsealed backup would no longer verify or restore.
+                    files = {relative: _sha256(backup / relative)
+                             for relative in manifest["files"] if (backup / relative).is_file()}
+                    # Side files the scrub's engine opened (journals, a queue) are not part of the backup.
+                    for path in backup.rglob("*"):
+                        relative = path.relative_to(backup).as_posix()
+                        if path.is_file() and relative not in files and relative not in (MANIFEST, _SCRUB_LOCK):
+                            path.unlink()
+                    _write_manifest(backup, {**manifest, "files": files,
+                                             "scrubbed_at": datetime.now(UTC).isoformat()})
+            report["scrubbed"] += 1
+        except Exception:  # noqa: BLE001 - one damaged backup must not hide the others' state
+            if backup.exists():  # a backup whose copy failed and was removed holds nothing
+                report["failed"] += 1
+    return report

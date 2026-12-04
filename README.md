@@ -194,6 +194,8 @@ uv run --locked mneme --backend postgres search --tenant demo --user demo-user -
 ```
 
 Each example selects its own storage backend; data is not automatically copied between them.
+`mneme backup` and `mneme restore BACKUP` copy and restore a whole Local or SQLite store (see
+[backups](docs/shared-profiles.md#backups)); use `pg_dump` or point-in-time recovery for PostgreSQL.
 The PostgreSQL credentials above belong to the development compose configuration.
 
 ## Skills and books
@@ -311,6 +313,8 @@ and confidence corrections, with linked regression evidence.
 - Skill audits and coverage reports can identify unresolved content; they do not guarantee correctness.
 - Windows-specific tests exist, but they do not certify every provider, installation or deployment path.
 - Deletion primitives do not establish removal from external backups or unlearning from trained models.
+  `forget` does erase from the store's own backups in `backups/` beside it, and `restore` re-applies
+  every erasure made after the backup; a copy you moved elsewhere is outside their reach.
 
 ## Development and verification
 
