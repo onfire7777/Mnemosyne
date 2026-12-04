@@ -212,3 +212,29 @@ def test_exact_file_name_and_url_queries_find_the_memory(tmp_path, backend):
         result = engine.retrieve(query, tenant_id="t", record_access=False)
         assert not result.abstained
         assert ids.get(result.hits[0].id) == gold
+
+
+def test_composer_words_split_cjk_into_topical_bigrams():
+    from mnemosyne.context_composer import _words
+
+    words = _words("我的猫叫什么名字")
+    assert {"的猫", "猫叫"} <= words and not {"我的", "什么"} & words
+    assert "python" in _words("我在用 Python 写脚本")
+
+
+def test_prepare_context_injects_matching_cjk_memory_only():
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    engine.policy.learning_modes["exploration"] = "off"
+    mems = ["我的猫叫小白，它三岁了。", "我姐姐在北京的一家银行工作。",
+            "私の車は青いトヨタのプリウスです。", "来週の火曜日に歯医者の予約があります。"]
+    for content in mems:
+        engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="conversation",
+                                        content=content, access_policy={"tenant": "t"}))
+    tools = MemoryTools(engine)
+    for query, gold, other in (("我的猫叫什么名字？", mems[0], mems[1]), ("私の車は何色ですか？", mems[2], mems[3])):
+        ctx = tools.prepare_context("t", "u", "s", query, source_trust_tier=0).get("_context_text") or ""
+        assert gold[:6] in ctx and other[:6] not in ctx
