@@ -59,3 +59,31 @@ def test_no_workspace_leaves_recall_unlabelled(kind, tmp_path):
     assert result["hits"]
     assert not any((hit.get("metadata") or {}).get("other_project") for hit in result["hits"])
     assert "other project" not in result["compiled_context"]["text"]
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_other_project_observed_claims_are_demoted_and_labelled(kind, tmp_path):
+    from datetime import timedelta
+
+    from mnemosyne.models import Evidence, utc_now
+    from mnemosyne.project_observations import project_observed_memory
+
+    engine = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path / "db")
+    for cwd, script in (("/work/alpha", "vitest run"), ("/work/beta", "jest --ci")):
+        content = '{"name":"%s","scripts":{"test":"%s"}}' % (cwd.rsplit("/", 1)[1], script)
+        event = {"name": "exec_command", "source": "tool", "command": "cat package.json", "cwd": cwd,
+                 "exit_code": 0, "status": "completed", "output": content}
+        cid = engine.append_evidence(Evidence(
+            "t", "u", "tool", "learning_tool_result", content, trust_tier=3,
+            created_at=utc_now() - timedelta(minutes=5), metadata={"tool_observation": event},
+            access_policy={"allow_principals": ["u"]}))
+        assert project_observed_memory(engine, "t", cid)["created_count"]
+    tools = MemoryTools(engine)
+    for ws, own, other, name in (("/work/beta", "jest --ci", "vitest", "alpha"), ("/work/alpha", "vitest", "jest --ci", "beta")):
+        hits = tools.prepare_context("t", "u", "ask" + name, "vitest jest test script", workspace=ws,
+                                     session_identity=_ident("ask" + name))["hits"]
+        labels = [(hit.get("metadata") or {}).get("other_project") for hit in hits]
+        mine = [i for i, hit in enumerate(hits) if own in hit["text"]]
+        foreign = [i for i, hit in enumerate(hits) if other in hit["text"]]
+        assert mine and foreign and max(mine) < min(foreign)
+        assert all(labels[i] == name for i in foreign) and not any(labels[i] for i in mine)

@@ -622,7 +622,7 @@ class LearningRuntime:
             from mnemosyne.local_paths import normalize_workspace, same_workspace
 
             ws = normalize_workspace(workspace)
-            demoted = False
+            origins: dict[int, object] = {}
             unhydrated = [
                 hit for hit in hits
                 if hit.get("kind") == "evidence"
@@ -656,16 +656,32 @@ class LearningRuntime:
                             hit_meta = {}
                             hit["metadata"] = hit_meta
                         hit_meta["memory_role"] = role
-                    src_ws = normalize_workspace(meta.get("workspace")) if ws and isinstance(meta, dict) else None
+                    if ws and isinstance(meta, dict):
+                        tool = meta.get("tool_observation")
+                        origins[id(hit)] = meta.get("workspace") or (tool.get("cwd") if isinstance(tool, dict) else None)
+            if ws:
+                # Project-observed claims keep the workspace they were observed in on their scope.
+                cited: dict[str, list[str]] = {}
+                for hit in hits:
+                    if hit.get("kind") == "assertion":
+                        cited.setdefault(hit.get("branch") or "main", []).extend(hit.get("provenance") or ())
+                scopes = {item.id: item.scope or {} for b, cids in cited.items()
+                          for item in self.engine.assertions_citing(tenant_id, list(dict.fromkeys(cids)), branch=b)}
+                for hit in hits:
+                    if hit.get("kind") == "assertion" and hit["id"] in scopes:
+                        origins[id(hit)] = scopes[hit["id"]].get("workspace")
+                demoted = False
+                for hit in hits:
+                    src_ws = normalize_workspace(origins.get(id(hit)))
                     if src_ws and not same_workspace(src_ws, ws):
-                        # Another project's turn: demote and label it, never drop it.
+                        # Another project's memory: demote and label it, never drop it.
                         if not isinstance(hit.get("metadata"), dict):
                             hit["metadata"] = {}
                         hit["metadata"]["other_project"] = os.path.basename(src_ws) or src_ws
                         hit["score"] = float(hit.get("score", 0)) * self.engine.policy.workspace_mismatch_factor
                         demoted = True
-            if demoted:
-                hits.sort(key=lambda hit: float(hit.get("score", 0)), reverse=True)
+                if demoted:
+                    hits.sort(key=lambda hit: float(hit.get("score", 0)), reverse=True)
             if exclude_recent_session_turns > 0:
                 from mnemosyne.context_composer import _history_request
 
