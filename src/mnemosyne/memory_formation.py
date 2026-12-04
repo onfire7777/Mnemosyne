@@ -116,7 +116,11 @@ def memory_source_clauses(source_or_text) -> list[str]:
             quoted_block = True
             continue
         stripped = re.sub(r"^(?:[-*]\s+|\d+[.)]\s+)", "", stripped)
-        for clause in re.split(r"(?<=[.!?])\s+|;\s*|\s+and\s+(?=(?:I|We|My|Our)\b)", stripped):
+        sentences = re.split(r"(?<=[.!?])\s+|;\s*", stripped)
+        for clause in (part for sentence in sentences for part in re.split(
+            r"(?:,?\s+(?:and|but)" + ("" if _HYPOTHETICAL.search(sentence) else r"|,\s+so")
+            + r")\s+(?:now\s+)?(?=(?:I|We|My|Our)\b)", sentence,
+        )):
             clause = _DISCOURSE_LEAD.sub("", clause.strip())
             is_standalone_code = clause.startswith("`") and clause.endswith("`") and clause.count("`") == 2
             if clause and not clause.endswith("?") and "```" not in clause and not is_standalone_code:

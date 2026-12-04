@@ -2372,8 +2372,10 @@ def split_episodic_clauses(text: str) -> list[str]:
     clauses: list[str] = []
     for sentence in re.split(r"(?<=[.!?])\s+|[;\n]+", text or ""):
         speaker = re.match(r"(?i)^\s*(I|We)\b", sentence)
+        # A hypothetical's ", so ..." consequence stays with its premise.
+        so_branch = "" if _HYPOTHETICAL_PATTERN.search(sentence) else r"|,\s+so"
         parts = re.split(
-            r"(?i)\s+(?:and|but)\s+(?=(?:I|we|my|our)\b|"
+            r"(?i)(?:,?\s+(?:and|but)" + so_branch + r")\s+(?:now\s+)?(?=(?:I|we|my|our)\b|"
             r"(?:work|works|worked|live|lived|reside|resided|like|love|prefer|hate|"
             r"own|use|have|am|was|speak|study|studied|graduated|moved|decided)\b)",
             sentence,
@@ -2441,6 +2443,13 @@ def _apply_historical_state_window(
             else:
                 relation.valid_from = past_start or relation.valid_from
                 relation.valid_to = past_end
+
+
+# Lowercase only, so titles such as "Apocalypse Now" keep their last word.
+_STATE_ADVERB_TAIL = re.compile(
+    r"(?:,?\s+(?:right now|now|nowadays|anymore|any more|any longer|these days|currently|"
+    r"at the moment|lately|again|too|as well|instead|though))+$"
+)
 
 
 def _strip_temporal_affixes(clause: str) -> str:
@@ -3872,11 +3881,11 @@ def extract_open_domain_facts(
                 copular_rejected = True
             else:
                 matched_svo = (cand_subj, cand_pred, cand_obj)
-        m_identity = re.match(r"(?i)^(I|we)\s+(?:am|are|was|were)\s+((?:not\s+)?(?:a|an)\s+.+)$", cleaned)
+        m_identity = re.match(r"(?i)^(I|we)\s+(?:am|are|was|were)\s+((?:(?:not|no\s+longer|never)\s+)?(?:a|an)\s+.+)$", cleaned)
         if m_identity and matched_svo is None and not copular_rejected:
             obj = m_identity.group(2).strip().strip(",.;")
-            negative = bool(re.match(r"(?i)^not\s+", obj))
-            obj = re.sub(r"(?i)^(?:not\s+)?(?:a|an)\s+", "", obj)
+            negative = bool(re.match(r"(?i)^(?:not|no\s+longer|never)\s+", obj))
+            obj = re.sub(r"(?i)^(?:(?:not|no\s+longer|never)\s+)?(?:a|an)\s+", "", obj)
             cand_subj = _normalize_open_subject(m_identity.group(1), speaker_role)
             cand_pred = "not_is_a" if negative else "is_a"
             if _is_trivial_copular_tautology(cand_subj, cand_pred, obj):
@@ -3895,7 +3904,7 @@ def extract_open_domain_facts(
         )
         m_cop_prep = re.match(
             rf"^(?P<subj>I|We|i|we|{_det_subj}|{_prop_subj})\s+"
-            r"(?P<cop>am|is|are|was|were|isn't|aren't|wasn't|weren't)\s+(?P<pred>(?:not\s+)?(?!(?:kinds?|sorts?|types?|forms?|pieces?|examples?)\s+of\b)[a-z]{3,}\s+(?:to|in|on|for|with|of|by|from|at|into))\s+"
+            r"(?P<cop>am|is|are|was|were|isn't|aren't|wasn't|weren't)\s+(?P<pred>(?:(?:not|no\s+longer|never)\s+)?(?!(?:kinds?|sorts?|types?|forms?|pieces?|examples?)\s+of\b)[a-z]{3,}\s+(?:to|in|on|for|with|of|by|from|at|into))\s+"
             r"(?P<obj>[A-Za-z0-9$][^\n!?]{0,120})$",
             cleaned,
         )
@@ -4024,6 +4033,7 @@ def extract_open_domain_facts(
 
         if matched_svo is not None:
             subj, pred, obj = matched_svo
+            obj = _STATE_ADVERB_TAIL.sub("", obj) or obj
             key = (subj, pred, obj)
             if key not in seen:
                 seen.add(key)
