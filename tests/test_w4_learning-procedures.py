@@ -292,3 +292,21 @@ def test_sandbox_denied_process_spawn_is_inconclusive_not_a_rejection():
     candidate = {**baseline}
     assert comparison(baseline, candidate)["reason"] == "process_spawn_unsupported"
     assert comparison({**baseline, "process_denied": False}, {**candidate, "process_denied": False})["status"] == "not_improved"
+
+
+def test_environment_hypothesis_binds_its_environment_by_digest():
+    from mnemosyne.experience.receipts import digest
+
+    env = {"version": 1, "kind": "sqlite", "setup": ["CREATE TABLE counters (n INTEGER)", "INSERT INTO counters VALUES (-1)"],
+           "baseline": ["UPDATE counters SET n=n"], "checks": [{"query": "SELECT n FROM counters", "expected_rows": [[0]]}],
+           "alternatives": [{"id": "fixed", "statements": ["UPDATE counters SET n=MAX(0,n)"]}]}
+    runtime = LearningRuntime(LocalMemoryEngine())
+    receipt = runtime.prepare_context("t", "u", "s", "fix counter", ["checker"])
+    runtime.observe_turn("t", "u", "s", "fix counter", "", receipt_ids=[receipt["receipt_id"]],
+                         tool_events=[{"name": "checker", "source": "tool", "verdict": False, "output": "negative",
+                                       "check_id": "counter", "experiment_environment": env}])
+    runtime.consolidate("t")
+    (row,) = runtime.writer.read("t")["policy"]["hypotheses"].values()
+    check = row["review_contract"]["sandbox_check"]
+    assert "environment" not in check and check["environment_sha256"] == digest(env)
+    assert row["environment_result"]["status"] == "improved"

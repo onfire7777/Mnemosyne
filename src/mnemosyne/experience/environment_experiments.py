@@ -323,6 +323,12 @@ def _failed_environments(episode):
             yield event, environment
 
 
+def _check_env_digest(check):
+    """Digest of a check's environment; legacy rows hold the full copy."""
+    from .receipts import digest
+    return check.get("environment_sha256") or (digest(check["environment"]) if "environment" in check else None)
+
+
 def environment_retry_at(state):
     """Earliest time bounded proposal work is due, or None when nothing remains.
 
@@ -334,11 +340,13 @@ def environment_retry_at(state):
     hypotheses = list(policy.get("hypotheses", {}).values())
     misses = policy.get("environment_proposal_misses", {})
     due = None
+    from .receipts import digest
     for episode in state.get("episodes", {}).values():
         for _, environment in _failed_environments(episode):
+            env_digest = digest(environment)
             attempts = [row for row in hypotheses if row.get("environment_cohort")
                         and row.get("user_id") == episode.get("user_id")
-                        and row.get("review_contract", {}).get("sandbox_check", {}).get("environment") == environment
+                        and _check_env_digest(row.get("review_contract", {}).get("sandbox_check", {})) == env_digest
                         and set(row.get("source_cids", [])) & set(episode.get("source_cids", []))]
             miss = misses.get(_miss_key(episode, environment), {})
             if not _attempts_ready(attempts) or miss.get("n", 0) >= MAX_MISSES:
@@ -422,9 +430,11 @@ def environment_proposals(runtime, tenant, episodes, limit=2, misses=None):
                     count = miss.get("n", 0) + 1
                     misses[miss_key] = {"n": count, "next_attempt": timestamp + 300 * 3 ** (count - 1)}
                     break
+                # The environment stays in the source evidence; the check binds it by digest.
+                env_digest = digest(environment)
                 for alternative in alternatives:
                     identity = "environment:" + digest([cohort, alternative])
-                    check = {"version": 1, "kind": "isolated_environment", "environment": deepcopy(environment),
+                    check = {"version": 1, "kind": "isolated_environment", "environment_sha256": env_digest,
                              "alternative": deepcopy(alternative), "source_cid": cid}
                     row = {"id": identity, "content": str(alternative.get("rationale") or "Compare a proposed repair with the retained failing environment."),
                            "steps": [json.dumps(alternative, sort_keys=True)], "sandbox_check": check,
