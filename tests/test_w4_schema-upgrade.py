@@ -49,16 +49,17 @@ def test_sqlite_anchor_backfill_is_batched_resumable_and_never_locks_out(tmp_pat
             f"INSERT INTO evidence({', '.join(cols)}) SELECT {picked} FROM evidence, s WHERE cid = ?",
             (seed,),
         )
+        # What an older resolver left behind: stale text and no per-row version.
         raw.execute("UPDATE evidence SET temporal_anchors = 'stale' WHERE cid = ?", (seed,))
-        raw.execute("DELETE FROM meta WHERE key = 'temporal_anchor_version'")
+        raw.execute("UPDATE evidence SET anchor_version = 0")
     changes = raw.execute("SELECT count(*) FROM memory_source_changes").fetchone()[0]
-    eligible = [r[0] for r in raw.execute("SELECT rowid FROM evidence WHERE erased = 0 ORDER BY rowid")]
 
-    # One batch only: progress is committed and the version is not yet claimed.
+    def stale() -> int:
+        return raw.execute("SELECT count(*) FROM evidence WHERE anchor_version < ?", (TEMPORAL_ANCHOR_VERSION,)).fetchone()[0]
+
+    # One batch only: its progress is committed, the rest waits for later opens.
     SqliteEngine._backfill_temporal_anchors(raw, "t", budget_s=0, batch=500)
-    meta = dict(raw.execute("SELECT key, value FROM meta").fetchall())
-    assert meta["temporal_anchor_backfill"] == f"{TEMPORAL_ANCHOR_VERSION}:{eligible[499]}"
-    assert "temporal_anchor_version" not in meta
+    assert stale() == 1201 - 500
 
     # Another client reads and writes meanwhile; its open resumes the backfill.
     other = SqliteEngine(tmp_path / "sq")
@@ -67,6 +68,7 @@ def test_sqlite_anchor_backfill_is_batched_resumable_and_never_locks_out(tmp_pat
     other.close()
     for _ in range(10):
         SqliteEngine._backfill_temporal_anchors(raw, "t", budget_s=0, batch=500)
+    assert stale() == 0
 
     fresh = format_temporal_anchor_index_text(
         anchors("I went to the dentist yesterday.", created_at=datetime(2026, 12, 3, 20, 30, tzinfo=LA),
@@ -75,9 +77,41 @@ def test_sqlite_anchor_backfill_is_batched_resumable_and_never_locks_out(tmp_pat
     rows = raw.execute("SELECT cid, erased, temporal_anchors FROM evidence WHERE cid LIKE ?", (f"{seed}%",)).fetchall()
     assert len(rows) == 1200 and {r["temporal_anchors"] for r in rows} == {fresh}
     assert raw.execute("SELECT temporal_anchors FROM evidence WHERE cid = ?", (gone,)).fetchone()[0] == ""
-    meta = dict(raw.execute("SELECT key, value FROM meta").fetchall())
-    assert meta["temporal_anchor_version"] == str(TEMPORAL_ANCHOR_VERSION)
-    assert "temporal_anchor_backfill" not in meta
     # One wildcard change per batch (3) plus the other client's insert, not two per row.
     assert raw.execute("SELECT count(*) FROM memory_source_changes").fetchone()[0] - changes <= 4
     raw.close()
+
+
+def test_sqlite_anchor_freshness_is_per_row_and_never_downgrades(tmp_path):
+    engine = SqliteEngine(tmp_path / "sq")
+    old = engine.append_evidence(_evidence("Yesterday I adopted a cat named Miso.", "old"))
+    newer = engine.append_evidence(_evidence("I went to the dentist yesterday.", "newer"))
+    same = engine.append_evidence(_evidence("The weather was nice.", "same"))
+    gone = engine.append_evidence(_evidence("I flew home yesterday.", "gone"))
+    engine.forget("t", gone)
+    conn = engine._connect("t")
+    with conn:
+        # An older release wrote `old` after this store was already stamped and open.
+        conn.execute("UPDATE evidence SET temporal_anchors = '', anchor_version = 0 WHERE cid = ?", (old,))
+        # A newer release wrote `newer` with its own anchors.
+        conn.execute(
+            "UPDATE evidence SET temporal_anchors = 'custom', anchor_version = ? WHERE cid = ?",
+            (TEMPORAL_ANCHOR_VERSION + 1, newer),
+        )
+        conn.execute("UPDATE evidence SET anchor_version = 0 WHERE cid IN (?, ?)", (same, gone))
+    changes = conn.execute("SELECT count(*) FROM memory_source_changes").fetchone()[0]
+    engine.close()
+
+    engine = SqliteEngine(tmp_path / "sq")
+    conn = engine._connect("t")
+    stored = {r["cid"]: r for r in conn.execute("SELECT cid, temporal_anchors, anchor_version FROM evidence")}
+    assert stored[old]["temporal_anchors"] == format_temporal_anchor_index_text(
+        anchors("Yesterday I adopted a cat named Miso.", created_at=datetime(2026, 12, 3, 20, 30, tzinfo=LA),
+                tz="America/Los_Angeles")
+    ) != ""
+    assert (stored[newer]["temporal_anchors"], stored[newer]["anchor_version"]) == ("custom", TEMPORAL_ANCHOR_VERSION + 1)
+    assert stored[gone]["temporal_anchors"] == "" and stored[gone]["anchor_version"] == TEMPORAL_ANCHOR_VERSION
+    assert stored[same]["anchor_version"] == TEMPORAL_ANCHOR_VERSION
+    # One wildcard change for the re-anchored row; version-only stamps add none.
+    assert conn.execute("SELECT count(*) FROM memory_source_changes").fetchone()[0] - changes == 1
+    engine.close()
