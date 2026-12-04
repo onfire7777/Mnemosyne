@@ -8740,9 +8740,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                         propagated["expired_relations"].append(str(row["id"]))
                 propagated["reinstated_assertions"] = []
-                cur.execute("SELECT * FROM assertions WHERE tenant_id = %s AND branch = %s", (db_tenant_id, branch))
-                branch_assertions = [_row_to_assertion(row) for row in cur.fetchall()]
-                for assertion in reinstate_after_erasure(set(propagated["retracted_assertions"]), branch_assertions):
+                retracted_ids = set(propagated["retracted_assertions"])
+                if retracted_ids:  # only an erased update can leave a predecessor to reopen
+                    cur.execute("SELECT * FROM assertions WHERE tenant_id = %s AND branch = %s", (db_tenant_id, branch))
+                branch_assertions = [_row_to_assertion(row) for row in cur.fetchall()] if retracted_ids else []
+                for assertion in reinstate_after_erasure(retracted_ids, branch_assertions):
                     closed_at = assertion.valid_to
                     cur.execute(
                         "UPDATE assertions SET status = 'active', valid_to = NULL, superseded_by = NULL WHERE id = %s",

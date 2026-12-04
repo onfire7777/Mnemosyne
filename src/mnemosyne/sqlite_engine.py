@@ -8676,10 +8676,12 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                         propagated["expired_relations"].append(row["id"])
                 propagated["reinstated_assertions"] = []
+                retracted_ids = set(propagated["retracted_assertions"])
+                # Only an erased update can leave a predecessor to reopen.
                 branch_assertions = [_assertion_from_row(row) for row in conn.execute(
                     "SELECT * FROM assertions WHERE tenant_id = ? AND branch = ? ORDER BY rowid", (tenant_id, branch),
-                ).fetchall()]
-                for assertion in reinstate_after_erasure(set(propagated["retracted_assertions"]), branch_assertions):
+                ).fetchall()] if retracted_ids else []
+                for assertion in reinstate_after_erasure(retracted_ids, branch_assertions):
                     closed_at = assertion.valid_to
                     assertion.status, assertion.valid_to, assertion.superseded_by = "active", None, None
                     self._update_assertion_row(conn, assertion)
