@@ -198,6 +198,8 @@ def test_rows_the_worker_always_skips_do_not_starve_later_rows(tmp_path, backend
     engine = _engine(tmp_path, backend)
 
     class Provider:
+        dims = 2  # embeddings_writable compares a model's width with the stored vectors
+
         def embed(self, text):
             if text.startswith("Bad"):
                 raise ValueError("Input is too large")
