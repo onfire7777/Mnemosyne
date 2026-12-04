@@ -1656,6 +1656,43 @@ def _source_only_local_routes(adapters: RetrievalAdapters, routes: list[list[Hit
     )
 
 
+def _rerank_seating_bridges(
+    reranker: Any,
+    query: str,
+    fused: list[Hit],
+    *,
+    k: int,
+    bridge_after: dict[tuple[str, str], list[Hit]],
+) -> list[Hit]:
+    """Rerank, then seat each entity-bridge hit directly after the hit that seeded it.
+
+    A hop-2 memory shares almost no words with the question, so the reranker
+    alone would evict it. Everything the reranker's top ``2k`` kept stays;
+    scores are the reranker's own descending sequence, by position, so MMR
+    and activation keep this order.
+    """
+
+    width = max(k * 2, k)
+    if not bridge_after:
+        return reranker.rerank(query, fused, k=width)
+    scored = reranker.rerank(query, fused, k=len(fused))
+    by_key = {(hit.kind, hit.id): hit for hit in scored}
+    bridged = {(hit.kind, hit.id) for hits in bridge_after.values() for hit in hits}
+    order: list[Hit] = []
+    for hit in scored[:width]:
+        if (hit.kind, hit.id) in bridged:
+            continue
+        order.append(hit)
+        order.extend(
+            replace(by_key[key], metadata={**by_key[key].metadata, "rerank_order": "after_bridge_seed"})
+            for key in ((item.kind, item.id) for item in bridge_after.get((hit.kind, hit.id), ()))
+            if key in by_key
+        )
+    placed = {(hit.kind, hit.id) for hit in order}
+    order.extend(hit for hit in scored[:width] if (hit.kind, hit.id) not in placed)
+    return [replace(hit, score=hit_score) for hit, hit_score in zip(order, (item.score for item in scored))]
+
+
 def _collapse_session_duplicates(hits: list[Hit]) -> tuple[list[Hit], int]:
     """One turn, one hit.
 
@@ -3143,6 +3180,7 @@ def run_retrieval_pipeline(
             _relevant_memory_hits(fused, include_operational), source_scope)
     if working:
         fused, collapsed_turns = _collapse_session_duplicates(fused)
+    bridge_after: dict[tuple[str, str], list[Hit]] = {}
     # Bounded 2-hop entity bridge for provider-backed / mixed-memory retrieval
     # (previously gated exclusively behind _source_only_local_routes).
     if (
@@ -3224,6 +3262,7 @@ def run_retrieval_pipeline(
                     if key_bh not in existing_bridge_ids:
                         existing_bridge_ids.add(key_bh)
                         bridge_added.append(bh)
+                        bridge_after.setdefault((seed.kind, seed.id), []).append(bh)
             if bridges_p:
                 bridge_report = {
                     "applied": bool(bridge_added),
@@ -3250,13 +3289,15 @@ def run_retrieval_pipeline(
         if window is not None and len(fused) > max(k * 2, policy.rerank_width)
         else fused
     )
-    reranked = (
-        fused
-        if chronological_window
+    reranked = fused
+    if not (
+        chronological_window
         or ops.adapters.reranker is None
         or (relevance_order and ops.adapters.reranker.name == "local-similarity")
-        else ops.adapters.reranker.rerank(rerank_query, rerank_input, k=max(k * 2, k))
-    )
+    ):
+        reranked = _rerank_seating_bridges(
+            ops.adapters.reranker, rerank_query, rerank_input, k=k, bridge_after=bridge_after,
+        )
     reranked_neural_signal = neural_rerank_margin_signal(reranked)
     # Bounded iterative facet & residual coverage expansion when multi-facet / aggregation queries
     # miss an explicit facet or distinct session in the initial single-shot ranking.

@@ -82,3 +82,21 @@ def test_local_reranker_cosine_beats_one_generic_lexical_match():
         k=2,
     )
     assert [item.id for item in ranked] == ["near", "generic"]
+
+
+def test_rerank_seats_bridge_hit_after_its_seed_with_descending_scores():
+    from mnemosyne.pipeline import _rerank_seating_bridges
+
+    fused = [hit("seed", "Ilromisa reports to Bemimivul"), hit("hop2", "Bemimivul moved to Tarsenko"),
+             *(hit(f"echo{n}", f"the manager will live stream now {n}") for n in range(5))]
+    bridged = fused[1]
+    ranked = _rerank_seating_bridges(
+        LocalSimilarityReranker(), "Ilromisa manager live now", fused, k=2,
+        bridge_after={("evidence", "seed"): [bridged]},
+    )
+    ids = [item.id for item in ranked]
+    assert "hop2" not in [item.id for item in LocalSimilarityReranker().rerank("Ilromisa manager live now", fused, k=4)]
+    assert ids[ids.index("seed") + 1] == "hop2"
+    assert ranked[ids.index("hop2")].metadata["rerank_order"] == "after_bridge_seed"
+    assert [item.score for item in ranked] == sorted((item.score for item in ranked), reverse=True)
+    assert all("rerank" in item.channel for item in ranked)
