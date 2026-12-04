@@ -1081,11 +1081,14 @@ def extract_write_time_temporal_intervals(
     if anchor_d is None:
         return []
     speaker = (actor or "user").strip().lower() or "user"
+    try:
+        resolved = resolve_inline_temporal_intervals(content, anchor_date=anchor_d, speaker=speaker)
+    except (ValueError, OverflowError):
+        # A period past date.min/date.max ("next year" in 9999) must not fail the write or the backfill.
+        return []
     return [
         {"start": start.isoformat(), "end": end.isoformat(), "precision": precision}
-        for start, end, precision, _span in resolve_inline_temporal_intervals(
-            content, anchor_date=anchor_d, speaker=speaker
-        )
+        for start, end, precision, _span in resolved
     ]
 
 

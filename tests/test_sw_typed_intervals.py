@@ -68,6 +68,13 @@ def test_month_interval_is_user_only_and_day_anchor_kept() -> None:
     assert extract_write_time_temporal_anchors("We march on Monday.", created_at=THURSDAY, tz="UTC") == ["2026-11-30"]
 
 
+def test_periods_past_the_calendar_edges_resolve_to_nothing() -> None:
+    for text in ("I moved next year.", "We met next week.", "Back next month."):
+        assert extract_write_time_temporal_intervals(text, created_at=datetime(9999, 12, 30, tzinfo=UTC)) == []
+    for text in ("I moved last month.", "We met a few weeks ago."):
+        assert extract_write_time_temporal_intervals(text, created_at=datetime(1, 1, 2, tzinfo=UTC)) == []
+
+
 def test_normalize_rejects_malformed_intervals() -> None:
     good = _iv("2026-11-01", "2026-11-30", "month")
     raw = [good, good, _iv("2026-11-30", "2026-11-01", "month"), _iv("nope", "2026-11-30", "month"),
