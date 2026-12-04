@@ -242,6 +242,7 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.security import TrustTier
 from mnemosyne.sqlite_schema import (
+    stored_embedding_dtype,
     BUSY_TIMEOUT_MS,
     ENSURE_STATEMENTS,
     SCHEMA_VERSION,
@@ -490,7 +491,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
         json_text(ev.metadata),
         ev.content_pointer,
         ev.modality,
-        pack_embedding(ev.embedding),
+        pack_embedding(ev.embedding, dtype=stored_embedding_dtype()),
         None if ev.signed_provenance is None else json_text(ev.signed_provenance),
         int(ev.trust_tier),
         json_text(ev.capability_tags),
@@ -706,7 +707,7 @@ def _split_kp_embedding(
     emb = maintenance.get("embedding")
     clean = {k: v for k, v in maintenance.items() if k != "embedding"}
     if isinstance(emb, list) and emb:
-        return clean, pack_embedding([float(v) for v in emb]), True
+        return clean, pack_embedding([float(v) for v in emb], dtype=stored_embedding_dtype()), True
     return clean, None, True
 
 
@@ -1453,7 +1454,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             "WHERE tenant_id = ? AND branch = ? AND cid = ? AND erased = 0",
             (
                 json_text(ev.metadata),
-                pack_embedding(ev.embedding),
+                pack_embedding(ev.embedding, dtype=stored_embedding_dtype()),
                 int(ev.sensitivity),
                 json_text(ev.access_policy),
                 ev.tenant_id,
@@ -3605,7 +3606,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         trust_tier=int(row["trust_tier"]),
                     )
                 return False
-            blob = pack_embedding([float(v) for v in embedding])
+            blob = pack_embedding([float(v) for v in embedding], dtype=stored_embedding_dtype())
             with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE assertions SET embedding = ? "
@@ -3670,7 +3671,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         source=source,
                     )
                 return False
-            blob = pack_embedding([float(v) for v in embedding])
+            blob = pack_embedding([float(v) for v in embedding], dtype=stored_embedding_dtype())
             with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE observations SET embedding = ? "
@@ -3727,7 +3728,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         source=source,
                     )
                 return False
-            blob = pack_embedding([float(v) for v in embedding])
+            blob = pack_embedding([float(v) for v in embedding], dtype=stored_embedding_dtype())
             with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE preferences SET embedding = ? WHERE tenant_id = ? AND id = ?",
@@ -3794,7 +3795,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         source=source,
                     )
                 return False
-            blob = pack_embedding([float(v) for v in embedding])
+            blob = pack_embedding([float(v) for v in embedding], dtype=stored_embedding_dtype())
             with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE knowledge_pages SET embedding = ? "
@@ -6253,7 +6254,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             try:
                 # The newest vectors show the writer's width; a full scan cost ~200 ms per open at 20k rows.
                 for dims, count in conn.execute(
-                    "SELECT dims, COUNT(*) FROM (SELECT length(embedding) / 8 AS dims FROM evidence "
+                    # Opt-in f32 blobs carry an 8-byte tag and 4 bytes per value.
+                    "SELECT dims, COUNT(*) FROM (SELECT CASE WHEN substr(embedding, 1, 8) = X'4D4E454D46333200' "
+                    "THEN (length(embedding) - 8) / 4 WHEN substr(embedding, 1, 8) = X'4D4E454D46313600' "
+                    "THEN (length(embedding) - 8) / 2 ELSE length(embedding) / 8 END AS dims FROM evidence "
                     "WHERE embedding IS NOT NULL AND json_extract(metadata, '$.media_embedding') IS NULL "
                     "ORDER BY rowid DESC LIMIT 256) GROUP BY 1"
                 ):

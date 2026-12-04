@@ -346,3 +346,42 @@ def test_sqlite_embedding_backfill_keeps_templates_and_rebuilds_only_packed(
     assert patched[0][0][0] == cids[3]
     monkeypatch.setattr(LocalMemoryEngine, "_candidate_hits_uncached", real)
     assert patched == results(open_engine())
+
+
+def test_sqlite_opt_in_f32_vectors_widen_to_f64_and_keep_the_width_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import array
+
+    from mnemosyne.sqlite_schema import embedding_blob_to_f64_bytes, pack_embedding, unpack_embedding
+
+    vec = [0.1 * i for i in range(1, 9)]
+    blob32 = pack_embedding(vec, dtype="f32")
+    widened = embedding_blob_to_f64_bytes(blob32)
+    assert list(array.array("d", widened)) == unpack_embedding(blob32)
+    assert pack_embedding(vec) == embedding_blob_to_f64_bytes(pack_embedding(vec))  # f64 stays the default
+
+    tenant, filt = "t-sw-es-f32", {"tenant_id": "t-sw-es-f32", "branch": "main"}
+    default = SqliteEngine(tmp_path / "f64")
+    monkeypatch.setenv("MNEMOSYNE_SQLITE_EMBEDDING_DTYPE", "f32")
+    engine = SqliteEngine(tmp_path / "f32")
+    from dataclasses import replace
+
+    from mnemosyne.retrieval import HashingEmbeddingProvider
+
+    from mnemosyne.text import hashing_embedding
+
+    query = hashing_embedding("sailing", dims=len(vec))
+    for e in (default, engine):
+        e.adapters = replace(e.adapters, embedding=HashingEmbeddingProvider(dims=len(vec)))
+        for i in range(3):
+            e.append_evidence(Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat",
+                                       content=f"row {i} about sailing",
+                                       embedding=[v + 0.1 * i * (j % 3) for j, v in enumerate(query)]))
+    blobs = [r[0] for r in engine._connect(tenant).execute("SELECT embedding FROM evidence")]
+    assert all(b.startswith(b"MNEMF32\x00") and len(b) == 8 + 4 * len(vec) for b in blobs)
+    assert engine.stored_embedding_dims() == len(vec)
+    got, want = engine.vector_search("sailing", 3, filt), default.vector_search("sailing", 3, filt)
+    assert [h.id for h in got] == [h.id for h in want] and len(got) == 3
+    assert all(h.metadata["stored_embedding_used"] for h in got)
+    assert all(abs(a.score - b.score) < 1e-6 for a, b in zip(got, want))

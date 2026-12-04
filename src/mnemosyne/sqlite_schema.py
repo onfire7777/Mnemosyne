@@ -42,6 +42,7 @@ ranking authority.
 from __future__ import annotations
 
 import array
+import os
 import json
 import sqlite3
 import struct
@@ -630,6 +631,13 @@ _EMBEDDING_MAGIC_F32 = b"MNEMF32\x00"
 _EMBEDDING_MAGIC_F16 = b"MNEMF16\x00"
 
 
+def stored_embedding_dtype() -> str:
+    """Width the SQLite engine writes vectors in: f64 (default, byte parity with Local)
+    or opt-in f32 (``MNEMOSYNE_SQLITE_EMBEDDING_DTYPE=f32``: half the disk and hydrate
+    I/O, f32-rounded values). Reads always widen to f64, so scans keep one kernel."""
+    return "f32" if os.environ.get("MNEMOSYNE_SQLITE_EMBEDDING_DTYPE", "").strip().lower() == "f32" else "f64"
+
+
 def pack_embedding(
     embedding: list[float] | None, *, dtype: str = "f64"
 ) -> bytes | None:
@@ -691,7 +699,12 @@ def embedding_blob_to_f64_bytes(blob: bytes | None) -> bytes | None:
     """Return raw little-endian f64 bytes for ``dense_scan_packed`` without copying f64 blobs."""
     if blob is None:
         return None
-    if blob.startswith(_EMBEDDING_MAGIC_F32) or blob.startswith(_EMBEDDING_MAGIC_F16):
+    if blob.startswith(_EMBEDDING_MAGIC_F32):
+        widened = array.array("d", array.array("f", blob[len(_EMBEDDING_MAGIC_F32) :]))
+        if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target
+            widened.byteswap()
+        return widened.tobytes()
+    if blob.startswith(_EMBEDDING_MAGIC_F16):
         values = unpack_embedding(blob)
         return pack_embedding(values, dtype="f64")
     return bytes(blob)
