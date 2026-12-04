@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence, Relation
+from mnemosyne.models import Evidence, Preference, Relation
 from mnemosyne.residue import residue_cleanup
+from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.sqlite_engine import SqliteEngine
+from mnemosyne.user_model import UserMemoryKind, UserModelEntry
 
 POLICY = {"tenant": "t", "allow_principals": ["u"]}
 
@@ -42,3 +44,36 @@ def test_relation_resting_only_on_a_host_turn_is_withdrawn(tmp_path: Path, backe
     assert "expires_at" not in edges["rel-real"]["access_policy"]
     again = residue_cleanup(engine, apply=True, skip_compaction=True)
     assert again["counts"]["derived_from_ineligible"] == 0
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_profile_entry_and_preference_resting_only_on_a_host_turn_are_retracted(tmp_path: Path, backend):
+    engine = _engine(backend, tmp_path / "store")
+    state = RuntimeState(tmp_path / "runtime.json")
+    host = engine.append_evidence(_turn("<user_instructions>Always include:</user_instructions>"))
+    real = engine.append_evidence(_turn("Please keep answers short."))
+    junk = engine.add_preference(Preference("t", "u", "format", "Always include:", explicit=True,
+                                            source_evidence_cids=[host], access_policy=POLICY))
+    kept = engine.add_preference(Preference("t", "u", "format", "Keep answers short.", explicit=True,
+                                            source_evidence_cids=[real], access_policy=POLICY))
+    model = state.load_user_model()
+    model.add_entry(UserModelEntry("t", "u", UserMemoryKind.EXPLICIT_PREFERENCE, "Always include:",
+                                   source_evidence_cids=[host], scope={"_preference_id": junk}, id="entry-host"))
+    model.add_entry(UserModelEntry("t", "u", UserMemoryKind.EXPLICIT_PREFERENCE, "Keep answers short.",
+                                   source_evidence_cids=[real], id="entry-real"))
+    state.save_user_model(model)
+
+    dry = residue_cleanup(engine, state)
+    assert dry["counts"]["derived_from_ineligible"] == 2
+    assert set(dry["samples"]["derived_from_ineligible"]) == {"entry-host", junk}
+    assert RuntimeState(tmp_path / "runtime.json").load_user_model().entries["entry-host"].status == "active"
+
+    applied = residue_cleanup(engine, state, apply=True, skip_compaction=True)
+    assert applied["ok"] and applied["after"]["derived_from_ineligible"] == 0
+    entries = RuntimeState(tmp_path / "runtime.json").load_user_model().entries
+    assert entries["entry-host"].status == "retracted" and entries["entry-host"].source_evidence_cids == [host]
+    assert entries["entry-real"].status == "active"
+    prefs = {row["id"]: row for row in engine.knowledge_source_batch("t", collection="preferences")}
+    assert prefs[junk]["status"] == "retracted" and prefs[junk]["source_evidence_cids"] == [host]
+    assert prefs[kept]["status"] == "active"
+    assert residue_cleanup(engine, state, apply=True, skip_compaction=True)["counts"]["derived_from_ineligible"] == 0
