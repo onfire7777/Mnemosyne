@@ -47105,6 +47105,8 @@ def _compute_query_support(
             t for t in matched_terms
             if t not in _CONVERSATIONAL_FRAMING_TERMS and t not in _GENERIC_DESCRIPTORS
             and t not in date_spec_norms_pre and not t.isdigit()
+            # "excited today": a day word is a time adverb, not half of an entity compound
+            and t not in {normalise_query_term(w) for w in _NON_ATTR_TEMPORAL_NOUNS}
         }
         _se_content = _se_attrs - _LOW_WEIGHT_PREDICATES
 
