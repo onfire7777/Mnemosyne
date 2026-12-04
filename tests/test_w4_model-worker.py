@@ -119,3 +119,24 @@ def test_source_that_always_fails_dies_for_good_after_max_revivals(tmp_path, mon
     [dead] = state['provider_dead'].values()
     assert dead['source_cid'] == 'b' and dead['revivals'] == project_memory.MAX_REVIVALS
     assert calls.count('b') == (project_memory.MAX_REVIVALS + 1) * project_memory.MAX_ATTEMPTS
+
+
+def test_growing_coverage_cursor_never_exceeds_provider_budget_or_dead_letters(tmp_path, monkeypatch):
+    sizes, counter = [], iter(range(10**6))
+
+    def proposer(payload):
+        sizes.append(len(json.dumps(payload, ensure_ascii=False).encode('utf-8')))
+        claims = []
+        for span in payload['clauses'] * 2:
+            n = next(counter)
+            claims.append(_claim(span, predicate=f'notes_{n}') | {
+                'object': f'{n} ' + 'x' * 490, 'epistemic_class': 'inferred_proposal'})
+        return {'claims': claims[:32], 'coverage_complete': False}
+
+    engine, runtime = _runtime(tmp_path, proposer, lambda payload: {'reviews': []} if 'items' in payload else {})
+    runtime.observe_turn('t', 'u', 's1', ' '.join(
+        f'I really want the deployment pipeline for service number {i} to keep its nightly canary stage enabled.'
+        for i in range(20)), 'ok')
+    report = _drain(runtime, tmp_path / 'pm.json', monkeypatch, ticks=80)
+    assert report['provider_pending'] == 0 and report['provider_dead'] == 0
+    assert sizes and max(sizes) <= 16384

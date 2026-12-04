@@ -13,7 +13,7 @@ MAX_ATTEMPTS = 8
 DEFAULT_WORKER_PROVIDER_LIMIT = 8
 _RETRYABLE_REASONS = (
     'provider_failed', 'provider_unavailable', 'reviewer_unavailable',
-    'review_failed', 'provider_input_budget',
+    'review_failed',
 )
 # Failures of the shared provider, not of one source: an outage trips the
 # circuit for the tick and its dead letters are revived once it recovers.
