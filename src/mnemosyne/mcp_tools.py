@@ -39,7 +39,7 @@ from mnemosyne.engine import (
     select_working_items,
 )
 from mnemosyne.episodic_facts import extract_episodic_facts
-from mnemosyne.ids import canonical_json, evidence_cid, new_id
+from mnemosyne.ids import canonical_json, evidence_cid, new_id, stable_uuid
 from mnemosyne.ingestion import IngestRequest, IngestionPipeline
 from mnemosyne.gate import Candidate, GATING_CASE_ORIGINS, PromotionGate, RegressionCase
 from mnemosyne.learning import LearningSystem, Trajectory, counterfactual_replay_score
@@ -48,7 +48,6 @@ from mnemosyne.models import Assertion, Evidence, Preference, Relation, parse_dt
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.parametric import ParametricTier, protected_suite_is_gating, protected_suite_report
 from mnemosyne.pipeline import lean_retrieval_payload
-from mnemosyne.postgres_engine import _stable_uuid as _postgres_stable_uuid
 from mnemosyne.prefetch import AnticipatoryPrefetcher, PrefetchCandidate
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.runtime_state import RuntimeState
@@ -1854,7 +1853,7 @@ class MemoryTools:
             current is not None
             and cancelled_by != session_identity.user_id
             and current.user_id != session_identity.user_id
-            and current.user_id != _postgres_stable_uuid("user", session_identity.user_id)
+            and current.user_id != stable_uuid("user", session_identity.user_id)
         ):
             # A shared agent identity must not reach across users: the agent
             # principal only cancels intentions the authenticated user owns.

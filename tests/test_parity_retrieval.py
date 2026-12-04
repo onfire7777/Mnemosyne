@@ -242,7 +242,9 @@ def test_local_similarity_reranker_prefixes_http_query_only(monkeypatch: pytest.
         k=2,
     )
 
-    assert calls == ["query: target query", "target document", "other document"]
+    # Documents go out as one batch request (this stub only answers single shapes, so per-item fallback follows).
+    assert calls[:2] == ["query: target query", str(["target document", "other document"])]
+    assert not any("query:" in call for call in calls[1:])
 
 
 def test_http_embedding_truncates_and_pads_to_target_dims(monkeypatch: pytest.MonkeyPatch) -> None:

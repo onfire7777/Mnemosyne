@@ -64,21 +64,31 @@ pub fn for_each_token(text: &str, mut f: impl FnMut(&str)) {
     }
 }
 
-/// The full pure `_tokenize_pure` term stream: each token, then (for a
-/// hyphenated token) its non-empty `-`-parts stripped of "./:+-" that differ
-/// from the token, in order. Scoring and hashing must use this; `tokenize`
+/// Emits the sub-terms of `token`, mirroring `mnemosyne.text._sub_terms`:
+/// `-`-parts always, and `-`/`/`/`:`-parts when the token has '/' or ':' and an
+/// ASCII letter (paths, URLs, host:port), each stripped of "./:+-", non-empty
+/// and different from the token, in order.
+pub(crate) fn for_each_sub_term(token: &str, mut f: impl FnMut(&str)) {
+    let split_all = (token.contains('/') || token.contains(':'))
+        && token.bytes().any(|b| b.is_ascii_lowercase());
+    if !split_all && !token.contains('-') {
+        return;
+    }
+    for part in token.split(|c| c == '-' || (split_all && (c == '/' || c == ':'))) {
+        let cleaned = part.trim_matches(|c| matches!(c, '.' | '/' | ':' | '+' | '-'));
+        if !cleaned.is_empty() && cleaned != token {
+            f(cleaned);
+        }
+    }
+}
+
+/// The full pure `_tokenize_pure` term stream: each token, then its sub-terms
+/// (`for_each_sub_term`). Scoring and hashing must use this; `tokenize`
 /// stays the raw stream because `mnemosyne.text.tokenize` adds the parts itself.
 pub fn for_each_term(text: &str, mut f: impl FnMut(&str)) {
     for_each_token(text, |token| {
         f(token);
-        if token.contains('-') {
-            for part in token.split('-') {
-                let cleaned = part.trim_matches(|c| matches!(c, '.' | '/' | ':' | '+' | '-'));
-                if !cleaned.is_empty() && cleaned != token {
-                    f(cleaned);
-                }
-            }
-        }
+        for_each_sub_term(token, &mut f);
     });
 }
 

@@ -12,6 +12,8 @@ import re
 from collections.abc import Mapping
 
 from mnemosyne.retrieval import is_neural_rerank_metadata, normalise_query_term
+# _CJK: same Han/kana/Hangul ranges the retrieval tokenizer splits per character
+from mnemosyne.text import _CJK, truncate_non_ascii_stem
 
 
 def encode(value):
@@ -41,12 +43,23 @@ _STOP = {
         "when", "where", "why", "here", "too", "again", "ever", "only", "even"}
 
 
+_CJK_RUN_RE = re.compile(rf"[{_CJK}]+")
+# Chinese/Japanese particles, pronouns and interrogative pieces; a bigram made only of these is not topical.
+_CJK_FUNCTION = frozenset("的了吗呢吧啊是在有我你他她它们这那个么什哪怎谁和也都就还很不没私のはがをにでともかへやよねなだすまた")
+
+
 def _words(text):
     # shortcut: English-suffix stemmer only, so other languages and irregular forms ("chose") need
     # an exact shared word unless a configured embedder stamps dense_score; upgrade with a stemmer.
-    words = set(re.findall(r"[\w-]{3,}", str(text).casefold())) - _STOP
+    # CJK has no spaces, so its runs become character bigrams (CJKAnalyzer-style); no real segmenter.
+    folded = str(text).casefold()
+    words = set(re.findall(r"[\w-]{3,}", _CJK_RUN_RE.sub(" ", folded))) - _STOP
     # Stop words go first ("issues" must not become "issu") and again after ("wants" -> "want").
-    return {normalise_query_term(w) for w in words} - _STOP
+    out = {truncate_non_ascii_stem(normalise_query_term(w)) for w in words} - _STOP
+    for run in _CJK_RUN_RE.findall(folded):
+        grams = [run] if len(run) == 1 else [run[i:i + 2] for i in range(len(run) - 1)]
+        out.update(g for g in grams if not set(g) <= _CJK_FUNCTION)
+    return out
 
 
 def _relevance(query_words, text, metadata):

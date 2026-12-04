@@ -144,7 +144,7 @@ from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
 from mnemosyne.text import SparseCosine, cosine, tokenize
-from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
+from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
     RoutePlan as RoutePlan,
     _EngineCommonMixin,
@@ -538,6 +538,9 @@ def _row_snapshot(item: Any, times: tuple[str, ...]) -> dict[str, Any]:
 # ---------------------------------------------------------------- compact store encoding
 
 _SHARED_VALUES_KEY = "shared_values"
+#: Bump when a persisted row field, policy field or top-level store key is added,
+#: renamed or removed; a store with a higher format is refused, never partly read.
+STORE_FORMAT_VERSION = 1
 _SHARED_CIDS_REF = "$mnemosyne:shared_cids"
 _SHARED_MAP_REF = "$mnemosyne:shared_map"
 #: Wrapper for a user value that would otherwise read back as a reference (see encode).
@@ -1501,7 +1504,7 @@ class MemoryEngine(Protocol):
         raise NotImplementedError
 
     def list_unembedded_targets(
-        self, tenant_id: str, branch: str = "main", *, limit: int = 128
+        self, tenant_id: str, branch: str = "main", *, limit: int = 128, start: str = ""
     ) -> dict[str, list[dict[str, Any]]]:
         raise NotImplementedError
 
@@ -1716,6 +1719,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
     """
 
     _disk_stamp: tuple[int, int, int] | None = None  # of the store file this engine last loaded or wrote
+    _access_marks_dirty = False  # read-path access marks not yet written to the store file
     _writer_owners_lock = threading.Lock()
     _writer_owners: weakref.WeakValueDictionary[str, LocalMemoryEngine] = (
         weakref.WeakValueDictionary()
@@ -1952,6 +1956,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         writer_path_key = getattr(self, "_writer_path_key", None)
         if writer_path_key is None:
             return
+        if self._access_marks_dirty and self.store_path and not self._read_only:
+            try:
+                self._persist_source_change(False)
+            except Exception:
+                pass  # telemetry only; close (and __del__) must not raise
         with self._writer_owners_lock:
             if self._writer_owners.get(writer_path_key) is self:
                 del self._writer_owners[writer_path_key]
@@ -3100,6 +3109,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             parent.chmod(0o700)
         encoder = _SharedValueEncoder()
         data = {
+            "format_version": STORE_FORMAT_VERSION,
             "policy": self.policy.to_dict(),
             "learning_state": getattr(self, "_learning_data", {}),
             "branches": self.branches,
@@ -3178,6 +3188,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 tmp.unlink(missing_ok=True)
                 raise
             self._disk_stamp = _file_stamp(self.store_path)
+            self._access_marks_dirty = False
 
     @contextmanager
     def defer_persistence(self):
@@ -3211,6 +3222,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 data = json.loads(handle.read())
         except FileNotFoundError:
             disk_stamp, data = None, {}  # deleted by another process: start empty, never write it back
+        found = data.pop("format_version", 0) if isinstance(data, dict) else 0
+        if type(found) is not int or found > STORE_FORMAT_VERSION:
+            # Older code could drop or misread newer erasure, trust or history fields.
+            raise RuntimeError(
+                f"local memory store {self.store_path} was written by a newer Mnemosyne "
+                f"(format {found!r} > {STORE_FORMAT_VERSION}); upgrade or restore a backup"
+            )
         shared = data.pop(_SHARED_VALUES_KEY, None) if isinstance(data, dict) else None
         # Advisory records are plain JSON, never shared-value encoded. Keep
         # arbitrary scope/answer keys out of the core ledger's marker decoder.
@@ -3732,6 +3750,14 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 obs, lambda cid: self.get_evidence(tenant_id, cid, branch=branch)
             )
             key = (tenant_id, obs.observation_id, branch)
+            previous = self.observations.get(key)
+            # A vector of the old text (or of a less restricted row) must not survive the edit.
+            if previous is not None and (
+                previous.get("content") != obs.content
+                or int(obs.sensitivity) > int(previous.get("sensitivity", 0) or 0)
+                or obs.access_policy != previous.get("access_policy")
+            ):
+                self._item_embeddings.pop(("observation", tenant_id, branch, obs.observation_id), None)
             self.observations[key] = obs.to_dict()
             self.audit_log.append(
                 {
@@ -4036,6 +4062,16 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             )
             kp.version = current.get("version", 1) + 1
             kp.updated_at = utc_now()
+            current_maint = current.get("maintenance") or {}
+            if (
+                (kp.title, kp.content_markdown) != (current.get("title"), current.get("content_markdown"))
+                and "embedding" in kp.maintenance
+                and kp.maintenance.get("embedding") == current_maint.get("embedding")
+            ):
+                # The vector only round-tripped through the loaded page: it embeds the old text.
+                kp.maintenance = {k: v for k, v in kp.maintenance.items() if k != "embedding"}
+                if kp.maintenance.get("schema") == "mnemosyne.automatic-knowledge/v1":
+                    kp.maintenance["embedding"] = []
             kp_dict = kp.to_dict()
             self.knowledge_pages[key] = kp_dict
             maint_emb = (kp_dict.get("maintenance") or {}).get("embedding")
@@ -4263,13 +4299,18 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 sensitivity=int(ev.sensitivity),
                 document_segment_id=ev.document_segment_id,
             )
-            unscoped_cid = evidence_unscoped_cid(
-                ev.content,
-                tenant_id=ev.tenant_id,
-                source_type=ev.source_type,
-                content_pointer=ev.content_pointer,
-                modality=ev.modality,
-            )
+            # A tombstone written before NUL normalisation addresses the raw NUL bytes.
+            replay_contents = {ev.content, ev.content.replace("\ufffd", "\x00")}
+            unscoped_cids = {
+                evidence_unscoped_cid(
+                    content,
+                    tenant_id=ev.tenant_id,
+                    source_type=ev.source_type,
+                    content_pointer=ev.content_pointer,
+                    modality=ev.modality,
+                )
+                for content in replay_contents
+            }
             for existing in self.evidence.in_branch(ev.tenant_id, branch).values():
                 if (
                     existing.tenant_id == ev.tenant_id
@@ -4287,17 +4328,20 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         )
                     )
                 ):
-                    replay_cid = evidence_cid(
-                        ev.content,
-                        tenant_id=ev.tenant_id,
-                        user_id=existing.user_id,
-                        source_type=ev.source_type,
-                        content_pointer=ev.content_pointer,
-                        modality=ev.modality,
-                        sensitivity=int(existing.sensitivity),
-                        document_segment_id=existing.document_segment_id,
-                    )
-                    if replay_cid == existing.cid or unscoped_cid == existing.cid:
+                    replay_cids = {
+                        evidence_cid(
+                            content,
+                            tenant_id=ev.tenant_id,
+                            user_id=existing.user_id,
+                            source_type=ev.source_type,
+                            content_pointer=ev.content_pointer,
+                            modality=ev.modality,
+                            sensitivity=int(existing.sensitivity),
+                            document_segment_id=existing.document_segment_id,
+                        )
+                        for content in replay_contents
+                    }
+                    if existing.cid in replay_cids or existing.cid in unscoped_cids:
                         cid = existing.cid
                         break
             key = self._evidence_key(ev.tenant_id, branch, cid)
@@ -4898,13 +4942,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         branch: str = "main",
         *,
         limit: int = 128,
+        start: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
+        # Same rotation as the SQL engines: keys >= start first, then wrap around.
         cap = max(0, int(limit))
         with self._lock:
             ev_targets: list[dict[str, Any]] = []
             for ev in sorted(
                 self.evidence.in_branch(tenant_id, branch).values(),
-                key=lambda item: item.cid or "",
+                key=lambda item: ((item.cid or "") < start, item.cid or ""),
             ):
                 if len(ev_targets) >= cap:
                     break
@@ -4940,7 +4986,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             as_targets: list[dict[str, Any]] = []
             for assertion in sorted(
                 self.assertions.in_branch(tenant_id, branch).values(),
-                key=lambda item: item.id,
+                key=lambda item: (item.id < start, item.id),
             ):
                 if len(as_targets) >= cap:
                     break
@@ -4975,7 +5021,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
 
             obs_targets: list[dict[str, Any]] = []
-            for (t, oid, b), row in sorted(self.observations.items()):
+            for (t, oid, b), row in sorted(self.observations.items(), key=lambda kv: (kv[0][1] < start, kv[0])):
                 if len(obs_targets) >= cap:
                     break
                 if t != tenant_id or b != branch:
@@ -4996,7 +5042,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
 
             pref_targets: list[dict[str, Any]] = []
-            for pref in sorted(self.preferences.values(), key=lambda item: item.id):
+            for pref in sorted(self.preferences.values(), key=lambda item: (item.id < start, item.id)):
                 if len(pref_targets) >= cap:
                     break
                 if (
@@ -5025,7 +5071,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
 
             kp_targets: list[dict[str, Any]] = []
-            for (t, pid, b), row in sorted(self.knowledge_pages.items()):
+            for (t, pid, b), row in sorted(self.knowledge_pages.items(), key=lambda kv: (kv[0][1] < start, kv[0])):
                 if len(kp_targets) >= cap:
                     break
                 if t != tenant_id or b != branch:
@@ -5279,6 +5325,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             )
             if inserted is not None:
                 key = self._branch_key(inserted.tenant_id, branch, inserted.id)
+                previous = self.assertions.get(key)
+                if previous is not None and (previous.subject, previous.predicate, previous.object) != (
+                    inserted.subject, inserted.predicate, inserted.object
+                ):
+                    self._item_embeddings.pop(("assertion", inserted.tenant_id, branch, inserted.id), None)
                 self.assertions[key] = inserted
             for op, target_id, diff, trust_tier in emitted_audits:
                 self._audit(
@@ -5528,6 +5579,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             pref, audit_diff = add_preference_transition(
                 preference, self.preferences.values()
             )
+            previous = self.preferences.get(pref.id)
+            if previous is not None and previous.statement != pref.statement:
+                self._item_embeddings.pop(("preference", pref.tenant_id, "*", pref.id), None)
             self.preferences[pref.id] = pref
             self._audit(
                 pref.tenant_id,
@@ -6435,7 +6489,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 hits, assertions_map, evidence_map
             )
             if result["assertions"] or result["evidence"]:
-                self._persist()
+                # Access marks are lifecycle telemetry, not source content: keep them
+                # in memory and let the next real write (or close) persist them.
+                self._store_version = getattr(self, "_store_version", 0) + 1
+                self._access_marks_dirty = True
             return result
 
     def _filter_graph_adapter_hits(

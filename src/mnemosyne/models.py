@@ -74,6 +74,18 @@ def iso_utc(value: datetime | str | None) -> str | None:
     return moment.astimezone(UTC).isoformat()
 
 
+def strip_nul(value: Any) -> Any:
+    """Replace NUL with U+FFFD in text and nested JSON values; Postgres text and JSONB reject NUL."""
+
+    if isinstance(value, str):
+        return value.replace("\x00", "\ufffd")
+    if isinstance(value, dict):
+        return {strip_nul(key): strip_nul(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [strip_nul(item) for item in value]
+    return value
+
+
 @dataclass(slots=True, weakref_slot=True)
 class Evidence:
     tenant_id: str
@@ -101,6 +113,10 @@ class Evidence:
 
     def __post_init__(self) -> None:
         validate_document_segment_id(self.document_segment_id)
+        if self.cid is None:  # new rows only: loaded rows keep their stored bytes and cid
+            content, metadata = strip_nul(self.content), strip_nul(self.metadata)
+            if content != self.content or metadata != self.metadata:
+                self.content, self.metadata = content, metadata
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)

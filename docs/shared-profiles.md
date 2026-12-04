@@ -4,7 +4,7 @@ A personal profile identifies an absolute SQLite directory, a tenant and its own
 
 ## Start on one computer
 
-Install from this checkout on macOS, Windows or Linux with Python 3.12+ and `uv sync --locked --extra mcp`. In the examples below, run `mneme` from the installed environment or prefix the command with `uv run --locked --extra mcp` in the checkout. All commands below work in PowerShell and POSIX shells.
+Install from this checkout on macOS, Windows or Linux with Python 3.12+ and `uv sync --locked --extra mcp --extra native`. `--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra. In the examples below, run `mneme` from the installed environment or prefix the command with `uv run --locked --extra mcp` in the checkout. All commands below work in PowerShell and POSIX shells.
 
 ```sh
 mneme profile init
@@ -32,6 +32,18 @@ Initializing reserves the selected tenant for that owner. Setup checks existing 
 Shared-profile retrieval computes its text similarities locally so clients can search a store populated by an earlier embedding model. Existing vectors stay on disk for the hosts that created them. A host running provider-backed consolidation on a claimed tenant should use this version of Mnemosyne so its new system-generated records carry the tenant owner's ID. Existing proposals with verifiable owner sources keep their original IDs and authorship.
 
 `mneme profile serve` and `mneme profile host` run one background maintenance tick after a capture when the last tick is more than ten minutes old. `mneme profile maintain` runs one tick on demand. A tick refreshes knowledge pages and expires working memory under a lock in the store directory, so every maintainer of one store takes turns. It never writes embeddings, and it leaves alone any page that a host with another embedding model published.
+
+### Semantic recall
+
+By default a profile searches by keyword plus hashing vectors, so a question worded differently from the stored memory can miss it. `mneme profile show` and `mneme profile doctor` report the active mode. To add a local embedding model, install `fastembed` in the same environment (`uv pip install fastembed`; an exact `uv sync` removes it again) and run:
+
+```sh
+mneme profile embeddings enable --yes            # default model: BAAI/bge-small-en-v1.5
+mneme profile embeddings enable --model NAME --yes
+mneme profile embeddings disable
+```
+
+Without `--yes` the command only describes what it would do. With it, the model downloads once, the store is pinned to that model's vector space (`embedding-space.json` beside the tenant databases), the owner's old text vectors are cleared and every memory the owner can read is re-embedded. Sensitive memories stay out of the stored index and are embedded in-process when an authorized read needs them. After that, every profile client loads the model from the local cache with no network access. If the model cannot load, clients fall back to keyword + hashing. Processes whose embedding model differs from the pin never score or write stored vectors, including a different model of the same width. `disable` removes the model vectors and the pin. Run `enable` again to index memories saved since the last run. Restart connected clients after `enable` or `disable`: a running client keeps the retrieval mode it started with.
 
 | OS | Default profile file |
 | --- | --- |

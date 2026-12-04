@@ -600,7 +600,7 @@ def _stem_passage_token(tok: str) -> str:
         t = t[:-1]
     if len(t) >= 4 and t.endswith("e") and not t.endswith(("ee", "ie", "ye", "oe")):
         t = t[:-1]
-    return t
+    return text_kernels.truncate_non_ascii_stem(t)
 
 
 def _extract_user_lines(text: str) -> str:
@@ -636,6 +636,9 @@ def _normalize_for_passage_index(text: str) -> str:
 
 
 _PASSAGE_SIDECAR_ENVELOPE_MAGIC = b"MNPS"
+# Bump on any change to _stem_passage_token or retrieval.normalise_query_term:
+# persisted native sidecars hold stems from the Python stemmer.
+_PASSAGE_STEMMER_VERSION = 2
 
 
 def _owner_sidecar_info(
@@ -687,6 +690,16 @@ def _owner_sidecar_info(
     return base_dir / f".passage_bm25_{scope_tag}.mnpb", source_rev
 
 
+def _stem_fn_native_cls(native_cls: Any) -> Any:
+    """The native index class only when it takes the Python stemmer.
+
+    A stale native build (installed before ``stem_fn``) would rank with its own
+    stems and reject the extra argument, so such hosts use the pure index.
+    """
+    signature = getattr(native_cls, "__text_signature__", None) or ""
+    return native_cls if "stem_fn" in signature else None
+
+
 def _load_passage_sidecar(
     sidecar_path: Path,
     expected_rev: int,
@@ -694,7 +707,7 @@ def _load_passage_sidecar(
     texts: Sequence[str],
 ) -> Any | None:
     native_mod = text_kernels.NATIVE
-    native_cls = (
+    native_cls = _stem_fn_native_cls(
         getattr(native_mod, "NativePassageIndex", None)
         if native_mod is not None
         else None
@@ -703,12 +716,16 @@ def _load_passage_sidecar(
         return None
     try:
         raw = sidecar_path.read_bytes()
-        if len(raw) < 12 or raw[:4] != _PASSAGE_SIDECAR_ENVELOPE_MAGIC:
+        if (
+            len(raw) < 13
+            or raw[:4] != _PASSAGE_SIDECAR_ENVELOPE_MAGIC
+            or raw[4] != _PASSAGE_STEMMER_VERSION
+        ):
             return None
-        stored_rev = struct.unpack("<q", raw[4:12])[0]
+        stored_rev = struct.unpack("<q", raw[5:13])[0]
         if stored_rev != expected_rev:
             return None
-        native_idx = native_cls.from_bytes(raw[12:])
+        native_idx = native_cls.from_bytes(raw[13:])
         if not native_idx.verify_passages(list(session_ids), list(texts)):
             return None
         return native_idx
@@ -720,7 +737,15 @@ def _save_passage_sidecar(
     sidecar_path: Path, source_rev: int, native_idx: Any
 ) -> None:
     try:
-        payload = _PASSAGE_SIDECAR_ENVELOPE_MAGIC + struct.pack("<q", int(source_rev)) + native_idx.to_bytes()
+        payload = (
+            _PASSAGE_SIDECAR_ENVELOPE_MAGIC
+            + struct.pack("<Bq", _PASSAGE_STEMMER_VERSION, int(source_rev))
+            + native_idx.to_bytes()
+        )
+        # Remove copies left by killed writers; fresh ones may belong to a concurrent unlocked save.
+        for stale in sidecar_path.parent.glob(sidecar_path.name + ".*.tmp"):
+            if time.time() - stale.stat().st_mtime > 60:
+                stale.unlink(missing_ok=True)
         tmp_path = sidecar_path.with_name(f"{sidecar_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp_path.write_bytes(payload)
         try:
@@ -762,7 +787,7 @@ class PassageIndex:
         self._doc_subs_cache: dict[int, list[SubPassage]] = {}
 
         native_mod = text_kernels.NATIVE
-        native_cls = (
+        native_cls = _stem_fn_native_cls(
             getattr(native_mod, "NativePassageIndex", None)
             if native_mod is not None
             else None
@@ -774,7 +799,9 @@ class PassageIndex:
                 t if t.isascii() else _normalize_for_passage_index(t)
                 for t in self._texts
             ]
-            self._native = native_cls(self._texts, norm_texts, self._session_ids)
+            self._native = native_cls(
+                self._texts, norm_texts, self._session_ids, _stem_passage_token
+            )
         else:
             self._native = None
 
@@ -1101,7 +1128,7 @@ class PassageIndex:
             norm_text = (
                 text if text.isascii() else _normalize_for_passage_index(text)
             )
-            self._native.add_text(text, norm_text, session_id)
+            self._native.add_text(text, norm_text, session_id, _stem_passage_token)
             self._texts.append(text)
             self._texts_tuple = None
             self._invalidate_py_caches()

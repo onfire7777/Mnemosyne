@@ -25,8 +25,7 @@ case "$ROLE" in
     ;;
   consolidator)
     # Sole write + KMS authority. worker-run exits by design after bounded
-    # cycles (including one bounded shadow-heartbeat window); this outer loop is
-    # the sole restart owner so terminal heartbeat state is never reset in process.
+    # cycles; this outer loop is the sole restart owner.
     POLL="${MNEMOSYNE_WORKER_SUPERVISOR_INTERVAL:-5}"
     while :; do
       mneme \

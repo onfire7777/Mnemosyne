@@ -843,8 +843,58 @@ def _relational_bridge_cue(query: str) -> bool:
     )
 
 
+# Bridge entities also include lowercase identifiers (redis-cache, db-02, src/app.py, getUser),
+# which are the usual entity names in coding and ops memory.
+_BRIDGE_IDENTIFIER = r"|\b[a-z0-9]+(?:[-_./][a-z0-9]+)+\b|\b[a-z]+[A-Z]\w*\b"
+_BRIDGE_LEAD_NOISE = frozenset(
+    "yesterday today tomorrow btw fyi ok okay remember update note so also please hey hi".split()
+)
+
+
+def _bridge_entities(text: str, identifiers: bool = True):
+    # consolidation imports the engines, which import this module.
+    from mnemosyne.consolidation import _SALIENT_ENTITY, _entity_span
+
+    for match in re.finditer(_SALIENT_ENTITY.pattern + (_BRIDGE_IDENTIFIER if identifiers else ""), text):
+        words = _entity_span(match.group()).split()
+        while len(words) > 1 and words[0].casefold() in _BRIDGE_LEAD_NOISE:
+            words.pop(0)
+        entity = " ".join(words)
+        # Dates, numbers, versions and dotted abbreviations (e.g, i.e) are not entities; short names (Bob, AWS) are.
+        if (len(entity) < 4 and not entity[:1].isupper()) or re.fullmatch(r"v?[\d./:-]+", entity):
+            continue
+        yield entity
+
+
+def _question_focus_queries(query: str) -> list[str]:
+    """The questions inside a multi-sentence prompt, without lead-ins like "quick question:"."""
+    from mnemosyne.context_composer import _split_request_sentences
+
+    sentences = _split_request_sentences(query)
+    if len(sentences) < 2:
+        return []
+    questions = []
+    for sentence in sentences:
+        if sentence.rstrip().endswith("?"):
+            # A lead-in colon is followed by a space; "at 9:30?" and "https://" are not lead-ins.
+            sentence = re.sub(r"^[^:?]{1,40}:\s+", "", sentence)
+            sentence = re.sub(r"^(?:and|also|but|so)\s+", "", sentence, flags=re.I)
+            # "It failed again. Why?" has no topic of its own to rank on or to abstain the prompt for.
+            if query_support(sentence, [])["query_terms"]:
+                questions.append(sentence)
+    return questions[:3]
+
+
 _SEQUENCE_ORDER_RE = re.compile(
     r"\b(order of (?:the|all)|from earliest to latest|from latest to earliest|earliest to latest|latest to earliest|earliest first|latest first|which .{1,25} first|which .{1,25} second)\b",
+    re.IGNORECASE,
+)
+# "My first job", "the last book I read", "where did I work most recently": an order with no span.
+_ORDER_CUE_RE = re.compile(
+    r"\b(?:(?:my|the|our|your|his|her|their)\s+(?:very\s+)?(?P<early>first|earliest|original|oldest)\b"
+    r"(?!\s+(?:name|step|thing)s?\b)"
+    r"|(?:my|the|our|your|his|her|their)\s+(?:latest|newest|most\s+recent|last)\b(?!\s+(?:name|resort|step|thing)s?\b)"
+    r"|most\s+recently|last\s+time|(?:did|have|has|had|was|were)\s+(?:i|we|you|he|she|they)\s+last)\b",
     re.IGNORECASE,
 )
 
@@ -1370,6 +1420,24 @@ def _hit_window_bounds(
     return moment.astimezone(timezone.utc), until.astimezone(timezone.utc)
 
 
+def _recorded_secondary_bounds(
+    hit: Hit, window: TimeWindow, times: Mapping[str, datetime], start: datetime, end: datetime, bare_happen: bool,
+) -> tuple[datetime, datetime] | None:
+    """A record naming another date ("booked flights for March 3") still reports an act done when recorded."""
+    recorded = times.get(hit.id)
+    anchors = _hit_temporal_anchor_dates(hit)
+    if (
+        window.axis != "event" or bare_happen or hit.kind != "evidence" or recorded is None
+        or _event_time_interval(hit) is not None or not anchors
+    ):
+        return None
+    recorded = (recorded if recorded.tzinfo else recorded.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    # A record that names its own day ("renewed on 2026-09-30") is dated by that anchor in the asked zone.
+    if any(abs((anchor - recorded.date()).days) <= 1 for anchor in anchors):
+        return None
+    return (recorded, recorded) if start <= recorded < end else None
+
+
 def _filter_aux_hits_for_window(
     ops: RetrievalPipelineOps,
     hits: Sequence[Hit],
@@ -1410,6 +1478,9 @@ def _filter_aux_hits_for_window(
             continue
         moment, until = bounds
         matches = start <= moment < end if moment == until else moment < end and until > start
+        recorded_bounds = None if matches else _recorded_secondary_bounds(hit, window, times, start, end, bare_happen)
+        if recorded_bounds is not None:
+            (moment, until), matches = recorded_bounds, True
         if matches:
             meta: dict[str, Any] = {
                 **hit.metadata,
@@ -1417,6 +1488,7 @@ def _filter_aux_hits_for_window(
                     "axis": window.axis,
                     "start": moment.isoformat(),
                     "end": until.isoformat(),
+                    **({"basis": "recorded"} if recorded_bounds is not None else {}),
                 },
             }
             if allow_fallback:
@@ -1548,6 +1620,7 @@ def _time_window_route(
     # only score the full corpus if soft temporal fallback is genuinely needed.
     in_window_candidates: list[Hit] = []
     in_window_bounds: dict[str, tuple[datetime, datetime]] = {}
+    recorded_only: set[str] = set()
     for hit in candidates:
         bounds = _hit_window_bounds(hit, window, times, bare_happen=bare_happen)
         if bounds is None:
@@ -1559,6 +1632,10 @@ def _time_window_route(
         if matches:
             in_window_candidates.append(hit)
             in_window_bounds[hit.id] = (moment, until)
+        elif (recorded_bounds := _recorded_secondary_bounds(hit, window, times, start, end, bare_happen)):
+            in_window_candidates.append(hit)
+            in_window_bounds[hit.id] = recorded_bounds
+            recorded_only.add(hit.id)
 
     def _rank_subset(subset: list[Hit]) -> list[Hit]:
         if not subset:
@@ -1588,12 +1665,16 @@ def _time_window_route(
         moment, until = in_window_bounds[hit.id]
         hit = replace(hit, metadata={**hit.metadata, "temporal_match": {
             "axis": window.axis, "start": moment.isoformat(), "end": until.isoformat(),
+            **({"basis": "recorded"} if hit.id in recorded_only else {}),
         }})
         if date_only and (speaker is None or hit.metadata.get("actor") == speaker):
             # A known authorized time match is the retrieval signal for a date-only
             # question. Topic questions still need their own lexical/semantic support.
             hit = replace(hit, score=1.0, channel=hit.channel + "+time-window")
         inside.append((moment, hit))
+    if date_only:
+        # A memory's own event date outranks a record that only happened to be written in the span.
+        inside.sort(key=lambda item: item[1].id in recorded_only)
 
     if re.search(r"\b(first|earliest)\b", question):
         if not date_only and inside:
@@ -2945,6 +3026,41 @@ def run_retrieval_pipeline(
     include_operational = bool(effective_filter.get("include_operational", False))
     max_trust = _requested_max_trust_tier(effective_filter, policy)
     max_sensitivity = effective_max_sensitivity(effective_filter, policy.max_sensitivity)
+    # A question inside a task prompt is ranked on its own, so the task's words cannot outvote it;
+    # the whole prompt runs too (last in the merge) for questions that lean on an earlier sentence.
+    focus_questions = (
+        []
+        if "_focus_query" in effective_filter or query_mode in {"passages", GLOBAL_SENSEMAKING_MODE}
+        else _question_focus_queries(query)
+    )
+    if focus_questions:
+        runs = [
+            run_retrieval_pipeline(
+                ops, query=sub_query, tenant_id=tenant_id, branch=branch, deep=deep,
+                filt={**(filt or {}), "_focus_query": focus}, policy=policy, record_access=False,
+            )
+            for sub_query, focus in [*((q, "question") for q in focus_questions), (query, "whole")]
+        ]
+        merged: list[Hit] = []
+        seen_focus: set[tuple[str, str]] = set()
+        for rank in range(max(len(run.hits) for run in runs)):
+            for run in runs:
+                if rank < len(run.hits) and (run.hits[rank].kind, run.hits[rank].id) not in seen_focus:
+                    seen_focus.add((run.hits[rank].kind, run.hits[rank].id))
+                    merged.append(run.hits[rank])
+        merged, used = ops._fit_budget(merged[: max(len(run.hits) for run in runs)], token_budget)
+        # Abstain only when every question does; the whole-prompt run does not vote.
+        best = max(runs[:-1], key=lambda run: (not run.abstained, run.confidence))
+        return replace(
+            best, query=query, hits=merged, used_tokens=used,
+            explain={
+                **best.explain,
+                "question_focus": {"questions": focus_questions, "whole_query_included": True},
+                "read_marks": (
+                    ops._record_retrieval_access(merged) if record_access else {"assertions": 0, "evidence": 0}
+                ),
+            },
+        )
     cache_key = (
         None
         if query_mode == GLOBAL_SENSEMAKING_MODE
@@ -3453,14 +3569,12 @@ def run_retrieval_pipeline(
         uncovered = bool(sources and salient - set(tokenize(sources[0].text)))
         if sources and k > 1 and (explicit_bridge or (relational_query and uncovered)):
             from mnemosyne.algorithms import interleave_fusion
-            from mnemosyne.consolidation import _SALIENT_ENTITY, _entity_span
 
             query_tokens = set(tokenize(query))
             bridges: dict[str, tuple[str, Hit]] = {}
             seed_candidates = sources[:2] if explicit_bridge else sources[:1]
             for source in seed_candidates:
-                for match in _SALIENT_ENTITY.finditer(source.text):
-                    entity = _entity_span(match.group())
+                for entity in _bridge_entities(source.text):
                     entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
                     if entity_tokens and not entity_tokens.issubset(query_tokens):
                         bridges.setdefault(entity.casefold(), (entity, source))
@@ -3490,8 +3604,7 @@ def run_retrieval_pipeline(
                     bridge_seeds.append(seed)
             if len(bridges) < 2 and bridge_lists and bridge_lists[0]:
                 hop2_seed = bridge_lists[0][0]
-                for match in _SALIENT_ENTITY.finditer(hop2_seed.text):
-                    entity = _entity_span(match.group())
+                for entity in _bridge_entities(hop2_seed.text):
                     entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
                     if (
                         entity_tokens
@@ -3649,8 +3762,6 @@ def run_retrieval_pipeline(
         salient_p = {t for t in tokenize(query) if t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2}
         uncovered_p = bool(salient_p - set(tokenize(fused[0].text)))
         if explicit_bridge_p or (relational_query_p and uncovered_p):
-            from mnemosyne.consolidation import _SALIENT_ENTITY, _entity_span
-
             query_tokens_p = set(tokenize(query))
             bridges_p: dict[str, tuple[str, Hit]] = {}
             bridge_filt = (
@@ -3670,8 +3781,8 @@ def run_retrieval_pipeline(
 
             def collect_bridges(seeds: list[Hit]) -> None:
                 for seed in seeds:
-                    for match in _SALIENT_ENTITY.finditer(seed.text):
-                        entity = _entity_span(match.group())
+                    # A fact's text renders its predicate (has_family), which names no entity.
+                    for entity in _bridge_entities(seed.text, seed.kind not in {"assertion", "relation"}):
                         entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
                         if entity_tokens and not entity_tokens.issubset(query_tokens_p):
                             bridges_p.setdefault(entity.casefold(), (entity, seed))
@@ -3750,6 +3861,8 @@ def run_retrieval_pipeline(
             chronological_order = "latest_first"
         else:
             chronological_order = "earliest_first"
+    elif window is None and (order_cue := _ORDER_CUE_RE.search(query)):
+        chronological_order = "earliest_first" if order_cue.group("early") else "latest_first"
     chronological_window = bool(chronological_order)
     rerank_input = (
         fused[: max(k * 2, policy.rerank_width)]
@@ -3776,7 +3889,9 @@ def run_retrieval_pipeline(
     reranked_neural_signal = neural_rerank_margin_signal(reranked)
     # Bounded iterative facet & residual coverage expansion when multi-facet / aggregation queries
     # miss an explicit facet or distinct session in the initial single-shot ranking.
-    query_facets = _extract_query_facets(query)
+    # Task clauses of a whole prompt whose questions ran on their own are not facets to cover.
+    whole_prompt_run = effective_filter.get("_focus_query") == "whole"
+    query_facets = [] if whole_prompt_run else _extract_query_facets(query)
     if query_facets and len(reranked) >= 1:
         existing_ids = {(h.kind, h.id) for h in reranked}
         raw_query_tokens = [tok for tok in tokenize(query) if len(tok) > 2]
@@ -3832,7 +3947,8 @@ def run_retrieval_pipeline(
                         reranked.append(eh)
                         existing_ids.add((eh.kind, eh.id))
                         break
-    reranked = _diversify_facets(query, reranked, k=max(k, 5))
+    if not whole_prompt_run:
+        reranked = _diversify_facets(query, reranked, k=max(k, 5))
     # Spread multi-session aggregation & broad temporal sequence candidates across calendar buckets
     # while pinning the top-2 relevance hits (or top-1 per covered facet) so precision is preserved.
     temporal_spread_explain: dict[str, Any] | None = None
@@ -4033,6 +4149,8 @@ def run_retrieval_pipeline(
                 interval = _event_time_interval(h)
                 if interval is not None:
                     val = interval[0]
+                elif anchor_dates := _hit_temporal_anchor_dates(h):
+                    val = datetime(anchor_dates[0].year, anchor_dates[0].month, anchor_dates[0].day, tzinfo=timezone.utc)
             if val is None:
                 val = times_map.get(h.id) or h.metadata.get("_candidate_created_at") or h.metadata.get("created_at")
             if isinstance(val, datetime):

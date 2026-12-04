@@ -67,7 +67,6 @@ DEFAULT_RERANKER_MODEL = 'cross-encoder/ms-marco-MiniLM-L-6-v2'
 PREFERRED_LOCAL_RERANKERS = (
     'BAAI/bge-reranker-v2-m3',
     'jinaai/jina-reranker-v2-base-multilingual',
-    'Qwen/Qwen3-Reranker-0.6B',
     DEFAULT_RERANKER_MODEL,
 )
 
@@ -85,7 +84,6 @@ DEFAULT_MODEL = 'cross-encoder/ms-marco-MiniLM-L-6-v2'
 CANDIDATE_MODELS = (
     'BAAI/bge-reranker-v2-m3',
     'jinaai/jina-reranker-v2-base-multilingual',
-    'Qwen/Qwen3-Reranker-0.6B',
     DEFAULT_MODEL,
 )
 # Cross-encoders truncate inputs around 512 tokens; capping characters preserves
@@ -104,6 +102,7 @@ DTYPE_NAME = 'float16' if USE_FP16 else 'float32'
 
 
 def _load_cross_encoder(candidate: str):
+    # Identity keeps raw logits for every model; the client applies the sigmoid itself.
     if USE_FP16:
         try:
             loaded = CrossEncoder(
@@ -111,6 +110,7 @@ def _load_cross_encoder(candidate: str):
                 local_files_only=True,
                 trust_remote_code=False,
                 device=DEVICE,
+                activation_fn=torch.nn.Identity(),
                 model_kwargs={'dtype': torch.float16},
             )
         except TypeError:
@@ -119,6 +119,7 @@ def _load_cross_encoder(candidate: str):
                 local_files_only=True,
                 trust_remote_code=False,
                 device=DEVICE,
+                activation_fn=torch.nn.Identity(),
             )
             loaded.model = loaded.model.to(dtype=torch.float16)
     else:
@@ -127,6 +128,7 @@ def _load_cross_encoder(candidate: str):
             local_files_only=True,
             trust_remote_code=False,
             device=DEVICE,
+            activation_fn=torch.nn.Identity(),
         )
     loaded.model.eval()
     return loaded
@@ -134,7 +136,7 @@ def _load_cross_encoder(candidate: str):
 
 def _select_model():
     requested = (os.environ.get('MNEMOSYNE_RERANKER_MODEL') or CONFIGURED_MODEL or '').strip()
-    auto_select = os.environ.get('MNEMOSYNE_RERANKER_AUTO_SELECT', '1') == '1'
+    auto_select = os.environ.get('MNEMOSYNE_RERANKER_AUTO_SELECT', '0') == '1'
     candidates = []
     if requested:
         candidates.append(requested)

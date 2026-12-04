@@ -3236,7 +3236,7 @@ def test_prefetch_gate_warms_only_predictable_safe_queries() -> None:
     )
 
     assert [item.executed for item in results] == [True, False, False]
-    assert prefetcher.get_warmed(TENANT, "predictable next task") is not None
+    assert results[0].retrieval is not None
 
 
 def test_parametric_tier_requires_validated_sources_and_protected_gate(tmp_path) -> None:

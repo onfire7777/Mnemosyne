@@ -48,7 +48,9 @@ works with any model, and is the memory behind [BurnOS](https://github.com/onfir
 
 Every number links to its receipt. The LongMemEval-S score comes from one frozen run, tuned only on a
 development split and audited for leaks, with every attempt logged; earlier LongMemEval-S figures are
-retired ([receipt and disclosure](eval/reports/longmemeval-s-2026-11-13/RECEIPT.md), [integrity tools](tools/benchmark_integrity/README.md)). The recall, calibration
+retired ([receipt and disclosure](eval/reports/longmemeval-s-2026-11-13/RECEIPT.md), [integrity tools](tools/benchmark_integrity/README.md)). That run used a
+cloud embedding model (`qwen/qwen3-embedding-8b`); a default install searches by keyword plus hashing vectors
+until you enable a local model ([semantic recall](docs/shared-profiles.md#semantic-recall)). The recall, calibration
 and abstention rows cite the committed gate run at `bea76586`; the newer
 [gate summary](eval/reports/QUALITY_GATE_SUMMARY.md) was produced from an uncommitted tree, so it is not
 release evidence until the gate is rerun on a clean revision. The ECE here is the quality gate's; the separate
@@ -101,14 +103,18 @@ Start from the branch containing this guide. While using the development version
 ```sh
 git clone https://github.com/onfire7777/Mnemosyne.git
 cd Mnemosyne
-uv sync --locked --extra mcp
+uv sync --locked --extra mcp --extra native
 uv run --locked --extra mcp mneme profile init
 uv run --locked --extra mcp mneme profile connect claude-code
 uv run --locked --extra mcp mneme profile connect codex
 uv run --locked --extra mcp mneme profile doctor
 ```
 
+`--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra.
+
 Reopen the connected clients. In Claude Code, ask Mnemosyne to remember a fictional workshop name. In Codex, ask Mnemosyne for the name and its source. To add Hermes or Gemini CLI, run the same connect command with `hermes` or `gemini-cli`. [Shared profile guide](docs/shared-profiles.md)
+
+The profile searches by keyword plus hashing vectors until you enable a local embedding model, so a question worded differently from a memory can miss it. To add one (a one-time download, then fully offline): `uv pip install fastembed`, then `uv run --locked --extra mcp mneme profile embeddings enable --yes`. [Semantic recall](docs/shared-profiles.md#semantic-recall)
 
 For ChatGPT, Claude or Gemini on the web, or a CLI on another computer, host the profile once behind HTTPS. Each account authorizes the same memory owner. Access to custom tools and permission to write depend on the host and account plan. [Hosted account setup](docs/hosted-clients.md)
 
@@ -117,7 +123,7 @@ For ChatGPT, Claude or Gemini on the web, or a CLI on another computer, host the
 ```bash
 git clone https://github.com/onfire7777/Mnemosyne.git
 cd Mnemosyne
-uv sync --locked --extra mcp --group dev
+uv sync --locked --extra mcp --extra native --group dev
 
 # Use an explicit file so both processes share the same memory.
 uv run --locked mneme --store .mnemosyne/demo.json capture \
@@ -144,7 +150,7 @@ uv run --locked mneme-mcp --help
 Recommended for Streamable HTTP clients:
 
 ```bash
-uv run --locked mneme-mcp --store .mnemosyne/mcp-store.json \
+uv run --locked mneme-mcp --backend sqlite --store ~/.mnemosyne/sqlite \
   --sdk-streamable-http --http-host 127.0.0.1 --http-port 8765
 ```
 
@@ -155,8 +161,11 @@ The SDK transport is distinct from the legacy `--http` JSON-RPC endpoint.
 For a local stdio client:
 
 ```bash
-uv run --locked mneme-mcp --store .mnemosyne/mcp-store.json --sdk
+uv run --locked mneme-mcp --backend sqlite --store ~/.mnemosyne/sqlite --sdk
 ```
+
+For durable personal memory shared across clients, prefer `mneme profile init` and
+`mneme profile connect` above, which write absolute home-based store paths.
 
 A deterministic stdio shim is also available without `--sdk`. Authentication, signed sessions,
 TLS and mTLS options are described by server help and the
@@ -178,7 +187,7 @@ uv run --locked mneme --backend sqlite --store .mnemosyne/sqlite search \
   --tenant demo --query "workshop"
 
 # PostgreSQL development service
-uv sync --locked --extra mcp --extra postgres --group dev
+uv sync --locked --extra mcp --extra native --extra postgres --group dev
 docker compose up -d postgres
 export MNEMOSYNE_POSTGRES_DSN=postgresql://mnemosyne:mnemosyne-local-dev@127.0.0.1:54329/mnemosyne
 uv run --locked mneme --backend postgres search --tenant demo --query "workshop"
@@ -298,7 +307,7 @@ cover bounded multi-hop source lookup, temporal ordering, privacy-safe timestamp
 and confidence corrections, with linked regression evidence.
 
 - Core capture and retrieval are usable; advanced deployment profiles have separate validation needs.
-- Default deterministic embeddings support offline operation but are not equivalent to a configured semantic model.
+- Default deterministic embeddings support offline operation but are not equivalent to a configured semantic model; `mneme profile embeddings enable` adds a local one.
 - Skill audits and coverage reports can identify unresolved content; they do not guarantee correctness.
 - Windows-specific tests exist, but they do not certify every provider, installation or deployment path.
 - Deletion primitives do not establish removal from external backups or unlearning from trained models.
@@ -306,7 +315,7 @@ and confidence corrections, with linked regression evidence.
 ## Development and verification
 
 ```bash
-uv sync --locked --extra mcp --group dev
+uv sync --locked --extra mcp --extra native --group dev
 uv run --locked ruff check .
 uv run --locked python -m pytest
 ```

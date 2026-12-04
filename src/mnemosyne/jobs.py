@@ -715,6 +715,7 @@ def _lifecycle_state_from_dict(row: dict[str, Any]) -> LifecycleState:
         last_rehearsed_at=_parse_dt(row.get("last_rehearsed_at")),
         confabulation_risk=bool(row.get("confabulation_risk", False)),
         protected=bool(row.get("protected", False)),
+        demoted_at=_parse_dt(row.get("demoted_at")),
     )
 
 

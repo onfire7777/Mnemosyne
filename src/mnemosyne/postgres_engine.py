@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import weakref
 from collections import defaultdict
@@ -27,6 +28,7 @@ from mnemosyne.access_policy import (
     apply_statement_redactions,
     apply_text_redactions,
     effective_max_sensitivity,
+    filter_export_for_context,
     may_embed_item,
     may_read_item,
     may_use_stored_embedding,
@@ -48,6 +50,7 @@ from mnemosyne._temporal_anchors import (
     append_temporal_anchor_index_text,
     extract_write_time_temporal_anchors,
     format_temporal_anchor_index_text,
+    lexical_index_text_for_hit,
 )
 from mnemosyne.engine import _candidate_time_metadata, trimmed_calibration
 from mnemosyne._engine_common import (
@@ -106,6 +109,7 @@ from mnemosyne.erasure_ids import (
     redact_erased_cids,
 )
 from mnemosyne.ids import content_cid, evidence_cid, evidence_unscoped_cid
+from mnemosyne.ids import stable_uuid as _stable_uuid, uuid_or_none as _uuid_or_none
 from mnemosyne.document_storage import (
     DocumentConflict,
     document_key,
@@ -180,8 +184,8 @@ from mnemosyne.security import (
 from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
-from mnemosyne.text import cosine, hashing_embedding, lexical_score, tokenize
-from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
+from mnemosyne.text import _CJK, bm25_lexical_scan, bm25_query_tokens, cosine, hashing_embedding, lexical_score, tokenize
+from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 
 
 class PostgresUnavailableError(RuntimeError):
@@ -189,6 +193,7 @@ class PostgresUnavailableError(RuntimeError):
 
 
 _DB_USER_ID_UNSET = object()
+_CJK_TOKEN = re.compile(f"[{_CJK}]")
 
 
 def _working_audit_diff(
@@ -1441,7 +1446,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             column="lexeme",
             ddl=(
                 "ALTER TABLE evidence ADD COLUMN IF NOT EXISTS lexeme TSVECTOR"
-                " GENERATED ALWAYS AS (to_tsvector('english', coalesce(content, ''))) STORED"
+                " GENERATED ALWAYS AS (to_tsvector('english', left(coalesce(content, ''), 300000))) STORED"
             ),
         )
         if not cls._index_exists(cur, "evidence_lexeme_gin"):
@@ -3135,13 +3140,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         user_id: str | None = None,
         document_segment_id: str | None = None,
     ) -> str | None:
-        unscoped_cid = evidence_unscoped_cid(
-            content,
-            tenant_id=external_tenant_id,
-            source_type=source_type,
-            content_pointer=content_pointer,
-            modality=modality,
-        )
+        # A tombstone written before NUL normalisation addresses the raw NUL bytes.
+        replay_contents = {content, content.replace("\ufffd", "\x00")}
+        unscoped_cids = {
+            evidence_unscoped_cid(
+                text,
+                tenant_id=external_tenant_id,
+                source_type=source_type,
+                content_pointer=content_pointer,
+                modality=modality,
+            )
+            for text in replay_contents
+        }
         cur.execute(
             """
             SELECT cid, sensitivity, metadata, document_segment_id
@@ -3166,21 +3176,24 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 row_segment_id != document_segment_id or row_user_id != user_id
             ):
                 continue
-            if row_segment_id is None and unscoped_cid == row_cid:
+            if row_segment_id is None and row_cid in unscoped_cids:
                 return row_cid
             if not isinstance(row_user_id, str) or not row_user_id:
                 continue
-            scoped_cid = evidence_cid(
-                content,
-                tenant_id=external_tenant_id,
-                user_id=row_user_id,
-                source_type=source_type,
-                content_pointer=content_pointer,
-                modality=modality,
-                sensitivity=int(row[1]),
-                document_segment_id=row_segment_id,
-            )
-            if scoped_cid == row_cid:
+            scoped_cids = {
+                evidence_cid(
+                    text,
+                    tenant_id=external_tenant_id,
+                    user_id=row_user_id,
+                    source_type=source_type,
+                    content_pointer=content_pointer,
+                    modality=modality,
+                    sensitivity=int(row[1]),
+                    document_segment_id=row_segment_id,
+                )
+                for text in replay_contents
+            }
+            if row_cid in scoped_cids:
                 return row_cid
         return None
 
@@ -4278,7 +4291,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         branch: str = "main",
         *,
         limit: int = 128,
+        start: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
+        # Rows keyed >= start come first, then the scan wraps around: a rotating start lets
+        # every row reach the window even behind rows the worker keeps skipping.
+        # shortcut: prefixed ids (kp-...) all sort after a hex start, so pages do not rotate.
         cap = max(0, int(limit))
         empty: dict[str, list[dict[str, Any]]] = {
             "evidence": [],
@@ -4306,10 +4323,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = %s AND branch = %s AND erased = false
                       AND retired_at IS NULL AND embedding IS NULL
                       AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
-                    ORDER BY cid ASC
+                    ORDER BY encode(cid, 'hex') < %s, cid ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, cap * 2),
+                    (db_tenant_id, branch, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(ev_targets) >= cap:
@@ -4345,10 +4362,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = %s AND branch = %s
                       AND status IN ('active', 'contested')
                       AND embedding IS NULL
-                    ORDER BY id ASC
+                    ORDER BY id::text < %s, id ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, cap * 2),
+                    (db_tenant_id, branch, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(as_targets) >= cap:
@@ -4389,10 +4406,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         FROM observations
                         WHERE tenant_id = %s AND branch = %s AND status = 'active'
                           {obs_emb_cond}
-                        ORDER BY observation_id ASC
+                        ORDER BY observation_id::text < %s, observation_id ASC
                         LIMIT %s
                         """,
-                        (db_tenant_id, branch, cap * 2),
+                        (db_tenant_id, branch, start, cap * 2),
                     )
                     for row in cur.fetchall():
                         if len(obs_targets) >= cap:
@@ -4431,10 +4448,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                            status, source_evidence_cids, access_policy
                     FROM preferences
                     WHERE tenant_id = %s AND status = 'active' {pref_emb_cond}
-                    ORDER BY id ASC
+                    ORDER BY id::text < %s, id ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, cap * 2),
+                    (db_tenant_id, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(pref_targets) >= cap:
@@ -4472,10 +4489,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         FROM knowledge_pages
                         WHERE tenant_id = %s AND branch = %s AND status = 'active'
                           {kp_emb_cond}
-                        ORDER BY page_id ASC
+                        ORDER BY page_id::text < %s, page_id ASC
                         LIMIT %s
                         """,
-                        (db_tenant_id, branch, cap * 2),
+                        (db_tenant_id, branch, start, cap * 2),
                     )
                     for row in cur.fetchall():
                         if len(kp_targets) >= cap:
@@ -5500,6 +5517,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         pref.id = str(row["id"])
                         pref.explicit = pref.explicit or bool(row["explicit"])
                         break
+                if self._column_exists(cur, "preferences", "embedding"):
+                    # An in-place statement rewrite must not keep the old statement's vector.
+                    cur.execute(
+                        "UPDATE preferences SET embedding = NULL WHERE tenant_id = %s AND id = %s::uuid "
+                        "AND embedding IS NOT NULL AND statement IS DISTINCT FROM %s",
+                        (db_tenant_id, pref.id, pref.statement),
+                    )
                 cur.execute(
                     """
                     INSERT INTO preferences (
@@ -5568,7 +5592,32 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             filt.get("max_trust_tier", filt.get("min_trust_tier", default_max_trust))
         )
         max_sensitivity = effective_max_sensitivity(filt, self.policy.max_sensitivity)
-        snapshot = self.export_tenant_filtered(tenant_id, filt)
+        # Evidence-only keyset scan of this branch: the filter's evidence pass reads
+        # nothing else, so exporting assertions, relations and logs was pure cost.
+        rows: list[dict[str, Any]] = []
+        after = ""
+        while True:
+            chunk = self.knowledge_source_batch(
+                tenant_id, branch, collection="evidence", after=after, limit=4096
+            )
+            rows.extend(row for row in chunk if not row.get("erased"))
+            if len(chunk) < 4096:
+                break
+            after = chunk[-1]["cid"]
+        context = {**dict(filt or {}), "tenant_id": tenant_id}
+        snapshot = filter_export_for_context(
+            {"tenant_id": tenant_id, "evidence": rows},
+            context,
+            policy_max_sensitivity=self.policy.max_sensitivity,
+            evidence_gate=lambda row: derived_evidence_readable(
+                self,
+                row,
+                tenant_id=tenant_id,
+                branch=str(row.get("branch") or "main"),
+                filt=context,
+                policy=self.policy,
+            ),
+        )
         candidates = [
             Hit(
                 id=row["cid"],
@@ -5722,6 +5771,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return []
         if k <= 0:
             return []
+        if any(_CJK_TOKEN.match(token) for token in tokenize(query)):
+            # The 'english' tsvector keeps a CJK clause as one lexeme, so @@ never matches a
+            # CJK token; scan in Python as the no-hit fallback already does.
+            # shortcut: Python scan cost grows with the tenant; upgrade to a CJK-segmented tsvector if needed.
+            return self._local_rank(query, k, filt, channel="postgres_lexical_fallback")
         redaction_mode = False
         higher_roles = [
             role_name
@@ -5734,7 +5788,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                       e.actor, e.source_type, e.document_segment_id, e.retired_at, e.created_at,
                       e.metadata->>'_external_user_id' AS user_id,
                       ts_rank_cd(
-                        coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, '')))
+                        coalesce(e.lexeme, to_tsvector('english', left(coalesce(e.content, ''), 300000)))
                         || coalesce(e.temporal_lexeme, ''::tsvector),
                         q.query
                       )::float8 AS score
@@ -5751,7 +5805,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                       )
                       AND (
-                        coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, ''))) @@ q.query
+                        coalesce(e.lexeme, to_tsvector('english', left(coalesce(e.content, ''), 300000))) @@ q.query
                         OR (e.temporal_lexeme IS NOT NULL AND e.temporal_lexeme @@ q.query)
                       )
                     ORDER BY score DESC, e.cid DESC
@@ -5764,7 +5818,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         e.actor, e.source_type, e.document_segment_id, e.retired_at, e.created_at,
                         e.metadata->>'_external_user_id' AS user_id,
                         ts_rank_cd(
-                          coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, '')))
+                          coalesce(e.lexeme, to_tsvector('english', left(coalesce(e.content, ''), 300000)))
                           || coalesce(e.temporal_lexeme, ''::tsvector),
                           q.query
                         )::float8 AS score
@@ -5781,7 +5835,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           )
                         )
                         AND (
-                          coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, ''))) @@ q.query
+                          coalesce(e.lexeme, to_tsvector('english', left(coalesce(e.content, ''), 300000))) @@ q.query
                           OR (e.temporal_lexeme IS NOT NULL AND e.temporal_lexeme @@ q.query)
                         )
                     )
@@ -5789,6 +5843,39 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE (score, cid) < (%s::float8, %s::bytea)
                     ORDER BY score DESC, cid DESC
                     LIMIT %s
+                    """
+        # Rarity-aware recall: up to M rows per query term, unordered, so a row
+        # holding the one rare term is a candidate even when common terms flood
+        # the ts_rank_cd page above. Shared BM25 ranks the union afterwards.
+        ev_term_sql = """
+                    WITH t AS (
+                      SELECT q.query FROM unnest(%s::text[]) AS w,
+                        LATERAL (SELECT plainto_tsquery('english', w) AS query) q
+                      WHERE numnode(q.query) > 0
+                    )
+                    SELECT r.* FROM t CROSS JOIN LATERAL (
+                      SELECT e.cid, e.branch, e.content, e.metadata, e.trust_tier, e.sensitivity, e.access_policy,
+                        e.actor, e.source_type, e.document_segment_id, e.retired_at, e.created_at,
+                        e.metadata->>'_external_user_id' AS user_id,
+                        0::float8 AS score
+                      FROM evidence e
+                      WHERE e.tenant_id = %s AND e.branch = %s AND e.erased = false AND e.retired_at IS NULL
+                        AND e.trust_tier <= %s AND e.sensitivity <= %s
+                        AND (%s OR NOT (e.metadata ? 'quarantine_reason'))
+                        AND NOT (
+                          e.metadata ? 'summary'
+                          AND (
+                            lower(coalesce(e.metadata->'summary'->>'status', '')) IN ('retired', 'superseded', 'stale')
+                            OR COALESCE((e.metadata->'summary') ? 'retired_at', false)
+                            OR COALESCE((e.metadata->'summary') ? 'superseded_by', false)
+                          )
+                        )
+                        AND (
+                          e.lexeme @@ t.query
+                          OR (e.temporal_lexeme IS NOT NULL AND e.temporal_lexeme @@ t.query)
+                        )
+                      LIMIT %s
+                    ) r
                     """
         as_first_sql = """
                     WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query)
@@ -5868,8 +5955,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 # ANY query term matches (as on SQLite and Local): plainto_tsquery
                 # alone ANDs the terms and drops rows that miss one word.
                 ev_hits: list[Hit] = []
-                ev_batch_limit = 2048 if redaction_mode else k
+                ev_batch_limit = 2048 if redaction_mode else max(4 * k, 128)
                 ev_cursor: tuple[float, bytes] | None = None
+                ev_seen: set[str] = set()
                 while True:
                     if ev_cursor is None:
                         self._execute_hot_query(
@@ -5902,8 +5990,30 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             ),
                         )
                     ev_rows = cur.fetchall()
-                    for row in ev_rows:
+                    page_rows = list(ev_rows)
+                    # redaction_mode already enumerates every match exhaustively.
+                    if ev_cursor is None and not redaction_mode:
+                        self._execute_hot_query(
+                            cur,
+                            ev_term_sql,
+                            (
+                                # Cap distinct terms so a long query cannot fan out to
+                                # terms x M rows per call on the hot path.
+                                list(dict.fromkeys(bm25_query_tokens(query)))[:32],
+                                db_tenant_id,
+                                branch,
+                                max_trust,
+                                max_sensitivity,
+                                include_quarantined,
+                                max(k, 64),
+                            ),
+                        )
+                        page_rows.extend(cur.fetchall())
+                    for row in page_rows:
                         cid = _bytes_to_cid(row["cid"])
+                        if cid in ev_seen:
+                            continue
+                        ev_seen.add(cid)
                         metadata = dict(row["metadata"] or {})
                         if is_retired_summary_metadata(metadata):
                             continue
@@ -6091,6 +6201,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 trust_tier=row["trust_tier"],
                                 sensitivity=row["sensitivity"],
                                 metadata={
+                                    "status": str(row["status"]),
                                     "confidence": float(row["confidence"]),
                                     "reality_class": reality_monitoring["reality_class"],
                                     "reality_monitoring": reality_monitoring,
@@ -6133,6 +6244,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
         if not hits:
             return self._local_rank(query, k, filt, channel="postgres_lexical_fallback")
+        # One ranking function across engines: the shared BM25 that SQLite and
+        # Local use, with corpus statistics from the readable, post-redaction
+        # candidates only (hidden rows must not shift the order of visible ones).
+        bm25_scores = bm25_lexical_scan(
+            query, [lexical_index_text_for_hit(hit) for hit in hits]
+        )
+        scored_hits: list[Hit] = []
+        for hit, score in zip(hits, bm25_scores, strict=True):
+            if score > 0:
+                hit.score = score
+                scored_hits.append(hit)
+        hits = scored_hits
         if redaction_mode:
             ranked = sorted(hits, key=lambda item: (-item.score, item.id))
         else:
@@ -6241,6 +6364,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             trust_tier=row["trust_tier"],
                             sensitivity=row["sensitivity"],
                             metadata={
+                                "status": str(row["status"]),
                                 "confidence": float(row["confidence"]),
                                 "reality_class": reality_monitoring["reality_class"],
                                 "reality_monitoring": reality_monitoring,
@@ -9767,6 +9891,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 trust_tier=row["trust_tier"],
                                 sensitivity=row["sensitivity"],
                                 metadata={
+                                    "status": str(row["status"]),
                                     "confidence": float(row["confidence"]),
                                     "reality_class": reality_monitoring[
                                         "reality_class"
@@ -10858,6 +10983,17 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         row = cur.fetchone()
         if row is not None:
             version = row["version"] + 1
+            # A vector of the old text (or of a less restricted row) must not survive the edit.
+            if row.get("embedding") is not None and (
+                row["content"] != obs.content
+                or obs.sensitivity > int(row["sensitivity"] or 0)
+                or dict(row["access_policy"] or {}) != obs.access_policy
+            ):
+                cur.execute(
+                    "UPDATE observations SET embedding = NULL "
+                    "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
+                    (db_tenant_id, branch, obs.observation_id),
+                )
             cur.execute(
                 """
                 UPDATE observations SET
@@ -11255,6 +11391,33 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         return [(_row_to_assertion(row) if collection == "assertions" else
                  _row_to_evidence(row, bytes(row["cid"]).hex())).to_dict() for row in rows]
 
+    def scoped_relation_ids(self, tenant_id: str, branch: str) -> set[str]:
+        """Branch relation ids for capture-time formation, without a tenant export."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._mental_model_connection(tenant_id) as conn:
+            with conn.cursor() as cur:
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    "SELECT id::text FROM relations WHERE tenant_id = %s AND branch = %s",
+                    (db_tenant_id, branch),
+                )
+                return {row[0] for row in cur.fetchall()}
+
+    def scoped_user_evidence(self, tenant_id: str, branch: str, user_id: str) -> list[dict[str, Any]]:
+        """Unerased user-actor evidence of one user, same row shape as the export."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._mental_model_connection(tenant_id) as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    "SELECT e.*, t.name AS tenant_name FROM evidence e "
+                    "JOIN tenants t ON t.id = e.tenant_id WHERE e.tenant_id = %s AND e.branch = %s "
+                    "AND e.user_id = %s AND e.actor = 'user' AND e.erased = false",
+                    (db_tenant_id, branch, _stable_uuid("user", user_id)),
+                )
+                rows = cur.fetchall()
+        return [_row_to_evidence(row, _bytes_to_cid(row["cid"])).to_dict() for row in rows]
+
     def knowledge_page_create(
         self,
         page_or_tenant: KnowledgePage | dict[str, Any] | str,
@@ -11391,6 +11554,15 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             f"KnowledgePage already exists at path '{kp.path}'"
                         )
                 new_version = current.version + 1
+                if row.get("embedding") is not None and (kp.title, kp.content_markdown) != (
+                    current.title, current.content_markdown
+                ):
+                    # The stored vector embeds the old title/content.
+                    cur.execute(
+                        "UPDATE knowledge_pages SET embedding = NULL "
+                        "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
+                        (db_tenant_id, branch, kp.page_id),
+                    )
                 cur.execute(
                     """
                     UPDATE knowledge_pages SET
@@ -11752,20 +11924,6 @@ def _trim_metadata_source_cids(
     return _shared_trim_metadata_source_cids(
         metadata, affected_cids, source_type=source_type
     )
-
-
-def _uuid_or_none(value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        return str(UUID(value))
-    except ValueError:
-        return None
-
-
-def _stable_uuid(kind: str, value: str) -> str:
-    # canonical form: PostgreSQL hands UUIDs back lowercase-hyphenated
-    return _uuid_or_none(value) or str(uuid5(NAMESPACE_URL, f"mnemosyne:{kind}:{value}"))
 
 
 def _merge_clone_assertion_id(source_assertion_id: str, into_branch: str) -> str:

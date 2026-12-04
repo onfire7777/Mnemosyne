@@ -206,3 +206,60 @@ def initialize_profile(path: Path, *, tenant: str | None = None, user: str | Non
         bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
         _atomic_write_bytes(path, (json.dumps(profile.as_dict(), indent=2) + "\n").encode("utf-8"))
         return profile
+
+
+def _clear_profile_vectors(engine: object, tenant_id: str) -> None:
+    """Drop the tenant's text vectors (media vectors keep their own space) in one transaction."""
+    with engine.embedding_transaction(tenant_id) as conn:
+        conn.execute("UPDATE evidence SET embedding = NULL WHERE tenant_id = ? "
+                     "AND json_extract(metadata, '$.media_embedding') IS NULL", (tenant_id,))
+        for table in ("assertions", "observations", "preferences", "knowledge_pages"):
+            conn.execute(f"UPDATE {table} SET embedding = NULL WHERE tenant_id = ?", (tenant_id,))
+        conn.execute("DELETE FROM embedding_cache WHERE tenant_id = ?", (tenant_id,))
+
+
+def enable_semantic_embeddings(profile: SharedProfile, model: str, provider: object) -> dict:
+    """Re-embed the owner's memories into ``provider``'s space and pin the store to that space."""
+    from dataclasses import replace
+
+    from mnemosyne.retrieval import EMBEDDING_SPACE_FILE, LocalSimilarityReranker, embedding_space_id
+    from mnemosyne.retrieval_maintenance import maintain_retrieval_index
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    space = {"provider": "fastembed", "model": model, "dims": provider.dims,
+             "space_id": embedding_space_id(provider)}
+    bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+    engine = SqliteEngine(profile.store)
+    try:
+        engine.adapters = replace(engine.adapters, embedding=provider,
+                                  reranker=LocalSimilarityReranker(embedding_provider=provider))
+        # Pin before clearing, so writers in any other space stop before the old vectors go.
+        _atomic_write_bytes(profile.store / EMBEDDING_SPACE_FILE, (json.dumps(space, indent=2) + "\n").encode("utf-8"))
+        _clear_profile_vectors(engine, profile.tenant_id)
+        counters = ("indexed", "assertions_indexed", "observations_indexed", "preferences_indexed",
+                    "knowledge_pages_indexed")
+        reembedded = 0
+        while True:
+            report = maintain_retrieval_index(engine, profile.tenant_id, profile.user_id, limit=100)
+            count = sum(report[key] for key in counters)
+            reembedded += count
+            if not count:
+                break
+        return {"embedding_space": space, "reembedded": reembedded, "pending": report["pending"],
+                "errors": len(report["errors"])}
+    finally:
+        engine.close()
+
+
+def disable_semantic_embeddings(profile: SharedProfile) -> dict:
+    """Return the store to keyword + hashing retrieval without leaving model vectors behind."""
+    from mnemosyne.retrieval import EMBEDDING_SPACE_FILE
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(profile.store)
+    try:
+        _clear_profile_vectors(engine, profile.tenant_id)
+    finally:
+        engine.close()
+    (profile.store / EMBEDDING_SPACE_FILE).unlink(missing_ok=True)
+    return {"embedding_space": None}

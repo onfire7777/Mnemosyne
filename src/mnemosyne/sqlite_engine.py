@@ -247,7 +247,7 @@ from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
 from mnemosyne.text import SparseCosine, cosine, tokenize
-from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
+from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 
 
 LEXICAL_BACKEND = "sqlite-fts5"
@@ -359,8 +359,8 @@ INSERT INTO evidence (
     source_identity, session_id, metadata, content_pointer, modality,
     embedding, signed_provenance, trust_tier, capability_tags, sensitivity,
     access_policy, created_at, erased, document_segment_id, retired_at,
-    temporal_anchors
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    temporal_anchors, anchor_version
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 # Branch row-copy variant: evidence keeps its cid, so an INSERT OR IGNORE on the
@@ -385,6 +385,7 @@ INSERT INTO assertions (
 
 _ASSERTION_UPDATE = """
 UPDATE assertions SET
+    embedding = CASE WHEN subject = ? AND predicate = ? AND object = ? THEN embedding ELSE NULL END,
     user_id = ?, subject = ?, predicate = ?, object = ?, scope = ?,
     confidence = ?, calibration = ?, valid_from = ?, valid_to = ?,
     transaction_time = ?, expired_at = ?, justification_id = ?,
@@ -491,6 +492,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
         ev.document_segment_id,
         dt_to_json(ev.retired_at),
         anchor_text,
+        TEMPORAL_ANCHOR_VERSION,
     )
 
 
@@ -511,7 +513,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261205
+_SCHEMA_FAST_STAMP = 20261207
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -978,6 +980,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         self._run_integrity_check(conn, path)
                         self._integrity_checked.add(key)
                     self._ensure_schema(conn, tenant_id)
+                    self._backfill_temporal_anchors(conn, tenant_id)
                 except sqlite3.DatabaseError as exc:
                     raise RuntimeError(
                         f"sqlite store failed to open cleanly at {path}: {exc}"
@@ -1030,12 +1033,23 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     @staticmethod
     def _ensure_schema(conn: sqlite3.Connection, tenant_id: str) -> None:
+        # Refuse a store a newer release wrote before touching it: older code could
+        # drop or misread its erasure, trust or history fields.
+        try:
+            stored = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        except sqlite3.OperationalError:
+            stored = None
+        if stored is not None and not (str(stored[0]).isdigit() and int(stored[0]) <= SCHEMA_VERSION):
+            raise RuntimeError(
+                f"sqlite store was written by a newer Mnemosyne (schema {stored[0]!r} > {SCHEMA_VERSION}); "
+                "upgrade or restore a backup"
+            )
         # Fast read-only check: when our schema stamp matches SQLite's own
         # schema_version (which bumps automatically on any DDL) and the main
         # branch exists, avoid acquiring a BEGIN IMMEDIATE write lock on open.
         try:
             schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-            expected_stamp = f"{_SCHEMA_FAST_STAMP}:{schema_ver}:{TEMPORAL_ANCHOR_VERSION}"
+            expected_stamp = f"{_SCHEMA_FAST_STAMP}:{schema_ver}"
             stamp_row = conn.execute(
                 "SELECT value FROM meta WHERE key = 'schema_fast_stamp'"
             ).fetchone()
@@ -1069,21 +1083,20 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 conn.execute(
                     "ALTER TABLE evidence ADD COLUMN temporal_anchors TEXT NOT NULL DEFAULT ''"
                 )
-                existing_rows = conn.execute(
-                    "SELECT rowid, content, created_at, actor FROM evidence "
-                    f"WHERE source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND erased = 0 AND content != ''"
-                ).fetchall()
-                for erow in existing_rows:
-                    anchors = extract_write_time_temporal_anchors(
-                        erow["content"] or "",
-                        created_at=erow["created_at"],
-                        actor=erow["actor"] or "user",
-                    )
-                    if anchors:
-                        conn.execute(
-                            "UPDATE evidence SET temporal_anchors = ? WHERE rowid = ?",
-                            (format_temporal_anchor_index_text(anchors), erow["rowid"]),
-                        )
+                if "anchor_version" in evidence_columns:
+                    conn.execute("UPDATE evidence SET anchor_version = 0")
+            if "anchor_version" not in evidence_columns:
+                # Rows start at 0, so the batched backfill after open re-derives them.
+                conn.execute(
+                    "ALTER TABLE evidence ADD COLUMN anchor_version INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    "DELETE FROM meta WHERE key IN ('temporal_anchor_version', 'temporal_anchor_backfill')"
+                )
+            # Keeps the stale-row probe after every open cheap.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS evidence_anchor_version_idx ON evidence(anchor_version)"
+            )
             # Migrate legacy evidence_fts triggers so metadata-only updates do not
             # re-index content and learning_tool_result/erased rows stay excluded.
             fts_triggers = {
@@ -1176,39 +1189,6 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = ? AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND erased = 0
                     """,
                     (tenant_id,),
-                )
-            # One recompute per anchor-resolver version: rows written by an older
-            # resolver keep their stored dates otherwise. Erased rows are never
-            # re-derived; evidence_fts_au reindexes only the rows that change.
-            anchor_ver = conn.execute(
-                "SELECT value FROM meta WHERE key = 'temporal_anchor_version'"
-            ).fetchone()
-            if anchor_ver is None or anchor_ver[0] != str(TEMPORAL_ANCHOR_VERSION):
-                anchor_updates: list[tuple[str, int]] = []
-                for erow in conn.execute(
-                    "SELECT rowid, content, created_at, actor, metadata, temporal_anchors FROM evidence "
-                    "WHERE source_type != 'learning_tool_result' AND erased = 0 AND content != ''"
-                ):
-                    try:
-                        source_tz = json.loads(erow["metadata"] or "{}").get("source_timezone")
-                    except (ValueError, AttributeError):
-                        source_tz = None
-                    anchor_text = format_temporal_anchor_index_text(
-                        extract_write_time_temporal_anchors(
-                            erow["content"] or "",
-                            created_at=erow["created_at"],
-                            actor=erow["actor"] or "user",
-                            tz=source_tz,
-                        )
-                    )
-                    if anchor_text != (erow["temporal_anchors"] or ""):
-                        anchor_updates.append((anchor_text, erow["rowid"]))
-                conn.executemany(
-                    "UPDATE evidence SET temporal_anchors = ? WHERE rowid = ?", anchor_updates
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('temporal_anchor_version', ?)",
-                    (str(TEMPORAL_ANCHOR_VERSION),),
                 )
             # Migrate legacy memory_source_relations_update trigger to skip no-op rewrites.
             rel_upd_row = conn.execute(
@@ -1320,7 +1300,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if name not in relation_columns:
                     conn.execute(statement)
             conn.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                "WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER)",
                 (str(SCHEMA_VERSION),),
             )
             conn.execute(
@@ -1331,8 +1313,82 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_fast_stamp', ?)",
-                (f"{_SCHEMA_FAST_STAMP}:{schema_ver}:{TEMPORAL_ANCHOR_VERSION}",),
+                (f"{_SCHEMA_FAST_STAMP}:{schema_ver}",),
             )
+
+    @staticmethod
+    def _backfill_temporal_anchors(
+        conn: sqlite3.Connection, tenant_id: str, budget_s: float = 0.5, batch: int = 500
+    ) -> None:
+        """Re-derive anchors of rows an older resolver wrote, one short transaction per batch.
+
+        Freshness is per row (``anchor_version``), so rows a still-running older
+        release writes later are caught too, and rows a newer release wrote are
+        never touched. Each batch commits, so interrupted opens lose nothing, and
+        other processes wait for one batch at most.
+        """
+        version = TEMPORAL_ANCHOR_VERSION
+        stale_sql = (
+            "SELECT rowid, content, created_at, actor, metadata, temporal_anchors, source_type, erased "
+            "FROM evidence WHERE anchor_version < ? LIMIT ?"
+        )
+        if not conn.execute(stale_sql, (version, 1)).fetchone():
+            return
+        deadline = time.monotonic() + budget_s
+        while True:
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    # Erasure is re-checked inside each transaction, so a forget always wins.
+                    rows = conn.execute(stale_sql, (version, batch)).fetchall()
+                    updates: list[tuple[str, int, int]] = []
+                    for erow in rows:
+                        if erow["erased"] or not erow["content"] or erow["source_type"] in OPERATIONAL_SOURCE_TYPES:
+                            continue
+                        try:
+                            source_tz = json.loads(erow["metadata"] or "{}").get("source_timezone")
+                        except (ValueError, AttributeError):
+                            source_tz = None
+                        anchor_text = format_temporal_anchor_index_text(
+                            extract_write_time_temporal_anchors(
+                                erow["content"] or "",
+                                created_at=erow["created_at"],
+                                actor=erow["actor"] or "user",
+                                tz=source_tz,
+                            )
+                        )
+                        if anchor_text != (erow["temporal_anchors"] or ""):
+                            updates.append((anchor_text, version, erow["rowid"]))
+                    if updates:
+                        conn.executemany(
+                            "UPDATE evidence SET temporal_anchors = ?, anchor_version = ? WHERE rowid = ?",
+                            updates,
+                        )
+                        # One wildcard source change per batch (anchor updates skip the row trigger).
+                        conn.execute(
+                            "INSERT INTO memory_source_revisions VALUES (?, 1) "
+                            "ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1",
+                            (tenant_id,),
+                        )
+                        conn.execute(
+                            "INSERT INTO memory_source_changes SELECT tenant_id, revision, '*', '*', '*' "
+                            "FROM memory_source_revisions WHERE tenant_id = ?",
+                            (tenant_id,),
+                        )
+                    # Unchanged rows only get the stamp: touching temporal_anchors would reindex them.
+                    conn.executemany(
+                        "UPDATE evidence SET anchor_version = ? WHERE rowid = ? AND anchor_version < ?",
+                        [(version, erow["rowid"], version) for erow in rows],
+                    )
+                    if len(rows) < batch:
+                        return
+            except sqlite3.OperationalError as exc:
+                # Another process is writing or backfilling; the next open resumes.
+                if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    return
+                raise
+            if time.monotonic() >= deadline:
+                return
 
     def close(self) -> None:
         """Close every cached tenant connection (tests / shutdown)."""
@@ -2518,13 +2574,18 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 sensitivity=int(ev.sensitivity),
                 document_segment_id=ev.document_segment_id,
             )
-            unscoped_cid = evidence_unscoped_cid(
-                ev.content,
-                tenant_id=ev.tenant_id,
-                source_type=ev.source_type,
-                content_pointer=ev.content_pointer,
-                modality=ev.modality,
-            )
+            # A tombstone written before NUL normalisation addresses the raw NUL bytes.
+            replay_contents = {ev.content, ev.content.replace("\ufffd", "\x00")}
+            unscoped_cids = {
+                evidence_unscoped_cid(
+                    content,
+                    tenant_id=ev.tenant_id,
+                    source_type=ev.source_type,
+                    content_pointer=ev.content_pointer,
+                    modality=ev.modality,
+                )
+                for content in replay_contents
+            }
             for existing in self._erased_evidence_rows(conn, ev.tenant_id, branch):
                 if (
                     existing.source_type == ev.source_type
@@ -2539,19 +2600,22 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                     and existing.cid
                 ):
-                    replay_cid = evidence_cid(
-                        ev.content,
-                        tenant_id=ev.tenant_id,
-                        user_id=existing.user_id,
-                        source_type=ev.source_type,
-                        content_pointer=ev.content_pointer,
-                        modality=ev.modality,
-                        sensitivity=int(existing.sensitivity),
-                        document_segment_id=existing.document_segment_id,
-                    )
-                    if replay_cid == existing.cid or (
+                    replay_cids = {
+                        evidence_cid(
+                            content,
+                            tenant_id=ev.tenant_id,
+                            user_id=existing.user_id,
+                            source_type=ev.source_type,
+                            content_pointer=ev.content_pointer,
+                            modality=ev.modality,
+                            sensitivity=int(existing.sensitivity),
+                            document_segment_id=existing.document_segment_id,
+                        )
+                        for content in replay_contents
+                    }
+                    if existing.cid in replay_cids or (
                         existing.document_segment_id is None
-                        and unscoped_cid == existing.cid
+                        and existing.cid in unscoped_cids
                     ):
                         cid = existing.cid
                         break
@@ -3701,7 +3765,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         branch: str = "main",
         *,
         limit: int = 128,
+        start: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
+        # Rows keyed >= start come first, then the scan wraps around: a rotating start lets
+        # every row reach the window even behind rows the worker keeps skipping.
+        # shortcut: prefixed ids (kp-...) all sort after a hex start, so pages do not rotate.
         cap = max(0, int(limit))
         if cap == 0:
             return {
@@ -3718,8 +3786,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT cid, user_id, content, source_type, sensitivity, access_policy, metadata "
                 "FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
                 "AND retired_at IS NULL AND embedding IS NULL "
-                f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} ORDER BY cid",
-                (tenant_id, branch),
+                f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} ORDER BY cid < ?, cid",
+                (tenant_id, branch, start),
             ):
                 if len(ev_targets) >= cap:
                     break
@@ -3749,8 +3817,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT id, user_id, subject, predicate, object, status, sensitivity, "
                 "access_policy, source_evidence_cids "
                 "FROM assertions WHERE tenant_id = ? AND branch = ? "
-                "AND status IN ('active', 'contested') AND embedding IS NULL ORDER BY id",
-                (tenant_id, branch),
+                "AND status IN ('active', 'contested') AND embedding IS NULL ORDER BY id < ?, id",
+                (tenant_id, branch, start),
             ):
                 if len(as_targets) >= cap:
                     break
@@ -3783,8 +3851,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT observation_id, user_id, subject, topic, content, status, "
                 "sensitivity, access_policy, source_evidence_cids "
                 "FROM observations WHERE tenant_id = ? AND branch = ? "
-                "AND status = 'active' AND embedding IS NULL ORDER BY observation_id",
-                (tenant_id, branch),
+                "AND status = 'active' AND embedding IS NULL ORDER BY observation_id < ?, observation_id",
+                (tenant_id, branch, start),
             ):
                 if len(obs_targets) >= cap:
                     break
@@ -3816,8 +3884,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             pref_targets: list[dict[str, Any]] = []
             for row in conn.execute(
                 "SELECT id, record FROM preferences WHERE tenant_id = ? "
-                "AND embedding IS NULL ORDER BY id",
-                (tenant_id,),
+                "AND embedding IS NULL ORDER BY id < ?, id",
+                (tenant_id, start),
             ):
                 if len(pref_targets) >= cap:
                     break
@@ -3845,8 +3913,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT page_id, user_id, path, title, content_markdown, status, "
                 "sensitivity, access_policy, source_evidence_cids, maintenance "
                 "FROM knowledge_pages WHERE tenant_id = ? AND branch = ? "
-                "AND status = 'active' AND embedding IS NULL ORDER BY page_id",
-                (tenant_id, branch),
+                "AND status = 'active' AND embedding IS NULL ORDER BY page_id < ?, page_id",
+                (tenant_id, branch, start),
             ):
                 if len(kp_targets) >= cap:
                     break
@@ -5249,8 +5317,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             ev_cids: set[str] = cached["ev_cids"]
                             affects_graph = False
                             touched_ev: list[tuple[str, str]] = []
+                            touched_rel: list[str] = []
                             for col, r_branch, item_id in changes:
-                                if col == "*" or col == "relations":
+                                if col == "relations" and branch is not None and r_branch == branch and item_id != "*":
+                                    touched_rel.append(item_id)
+                                elif col == "*" or col == "relations":
                                     if col == "*" or branch is None or r_branch in {branch, "*"}:
                                         affects_graph = True
                                         break
@@ -5282,6 +5353,33 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                     if not self._evidence_graph_custody_equal(old_ev, new_ev):
                                         affects_graph = True
                                         break
+                            if not affects_graph and touched_rel:
+                                # Copy-on-write: graph_ppr traverses the cached oracle outside self._lock.
+                                old = cached["oracle"]
+                                new = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
+                                new.relations = dict(old.relations)
+                                for ev_key, ev_item in old.evidence.items():
+                                    new.evidence[ev_key] = ev_item
+                                pending: set[tuple[str, str]] = set()
+                                for rel_id in dict.fromkeys(touched_rel):
+                                    row = conn.execute(
+                                        "SELECT * FROM relations WHERE tenant_id = ? AND branch = ? AND id = ?",
+                                        (target, branch, rel_id),
+                                    ).fetchone()
+                                    if row is None:
+                                        new.relations.pop(rel_id, None)
+                                        continue
+                                    rel = _relation_from_row(row)
+                                    if isinstance(rel.source_evidence_cids, list):
+                                        rel.source_evidence_cids = intern_cids(rel.source_evidence_cids)
+                                    new.relations[rel.id] = rel
+                                    pending.update((branch, cid) for cid in rel.source_evidence_cids
+                                                   if cid not in ev_cids)
+                                ev_cids = set(ev_cids)
+                                self._hydrate_graph_custody(
+                                    conn, target, new, pending, {(branch, cid) for cid in ev_cids}, ev_cids
+                                )
+                                cached = self._graph_oracle_memo[gkey] = {**cached, "oracle": new, "ev_cids": ev_cids}
                             if not affects_graph:
                                 cached["source_rev"] = current_rev
                                 cached["fp"] = fp
@@ -5324,38 +5422,15 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if ev.cid:
                     ev_cids_loaded.add(ev.cid)
         else:
-            # Native graph traversal reads only relation sources and their
-            # transitive custody. Do not hydrate unrelated (potentially large)
-            # tool transcripts. Retain branch identity, erased/retired rows,
-            # and malformed lineage for the existing fail-closed read gates.
-            from mnemosyne.retrieval import derived_source_cids
-
-            pending = {(rel.branch, cid) for rel in oracle.relations.values()
-                       for cid in rel.source_evidence_cids}
-            seen: set[tuple[str, str]] = set()
-            while pending:
-                source_branch = next(iter(pending))[0]
-                batch = [cid for candidate_branch, cid in pending
-                         if candidate_branch == source_branch][:500]
-                keys = {(source_branch, cid) for cid in batch}
-                pending.difference_update(keys)
-                seen.update(keys)
-                ev_cids_loaded.update(batch)
-                placeholders = ",".join("?" for _ in batch)
-                with self._lock:
-                    rows = conn.execute(
-                        f"SELECT {_GRAPH_EVIDENCE_COLUMNS} FROM evidence "
-                        "WHERE tenant_id = ? AND branch = ? "
-                        f"AND cid IN ({placeholders})",
-                        (target, source_branch, *batch),
-                    ).fetchall()
-                for row in rows:
-                    ev = _evidence_from_row(row)
-                    oracle.evidence[oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")] = ev
-                    sources, valid = derived_source_cids(ev)
-                    if valid:
-                        pending.update((ev.branch, cid) for cid in sources
-                                       if (ev.branch, cid) not in seen)
+            self._hydrate_graph_custody(
+                conn,
+                target,
+                oracle,
+                {(rel.branch, cid) for rel in oracle.relations.values()
+                 for cid in rel.source_evidence_cids},
+                set(),
+                ev_cids_loaded,
+            )
         if memo_enabled:
             with self._lock:
                 gkey = (target, branch, has_adapter)
@@ -5369,6 +5444,49 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 while len(self._graph_oracle_memo) > _CANDIDATE_MEMO_SIZE:
                     self._graph_oracle_memo.popitem(last=False)
         return oracle
+
+    def _hydrate_graph_custody(
+        self,
+        conn: sqlite3.Connection,
+        target: str,
+        oracle: LocalMemoryEngine,
+        pending: set[tuple[str, str]],
+        seen: set[tuple[str, str]],
+        ev_cids_loaded: set[str],
+    ) -> None:
+        """Load relation sources and their transitive custody into ``oracle``.
+
+        Native graph traversal reads only relation sources and their transitive
+        custody. Do not hydrate unrelated (potentially large) tool transcripts.
+        Retain branch identity, erased/retired rows, and malformed lineage for
+        the existing fail-closed read gates.
+        """
+        from mnemosyne.retrieval import derived_source_cids
+
+        pending = set(pending) - seen
+        while pending:
+            source_branch = next(iter(pending))[0]
+            batch = [cid for candidate_branch, cid in pending
+                     if candidate_branch == source_branch][:500]
+            keys = {(source_branch, cid) for cid in batch}
+            pending.difference_update(keys)
+            seen.update(keys)
+            ev_cids_loaded.update(batch)
+            placeholders = ",".join("?" for _ in batch)
+            with self._lock:
+                rows = conn.execute(
+                    f"SELECT {_GRAPH_EVIDENCE_COLUMNS} FROM evidence "
+                    "WHERE tenant_id = ? AND branch = ? "
+                    f"AND cid IN ({placeholders})",
+                    (target, source_branch, *batch),
+                ).fetchall()
+            for row in rows:
+                ev = _evidence_from_row(row)
+                oracle.evidence[oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")] = ev
+                sources, valid = derived_source_cids(ev)
+                if valid:
+                    pending.update((ev.branch, cid) for cid in sources
+                                   if (ev.branch, cid) not in seen)
 
     def _packed_embedding_for_template(
         self,
@@ -6695,7 +6813,15 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         values = _assertion_insert_values(assertion)
         conn.execute(
             _ASSERTION_UPDATE,
-            (*values[3:], assertion.tenant_id, assertion.branch, assertion.id),
+            (
+                assertion.subject,
+                assertion.predicate,
+                assertion.object,
+                *values[3:],
+                assertion.tenant_id,
+                assertion.branch,
+                assertion.id,
+            ),
         )
 
     def upsert_assertion(self, assertion: Assertion, branch: str = "main") -> str:
@@ -7053,8 +7179,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                 elif current != snapshot:
                     conn.execute(
-                        "UPDATE preferences SET record = ? WHERE id = ?",
-                        (json_text(current), pref.id),
+                        "UPDATE preferences SET record = ?, embedding = CASE WHEN ? THEN NULL ELSE embedding END "
+                        "WHERE id = ?",
+                        (json_text(current), current.get("statement") != snapshot.get("statement"), pref.id),
                     )
                 self._audit_row(
                     conn,
@@ -9369,9 +9496,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 version = existing.version + 1
                 created_at = dt_to_json(existing.created_at) or now_iso
                 updated_at = now_iso
+                # A vector of the old text (or of a less restricted row) must not survive the edit.
+                stale_vector = (
+                    existing.content != obs.content
+                    or obs.sensitivity > existing.sensitivity
+                    or obs.access_policy != existing.access_policy
+                )
                 conn.execute(
                     """
                     UPDATE observations SET
+                        embedding = CASE WHEN ? THEN NULL ELSE embedding END,
                         user_id = ?, subject = ?, topic = ?, content = ?,
                         proof_quotes = ?, source_evidence_cids = ?, independent_source_count = ?,
                         corroboration_velocity = ?, contradiction_history = ?, freshness_watermark = ?,
@@ -9381,6 +9515,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = ? AND branch = ? AND observation_id = ?
                     """,
                     (
+                        stale_vector,
                         obs.user_id,
                         obs.subject,
                         obs.topic,
@@ -9831,10 +9966,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             new_version = current.version + 1
             updated_at = dt_to_json(utc_now())
             clean_maint, emb_blob, had_emb_key = _split_kp_embedding(kp.maintenance)
+            # New title/content drops the old vector unless the caller supplied a new one
+            # (a vector that only round-tripped through the loaded page is the old one).
+            text_changed = (kp.title, kp.content_markdown) != (current.title, current.content_markdown)
+            round_tripped = had_emb_key and kp.maintenance.get("embedding") == current.maintenance.get("embedding")
             if kp.status in {"archived", "retired"}:
                 final_emb_blob: bytes | None = None
-            elif had_emb_key:
+            elif had_emb_key and not (text_changed and round_tripped):
                 final_emb_blob = emb_blob
+            elif text_changed:
+                final_emb_blob = None
             else:
                 final_emb_blob = row["embedding"] if "embedding" in row.keys() else None
             changed = conn.execute(

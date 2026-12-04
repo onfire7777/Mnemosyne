@@ -14,7 +14,7 @@ from mnemosyne.evidence_redaction import redact_secrets
 from mnemosyne.ids import evidence_cid
 from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, validate_byte_limit
 from mnemosyne.media import MEDIA_EXTRACT_JOB, extract_derived_text
-from mnemosyne.models import Assertion, Evidence, Resource
+from mnemosyne.models import Assertion, Evidence, Resource, strip_nul
 from mnemosyne.privacy import (
     DOB_RE,
     EMAIL_RE,
@@ -434,6 +434,7 @@ class IngestionPipeline:
             metadata["derived_text_sources"] = derived_sources
             capability_tags.append("derived-text-indexed")
             capability_tags = sorted(set(capability_tags))
+        content = strip_nul(content)  # Evidence stores this form; predict the cid it will get
         predicted_cid = evidence_cid(
             content,
             tenant_id=request.tenant_id,

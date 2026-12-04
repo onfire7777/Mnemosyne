@@ -39,11 +39,6 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 
-try:
-    import numpy as np
-except ImportError:  # pragma: no cover - optional runtime extra
-    np = None  # type: ignore[assignment]
-
 from mnemosyne._temporal_anchors import (
     _ISO_OR_SLASH_DATE_RE as _ISO_OR_SLASH_DATE_RE,
     _LAST_NEXT_WEEKDAY_RE as _LAST_NEXT_WEEKDAY_RE,
@@ -456,6 +451,10 @@ class MemoryContextCompiler:
             else:
                 doc_vecs = [emb_provider.embed(t) for t in full_texts]
 
+            try:
+                import numpy as np  # lazy: only the dense benchmark ranker needs it; keeps numpy off cold recall paths
+            except ImportError:  # pragma: no cover - optional runtime extra
+                np = None
             if np is not None:
                 from mnemosyne.quantized_vectors import QuantizedVectorIndex
 

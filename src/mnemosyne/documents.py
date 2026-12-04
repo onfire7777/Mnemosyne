@@ -18,7 +18,7 @@ from mnemosyne.access_policy import may_read_item, validate_access_policy
 from mnemosyne.answering import AnswerReadContext
 from mnemosyne.document_storage import MAX_DOCUMENT_ENTRIES, DocumentConflict, document_key, opaque_id
 from mnemosyne.mental_model_storage import json_copy
-from mnemosyne.models import Evidence, utc_now
+from mnemosyne.models import Evidence, strip_nul, utc_now
 from mnemosyne.observations import Observation, ProofQuote
 from mnemosyne.privacy import classify_privacy, detect_pii_tags
 from mnemosyne.retrieval import read_evidence_for_context
@@ -389,6 +389,7 @@ class DocumentService:
                 raise PermissionError("a lower-trust writer cannot inherit the document's stronger source trust")
             if action == "append":
                 content = "".join(row.content for row in old_rows) + content
+            content = strip_nul(content)  # segments are stored NUL-free, as every Evidence is
             if len(content) > self.max_content_chars:
                 raise ValueError("document content exceeds the configured text limit")
             pii_tags = detect_pii_tags(content)

@@ -181,12 +181,18 @@ def test_failed_turn_does_not_block_later_turns_and_bad_lines_are_skipped(tmp_pa
     hook.on_prompt({"prompt": "fine"}, "claude-s")
     poison = json.loads(hook.state_path("claude-s").read_text())[0]
     transcript.write_text(_row("assistant", poison["submitted_at"], [{"type": "text", "text": "reply"}]) + "\n")
-    try:  # failing again as an earlier turn, it is dropped and does not block the later turn
+    try:  # failing again as an earlier turn, it stays queued and does not block the later turn
         hook.on_stop(payload, "claude-s")
     except RuntimeError:
         pass
     assert len(attempts) == 3 and [call[1]["user_text"] for call in calls] == ["fine"]
-    assert json.loads(hook.state_path("claude-s").read_text()) == []
+    [queued] = json.loads(hook.state_path("claude-s").read_text())
+    assert queued["turn"] == poison["turn"] and queued["attempts"] == 2
+    try:  # the third failure drops it
+        hook.on_stop(payload, "claude-s")
+    except RuntimeError:
+        pass
+    assert len(attempts) == 4 and json.loads(hook.state_path("claude-s").read_text()) == []
     transcript = tmp_path / "partial.jsonl"
     transcript.write_text(_row("assistant", "2026-01-01T00:00:00Z", [{"type": "text", "text": "kept"}]) + '\n{"type"')
     assert [row["message"]["content"][0]["text"] for _, row in hook.transcript_rows(transcript)] == ["kept"]

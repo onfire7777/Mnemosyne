@@ -4,6 +4,10 @@ The default `local` providers are unchanged: deterministic offline hashing and
 local similarity reranking. Setting a discovery URL or a cached model name alone
 does **not** enable discovery. Embedding and reranker selection are independent.
 
+Shared profiles opt in per store instead: `mneme profile embeddings enable --yes`
+re-embeds the store with a cached FastEmbed model and pins its vector space. See
+[Share one memory across AI clients](shared-profiles.md#semantic-recall).
+
 ## Enable discovery
 
 For the environment adapter factory and MCP, opt in explicitly:
