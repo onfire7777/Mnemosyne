@@ -38,12 +38,13 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -55,7 +56,13 @@ from eval.codex_reader import read_with_codex  # noqa: E402
 from eval.harness.metrics import wilson_interval  # noqa: E402
 from eval.longmemeval_recall import benchmark_timestamp, split_of  # noqa: E402
 from eval.longmemeval_s.lme_embeddings import CachedProvider, open_cache, query_text  # noqa: E402
-from mnemosyne.compiler_context import MemoryContextCompiler, sanitize_sessions  # noqa: E402
+from mnemosyne.answering import AnswerReadContext  # noqa: E402
+from mnemosyne.compiler_context import (  # noqa: E402
+    MemoryContextCompiler,
+    compile_retrieved_context,
+    sanitize_sessions,
+)
+from mnemosyne.consolidation import DEFAULT_CONSOLIDATION_PASSES, ConsolidationWorker  # noqa: E402
 from mnemosyne.engine import LocalMemoryEngine  # noqa: E402
 from mnemosyne.mcp_tools import MemoryTools  # noqa: E402
 from mnemosyne.models import Evidence  # noqa: E402
@@ -370,6 +377,100 @@ def retrieve_tools(row: dict, budgets: list[int], mode: str) -> dict[int, dict]:
     return result
 
 
+def retrieve_pipeline(row: dict, mode: str, budgets: list[int]) -> dict:
+    """Write path, consolidation and the production compiler, offline: one Evidence per round in
+    date order (append_evidence, the call IngestionPipeline makes; the pipeline itself would stamp
+    the wall clock), each followed by the consolidation job ingestion enqueues with the default
+    deterministic extractor; then engine.retrieve under the default policy plus active
+    observations, packed by compile_retrieved_context at each budget (4 bytes a token)."""
+    tenant = f"longmemeval:{_opaque(row['question_id'])}"
+    evaluated_at = benchmark_timestamp(row["question_date"], "question_date")
+    engine = LocalMemoryEngine(policy=OperatingPolicy())
+    now = [evaluated_at]  # consolidation's clock follows the replayed round, not the wall clock
+    worker = ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0, clock=lambda: now[0])
+    passes = [name for name in DEFAULT_CONSOLIDATION_PASSES if name != "summarizer"]
+    dates = [
+        benchmark_timestamp(date, f"haystack_dates[{index}]")
+        for index, date in enumerate(row["haystack_dates"])
+    ]
+    unit_of: dict[str, tuple[int, list[int]]] = {}
+    started = time.perf_counter()
+    for index in sorted(range(len(dates)), key=lambda i: (dates[i], i)):
+        if dates[index] > evaluated_at:
+            continue
+        session = row["haystack_sessions"][index]
+        for number, turns in enumerate(rounds_of(session)):
+            text = "\n".join(f"{session[i]['role']}: {session[i]['content']}" for i in turns)
+            if not text.strip():
+                continue
+            source_identity = f"{_opaque(row['haystack_session_ids'][index])}#round-{number}"
+            cid = engine.append_evidence(
+                Evidence(
+                    tenant_id=tenant,
+                    user_id="longmemeval",
+                    actor="user",
+                    source_type="longmemeval:session",
+                    source_identity=source_identity,
+                    content=text,
+                    access_policy={"tenant": tenant},
+                    created_at=dates[index],
+                )
+            )
+            unit_of.setdefault(cid, (index, turns))
+            now[0] = dates[index]
+            worker.run_queue_payload(
+                {
+                    "tenant_id": tenant,
+                    "user_id": "longmemeval",
+                    "branch": "main",
+                    "source_evidence_cids": [cid],
+                    "trigger": "ingest",
+                    "passes": passes,
+                    "trust_tier": 0,
+                    "sensitivity": 0,
+                    "capability_tags": [],
+                    "modality": "text",
+                    "source_type": "longmemeval:session",
+                    "source_identity": source_identity,
+                }
+            )
+    ingested = time.perf_counter()
+    filt = _filter(mode, row) | ({} if mode == "passages" else {"include_synthesized": True})
+    hits = engine.retrieve(row["question"], tenant_id=tenant, filt=filt, record_access=False).hits
+    read_ctx = AnswerReadContext(
+        tenant_id=tenant, user_id="longmemeval", role="reader", max_trust_tier=engine.policy.max_trust_tier
+    )
+    observations, _ = MemoryTools._read_synthesized_context(engine, read_ctx, row["question"])
+    retrieved = time.perf_counter()
+    before = _reached_turns(
+        [(hit.id, hit.provenance) for hit in hits]
+        + [(item["id"], item["source_evidence_cids"]) for item in observations],
+        unit_of,
+    )
+    packed = {}
+    for budget in budgets:
+        compiled = compile_retrieved_context(
+            row["question"], hits=hits, observations=observations, evaluated_at=evaluated_at, max_bytes=budget * 4
+        )
+        packed[budget] = (
+            compiled,
+            _reached_turns(((item["id"], item["source_cids"]) for item in compiled["items"]), unit_of),
+        )
+    store = engine.export_tenant(tenant)
+    return {
+        "before": before,
+        "packed": packed,
+        "store": {
+            "sessions": len(row["haystack_sessions"]),
+            "evidence": len(store["evidence"]),
+            "observations": len(store["observations"]),
+            "assertions_by_status": dict(Counter(str(item.get("status")) for item in store["assertions"])),
+        },
+        "ingest_ms": round((ingested - started) * 1000, 1),
+        "retrieve_ms": round((retrieved - ingested) * 1000, 1),
+    }
+
+
 def _reached_turns(
     records, unit_of: dict[str, tuple[int, list[int]]]
 ) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
@@ -608,6 +709,37 @@ def run_one(row: dict, split: str, args: argparse.Namespace, key: str) -> dict:
             "budgets": per_budget,
             "seconds": round(time.perf_counter() - started, 2),
         }
+    elif args.context == "pipeline":
+        found = retrieve_pipeline(row, args.mode, args.budgets)
+        before = turn_coverage(row, *found["before"], evidence)
+        measured = {key: found[key] for key in ("store", "ingest_ms", "retrieve_ms")}
+        if args.dry_run:
+            per_budget = {}
+            for budget, (compiled, reached) in found["packed"].items():
+                per_budget[budget] = {
+                    "before_packing": before,
+                    "after_packing": turn_coverage(row, *reached, evidence),
+                    "items": compiled["item_count"],
+                    "context_tokens_est": len(compiled["text"]) // 4,
+                }
+            return record | measured | {
+                "budgets": per_budget,
+                "seconds": round(time.perf_counter() - started, 2),
+            }
+        compiled, (verbatim, _) = found["packed"][args.budgets[0]]
+        history_override = compiled["text"]
+        chunks = {index: sorted(turns) for index, turns in verbatim.items()}
+        record["retrieved_sessions"] = [row["haystack_session_ids"][index] for index in chunks]
+        record |= measured | {"before_packing": before}
+    elif args.context == "oracle":
+        # Control: the same reader on the labelled answer sessions only (architecture delta).
+        gold = set(row.get("answer_session_ids") or [])
+        chunks = {
+            index: list(range(len(session)))
+            for index, (session_id, session) in enumerate(zip(row["haystack_session_ids"], row["haystack_sessions"]))
+            if session_id in gold
+        }
+        record["retrieved_sessions"] = [row["haystack_session_ids"][index] for index in chunks]
     elif args.context == "rounds":
         ranked = retrieve_rounds(row, args.mode)
         if args.dry_run:
@@ -692,6 +824,31 @@ def run_one(row: dict, split: str, args: argparse.Namespace, key: str) -> dict:
     }
 
 
+def add_distractors(todo: list[dict], dev_rows: list[dict], count: int) -> None:
+    """Pad each question's haystack with `count` sessions drawn (seeded by question id) from other
+    development questions' haystacks: never an answer session of any of them, never one dated after
+    the question. This is how LongMemEval-M grows a store; it mixes personas, so read the result as
+    retrieval under noise, not as one user's long history."""
+    answer_ids = {session_id for row in dev_rows for session_id in row.get("answer_session_ids") or []}
+    pool: dict[str, tuple[list[dict], str]] = {}
+    for row in dev_rows:
+        for session_id, session, date in zip(
+            row["haystack_session_ids"], row["haystack_sessions"], row["haystack_dates"]
+        ):
+            if session_id not in answer_ids:
+                pool.setdefault(session_id, (session, date))
+    dated = sorted((benchmark_timestamp(date, "haystack_dates"), session_id) for session_id, (_, date) in pool.items())
+    for row in todo:
+        asked = benchmark_timestamp(row["question_date"], "question_date")
+        own = set(row["haystack_session_ids"])
+        eligible = [session_id for when, session_id in dated if when <= asked and session_id not in own]
+        for session_id in random.Random(row["question_id"]).sample(eligible, min(count, len(eligible))):
+            session, date = pool[session_id]
+            row["haystack_session_ids"] = [*row["haystack_session_ids"], session_id]
+            row["haystack_sessions"] = [*row["haystack_sessions"], session]
+            row["haystack_dates"] = [*row["haystack_dates"], date]
+
+
 def evidence_turns(oracle: list[dict]) -> dict[str, set[tuple[str, int]]]:
     """question_id -> (session id, turn index) of every has_answer turn, from the oracle file."""
     marks: dict[str, set[tuple[str, int]]] = {}
@@ -711,6 +868,12 @@ def evidence_turns(oracle: list[dict]) -> dict[str, set[tuple[str, int]]]:
 def _mean(values: list) -> float | None:
     values = [value for value in values if value is not None]
     return round(sum(values) / len(values), 4) if values else None
+
+
+def _percentile(values: list[float], percent: int) -> float | None:
+    """Nearest-rank percentile."""
+    ordered = sorted(values)
+    return ordered[max(0, -(-len(ordered) * percent // 100) - 1)] if ordered else None
 
 
 def _sha256(text: str) -> str:
@@ -804,7 +967,8 @@ def summarize(rows: list[dict], args: argparse.Namespace) -> dict:
         "context_requested": getattr(args, "context_requested", args.context),
         "context_effective": "compiled" if args.mode == "dense" else args.context,
         "top_k": args.top_k if args.context in {"sessions", "compiled"} else None,
-        "budget": args.budgets[0] if args.mode == "dense" or args.context == "rounds" else None,
+        "budget": args.budgets[0] if args.mode == "dense" or args.context in {"rounds", "pipeline"} else None,
+        "distractors": getattr(args, "distractors", 0),
         "cot": not args.no_cot,
     } | provenance(args)
 
@@ -844,6 +1008,7 @@ def _codex_manifest(
             "context_effective": "compiled" if args.mode == "dense" else args.context,
             "top_k": args.top_k,
             "budgets": args.budgets,
+            "distractors": args.distractors,
             "cot": not args.no_cot,
             "split": args.split,
             "limit": args.limit,
@@ -1002,10 +1167,12 @@ def main() -> None:
     )
     ap.add_argument(
         "--context",
-        choices=("sessions", "rounds", "compiled", "tools"),
+        choices=("sessions", "rounds", "compiled", "tools", "pipeline", "oracle"),
         default="sessions",
         help="store and hand over whole sessions (default), single rounds, compiled tiered context, "
-        "or tools: the product path (capture each turn, MemoryTools.search; --dry-run only)",
+        "tools: the product path (capture each turn, MemoryTools.search; --dry-run only), "
+        "pipeline: rounds + consolidation + the production context compiler at --budget, "
+        "or oracle: the labelled answer sessions only (reader control)",
     )
     ap.add_argument(
         "--budget",
@@ -1032,6 +1199,13 @@ def main() -> None:
         "--only-wrong-from",
         default="",
         help="only the questions an earlier run (its --run name) got wrong",
+    )
+    ap.add_argument(
+        "--distractors",
+        type=int,
+        default=0,
+        help="pad each store with N non-answer sessions from other development questions, dated before "
+        "the question (seeded by question id; --split dev, --context rounds or pipeline)",
     )
     ap.add_argument("--split", choices=("all", "dev", "heldout"), default="all")
     ap.add_argument(
@@ -1155,6 +1329,10 @@ def main() -> None:
             )
         for date in row["haystack_dates"]:
             benchmark_timestamp(date, "haystack_dates")
+    if args.distractors:
+        if args.distractors < 0 or args.split != "dev" or args.context not in {"rounds", "pipeline"}:
+            raise SystemExit("--distractors needs a positive count, --split dev and --context rounds or pipeline")
+        add_distractors(todo, [row for row in rows if splits[row["question_id"]] == "dev"], args.distractors)
 
     shape = (
         f"compiled{args.top_k}"
@@ -1278,7 +1456,35 @@ def main() -> None:
             )
 
     if args.dry_run:
-        if args.context == "tools":
+        if args.context == "pipeline":
+            report = {
+                str(budget): {
+                    stage: {
+                        "evidence_turn_coverage": _mean([row["budgets"][budget][stage]["evidence_turn_coverage"] for row in new]),
+                        "evidence_turns_verbatim": sum(row["budgets"][budget][stage]["evidence_turns_verbatim"] for row in new),
+                        "evidence_turns_derived_only": sum(
+                            row["budgets"][budget][stage]["evidence_turns_derived_only"] for row in new
+                        ),
+                    }
+                    for stage in ("before_packing", "after_packing")
+                }
+                | {
+                    "evidence_turns": sum(row["budgets"][budget]["after_packing"]["evidence_turns"] for row in new),
+                    "avg_items": _mean([row["budgets"][budget]["items"] for row in new]),
+                    "avg_context_tokens_est": _mean([row["budgets"][budget]["context_tokens_est"] for row in new]),
+                }
+                for budget in args.budgets
+            } | {
+                "ingest_ms_p50": _percentile([row["ingest_ms"] for row in new], 50),
+                "retrieve_ms_p50": _percentile([row["retrieve_ms"] for row in new], 50),
+                "retrieve_ms_p95": _percentile([row["retrieve_ms"] for row in new], 95),
+                "avg_store_evidence": _mean([row["store"]["evidence"] for row in new]),
+                "avg_store_observations": _mean([row["store"]["observations"] for row in new]),
+                "assertions_by_status": dict(
+                    sum((Counter(row["store"]["assertions_by_status"]) for row in new), Counter())
+                ),
+            }
+        elif args.context == "tools":
             report = {
                 str(budget): {
                     "gold_session_coverage": _mean([row["budgets"][budget]["evidence_recall"] for row in new]),
@@ -1348,6 +1554,7 @@ def main() -> None:
             "context": "compiled" if args.mode == "dense" else args.context,
             "context_requested": args.context_requested,
             "context_effective": "compiled" if args.mode == "dense" else args.context,
+            "distractors": args.distractors,
             "mode": args.mode,
             "seconds": round(time.perf_counter() - started, 1),
             "coverage": report,

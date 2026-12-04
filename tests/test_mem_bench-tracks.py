@@ -107,3 +107,75 @@ def test_capture_tool_keeps_no_timestamp_argument():
     spec = next(tool for tool in TOOL_SPEC if tool["name"] == "capture")
     assert "created_at" not in spec["arguments"]
     assert "created_at" not in inspect.signature(MemoryTools.capture).parameters
+
+
+def test_pipeline_track_keeps_dates_compiles_at_question_date_and_packs_by_budget(runner, monkeypatch):
+    stored = []
+    original = runner.LocalMemoryEngine.append_evidence
+
+    def spy(self, evidence, *args, **kwargs):
+        stored.append(evidence.created_at.date().isoformat())
+        return original(self, evidence, *args, **kwargs)
+
+    monkeypatch.setattr(runner.LocalMemoryEngine, "append_evidence", spy)
+    row = synthetic_row()
+    found = runner.retrieve_pipeline(row, "default", [4000, 10])
+
+    assert stored[:2] == ["2024-08-01", "2024-08-12"] and "2024-09-01" not in stored
+    compiled, reached = found["packed"][4000]
+    assert compiled["evaluated_at"].startswith("2024-08-20")
+    assert runner.turn_coverage(row, *found["before"], row["_evidence_turns"])["all_evidence_turns"] is True
+    after = runner.turn_coverage(row, *reached, row["_evidence_turns"])
+    assert after["evidence_turns_verbatim"] + after["evidence_turns_derived_only"] == 1
+    tight = runner.turn_coverage(row, *found["packed"][10][1], row["_evidence_turns"])
+    assert tight["evidence_turns_verbatim"] + tight["evidence_turns_derived_only"] == 0
+    assert found["store"]["evidence"] >= 2 and found["retrieve_ms"] >= 0
+
+
+def test_oracle_context_hands_over_exactly_the_answer_sessions(runner):
+    row = synthetic_row()
+    args = runner.argparse.Namespace(
+        context="oracle", mode="default", dry_run=True, no_cot=False, budgets=[4000], top_k=10
+    )
+    record = runner.run_one(row, "dev", args, "")
+    assert record["retrieved_sessions"] == ["session-gold"]
+    assert record["all_evidence_turns"] is True
+
+
+def test_distractors_are_seeded_earlier_non_answer_sessions(runner):
+    row = synthetic_row()
+    other = synthetic_row() | {
+        "question_id": "synthetic-q2",
+        "answer_session_ids": ["other-gold"],
+        "haystack_session_ids": ["other-gold", "other-early", "other-late", "other-early-2"],
+        "haystack_dates": ["2024/07/01 (Mon) 12:00", "2024/07/02 (Tue) 12:00",
+                           "2024/12/01 (Sun) 12:00", "2024/07/03 (Wed) 12:00"],
+        "haystack_sessions": [[{"role": "user", "content": f"filler {n}"}] for n in range(4)],
+    }
+    first, second = [dict(row) for _ in range(2)]
+    runner.add_distractors([first], [row, other], 5)
+    runner.add_distractors([second], [row, other], 5)
+    added = first["haystack_session_ids"][3:]
+    assert sorted(added) == ["other-early", "other-early-2"]
+    assert second["haystack_session_ids"] == first["haystack_session_ids"]
+    assert len(first["haystack_dates"]) == len(first["haystack_sessions"]) == 5
+
+
+def test_pipeline_dry_run_with_distractors_reports_both_packing_stages(runner, monkeypatch, tmp_path):
+    rows = [synthetic_row(), synthetic_row() | {"question_id": "synthetic-q2", "answer_session_ids": ["x"]}]
+    rows[1]["haystack_session_ids"] = ["other-a", "other-b", "other-c"]
+    for row in rows:
+        row.pop("_evidence_turns")
+    path = tmp_path / "longmemeval_s_cleaned.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    (tmp_path / "longmemeval_oracle.json").write_text(json.dumps(rows), encoding="utf-8")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "argv", [
+        "longmemeval", "--data", str(path), "--context", "pipeline", "--split", "dev", "--distractors", "2",
+        "--budget", "4000,10", "--dry-run", "--run", "pipeline-test", "--workers", "1",
+    ])
+    runner.main()
+    report = json.loads((runner.HERE / "LongMemEval-results/pipeline-test.dryrun.json").read_text())
+    assert report["distractors"] == 2
+    assert set(report["coverage"]["4000"]) >= {"before_packing", "after_packing", "avg_context_tokens_est"}
+    assert report["coverage"]["retrieve_ms_p95"] is not None
