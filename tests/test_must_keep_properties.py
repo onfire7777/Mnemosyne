@@ -255,7 +255,8 @@ def test_forgetter_persists_explicit_verbatim_pointer_across_reload_demotion() -
             "tenant_id": TENANT,
             "source_evidence_cids": [cid],
             "passes": ["forgetter"],
-            "now": (now + timedelta(days=1)).isoformat(),
+            # Past the demotion dwell period, so the second demotion is allowed.
+            "now": (now + timedelta(days=31)).isoformat(),
             "utility_threshold": 0.2,
         }
     )

@@ -226,6 +226,9 @@ def _scoped_relation_ids(engine, tenant_id: str, branch: str) -> set[str]:
             for rel in relations.values()
             if getattr(rel, "tenant_id", None) == tenant_id and getattr(rel, "branch", "main") == branch
         }
+    scoped = getattr(engine, "scoped_relation_ids", None)
+    if callable(scoped):
+        return scoped(tenant_id, branch)
     return {row["id"] for row in engine.export_tenant(tenant_id).get("relations", []) if row.get("branch", "main") == branch}
 
 
@@ -273,6 +276,9 @@ def _scoped_user_evidence(engine, source, branch: str) -> list[dict]:
             and getattr(item, "user_id", None) == source.user_id
             and getattr(item, "actor", None) == "user"
         ]
+    scoped = getattr(engine, "scoped_user_evidence", None)
+    if callable(scoped):
+        return scoped(source.tenant_id, branch, source.user_id)
     return [
         row
         for row in engine.export_tenant(source.tenant_id).get("evidence", [])

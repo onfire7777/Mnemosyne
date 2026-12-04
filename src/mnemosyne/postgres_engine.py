@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import weakref
 from collections import defaultdict
@@ -27,6 +28,7 @@ from mnemosyne.access_policy import (
     apply_statement_redactions,
     apply_text_redactions,
     effective_max_sensitivity,
+    filter_export_for_context,
     may_embed_item,
     may_read_item,
     may_use_stored_embedding,
@@ -182,7 +184,7 @@ from mnemosyne.security import (
 from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
-from mnemosyne.text import bm25_lexical_scan, bm25_query_tokens, cosine, hashing_embedding, lexical_score, tokenize
+from mnemosyne.text import _CJK, bm25_lexical_scan, bm25_query_tokens, cosine, hashing_embedding, lexical_score, tokenize
 from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 
 
@@ -191,6 +193,7 @@ class PostgresUnavailableError(RuntimeError):
 
 
 _DB_USER_ID_UNSET = object()
+_CJK_TOKEN = re.compile(f"[{_CJK}]")
 
 
 def _working_audit_diff(
@@ -4288,7 +4291,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         branch: str = "main",
         *,
         limit: int = 128,
+        start: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
+        # Rows keyed >= start come first, then the scan wraps around: a rotating start lets
+        # every row reach the window even behind rows the worker keeps skipping.
+        # shortcut: prefixed ids (kp-...) all sort after a hex start, so pages do not rotate.
         cap = max(0, int(limit))
         empty: dict[str, list[dict[str, Any]]] = {
             "evidence": [],
@@ -4316,10 +4323,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = %s AND branch = %s AND erased = false
                       AND retired_at IS NULL AND embedding IS NULL
                       AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
-                    ORDER BY cid ASC
+                    ORDER BY encode(cid, 'hex') < %s, cid ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, cap * 2),
+                    (db_tenant_id, branch, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(ev_targets) >= cap:
@@ -4355,10 +4362,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = %s AND branch = %s
                       AND status IN ('active', 'contested')
                       AND embedding IS NULL
-                    ORDER BY id ASC
+                    ORDER BY id::text < %s, id ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, cap * 2),
+                    (db_tenant_id, branch, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(as_targets) >= cap:
@@ -4399,10 +4406,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         FROM observations
                         WHERE tenant_id = %s AND branch = %s AND status = 'active'
                           {obs_emb_cond}
-                        ORDER BY observation_id ASC
+                        ORDER BY observation_id::text < %s, observation_id ASC
                         LIMIT %s
                         """,
-                        (db_tenant_id, branch, cap * 2),
+                        (db_tenant_id, branch, start, cap * 2),
                     )
                     for row in cur.fetchall():
                         if len(obs_targets) >= cap:
@@ -4441,10 +4448,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                            status, source_evidence_cids, access_policy
                     FROM preferences
                     WHERE tenant_id = %s AND status = 'active' {pref_emb_cond}
-                    ORDER BY id ASC
+                    ORDER BY id::text < %s, id ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, cap * 2),
+                    (db_tenant_id, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(pref_targets) >= cap:
@@ -4482,10 +4489,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         FROM knowledge_pages
                         WHERE tenant_id = %s AND branch = %s AND status = 'active'
                           {kp_emb_cond}
-                        ORDER BY page_id ASC
+                        ORDER BY page_id::text < %s, page_id ASC
                         LIMIT %s
                         """,
-                        (db_tenant_id, branch, cap * 2),
+                        (db_tenant_id, branch, start, cap * 2),
                     )
                     for row in cur.fetchall():
                         if len(kp_targets) >= cap:
@@ -5510,6 +5517,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         pref.id = str(row["id"])
                         pref.explicit = pref.explicit or bool(row["explicit"])
                         break
+                if self._column_exists(cur, "preferences", "embedding"):
+                    # An in-place statement rewrite must not keep the old statement's vector.
+                    cur.execute(
+                        "UPDATE preferences SET embedding = NULL WHERE tenant_id = %s AND id = %s::uuid "
+                        "AND embedding IS NOT NULL AND statement IS DISTINCT FROM %s",
+                        (db_tenant_id, pref.id, pref.statement),
+                    )
                 cur.execute(
                     """
                     INSERT INTO preferences (
@@ -5578,7 +5592,32 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             filt.get("max_trust_tier", filt.get("min_trust_tier", default_max_trust))
         )
         max_sensitivity = effective_max_sensitivity(filt, self.policy.max_sensitivity)
-        snapshot = self.export_tenant_filtered(tenant_id, filt)
+        # Evidence-only keyset scan of this branch: the filter's evidence pass reads
+        # nothing else, so exporting assertions, relations and logs was pure cost.
+        rows: list[dict[str, Any]] = []
+        after = ""
+        while True:
+            chunk = self.knowledge_source_batch(
+                tenant_id, branch, collection="evidence", after=after, limit=4096
+            )
+            rows.extend(row for row in chunk if not row.get("erased"))
+            if len(chunk) < 4096:
+                break
+            after = chunk[-1]["cid"]
+        context = {**dict(filt or {}), "tenant_id": tenant_id}
+        snapshot = filter_export_for_context(
+            {"tenant_id": tenant_id, "evidence": rows},
+            context,
+            policy_max_sensitivity=self.policy.max_sensitivity,
+            evidence_gate=lambda row: derived_evidence_readable(
+                self,
+                row,
+                tenant_id=tenant_id,
+                branch=str(row.get("branch") or "main"),
+                filt=context,
+                policy=self.policy,
+            ),
+        )
         candidates = [
             Hit(
                 id=row["cid"],
@@ -5732,6 +5771,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return []
         if k <= 0:
             return []
+        if any(_CJK_TOKEN.match(token) for token in tokenize(query)):
+            # The 'english' tsvector keeps a CJK clause as one lexeme, so @@ never matches a
+            # CJK token; scan in Python as the no-hit fallback already does.
+            # shortcut: Python scan cost grows with the tenant; upgrade to a CJK-segmented tsvector if needed.
+            return self._local_rank(query, k, filt, channel="postgres_lexical_fallback")
         redaction_mode = False
         higher_roles = [
             role_name
@@ -10939,6 +10983,17 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         row = cur.fetchone()
         if row is not None:
             version = row["version"] + 1
+            # A vector of the old text (or of a less restricted row) must not survive the edit.
+            if row.get("embedding") is not None and (
+                row["content"] != obs.content
+                or obs.sensitivity > int(row["sensitivity"] or 0)
+                or dict(row["access_policy"] or {}) != obs.access_policy
+            ):
+                cur.execute(
+                    "UPDATE observations SET embedding = NULL "
+                    "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
+                    (db_tenant_id, branch, obs.observation_id),
+                )
             cur.execute(
                 """
                 UPDATE observations SET
@@ -11336,6 +11391,33 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         return [(_row_to_assertion(row) if collection == "assertions" else
                  _row_to_evidence(row, bytes(row["cid"]).hex())).to_dict() for row in rows]
 
+    def scoped_relation_ids(self, tenant_id: str, branch: str) -> set[str]:
+        """Branch relation ids for capture-time formation, without a tenant export."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._mental_model_connection(tenant_id) as conn:
+            with conn.cursor() as cur:
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    "SELECT id::text FROM relations WHERE tenant_id = %s AND branch = %s",
+                    (db_tenant_id, branch),
+                )
+                return {row[0] for row in cur.fetchall()}
+
+    def scoped_user_evidence(self, tenant_id: str, branch: str, user_id: str) -> list[dict[str, Any]]:
+        """Unerased user-actor evidence of one user, same row shape as the export."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._mental_model_connection(tenant_id) as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(
+                    "SELECT e.*, t.name AS tenant_name FROM evidence e "
+                    "JOIN tenants t ON t.id = e.tenant_id WHERE e.tenant_id = %s AND e.branch = %s "
+                    "AND e.user_id = %s AND e.actor = 'user' AND e.erased = false",
+                    (db_tenant_id, branch, _stable_uuid("user", user_id)),
+                )
+                rows = cur.fetchall()
+        return [_row_to_evidence(row, _bytes_to_cid(row["cid"])).to_dict() for row in rows]
+
     def knowledge_page_create(
         self,
         page_or_tenant: KnowledgePage | dict[str, Any] | str,
@@ -11472,6 +11554,15 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             f"KnowledgePage already exists at path '{kp.path}'"
                         )
                 new_version = current.version + 1
+                if row.get("embedding") is not None and (kp.title, kp.content_markdown) != (
+                    current.title, current.content_markdown
+                ):
+                    # The stored vector embeds the old title/content.
+                    cur.execute(
+                        "UPDATE knowledge_pages SET embedding = NULL "
+                        "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
+                        (db_tenant_id, branch, kp.page_id),
+                    )
                 cur.execute(
                     """
                     UPDATE knowledge_pages SET

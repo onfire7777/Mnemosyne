@@ -49201,23 +49201,19 @@ def gist_support_report(hits: Sequence[Hit]) -> dict[str, object]:
 def _is_gist_hit(hit: Hit) -> bool:
     metadata = hit.metadata if isinstance(hit.metadata, dict) else {}
     summary = metadata.get("summary")
-    lifecycle = metadata.get("lifecycle")
     source_type = str(metadata.get("source_type") or "")
     relation_predicate = str(metadata.get("predicate") or "").lower()
     summary_kind = (
         str(summary.get("kind") or "").lower() if isinstance(summary, dict) else ""
     )
-    lifecycle_tier = (
-        str(lifecycle.get("tier") or "").lower() if isinstance(lifecycle, dict) else ""
-    )
+    # The forgetter only relabels metadata['lifecycle'] and never rewrites content, so a
+    # lifecycle tier alone does not mean the text is a gist: the verbatim row stays answerable.
     confabulation_risk = (
         bool(metadata.get("confabulation_risk"))
         or (isinstance(summary, dict) and bool(summary.get("confabulation_risk")))
-        or (isinstance(lifecycle, dict) and bool(lifecycle.get("confabulation_risk")))
     )
     return (
         summary_kind in {"abstractive_gist", "statistical_trace"}
-        or lifecycle_tier in {"abstractive_gist", "statistical_trace"}
         or source_type in {"consolidation-summary", "statistical-trace"}
         or (hit.kind == "relation" and relation_predicate == "summary-derived-gist")
         or confabulation_risk
@@ -51321,11 +51317,20 @@ class _ProviderHttpError(ValueError):
         self.code = code
 
 
+class _ProviderUnavailableError(ValueError):
+    """Transport/config failure that affects every request; ValueError base keeps existing except clauses working."""
+
+    unavailable = True
+
+
 def _post_json(
     url: str, payload: dict[str, object], api_key: str | None, timeout: float,
     *, loopback_only: bool = False,
 ) -> dict[str, object]:
-    validated_url = _validate_http_provider_config(url, timeout, loopback_only=loopback_only)
+    try:
+        validated_url = _validate_http_provider_config(url, timeout, loopback_only=loopback_only)
+    except ValueError as exc:  # unresolvable host or bad config fails every call alike
+        raise _ProviderUnavailableError(str(exc)) from exc
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if api_key:
@@ -51344,7 +51349,7 @@ def _post_json(
             code=int(exc.code),
         ) from exc
     except urllib.error.URLError as exc:
-        raise ValueError(f"provider request failed: {exc.reason}") from exc
+        raise _ProviderUnavailableError(f"provider request failed: {exc.reason}") from exc
     try:
         parsed = json.loads(decoded)
     except json.JSONDecodeError as exc:
