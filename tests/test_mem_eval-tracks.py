@@ -129,3 +129,64 @@ def test_perf_bench_prompt_cells_report_ratio_and_profile():
     assert set(out["scaling_ratio"]) == {f"{e}/40/{s}" for e in ("local", "sqlite") for s in ("search", "prepare_context")}
     cell = out["cells"]["sqlite/40/search/250"]
     assert cell["p50_ms"] > 0 and cell["profile_top"] and "ncalls" in cell["profile_top"][0]
+
+
+def test_recall_server_logs_one_line_per_request_without_query_text(tmp_path, monkeypatch):
+    import importlib.util
+    import json
+    import socket
+    import sys
+    import tempfile
+    import threading
+    import types
+    from pathlib import Path
+
+    stub = types.ModuleType("runtime")
+    stub.AGENT, stub.ROOT, stub.STATE = "codex", Path("/nonexistent"), Path("/nonexistent")
+    stub.configure_retrieval = stub.invoke = stub.open_facade = None
+    monkeypatch.setitem(sys.modules, "runtime", stub)
+    path = Path(__file__).resolve().parents[1] / "integrations/codex/recall_server.py"
+    spec = importlib.util.spec_from_file_location("recall_server_log_under_test", path)
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+
+    def fake_execute(srv, tool, arguments, session_id, agent, deadline, connection=None):
+        if arguments.get("query") == "abandon":
+            raise server._ClientAbandoned()
+        if arguments.get("query") == "boom":
+            raise ValueError("private text")
+        return {"ok": True}, ("local" if tool == "search" else "provider")
+
+    monkeypatch.setattr(server, "_execute_recall", fake_execute)
+    secret = "sentinel private query about my dentist"
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mn-rl-") as sock_dir:
+        sock_path = Path(sock_dir) / "recall.sock"
+        srv = server.Server(str(sock_path), server.Handler)
+        srv.state_dir = tmp_path
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def rpc(payload):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(2.0)
+                    client.connect(str(sock_path))
+                    client.sendall((json.dumps(payload) + "\n").encode())
+                    return json.loads(client.makefile("rb").readline() or b"null")
+
+            assert rpc({"tool": "prepare_context", "arguments": {"query": secret}, "session_id": "s1"})["mode"] == "provider"
+            assert rpc({"tool": "search", "arguments": {"query": "abc"}})["mode"] == "local"
+            assert rpc({"tool": "search", "arguments": {"query": "boom"}}) == {"error": "ValueError"}
+            rpc({"tool": "search", "arguments": {"query": "abandon"}})
+            # A read-only state dir still serves the recall.
+            srv.state_dir = tmp_path / "missing"
+            assert rpc({"tool": "search", "arguments": {"query": "abc"}})["mode"] == "local"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    log = tmp_path / "recall-requests.jsonl"
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["mode"] for r in rows] == ["provider", "local", "error", "abandoned"]
+    assert rows[0]["query_chars"] == len(secret) and rows[2]["error"] == "ValueError"
+    assert all(r["seconds"] >= 0 and r["agent"] == "codex" for r in rows)
+    assert secret not in log.read_text() and "s1" not in log.read_text()
+    assert oct(log.stat().st_mode & 0o777) == "0o600"

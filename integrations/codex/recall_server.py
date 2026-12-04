@@ -303,9 +303,40 @@ def _handle_codex_user_prompt(server, payload, deadline, connection=None):
     return output, mode_box[0]
 
 
+def _log_request(server, tool, agent, mode, started, query_chars, error):
+    """Append one line per request to recall-requests.jsonl; never query text or session ids."""
+    try:
+        record = {
+            'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            # Known names only: a client-chosen string could carry private text.
+            'tool': tool if isinstance(tool, str) and (tool in READ_TOOLS or tool == CODEX_PROMPT_TOOL) else None,
+            'agent': agent if isinstance(agent, str) and agent in HOST_AGENTS else None,
+            'mode': mode,
+            'seconds': round(time.monotonic() - started, 4),
+            'query_chars': query_chars,
+            'error': error,
+        }
+        path = Path(getattr(server, 'state_dir', STATE)) / 'recall-requests.jsonl'
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps(record) + '\n')
+    except Exception:
+        pass  # A logging failure must never fail a recall.
+
+
+def _query_chars(request):
+    arguments = request.get('arguments') if isinstance(request.get('arguments'), dict) else {}
+    payload = request.get('payload') if isinstance(request.get('payload'), dict) else {}
+    text = arguments.get('query') or payload.get('prompt') or ''
+    return len(text) if isinstance(text, str) else 0
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         server = self.server
+        started = time.monotonic()
+        tool = agent = error_name = None
+        mode, query_chars = 'error', 0
         try:
             frame = self.rfile.readline(MAX_REQUEST + 1)
             if len(frame) > MAX_REQUEST:
@@ -321,6 +352,7 @@ class Handler(socketserver.StreamRequestHandler):
             request = json.loads(frame)
             tool = request.get('tool')
             agent = request.get('agent_id') or AGENT
+            query_chars = _query_chars(request) if isinstance(request, dict) else 0
             if agent not in HOST_AGENTS:
                 raise PermissionError('unknown host agent')
             default_deadline = getattr(server, 'default_embed_timeout', EMBED_TIMEOUT)
@@ -340,14 +372,17 @@ class Handler(socketserver.StreamRequestHandler):
                 raise PermissionError('recall server serves read tools only')
             reply = {'result': result, 'mode': mode}
         except _ClientAbandoned:
+            _log_request(server, tool, agent, 'abandoned', started, query_chars, None)
             return
         except Exception as error:  # the error type only: messages can carry private query text
-            reply = {'error': type(error).__name__}
+            mode, error_name = 'error', type(error).__name__
+            reply = {'error': error_name}
         try:
             self.wfile.write((json.dumps(reply, default=str) + '\n').encode())
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
-            pass  # Client timed out and closed the socket before the reply finished.
+            mode = 'abandoned'  # Client timed out and closed the socket before the reply finished.
+        _log_request(server, tool, agent, mode, started, query_chars, error_name)
 
 
 def exit_on_redeploy(server):
