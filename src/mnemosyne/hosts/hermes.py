@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 
 from mnemosyne.experience.receipts import digest
@@ -14,6 +15,9 @@ from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner
 from mnemosyne.storage import _atomic_write_bytes
 
+# Below Hermes's default external_prefetch_timeout (8 s): a later result has already been dropped by the host.
+# shortcut: fixed value, read the host's configured timeout if Hermes ever passes it to providers.
+_PREFETCH_DEADLINE_S = 6.0
 
 class HermesAdapter:
     def __init__(self, runtime=None, *, tenant_id=None, user_id=None):
@@ -97,14 +101,19 @@ class HermesAdapter:
         return ""
 
     def prefetch(self, query, *, session_id=""):
+        started = time.monotonic()  # includes time spent waiting on self._lock
         session = session_id or self.session_id
         with self._lock:
+            self._pending.pop(session, None)  # a receipt from an interrupted or earlier turn never carries over
             if self._shared_profile is not None and not self._shared_authorized:
                 return ""
             context = self.runtime.prepare_context(
                 self.tenant_id, self.user_id, session, query
             )
-            self._pending[session] = context["receipt_id"]
+            if time.monotonic() - started > _PREFETCH_DEADLINE_S:
+                return ""  # the host has given up on this call, so it must never be credited
+            if self._writable:
+                self._pending[session] = (context["receipt_id"], query)
             # This boundary explicitly marks returned memory as untrusted data.
             return json.dumps(
                 {
@@ -165,7 +174,9 @@ class HermesAdapter:
         with self._lock:
             if not self._writable or (self._shared_profile is not None and not self._shared_authorized):
                 return None
-            receipt = self._pending.get(session)
+            receipt, asked = self._pending.get(session) or (None, None)
+            if asked != user_content:
+                receipt = None  # only credit memory prepared for this exact turn
             observed = observe_completed_turn(
                 self.runtime,
                 self.tenant_id,

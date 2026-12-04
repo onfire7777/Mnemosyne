@@ -172,3 +172,38 @@ def test_residue_cleanup_counts_and_removes_stale_temp_copies(tmp_path):
         assert fresh.exists() and (tmp_path / "db.runtime.json").exists() and (tmp_path / "db.runtime.json.lock").exists()
     finally:
         engine.close()
+
+
+def _hermes():
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.hosts.hermes import HermesAdapter
+
+    runtime = LearningRuntime(LocalMemoryEngine())
+    return runtime, HermesAdapter(runtime, tenant_id="t", user_id="u")
+
+
+def test_hermes_late_or_mismatched_prefetch_is_never_credited(monkeypatch):
+    from mnemosyne.hosts import hermes
+
+    runtime, adapter = _hermes()
+    adapter.initialize("s")
+    monkeypatch.setattr(hermes, "_PREFETCH_DEADLINE_S", -1.0)  # every prefetch arrives after the host gave up
+    assert adapter.prefetch("compute value") == ""
+    late = adapter.sync_turn("compute value", "done")
+    assert runtime.episode("t", late["episode_id"])["receipt_ids"] == []
+    monkeypatch.setattr(hermes, "_PREFETCH_DEADLINE_S", 6.0)
+    assert adapter.prefetch("first question")
+    other = adapter.sync_turn("second question", "done")  # interrupted turn, then a prompt that skipped prefetch
+    assert runtime.episode("t", other["episode_id"])["receipt_ids"] == []
+    adapter.shutdown()
+
+
+def test_hermes_subagent_gets_memory_without_a_pending_receipt():
+    import json
+
+    _, adapter = _hermes()
+    adapter.initialize("s", agent_context="subagent")
+    assert json.loads(adapter.prefetch("compute value"))["context"]
+    assert adapter._pending == {}
+    adapter.shutdown()
