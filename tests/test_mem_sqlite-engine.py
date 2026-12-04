@@ -11,7 +11,7 @@ import pytest
 
 from mnemosyne.retrieval import HashingEmbeddingProvider
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence
+from mnemosyne.models import Assertion, Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
 
 TENANT = "tenant-mem-sqlite"
@@ -375,3 +375,133 @@ def test_unfiltered_source_update_triggers_are_replaced_on_open(tmp_path: Path) 
             assert " WHEN " in sql
     finally:
         reopened.close()
+
+
+_Q = "helios launch checklist topic1"
+_VARIANTS = [
+    dict(FILT),
+    {**FILT, "query_mode": "passages"},
+    {**FILT, "include_synthesized": True},
+    {**FILT, "_exclude_operational_evidence": True},
+]
+
+
+def _results(engine) -> list:
+    return [
+        (_sig(engine.vector_search(_Q, 12, f)), _sig(engine.lexical_search(_Q, 12, f)))
+        for f in _VARIANTS
+    ]
+
+
+def _caches(engine) -> list:
+    oracle = engine._scan_oracle(dict(FILT))
+    templates = oracle._candidate_templates(dict(FILT))
+    packed = [
+        (v[1], v[2], v[3]) for k, v in oracle._packed_dense_cache.items()
+        if k[0] == id(templates) and v[0] == "packed"
+    ]
+    return [[(t.id, t.kind, t.text, t.metadata) for t in templates], packed]
+
+
+def _assertion(cids, obj="helios", predicate="tracks") -> Assertion:
+    return Assertion(
+        tenant_id=TENANT, subject="user", predicate=predicate, object=obj, user_id=USER,
+        source_evidence_cids=list(cids), status="active", access_policy={"tenant": TENANT},
+    )
+
+
+def _write(engine, case: str, cids: list[str]) -> str | None:
+    if case == "evidence":
+        engine.append_evidence(_evidence("Fresh helios launch checklist topic1 addendum."))
+    elif case == "capture":
+        cid = engine.append_evidence(_evidence("I own the helios launch checklist topic1 now."))
+        engine.upsert_assertion(_assertion([cid]))
+    elif case == "summary":
+        engine.append_evidence(_evidence(
+            "Summary: helios launch checklist topic1 items.", metadata={
+                "summary": {"source_evidence_cids": cids[:2]}}))
+    elif case == "expiry":
+        engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id=USER, actor="user", source_type="chat",
+            content="Temporary helios launch checklist topic1 pass.", trust_tier=0,
+            access_policy={"tenant": TENANT, "expires_at": "2099-01-01T00:00:00+00:00"}))
+    elif case == "over_trust":
+        engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id=USER, actor="web", source_type="web",
+            content="Untrusted helios launch checklist topic1 claim.", trust_tier=4,
+            access_policy={"tenant": TENANT}))
+    elif case == "width":
+        engine.append_evidence(_evidence(
+            "Odd width helios launch checklist topic1.", embedding=[0.1, 0.2, 0.3]))
+    elif case == "tie":
+        engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id=USER, actor="user", source_type="note",
+            content=engine.get_evidence(TENANT, cids[1]).content, trust_tier=0,
+            access_policy={"tenant": TENANT}))
+    elif case == "precited":
+        return engine.append_evidence(_evidence("Precited helios launch checklist topic1 fact."))
+    elif case == "forget":
+        cid = engine.append_evidence(_evidence("Secret helios launch checklist topic1 detail."))
+        assert any("Secret helios" in t[2] for t in _caches(engine)[0])  # carried by insert
+        engine.forget(TENANT, cid)
+    return None
+
+
+@pytest.mark.parametrize(
+    "case", ["evidence", "capture", "summary", "expiry", "over_trust", "width", "tie",
+             "precited", "forget"],
+)
+def test_insert_only_delta_carries_templates_and_packed_buffer_byte_identically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    engine = _dense_engine(tmp_path)
+    cids = _seed(engine, 16)
+    engine.upsert_assertion(_assertion(cids[:1], obj="topic1 owner", predicate="owns"))
+    if case == "precited":
+        probe = LocalMemoryEngine()
+        future = probe.append_evidence(_evidence("Precited helios launch checklist topic1 fact."))
+        engine.upsert_assertion(_assertion([future], obj="precited fact", predicate="noted"))
+    _results(engine)  # warm every memo variant and its packed buffer
+    before = engine._scan_oracle(dict(FILT))
+    deadline_before = next(iter(before._candidate_memo.values()))[0]
+    scans = []
+    real = LocalMemoryEngine._candidate_hits_uncached
+
+    def counting(self, filt, **kwargs):
+        if kwargs.get("evidence_items") is None and kwargs.get("assertion_items") is None:
+            scans.append(filt)
+        return real(self, filt, **kwargs)
+
+    monkeypatch.setattr(LocalMemoryEngine, "_candidate_hits_uncached", counting)
+    packs = []
+    real_pack = SqliteEngine._packed_embedding_for_template
+    monkeypatch.setattr(
+        SqliteEngine, "_packed_embedding_for_template",
+        lambda self, *a, **kw: packs.append(a) or real_pack(self, *a, **kw),
+    )
+    _write(engine, case, cids)
+    patched = _results(engine)
+    if case not in {"precited", "forget", "width"}:
+        assert len(packs) <= 2 * len(_VARIANTS)  # only the new rows were packed
+    patched_caches = _caches(engine)
+    assert engine._scan_oracle(dict(FILT)) is not before
+    if case in {"precited", "forget"}:
+        assert scans  # an existing row's custody may flip, or an update happened: full rebuild
+    else:
+        assert scans == []
+    if case == "expiry":
+        oracle = engine._scan_oracle(dict(FILT))
+        deadlines = [d for d, _ in oracle._candidate_memo.values()]
+        assert deadline_before is None and all(d is not None for d in deadlines)
+    monkeypatch.setattr(LocalMemoryEngine, "_candidate_hits_uncached", real)
+    fresh = _dense_engine(tmp_path)
+    try:
+        assert patched == _results(fresh)
+        assert patched_caches == _caches(fresh)
+    finally:
+        fresh.close()
+        engine.close()
+    if case == "forget":
+        assert not any("Secret helios" in t[2] for t in patched_caches[0])
+    if case == "precited":
+        assert any(t[2] == "user noted precited fact" for t in patched_caches[0])

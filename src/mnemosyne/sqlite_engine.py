@@ -4561,10 +4561,12 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     p_rows_to_apply.append((item_id, pref, row["embedding"], rowid))
 
         if exclude_operational and extra_cited_cids:
+            applied = {key for key, ev, _blob, _rowid in ev_rows_to_apply if ev is not None}
             missing_cited = [
                 cid
                 for cid in extra_cited_cids
                 if oracle._evidence_key(tenant_id, branch, cid) not in oracle.evidence
+                and oracle._evidence_key(tenant_id, branch, cid) not in applied
             ]
             if missing_cited:
                 # A newly inserted/updated assertion cites an operational row we
@@ -4608,6 +4610,37 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     assertion.last_accessed.isoformat() if assertion.last_accessed else None,
                     int(assertion.access_count),
                 )
+
+        # Insert-only deltas (the common captured turn) carry the templates and
+        # packed buffer too, projecting only the new rows. Fail closed: any update,
+        # delete or preference change, or a new cid an existing row already cites
+        # (its custody could flip deny -> allow), takes the full rebuild.
+        new_ev_items: list[Evidence] = []
+        new_a_items: list[Assertion] = []
+        insert_only = not lifecycle_only and not p_rows_to_apply
+        if insert_only:
+            for key, ev, _blob, rowid in ev_rows_to_apply:
+                if ev is None:
+                    insert_only = key not in oracle.evidence
+                elif key in oracle.evidence or rowid is None or rowid <= entry["max_ev_rowid"]:
+                    insert_only = False
+                else:
+                    new_ev_items.append(ev)
+                if not insert_only:
+                    break
+        if insert_only:
+            for item_id, assertion, _blob, rowid in a_rows_to_apply:
+                if assertion is None:
+                    insert_only = item_id not in oracle.assertions
+                elif item_id in oracle.assertions or rowid is None or rowid <= entry["max_a_rowid"]:
+                    insert_only = False
+                else:
+                    new_a_items.append(assertion)
+                if not insert_only:
+                    break
+        if insert_only:
+            cited = self._oracle_cited_cids(oracle)
+            insert_only = not any(ev.cid in cited for ev in new_ev_items)
 
         # Copy into a fresh LocalMemoryEngine shell when rows actually change so
         # concurrent readers and identity-based invalidation tests never observe
@@ -4744,6 +4777,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         else:
                             updated_templates.append(tpl)
                     new_oracle._candidate_memo[memo_key] = (deadline, updated_templates)
+                    if memo_key in oracle._candidate_memo_filts:
+                        new_oracle._candidate_memo_filts[memo_key] = oracle._candidate_memo_filts[memo_key]
                     id_remap[id(old_templates)] = id(updated_templates)
                 for p_key, p_val in old_packed.items():
                     new_tid = id_remap.get(p_key[0])
@@ -4753,11 +4788,156 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     new_tid = id_remap.get(old_tid)
                     if new_tid is not None:
                         new_oracle._bm25_avgdl_cache[new_tid] = avgdl_val
+                if getattr(oracle, "_cited_cids", None) is not None:
+                    new_oracle._cited_cids = oracle._cited_cids
+            elif insert_only:
+                self._carry_inserted_templates(
+                    oracle, new_oracle, new_ev_items, new_a_items, next_blobs
+                )
             entry["oracle"] = new_oracle
             entry["raw_blobs"] = next_blobs
         entry["source_rev"] = current_rev
         entry["fp"] = fp
         return True
+
+    @staticmethod
+    def _oracle_cited_cids(oracle: LocalMemoryEngine) -> set[str]:
+        """Every evidence cid an oracle row cites (lazily built, carried on carries)."""
+        cited = getattr(oracle, "_cited_cids", None)
+        if cited is None:
+            from mnemosyne.retrieval import derived_source_cids
+
+            cited = set()
+            for item in (*oracle.assertions.values(), *oracle.preferences.values()):
+                cited.update(item.source_evidence_cids or ())
+            for ev in oracle.evidence.values():
+                cited.update(derived_source_cids(ev)[0])
+            for store in (oracle.observations, oracle.knowledge_pages):
+                for row in (store or {}).values():
+                    cited.update(row.get("source_evidence_cids") or ())
+            oracle._cited_cids = cited
+        return cited
+
+    def _carry_inserted_templates(
+        self,
+        oracle: LocalMemoryEngine,
+        new_oracle: LocalMemoryEngine,
+        new_ev: list[Evidence],
+        new_a: list[Assertion],
+        raw_blobs: dict[str, bytes | None],
+    ) -> None:
+        """Splice the projected new rows into each memoized template list and packed
+        buffer at the positions a full scan would give them (evidence, then
+        assertions, then the rest), so results stay byte-identical."""
+        from bisect import bisect_left
+
+        from mnemosyne.retrieval import derived_source_cids, evidence_expiry_deadline
+
+        cited = set(self._oracle_cited_cids(oracle))
+        for item in new_a:
+            cited.update(item.source_evidence_cids or ())
+        for ev in new_ev:
+            cited.update(derived_source_cids(ev)[0])
+        new_oracle._cited_cids = cited
+        now = utc_now()
+        new_deadline: datetime | None = None
+        for record in (*new_ev, *new_a):
+            candidate = evidence_expiry_deadline(record.access_policy, getattr(record, "metadata", None))
+            if candidate is not None and candidate > now and (new_deadline is None or candidate < new_deadline):
+                new_deadline = candidate
+        embed_on_read = bool(self.adapters.embed_missing_on_read)
+        embedder_id = id(self.adapters.embedding) if embed_on_read else 0
+        old_packed = getattr(oracle, "_packed_dense_cache", None) or {}
+        with oracle._candidate_memo_lock:
+            old_memo_items = list(oracle._candidate_memo.items())
+        built: list[tuple[Any, ...]] = []
+        for memo_key, (deadline, old_templates) in old_memo_items:
+            filt = oracle._candidate_memo_filts.get(memo_key)
+            if filt is None or (deadline is not None and now >= deadline):
+                continue
+            projected = new_oracle._candidate_hits_uncached(
+                filt, evidence_items=new_ev, assertion_items=new_a, include_preferences=False
+            )
+            ev_hits = [hit for hit in projected if hit.kind == "evidence"]
+            a_hits = [hit for hit in projected if hit.kind == "assertion"]
+            n_ev = sum(1 for tpl in old_templates if tpl.kind == "evidence")
+            a_end = n_ev + sum(1 for tpl in old_templates if tpl.kind == "assertion")
+            templates = [
+                *old_templates[:n_ev], *ev_hits, *old_templates[n_ev:a_end], *a_hits,
+                *old_templates[a_end:],
+            ]
+            if new_deadline is not None and (deadline is None or new_deadline < deadline):
+                deadline = new_deadline
+            new_key = new_oracle._candidate_memo_key(filt)
+            new_oracle._candidate_memo[new_key] = (deadline, templates)
+            new_oracle._candidate_memo_filts[new_key] = filt
+            # shortcut: one copy of the whole packed buffer per carried entry; a segmented
+            # buffer is the upgrade if this shows up at 100k+ rows.
+            for p_key, p_val in old_packed.items():
+                if (
+                    p_key[0] != id(old_templates)
+                    or p_val[0] != "packed"
+                    or p_key[2] != embed_on_read
+                    or p_key[3] != embedder_id
+                ):
+                    continue
+                step = p_key[1] * 8
+                inserted: list[list[tuple[int, bytes, bool]]] = [[], []]
+                ok = True
+                for part, (offset, hits) in enumerate(((n_ev, ev_hits), (a_end + len(ev_hits), a_hits))):
+                    for pos, hit in enumerate(hits):
+                        chunk, stored = self._packed_embedding_for_template(
+                            hit, filt, oracle=new_oracle, raw_blobs=raw_blobs
+                        )
+                        if chunk is None:
+                            continue
+                        if len(chunk) != step:
+                            ok = False
+                            break
+                        inserted[part].append((offset + pos, chunk, stored))
+                if not ok:
+                    continue
+                _, indices, stored_flags, rows_bytes, _mask, chunks = p_val
+                cut_ev = bisect_left(indices, n_ev)
+                cut_a = bisect_left(indices, a_end)
+                shift_a, shift_rest = len(ev_hits), len(ev_hits) + len(a_hits)
+                ins_ev, ins_a = inserted
+                new_indices = [
+                    *indices[:cut_ev],
+                    *(i for i, _, _ in ins_ev),
+                    *(i + shift_a for i in indices[cut_ev:cut_a]),
+                    *(i for i, _, _ in ins_a),
+                    *(i + shift_rest for i in indices[cut_a:]),
+                ]
+                new_stored = [
+                    *stored_flags[:cut_ev], *(s for _, _, s in ins_ev),
+                    *stored_flags[cut_ev:cut_a], *(s for _, _, s in ins_a), *stored_flags[cut_a:],
+                ]
+                new_chunks = None
+                if chunks is not None and all(s for _, _, s in (*ins_ev, *ins_a)):
+                    new_chunks = [
+                        *chunks[:cut_ev], *(c for _, c, _ in ins_ev),
+                        *chunks[cut_ev:cut_a], *(c for _, c, _ in ins_a), *chunks[cut_a:],
+                    ]
+                shared = next(
+                    (b for b in built if new_chunks is not None and b[5] == new_chunks), None
+                )
+                if shared is not None:
+                    new_rows, new_mask = shared[3], shared[4]
+                else:
+                    new_rows = b"".join(
+                        (
+                            rows_bytes[: cut_ev * step],
+                            *(c for _, c, _ in ins_ev),
+                            rows_bytes[cut_ev * step : cut_a * step],
+                            *(c for _, c, _ in ins_a),
+                            rows_bytes[cut_a * step :],
+                        )
+                    )
+                    new_mask = b"\x01" * len(new_indices)
+                packed = ("packed", new_indices, new_stored, new_rows, new_mask, new_chunks)
+                built.append(packed)
+                new_oracle._packed_dense_cache[(id(templates), *p_key[1:])] = packed
 
     def _hydrate_scan_oracle(
         self, filt: dict[str, Any]

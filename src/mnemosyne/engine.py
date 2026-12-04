@@ -1849,6 +1849,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self._candidate_memo_inflight: dict[
             tuple[Any, ...], tuple[threading.Event, int]
         ] = {}
+        # The filter behind each memo key, so SqliteEngine can project only new rows.
+        self._candidate_memo_filts: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._claim_store_writer()
         try:
             if self.store_path and self.store_path.exists():
@@ -3439,6 +3441,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 ) = persistence
                 self._passage_bm25_index = None
                 self._candidate_memo.clear()
+                self._candidate_memo_filts.clear()
                 self._relation_security_memo.clear()
                 self._relation_verdict_memo.clear()
                 self._security_row_memo.clear()
@@ -8024,24 +8027,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         """Local CPU channels need no worker handoff for a single candidate batch."""
         return len(self._evidence_items) + len(self._assertion_items) + len(self._relation_items) <= width
 
-    def _candidate_templates(self, filt: dict[str, Any]) -> list[Hit]:
-        """``_candidate_hits`` without the per-hit clones - the memoized candidates themselves.
-
-        Read-only: a channel that scores every candidate clones (``_clone_candidate_hit``) only
-        the hits it keeps, instead of cloning the whole candidate list on every query. The
-        hits it returns are exactly the clones ``_candidate_hits`` would have produced.
-        """
-        if self._overlays:
-            overlay = self._overlays.get(filt.get("branch", "main"))
-            if overlay is not None:
-                templates = self._overlay_candidate_templates(filt, overlay)
-                if templates is not None:
-                    return templates
-        if not _candidate_memo_enabled():
-            return self._candidate_hits_uncached(filt)
+    def _candidate_memo_key(self, filt: dict[str, Any]) -> tuple[Any, ...]:
         obs_store = getattr(self, "observations", None)
         kp_store = getattr(self, "knowledge_pages", None)
-        key = (
+        return (
             filt.get("tenant_id"),
             filt.get("branch", "main"),
             self._store_version,
@@ -8058,6 +8047,23 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             # reprs of equal contexts only cost a miss, never a wrong hit.
             _candidate_context_key(filt),
         )
+
+    def _candidate_templates(self, filt: dict[str, Any]) -> list[Hit]:
+        """``_candidate_hits`` without the per-hit clones - the memoized candidates themselves.
+
+        Read-only: a channel that scores every candidate clones (``_clone_candidate_hit``) only
+        the hits it keeps, instead of cloning the whole candidate list on every query. The
+        hits it returns are exactly the clones ``_candidate_hits`` would have produced.
+        """
+        if self._overlays:
+            overlay = self._overlays.get(filt.get("branch", "main"))
+            if overlay is not None:
+                templates = self._overlay_candidate_templates(filt, overlay)
+                if templates is not None:
+                    return templates
+        if not _candidate_memo_enabled():
+            return self._candidate_hits_uncached(filt)
+        key = self._candidate_memo_key(filt)
         now = utc_now()
         cached: list[Hit] | None = None
         tid = threading.get_ident()
@@ -8073,6 +8079,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         # the scan's read decisions changed with NO write, so
                         # the entry is stale despite the unchanged version key.
                         del self._candidate_memo[key]
+                        self._candidate_memo_filts.pop(key, None)
                         cached = None
                     else:
                         self._candidate_memo.move_to_end(key)
@@ -8099,9 +8106,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
                 with self._candidate_memo_lock:
                     self._candidate_memo[key] = (deadline, cached)
+                    self._candidate_memo_filts[key] = dict(filt)
                     self._candidate_memo.move_to_end(key)
                     while len(self._candidate_memo) > _CANDIDATE_MEMO_SIZE:
-                        self._candidate_memo.popitem(last=False)
+                        evicted, _ = self._candidate_memo.popitem(last=False)
+                        self._candidate_memo_filts.pop(evicted, None)
             finally:
                 if owner_event is not None:
                     with self._candidate_memo_lock:
