@@ -25,6 +25,7 @@ from mnemosyne.access_policy import expiry_deadline, may_read_item, merge_access
 from mnemosyne.cid_lists import CidList, evidence_caching_safe, evidence_epoch, intern_cids
 from mnemosyne.command_line import split_command
 from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.evidence_redaction import redact_secrets
 from mnemosyne.gate import (
     Candidate,
     GateResult,
@@ -5929,7 +5930,7 @@ def _provider_safe_key(key: str) -> bool:
 
 def _redact_provider_string(value: str) -> str:
     redacted = redact_pii_text(value[:_PROVIDER_GIST_MAX_CHARS])
-    return _SECRET_VALUE_RE.sub("[secret-omitted]", redacted)
+    return redact_secrets(_SECRET_VALUE_RE.sub("[secret-omitted]", redacted))[0]
 
 
 def _provider_proposal_identity(

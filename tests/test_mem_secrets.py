@@ -111,3 +111,12 @@ def test_privacy_backfill_scan_tags_stored_credentials_and_apply_clears_them():
     after = _privacy_backfill_scan(engine, tenant_id="t", branch="main", pii_sensitivity=3,
                                    include_clean=False)
     assert after["ok"] is True and engine.get_evidence("t", cid).sensitivity == 3
+
+
+def test_derivation_deny_guards_use_shared_detector():
+    from mnemosyne.consolidation import _redact_provider_string
+    from mnemosyne.project_observations import _secret_value
+
+    key = _token(28)  # shorter than consolidation's own 32+ base64 rule
+    assert _secret_value(f"the token is {key}") and not _secret_value("the token is expired")
+    assert key not in _redact_provider_string(f"export FOO_TOKEN={key}")
