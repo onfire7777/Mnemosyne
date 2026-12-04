@@ -106,6 +106,26 @@ def test_plain_language_restatement_is_served_above_and_labels_the_earlier(backe
     assert not any("earlier_statement_of" in h["metadata"] for h in past)
 
 
+def test_less_trusted_restatement_does_not_demote_a_trusted_statement():
+    from datetime import datetime, timedelta, timezone
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.models import Evidence
+
+    tools = MemoryTools(LocalMemoryEngine())
+    base = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    for day, tier, text in [(0, 0, "My manager at work is Dana Whitfield."),
+                            (40, 2, "I got moved to a new team, so my manager is now Priya Raman.")]:
+        tools.engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text, trust_tier=tier,
+            created_at=base + timedelta(days=day), access_policy={"tenant": "t"},
+        ))
+    hits = tools.search("t", "Who is my manager?", user_id="u", lean=True,
+                        evaluated_at=(base + timedelta(days=60)).isoformat())["hits"]
+    assert hits and not any("earlier_statement_of" in h["metadata"] for h in hits)
+
+
 def test_additive_statement_is_not_tagged_as_a_replacement():
     from mnemosyne.engine import LocalMemoryEngine
 
@@ -246,6 +266,8 @@ def test_possessive_identifier_and_moved_city_form_clean_facts(sentence, predica
 @pytest.mark.parametrize("sentence", [
     "My coffee is cold.", "My day was terrible.", "My flight is delayed.", "My answer is no.",
     "My answer is No.", "My problem is the build keeps failing.", "My plan is to call Orla tomorrow.",
+    "My flight is at 5 PM.", "My car is in the shop until Friday.",
+    "My password is Hunter2.", "My PIN is 4821.", "My SSN is 123-45-6789.",
 ])
 def test_transient_possessive_statements_form_no_fact(sentence):
     from mnemosyne.engine import LocalMemoryEngine

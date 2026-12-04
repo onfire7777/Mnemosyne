@@ -248,7 +248,11 @@ def _make_tools(backend: str, store: Path, postgres_dsn: str | None):
         from mnemosyne.sqlite_engine import SqliteEngine
         return MemoryTools(SqliteEngine(store))
     if backend == "postgres":
+        import os
+
         from mnemosyne.postgres_engine import PostgresEngine
+        # Same fallback as the quality gate, which calls this with args.postgres_dsn (may be None).
+        postgres_dsn = postgres_dsn or os.environ.get("MNEMOSYNE_POSTGRES_DSN")
         if not postgres_dsn:
             raise SystemExit("--backend postgres requires --postgres-dsn")
         return MemoryTools(PostgresEngine(postgres_dsn))
