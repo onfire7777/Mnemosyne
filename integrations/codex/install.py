@@ -377,6 +377,42 @@ def update_claude_hooks(settings_path: Path, hook_path: Path, backup_dir: Path) 
     return _atomic_write_bytes(settings_path.parent, settings_path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
+def _store_owners(store: Path, tenant: str) -> set[str]:
+    """Owner IDs already in the host's SQLite tenant (its claimed profile owner, else its evidence users)."""
+    import sqlite3
+    from contextlib import closing
+
+    from mnemosyne.journal import safe_tenant_filename
+
+    path = store / safe_tenant_filename(tenant, ".db")
+    if not path.is_file():
+        return set()
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'shared_profile_owner'").fetchone()
+        if row:
+            return {row[0]}
+        # An unclaimed store files provider proposals under the 'system' actor and user (bound_proposal_owner).
+        return {value for (value,) in conn.execute(
+            "SELECT DISTINCT user_id FROM evidence WHERE user_id <> '' AND NOT (user_id = 'system' AND actor = 'system')")}
+
+
+def resolve_owner(destination: Path, store: Path, tenant: str, user: str | None = None) -> str:
+    """The host's memory owner: --user, the installed owner.json, the store's one owner, then MNEMOSYNE_USER."""
+    owners = _store_owners(store, tenant)
+    if user is None and (destination / "owner.json").is_file():
+        user = json.loads((destination / "owner.json").read_text())["user"]
+    if user is None and len(owners) == 1:
+        user = next(iter(owners))
+    if user is None and not owners:
+        user = os.environ.get("MNEMOSYNE_USER")
+    if not user:
+        raise ValueError(f"{store} holds memories of {len(owners)} owners; pass --user <id>" if owners
+                         else "no memory owner configured; pass --user <id>")
+    if owners and user not in owners:
+        raise ValueError(f"{store} tenant {tenant!r} belongs to {', '.join(sorted(owners))}, not {user!r}")
+    return user
+
+
 def _retained_embedding_config(config_path, *, model, dims, socket_path):
     """Resolve the exact configured provider before modifying any installed files."""
     config = runpy.run_path(str(config_path))
@@ -428,6 +464,7 @@ def install(
     branch="ALL",
     embedding_socket=None,
     reembed_provider=None,
+    user=None,
 ):
     destination, backup = Path(destination), Path(backup)
     if not (destination / "reader.json").is_file():
@@ -468,10 +505,15 @@ def install(
         local_preset = {"model": retained["MODEL"], "dims": retained["DIMENSIONS"]}
         service_socket = Path(retained["SOCKET"])
 
+    owner = resolve_owner(destination, Path(store_path or (destination.parent / "codex-memory")), tenant_id, user)
     backup.mkdir(parents=True, mode=0o700, exist_ok=False)
     if (destination / "active-release.json").exists():
         shutil.copy2(destination / "active-release.json", backup / "active-release.json")
     manifest = {"installed_at": datetime.now(UTC).isoformat(), "files": {}}
+    if (destination / "owner.json").exists():
+        shutil.copy2(destination / "owner.json", backup / "owner.json")
+    manifest["owner"] = _atomic_write_bytes(destination, destination / "owner.json", json.dumps(
+        {"tenant": tenant_id, "user": owner}).encode("utf-8"), mode=0o600)
     for source, name in FILES.items():
         path = destination / name
         if path.exists():
@@ -653,6 +695,7 @@ if __name__ == "__main__":
     parser.add_argument("--tenant", type=str, default="personal")
     parser.add_argument("--branch", type=str, default="ALL")
     parser.add_argument("--embedding-socket", type=Path, default=None)
+    parser.add_argument("--user", help="memory owner ID (default: the installed or the store's single owner)")
     args = parser.parse_args()
     print(
         json.dumps(
@@ -680,6 +723,7 @@ if __name__ == "__main__":
                 tenant_id=args.tenant,
                 branch=args.branch,
                 embedding_socket=args.embedding_socket,
+                user=args.user,
             ),
             indent=2,
         )

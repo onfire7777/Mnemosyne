@@ -12,6 +12,14 @@ Update a configured installation with:
 .venv/bin/python integrations/codex/install.py --backup /private/path/to/new-backup
 ```
 
+The installer records the memory owner in `owner.json` (mode 0600), which the
+runtime, recall server and hooks read; `MNEMOSYNE_USER` and `MNEMOSYNE_TENANT`
+override it. On an update it keeps the installed owner or takes the store's
+single owner. Pass `--user <id>` for a new host or a store with several owners;
+there is no default owner. For a new machine, prefer `mneme profile connect
+claude-code --hooks` and `mneme profile connect codex --hooks`, which need none
+of this host's configuration.
+
 The installer atomically replaces each script and writes content hashes into the
 backup directory. Stop the maintenance LaunchAgent during deployment and start
 it afterward. Existing stdio processes must reconnect to load package changes.

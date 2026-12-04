@@ -117,6 +117,7 @@ def _isolate_mnemosyne_env(monkeypatch: pytest.MonkeyPatch) -> None:
             if key in {"MNEMOSYNE_POSTGRES_DSN", "MNEMOSYNE_E2E_LIVE_PG", "MNEMOSYNE_E2E_LIVE_SOCKET"}:
                 continue
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MNEMOSYNE_USER", "jake")  # the legacy host has no default owner
 
 
 # =============================================================================

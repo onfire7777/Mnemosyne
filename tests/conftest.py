@@ -11,6 +11,8 @@ import pytest
 os.environ["TZ"] = "UTC"
 if hasattr(time, "tzset"):
     time.tzset()
+# The legacy host now refuses to guess its owner; its tests were written against the former default.
+os.environ.setdefault("MNEMOSYNE_USER", "jake")
 
 if sys.platform == "win32":
     _MODE_BITS = "asserts POSIX permission bits, which NTFS does not keep"

@@ -7,12 +7,14 @@ import asyncio
 import importlib.util
 import json
 import os
+import shlex
 import sys
 import threading
 import time
 from pathlib import Path
 
-from mnemosyne.client_catalog import CLIENTS, client_recipe, install_client, registered_agent, registrations
+from mnemosyne.client_catalog import (CLIENTS, HOOK_CLIENTS, client_recipe, hook_settings_path, install_client,
+                                      registered_agent, registrations, update_hooks)
 from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner, default_profile_path, initialize_profile
 from mnemosyne.storage import _atomic_write_bytes
@@ -48,6 +50,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     connect.add_argument("--config", type=Path, help="Target settings file for a particular account")
     connect.add_argument("--name", default="mnemosyne", help="Registration name in this client")
     connect.add_argument("--agent", help="Provenance label for this specific client/account")
+    connect.add_argument("--hooks", action="store_true",
+                         help="Also install automatic recall and capture hooks (claude-code, codex)")
+    disconnect = sub.add_parser("disconnect", help="Remove this profile's automatic memory hooks from a client")
+    disconnect.add_argument("client", choices=HOOK_CLIENTS)
+    hook = sub.add_parser("hook", help="Run one client lifecycle hook (payload on stdin); installed by connect --hooks")
+    hook.add_argument("client", choices=HOOK_CLIENTS)
+    hook.add_argument("--agent", required=True)
+    hook.add_argument("--report-use", dest="report", action="store_const", const="MemoryUse")
+    hook.add_argument("--report-capabilities", dest="report", action="store_const", const="HostCapabilities")
     serve = sub.add_parser("serve", help="Run the local owner-scoped MCP server on stdio")
     serve.add_argument("--agent", required=True)
     call = sub.add_parser("call", help="Call a profile tool with a JSON argument object on stdin")
@@ -70,7 +81,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     embeddings.add_argument("--model", default=DEFAULT_EMBEDDING_MODEL, help="fastembed text embedding model")
     embeddings.add_argument("--yes", action="store_true",
                             help="Consent to the one model download and a re-embed of every memory")
-    for child in (init, show, clients, connect, serve, call, doctor, maintain, host, config, embeddings):
+    for child in (init, show, clients, connect, disconnect, hook, serve, call, doctor, maintain, host, config,
+                  embeddings):
         child.add_argument("--profile", type=Path, help="Path to the shared profile file")
 
 
@@ -108,6 +120,11 @@ def launcher(path: Path, agent: str) -> tuple[str, list[str]]:
     # -P: clients start servers in the session's project, whose files must not shadow imports.
     return os.path.abspath(sys.executable), ["-P", "-m", "mnemosyne.profile_cli", "serve",
                                              "--profile", str(path.resolve()), "--agent", agent]
+
+
+def _hook_command(path: Path, client: str, agent: str) -> str:
+    executable, argv = launcher(path, agent)
+    return shlex.join([executable, *argv[:3], "hook", client, *argv[4:]])
 
 
 async def _doctor(path: Path) -> dict:
@@ -201,6 +218,10 @@ def _hermes_health(profile_path: Path) -> list[dict]:
 def _run(args: argparse.Namespace) -> dict | None:
     path = (args.profile or default_profile_path()).expanduser().resolve()
     command = args.profile_command
+    if command == "hook":
+        from mnemosyne.hosts.profile_hooks import run as run_hook
+
+        return run_hook(args.client, path, args.agent, args.report)  # fails open: a hook never blocks the client
     if command == "clients":
         from mnemosyne.client_catalog import REMOTE_CLIENTS
 
@@ -209,7 +230,7 @@ def _run(args: argparse.Namespace) -> dict | None:
     if command == "connect" and args.url:
         from mnemosyne.client_catalog import install_remote_client, remote_client_recipe
 
-        if args.profile or args.agent:
+        if args.profile or args.agent or args.hooks:
             raise ValueError("The HTTPS endpoint and OAuth sign-in select the remote owner and client.")
         recipe = remote_client_recipe(args.client, args.url, name=args.name)
         if recipe["method"] == "interactive":
@@ -227,6 +248,11 @@ def _run(args: argparse.Namespace) -> dict | None:
         return {"profile": str(path), **profile.as_dict(), "retrieval": _retrieval(profile)}
     if command == "connect" and args.client not in CLIENTS:
         raise ValueError("Choose a local client from 'mneme profile clients' or use --url for a remote client")
+    if command == "connect" and args.hooks and (args.client not in HOOK_CLIENTS or args.config):
+        raise ValueError("--hooks supports claude-code and codex at their default settings; for another account "
+                         "set CLAUDE_CONFIG_DIR or CODEX_HOME instead of --config")
+    if command == "disconnect":
+        return {**update_hooks(args.client, path, None), "profile": str(path)}
     profile = SharedProfile.load(path)
     if command == "show":
         from mnemosyne.commitment_memory import default_source_timezone
@@ -262,12 +288,22 @@ def _run(args: argparse.Namespace) -> dict | None:
             if config == path:
                 raise ValueError("--config must be the client settings file, separate from --profile")
             recipe["path"] = str(config)
+        if args.hooks:
+            from mnemosyne.hosts import profile_hooks
+
+            if args.client == "claude-code":
+                profile_hooks._claude_hook()  # fail before writing anything when the hook is not shipped
+            hook_command = _hook_command(path, args.client, agent)
+            recipe["hooks"] = {"path": str(hook_settings_path(args.client)), "command": hook_command,
+                               "events": profile_hooks.EVENTS}
         if args.preview:
             return recipe
         if importlib.util.find_spec("mcp") is None:
             raise ValueError("Install the MCP transport before connecting a local client: "
                              "uv sync --locked --extra mcp (add --extra native when cargo is installed)")
         installed = install_client(args.client, executable, argv, name=args.name, path=args.config)
+        if args.hooks:
+            installed.update(update_hooks(args.client, path, hook_command))
         return {**installed, "profile": str(path), "agent": agent}
     if command == "doctor":
         from mnemosyne import capability
