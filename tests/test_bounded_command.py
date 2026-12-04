@@ -122,7 +122,7 @@ def test_posix_spawn_contract_matches_main(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert run_bounded_command is bounded_command._run_posix_bounded_command
     assert result.stdout == b"ok\n"
-    assert set(seen) == {"stdin", "stdout", "stderr"}
+    assert set(seen) == {"stdin", "stdout", "stderr", "start_new_session"}
 
 
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])

@@ -1,13 +1,20 @@
 """Model-backed write worker: transient failures never lose source coverage."""
 
 import json
+import os
+import subprocess
+import time
 from collections import Counter
 from types import SimpleNamespace
+
+import pytest
 
 from mnemosyne.experience.integration import configure_learning
 from mnemosyne.experience.runtime import LearningRuntime
 from mnemosyne.hosts import project_memory
+from mnemosyne.providers.bounded_command import run_bounded_command
 from tests.e2e_mnemosyne.harness import create_sqlite_engine
+from tests.test_bounded_command import _assert_exited, _python
 
 _CHECKS = ('entailed', 'preserves_negation', 'preserves_time', 'preserves_attribution', 'no_added_detail')
 
@@ -140,3 +147,51 @@ def test_growing_coverage_cursor_never_exceeds_provider_budget_or_dead_letters(t
     report = _drain(runtime, tmp_path / 'pm.json', monkeypatch, ticks=80)
     assert report['provider_pending'] == 0 and report['provider_dead'] == 0
     assert sizes and max(sizes) <= 16384
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group path")
+def test_posix_timeout_kills_grandchild(tmp_path):
+    pid_file = tmp_path / 'grandchild.pid'
+    code = ("import pathlib, subprocess, sys, time; "
+            "child=subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid)); time.sleep(30)")
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_bounded_command(_python(code), b'', timeout_seconds=2, max_stdout_bytes=128)
+    _assert_exited(pid_file)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group path")
+def test_posix_leader_answer_is_returned_while_helper_holds_stdout(tmp_path):
+    pid_file = tmp_path / 'pipe-holder.pid'
+    code = ("import pathlib, subprocess, sys; "
+            "child=subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid)); print('{{\"ok\": 1}}')")
+    started = time.monotonic()
+    result = run_bounded_command(_python(code), b'', timeout_seconds=10, max_stdout_bytes=128)
+    assert time.monotonic() - started < 5
+    assert result.returncode == 0 and result.stdout == b'{"ok": 1}\n'
+    _assert_exited(pid_file)
+
+
+def test_command_adapters_reject_oversized_output_and_keep_error_messages(tmp_path):
+    from mnemosyne.consolidation import _run_json_command_raw
+    from mnemosyne.retrieval import CommandMediaEmbeddingProvider, _run_json_command
+
+    flood = _python("import sys; sys.stdout.write('x' * (2 * 1024 * 1024))")
+    with pytest.raises(ValueError, match='exceeded 1 MiB'):
+        _run_json_command_raw(flood, {}, timeout_seconds=10, provider_name='summarizer')
+    with pytest.raises(ValueError, match='exceeded 1 MiB'):
+        _run_json_command(flood, {}, timeout_seconds=10, role='reranker')
+    with pytest.raises(ValueError, match='exceeded 1 MiB'):
+        CommandMediaEmbeddingProvider(flood).embed_media(b'x', media_type='image/png', modality='image')
+    failing = _python("import sys; sys.stderr.write('boom'); raise SystemExit(3)")
+    with pytest.raises(ValueError, match='summarizer failed: boom'):
+        _run_json_command_raw(failing, {}, timeout_seconds=10, provider_name='summarizer')
+    with pytest.raises(ValueError, match='reranker command failed: boom'):
+        _run_json_command(failing, {}, timeout_seconds=10, role='reranker')
+    with pytest.raises(TimeoutError, match='summarizer timed out'):
+        _run_json_command_raw(_python('import time; time.sleep(5)'), {}, timeout_seconds=0.5,
+                              provider_name='summarizer')
+    echo = _python("import json, sys; json.dump({'ok': json.load(sys.stdin)['v']}, sys.stdout)")
+    assert _run_json_command_raw(echo, {'v': 1}, timeout_seconds=10, provider_name='summarizer') == {'ok': 1}
+    assert _run_json_command(echo, {'v': 2}, timeout_seconds=10, role='reranker') == {'ok': 2}
