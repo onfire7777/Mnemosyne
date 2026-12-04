@@ -54,7 +54,11 @@ The result contains `answer`, `abstained`, `claims`, `hops`, and `reader`.
 Each claim has `evidence_cids`, exact `spans`, and a `derivation` identifying a
 quotation or a deterministic synthesis operation. Span offsets index Unicode
 code points in the source string; `slice_sha256` hashes the cited substring's
-UTF-8 bytes. Raw evidence bodies and private read-context fields are not returned
+UTF-8 bytes. Each `reflect` claim also has `evidence_dates` (the recorded ISO day
+of each cited record) and, when a cited record has since been replaced by a
+newer one the caller can read, `superseded_by` with the newer record's CIDs. The
+claim is flagged, not dropped, because a question about the past may need the
+older record. Mental-model answers keep their original claim keys. Raw evidence bodies and private read-context fields are not returned
 in the trace. Retrieval, reader, or replay failures produce an abstention;
 an invalid provider configuration is an explicit configuration error.
 

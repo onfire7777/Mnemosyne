@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from mnemosyne.answering import (
     AnswerReadContext,
     AnswerRequest,
@@ -149,3 +151,44 @@ def test_reflect_without_a_configured_reader_returns_a_dated_evidence_pack(monke
     assert [item["id"] for item in pack["items"]] == [visits[1], visits[2], visits[0]]
     assert "Other user" not in pack["text"]
     assert set(pack["citation_map"].values()) == set(visits)
+
+
+class QuoteEveryRowReader:
+    disclosure = {"query_decomposer": {"model": "test"}, "grounded_reader": {"model": "test"}}
+
+    def decompose(self, payload):
+        return ExtractiveQueryDecomposer().decompose(payload)
+
+    def read(self, payload):
+        return {"claims": [{"spans": [{"cid": row["cid"], "quote": row["content"]}]}
+                           for row in payload["evidence"]], "unresolved": False}
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_reflect_flags_claims_citing_a_superseded_row(kind, tmp_path):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path / "memory")
+    cids = []
+    for day, text in enumerate(("I live in Paris.", "I moved to Berlin.")):
+        cid = engine.append_evidence(Evidence(
+            tenant_id="t", user_id="alice", actor="user", source_type="chat", content=text,
+            created_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=day), trust_tier=1,
+            document_segment_id=sha256(text.encode()).hexdigest(),
+            access_policy={"tenant": "t", "allow_principals": ["alice"]},
+        ))
+        project_direct_user_memory(engine, "t", cid)
+        cids.append(cid)
+    old, new = cids
+    tools = MemoryTools(engine, grounded_provider_factory=QuoteEveryRowReader)
+    result = tools.reflect("t", "Where do I live?", user_id="alice", hierarchy_first=False)
+    by_cid = {claim["evidence_cids"][0]: claim for claim in result["claims"]}
+    assert by_cid[old]["superseded_by"] == [new]
+    assert by_cid[old]["evidence_dates"] == {old: "2026-01-01"}
+    assert "superseded_by" not in by_cid[new]
+    engine.close()

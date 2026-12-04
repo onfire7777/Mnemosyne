@@ -2071,7 +2071,9 @@ class MemoryTools:
             {"query_decomposer"}, {"query_decomposer", "grounded_reader"},
         ):
             disclosure = {}
-        return public_grounded_answer(result, disclosure, include_derivation=True)
+        return public_grounded_answer(
+            result, disclosure, include_derivation=True, include_currency=True
+        )
 
     def _mental_model_service(self) -> Any:
         from mnemosyne.mental_models import MentalModelService

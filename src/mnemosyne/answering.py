@@ -619,6 +619,8 @@ class AnswerEvidence:
     # Canonically resolved (role, start, end) ranges in source coordinates.
     # None means unwindowed legacy input; an empty tuple proves no user turns.
     speaker_spans: tuple[tuple[str, int, int], ...] | None = None
+    # Authorized successors retrieval named for this row (both CIDs in evidence).
+    superseded_by: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -712,8 +714,38 @@ def public_grounded_answer(
     disclosure: dict[str, object],
     *,
     include_derivation: bool = False,
+    include_currency: bool = False,
 ) -> dict[str, object]:
-    """Serialize validated claims without exposing raw evidence or read context."""
+    """Serialize validated claims without exposing raw evidence or read context.
+
+    include_currency adds, per claim, the recorded day of each cited row and any
+    authorized successor that superseded it. It is a flag, never a filter: a
+    historical question may rightly cite a superseded row. Off for mental
+    models, whose persisted claim keys are fixed.
+    """
+    rows = {row.cid: row for row in result.evidence} if include_currency else {}
+
+    def _currency(claim: AnswerClaim) -> dict[str, object]:
+        if not include_currency:
+            return {}
+        from mnemosyne.compiler_context import _coerce_utc_datetime
+
+        dates = {}
+        for cid in claim.evidence_cids:
+            row = rows.get(cid)
+            when = _coerce_utc_datetime(row.valid_from or row.created_at) if row else None
+            dates[cid] = when.date().isoformat() if when else None
+        successors = [
+            successor
+            for cid in claim.evidence_cids
+            if cid in rows
+            for successor in rows[cid].superseded_by
+        ]
+        return {
+            "evidence_dates": dates,
+            **({"superseded_by": list(dict.fromkeys(successors))} if successors else {}),
+        }
+
     return {
         "answer": result.answer,
         "claims": [
@@ -732,6 +764,7 @@ def public_grounded_answer(
                     if include_derivation
                     else {}
                 ),
+                **_currency(claim),
                 "evidence_cids": list(claim.evidence_cids),
                 "spans": [
                     {
@@ -1133,6 +1166,11 @@ class GroundedAnswerOrchestrator:
             raise
         except Exception as exc:
             raise _EvidenceReplayError("authorized evidence replay failed") from exc
+        for row in replayed.values():
+            if row.get("_superseded_by"):
+                row["_superseded_by"] = tuple(
+                    cid for cid in row["_superseded_by"] if cid in replayed
+                )
         evidence = tuple(
             self._evidence(cid, row, cid_hop[cid])
             for cid, row in sorted(
@@ -1162,9 +1200,12 @@ class GroundedAnswerOrchestrator:
         """
         ranked_per_query: list[list[str]] = []
         windows: dict[str, str] = {}
+        superseded: dict[str, tuple[str, ...]] = {}
         channels: set[str] = set()
         for query in queries:
-            query_refs, query_channels = self._retrieve(query, context, windows=windows)
+            query_refs, query_channels = self._retrieve(
+                query, context, windows=windows, superseded=superseded
+            )
             ranked_per_query.append(query_refs)
             channels.update(query_channels)
         # Interleave by rank so every query of the hop gets a share of the budget.
@@ -1174,6 +1215,9 @@ class GroundedAnswerOrchestrator:
                 if rank < len(refs):
                     ranked.setdefault(refs[rank])
         rows = self._authorized_rows(context, set(ranked), windows=windows)
+        for cid, successors in superseded.items():
+            if cid in rows:
+                rows[cid]["_superseded_by"] = successors
         cap = max(
             1, self.limits.max_evidence // (2 if hop_index == 0 else 4)
         )
@@ -1277,6 +1321,7 @@ class GroundedAnswerOrchestrator:
     def _retrieve(
         self, query: str, context: AnswerReadContext,
         *, windows: dict[str, str] | None = None,
+        superseded: dict[str, tuple[str, ...]] | None = None,
     ) -> tuple[list[str], set[str]]:
         if not query or len(query) > self.limits.max_query_characters:
             raise ValueError("query budget exceeded")
@@ -1323,6 +1368,11 @@ class GroundedAnswerOrchestrator:
                 if hit.provenance and set(hit.provenance) != {hit.id}:
                     raise ValueError("evidence hit has invalid provenance")
                 referenced.setdefault(str(hit.id))
+                successors = hit.metadata.get("superseded_by")
+                if superseded is not None and isinstance(successors, list | tuple):
+                    superseded[str(hit.id)] = tuple(
+                        dict.fromkeys((*superseded.get(str(hit.id), ()), *map(str, successors)))
+                    )
                 if windows is not None and (
                     str(hit.id) not in windows
                     or isinstance(windows[str(hit.id)], _ProjectionWindow)
@@ -1637,6 +1687,7 @@ class GroundedAnswerOrchestrator:
             valid_to=row.get("valid_to"),
             content_start=row.get("content_start", 0),
             speaker_spans=row.get("speaker_spans"),
+            superseded_by=tuple(row.get("_superseded_by") or ()),
         )
 
     @staticmethod
