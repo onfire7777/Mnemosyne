@@ -19,8 +19,9 @@ from mnemosyne.knowledge_pages import (
     KnowledgePage,
     KnowledgePageConflict,
     render_knowledge_page_markdown,
+    verify_knowledge_page_acyclic_custody,
 )
-from mnemosyne.models import Relation, utc_now
+from mnemosyne.models import Relation, dt_to_json, utc_now
 from mnemosyne.observations import (
     Observation,
     ObservationConflict,
@@ -385,6 +386,58 @@ def retract_observation_for_custody(obs: Observation) -> dict[str, Any]:
     }
 
 
+def erase_observation_for_sources(obs: Observation, affected_cids: set[str]) -> bool:
+    """Retract and blank ``obs`` in place when it cites an erased source.
+
+    One lost source is total custody loss (``observation_lost_custody``), and
+    synthesized content and verbatim proof quotes cannot be split by source.
+    """
+    cited = {*obs.source_evidence_cids, *(q.cid for q in obs.proof_quotes)}
+    if not cited & affected_cids:
+        return False
+    obs.status = "retracted"
+    obs.standing = 0.0
+    obs.content = "[erased]"
+    obs.proof_quotes = []
+    obs.contradiction_history = []
+    obs.source_evidence_cids = []
+    obs.version += 1
+    obs.updated_at = utc_now()
+    return True
+
+
+def erase_manual_knowledge_pages(
+    records: list[dict[str, Any]],
+    affected_cids: set[str],
+    retracted_observation_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Blank hand-made pages citing an erased source or retracted observation.
+
+    Free-form markdown cannot be trimmed by source, so the page is blanked even
+    when other sources survive; it stays (stale) so the owner can see a page
+    existed. Automatic pages go through ``scrub_automatic_pages``.
+    """
+    result = []
+    for original in records:
+        if (original.get("maintenance") or {}).get("schema") == "mnemosyne.automatic-knowledge/v1":
+            continue
+        cids = list(original.get("source_evidence_cids") or [])
+        obs_ids = list(original.get("source_observation_ids") or [])
+        if not (affected_cids.intersection(cids) or retracted_observation_ids.intersection(obs_ids)):
+            continue
+        row = copy.deepcopy(original)
+        row.update(
+            title="Unavailable page", content_markdown="", maintenance={},
+            source_evidence_cids=[c for c in cids if c not in affected_cids],
+            source_observation_ids=[o for o in obs_ids if o not in retracted_observation_ids],
+            version=int(row.get("version", 1)) + 1, updated_at=dt_to_json(utc_now()),
+        )
+        if row.get("status") not in {"archived", "retired"}:
+            row["status"] = "stale"
+        result.append(row)
+    return result
+
+
 def normalize_knowledge_page_arg(
     page_or_tenant: KnowledgePage | dict[str, Any] | str,
     page: KnowledgePage | dict[str, Any] | None = None,
@@ -452,8 +505,41 @@ def filter_knowledge_pages(
     if status == "active":
         from mnemosyne.knowledge_maintenance import automatic_page_current
 
-        filtered = [p for p in filtered if automatic_page_current(engine, p)]
+        filtered = [
+            p for p in filtered
+            if automatic_page_current(engine, p) and _manual_page_custody_holds(engine, p)
+        ]
     return filtered
+
+
+def _manual_page_custody_holds(engine: Any, page: KnowledgePage) -> bool:
+    if page.maintenance.get("schema") == "mnemosyne.automatic-knowledge/v1":
+        return True
+    try:
+        verify_knowledge_page_acyclic_custody(
+            page,
+            get_observation=lambda oid: engine.observation_get(
+                page.tenant_id, oid, branch=page.branch, validate_custody=False
+            ),
+            get_evidence=lambda cid: engine.get_evidence(page.tenant_id, cid, branch=page.branch),
+        )
+    except Exception:
+        return False
+    return True
+
+
+def drop_lost_custody_observations(
+    engine: Any, tenant_id: str, branch: str, observations: list[Observation], status: str
+) -> list[Observation]:
+    """Active listings re-check custody the way ``observation_get`` does (retracting lazily)."""
+    if status != "active":
+        return observations
+    kept = []
+    for obs in observations:
+        live = engine.observation_get(tenant_id, obs.observation_id, branch=branch)
+        if live is not None and live.status == "active":
+            kept.append(obs)
+    return kept
 
 
 def sources_allow_embedding(

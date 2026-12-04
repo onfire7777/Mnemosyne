@@ -176,6 +176,14 @@ def route(query: str, ctx: dict[str, Any] | None = None) -> RoutePlan:
     return RoutePlan("fast", "current-truth fast path; no deep signals", signals)
 
 
+_NON_CUSTODY_METADATA_KEYS = frozenset({"retrieval_index_retry", "lifecycle"})
+
+
+def metadata_patch_affects_custody(patch: Mapping[str, Any]) -> bool:
+    # Unknown keys scrub, so a new revoking key can never leave plaintext pages behind.
+    return not patch or not set(map(str, patch)) <= _NON_CUSTODY_METADATA_KEYS
+
+
 def graph_ppr_seed_hash(seed_set: set[str]) -> str:
     payload = json.dumps(
         sorted(seed_set), sort_keys=True, separators=(",", ":")

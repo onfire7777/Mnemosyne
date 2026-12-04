@@ -93,6 +93,15 @@ def prepare_save(
     return copied
 
 
+def record_affected(record: dict[str, Any], affected_cids: set[str] | None) -> bool:
+    """Whether erasing/retiring ``affected_cids`` must invalidate this model (None: all)."""
+    if affected_cids is None:
+        return True
+    cited = set(record.get("source_evidence_cids") or []) | set(record.get("dependent_cids") or [])
+    # Legacy or partial rows with a saved answer but no recorded sources: stay conservative.
+    return bool(cited & affected_cids) or (not cited and record.get("answer") is not None)
+
+
 def invalidate_record(record: dict[str, Any]) -> dict[str, Any]:
     copied = json_copy(record)
     copied.update(answer=None, status="stale", corpus_fingerprint=None, source_evidence_cids=[],

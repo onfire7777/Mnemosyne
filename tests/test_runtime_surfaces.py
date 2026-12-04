@@ -701,6 +701,7 @@ def test_memory_tools_direct_confirm_promotes_proposal_branch() -> None:
     assert main_assertion["subject"] == "Direct confirm"
     assert main_assertion["object"] == "proposal branch"
     assert main_assertion["source_evidence_cids"] == [cid]
+    assert proposal["branch"] not in engine.list_branches(TENANT)
 
 
 def test_memory_tools_confirm_fails_closed_without_authoritative_mapping() -> None:

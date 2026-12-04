@@ -3615,6 +3615,7 @@ def test_shared_engine_contract_memory_tools_propose_confirm_facades(
     assert main_assertion["predicate"] == "promotes"
     assert main_assertion["object"] == "candidate memory"
     assert main_assertion["source_evidence_cids"] == [source_cid]
+    assert proposal["branch"] not in engine.list_branches(tenant)
 
 
 def test_shared_engine_contract_memory_tools_write_facades(engine_bundle: tuple[Any, str, str]) -> None:

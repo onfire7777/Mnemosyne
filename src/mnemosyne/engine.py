@@ -77,6 +77,7 @@ from mnemosyne.mental_model_storage import (
     MentalModelConflict,
     expected_version as validate_model_version,
     invalidate_record as invalidate_model_record,
+    record_affected as record_affected_model,
     json_copy as copy_model_json,
     model_key,
     prepare_save as prepare_model_save,
@@ -146,6 +147,7 @@ from mnemosyne.standing import (
 from mnemosyne.text import SparseCosine, cosine, tokenize
 from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
+    metadata_patch_affects_custody,
     RoutePlan as RoutePlan,
     _EngineCommonMixin,
     _shared_or_copy,
@@ -163,6 +165,9 @@ from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
     check_embedding_policy as check_embedding_policy,
     derived_evidence_forget_plan,
+    drop_lost_custody_observations,
+    erase_manual_knowledge_pages,
+    erase_observation_for_sources,
     filter_knowledge_pages,
     format_unembedded_target,
     merge_relation_overlap_component as _merge_relation_overlap_component_impl,
@@ -3571,7 +3576,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._scrub_automatic_knowledge(tenant_id, branch, set(removed))
             self.document_records[key] = saved
             for model_id, model in list(self.mental_models.items()):
-                if model_id[:2] == (tenant_id, branch):
+                if model_id[:2] == (tenant_id, branch) and record_affected_model(model, set(removed)):
                     self.mental_models[model_id] = invalidate_model_record(model)
             self._audit(
                 tenant_id,
@@ -3813,7 +3818,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     continue
                 items.append(Observation.from_dict(row))
             items.sort(key=lambda item: item.created_at, reverse=True)
-            return items[:limit]
+            return drop_lost_custody_observations(self, tenant_id, branch, items[:limit], status)
 
     def observation_reconcile(
         self,
@@ -5118,7 +5123,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     trust_tier=ev.trust_tier,
                     capability_tags=ev.capability_tags,
                 )
-                self._scrub_automatic_knowledge(tenant_id, branch, {cid})
+                if metadata_patch_affects_custody(metadata_patch):
+                    self._scrub_automatic_knowledge(tenant_id, branch, {cid})
                 self._persist_source_change((tenant_id, "evidence", branch, cid))
             return True
 
@@ -7282,14 +7288,26 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     if scrubbed is not None:
                         self.document_records[document_id] = scrubbed
             for model_key_value, model in list(self.mental_models.items()):
-                if model_key_value[:2] == (tenant_id, branch):
+                if model_key_value[:2] == (tenant_id, branch) and record_affected_model(model, affected_cids):
                     self.mental_models[model_key_value] = invalidate_model_record(model)
             self._scrub_automatic_knowledge(tenant_id, branch, affected_cids)
-            for (obs_tenant, obs_id, obs_branch), obs_row in list(self.observations.items()):
-                if obs_tenant != tenant_id or obs_branch != branch:
+            retracted_observations: list[str] = []
+            for obs_key, obs_row in list(self.observations.items()):
+                if obs_key[0] != tenant_id or obs_key[2] != branch:
                     continue
-                if affected_cids.intersection(obs_row.get("source_evidence_cids") or []):
-                    self._item_embeddings.pop(("observation", tenant_id, branch, obs_id), None)
+                obs = Observation.from_dict(obs_row)
+                if erase_observation_for_sources(obs, affected_cids):
+                    self.observations[obs_key] = obs.to_dict()
+                    self._item_embeddings.pop(("observation", tenant_id, branch, obs_key[1]), None)
+                    retracted_observations.append(obs_key[1])
+            erased_knowledge_pages: list[str] = []
+            for page in erase_manual_knowledge_pages(
+                [r for (t, _, b), r in self.knowledge_pages.items() if t == tenant_id and b == branch],
+                affected_cids, set(retracted_observations),
+            ):
+                self.knowledge_pages[(tenant_id, page["page_id"], branch)] = page
+                self._item_embeddings.pop(("knowledge_page", tenant_id, branch, page["page_id"]), None)
+                erased_knowledge_pages.append(page["page_id"])
             retained_cascade_metadata = {
                 retained_cid: {
                     **dict(metadata),
@@ -7342,6 +7360,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     }
                     for key, _ in working_trims
                 ],
+                "retracted_observations": retracted_observations,
+                "erased_knowledge_pages": erased_knowledge_pages,
             }
             for intention_key, intention in list(self.intentions.items()):
                 if intention.tenant_id != tenant_id:
@@ -7490,6 +7510,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             audit_targets = {identifier for name in (
                 "retracted_assertions", "trimmed_assertions", "expired_relations", "trimmed_relations",
                 "retracted_preferences", "trimmed_preferences",
+                "retracted_observations", "erased_knowledge_pages",
             ) for identifier in propagated[name]}
             # Rows whose working-memory custody names an erased source. Erasing
             # the payload below removes that list, so note them first: a legal
@@ -7932,6 +7953,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if key[2] == branch and (tenant_id is None or key[1] == tenant_id):
                 del self._item_embeddings[key]
 
+    def _discard_branch_derived(self, branch: str, tenant_id: str | None) -> None:
+        # Observation and knowledge-page keys are (tenant_id, id, branch).
+        for name in ("observations", "knowledge_pages"):
+            setattr(self, name, {
+                key: row
+                for key, row in getattr(self, name).items()
+                if key[2] != branch or (tenant_id is not None and key[0] != tenant_id)
+            })
+
     def discard(self, branch: str, tenant_id: str | None = None) -> None:
         if branch == "main":
             raise ValueError("main branch cannot be discarded")
@@ -7951,6 +7981,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     if key[1] != branch
                     or (tenant_id is not None and key[0] != tenant_id)
                 }
+                self._discard_branch_derived(branch, tenant_id)
                 self._persist()
             return None
         with self._lock:
@@ -7972,6 +8003,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 for key, row in self.document_records.items()
                 if key[1] != branch or (tenant_id is not None and key[0] != tenant_id)
             }
+            self._discard_branch_derived(branch, tenant_id)
             # Removing the branch's keys leaves every other item in its place - the same
             # contents and order as rebuilding the dicts without them.
             for store in (self.evidence, self.assertions, self.relations):
