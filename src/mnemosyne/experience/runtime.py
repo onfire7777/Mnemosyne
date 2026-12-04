@@ -1368,6 +1368,7 @@ class LearningRuntime:
         turn_workspace = receipts[-1].get("workspace") if receipts else None
         from mnemosyne.context_composer import is_conversational_request
         from mnemosyne.memory_formation import direct_user_clauses, is_host_envelope, restated_segment_id
+        from mnemosyne.pipeline import is_low_information_turn
         for actor, text in [("user", user_text), ("assistant", assistant_text)]:
             if not text:
                 continue
@@ -1423,7 +1424,8 @@ class LearningRuntime:
                             if actor == "user"
                             else "self_generated",
                             **({"memory_role": "host_generated"} if host_generated
-                               else {"memory_role": "conversational_request"} if is_conv_request else {}),
+                               else {"memory_role": "conversational_request"} if is_conv_request
+                               else {"memory_role": "phatic"} if is_low_information_turn(text) else {}),
                             **({"workspace": turn_workspace} if turn_workspace else {}),
                             **({"source_timezone": self.engine._learning_configuration["source_timezone"]}
                                if getattr(self.engine, "_learning_configuration", {}).get("source_timezone") else {}),

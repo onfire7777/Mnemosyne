@@ -1701,6 +1701,10 @@ def _relevant_memory_hits(
         return hits
     return [hit for hit in hits if not (
         hit.kind == "evidence" and hit.metadata.get("source_type") == "learning_tool_result"
+    ) and not (
+        # Text-based so untagged legacy rows are covered; the row stays in the ledger.
+        hit.kind == "evidence" and hit.metadata.get("source_type") == "learning_turn"
+        and is_low_information_turn(hit.text)
     )]
 
 
@@ -1709,6 +1713,16 @@ _FUNCTION_WORDS = frozenset(
     "a am an and are as at be been being by did do does for from had has have how i in into is it its me my of on or our "
     "that the these this those to was we were what when where which who whom whose why with you your".split()
 )
+# Interjections and acknowledgements only; never a noun or adjective that can be a one-word answer.
+_PHATIC_WORDS = frozenset(
+    "hi hello hey yo thanks thank thx ty ok okay k yes yeah yep yup no nope nah sure cool great nice perfect "
+    "awesome lol haha hmm alright bye goodbye welcome please got noted".split()
+)
+
+
+def is_low_information_turn(text: str) -> bool:
+    """A short turn with no token beyond function words and phatic interjections."""
+    return len(text) <= 80 and not set(tokenize(text)) - _FUNCTION_WORDS - _PHATIC_WORDS
 
 
 def _is_default_local_adapters(adapters: RetrievalAdapters) -> bool:

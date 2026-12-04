@@ -2585,7 +2585,7 @@ class ConsolidationWorker:
                 return False
             if ev.metadata.get("quarantine_reason"):
                 return False
-            if ev.metadata.get("memory_role") in {"operational", "conversational_request", "host_generated"}:
+            if ev.metadata.get("memory_role") in {"operational", "conversational_request", "host_generated", "phatic"}:
                 return False
             if ev.metadata.get("reality_class") in {"self_generated", "simulated"}:
                 return False
@@ -3751,7 +3751,7 @@ class ConsolidationWorker:
                     ev_meta = ev.metadata if isinstance(getattr(ev, "metadata", None), Mapping) else {}
                     if ev_meta.get("quarantine_reason"):
                         continue
-                    if ev_meta.get("memory_role") in {"operational", "conversational_request", "host_generated"}:
+                    if ev_meta.get("memory_role") in {"operational", "conversational_request", "host_generated", "phatic"}:
                         continue
                     if ev_meta.get("reality_class") in {"self_generated", "simulated"}:
                         continue
@@ -7913,7 +7913,7 @@ def _is_eligible_host_evidence(
         return False
     metadata = _ev_field(ev, "metadata")
     meta = metadata if isinstance(metadata, Mapping) else {}
-    if meta.get("memory_role") in {"operational", "conversational_request", "host_generated"}:
+    if meta.get("memory_role") in {"operational", "conversational_request", "host_generated", "phatic"}:
         return False
     if meta.get("reality_class") in {"self_generated", "simulated"}:
         return False

@@ -13,8 +13,10 @@ import json
 import re
 from typing import Any
 
+from mnemosyne.assertion_semantics import assertion_predicate_key
 from mnemosyne.episodic_facts import (
-    extract_episodic_facts, _normalize_open_subject, _normalize_open_predicate,
+    extract_episodic_facts, split_episodic_clauses, _normalize_open_subject, _normalize_open_predicate,
+    _EXTRA_KIN_ROLES, _KIN_ROLES, _PET_SPECIES, _SOCIAL_ROLES,
 )
 from mnemosyne.models import Assertion, Relation
 
@@ -22,6 +24,30 @@ DERIVATION_VERSION = "semantic-memory-v3"
 _NAME = r"[A-Z][\w.-]*(?:\s+[A-Z][\w.-]*){0,3}"
 _ASSET = r"(?:[\w-]+\s+){0,2}(?:server|project|repository|repo|service|application|app|database|website|team|company|workspace|API)"
 _STATE_VERBS = {"runs", "run", "uses", "use", "depends_on", "hosts", "host", "belongs_to", "connects_to", "deploys_to", "is", "are", "stores", "serves", "supports", "requires", "maintains", "owns"}
+_PET_ROLES = frozenset(_PET_SPECIES.split("|"))
+_FAMILY_ROLES = frozenset(f"{_KIN_ROLES}|{_EXTRA_KIN_ROLES}".split("|"))
+_PERSON_ROLE = "|".join(sorted(_PET_ROLES | _FAMILY_ROLES | set(_SOCIAL_ROLES.split("|")), key=len, reverse=True))
+# Person attributes are admitted only for a subject known to be a person or pet;
+# the raw extractor also yields "(Redis, works_at, scale)".
+_PERSON_STATE = frozenset({"residence", "work_at", "work_for", "work_as", "study_at", "studies_at", "is_a",
+                           "moved_to", "promoted_to", "allergic_to", "name", "birthday"})
+_ADPOSITIONS = frozenset({"in", "at", "to", "for", "from"})
+
+
+def _crowded_person_clause(text: str, name: str) -> bool:
+    """True when a clause names another possible person, so He/She cannot bind."""
+    if len(re.findall(r"\b(?:my|our)\s+(?:pet\s+)?(?:" + _PERSON_ROLE + r")\b", text, re.I)) > 1:
+        return True
+    words = re.findall(r"[\w'-]+", text)
+    place = False  # A capitalized word after in/at/to/for/from (and its continuation) is a place or org.
+    for index, word in enumerate(words[1:], 1):
+        capitalized = word[:1].isupper()
+        place = capitalized and (words[index - 1].lower() in _ADPOSITIONS or place)
+        if capitalized and not place and word != name:
+            return True
+    return False
+
+
 _UNSAFE = re.compile(r"\b(?:if|maybe|perhaps|might|would|could|should|may|probably|suppose|imagine|thinks?|thought|believes?|believed|says|said|claims?|claimed|according)\b", re.I)
 
 
@@ -339,6 +365,19 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
     aliases = dict(context.get("aliases", {}))
     antecedents: list[str] = list(context.get("focus", []))
     unsupported: list[SourceSpan] = []
+    persons = {name for name, kind in context.get("kinds", {}).items() if kind in {"person", "pet"}}
+
+    def introduce(span, role, name):
+        role = role.lower()
+        if role in _PET_ROLES:
+            predicate, scope, kind = "has_pet", {"species": role}, "pet"
+        elif role in _FAMILY_ROLES:
+            predicate, scope, kind = "has_family", {"relation": role}, "person"
+        else:
+            predicate, scope, kind = "has_" + role, {}, "person"
+        add(_fact(source, policy, span, "user", predicate, name, scope=scope, entity_kind=kind, entity_mentions=[name]))
+        known[name] = span
+        persons.add(name)
 
     def add(fact, graph=True):
         for field_name in ("subject", "object"):
@@ -360,7 +399,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
         if graph and fact.status == "active":
             result.relations.append(_relation(fact))
 
-    for span in spans:
+    for index, span in enumerate(spans):
         text = span.quote.strip().rstrip(".! ")
         # Quoted names are ordinary nominal values, not quoted instructions.
         # The clause filter already excluded speech and full quoted sentences.
@@ -434,17 +473,27 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             context.setdefault("roles", {}).setdefault(role, []).append(name)
             antecedents = [name]
             continue
-        enumeration = re.fullmatch(r"(?:I|We)\s+(?:have|own|maintain)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(projects|servers|repositories|services|apps|applications)\s*:\s*(.+)", text, re.I)
+        enumeration = re.fullmatch(r"(?:I|We)\s+(?:have|own|maintain)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(projects|servers|repositories|services|apps|applications|children|(?:" + _PERSON_ROLE + r")s)\s*[,:]\s*(.+)", text, re.I)
         if enumeration:
             names = re.split(r",\s*(?:and\s+)?|\s+and\s+", enumeration[2])
             if names and all(re.fullmatch(_NAME, name) for name in names):
-                singular = {"repositories": "repository"}.get(enumeration[1].lower(), enumeration[1].lower().rstrip("s"))
+                singular = {"repositories": "repository", "children": "child"}.get(enumeration[1].lower(), enumeration[1].lower().rstrip("s"))
                 for name in names:
+                    if re.fullmatch(_PERSON_ROLE, singular):
+                        introduce(span, singular, name)
+                        continue
                     add(_fact(source, policy, span, "user", "has_" + singular, name,
                               entity_kind="project" if singular == "project" else "asset", entity_mentions=[name]))
                     known[name] = span
                 antecedents = names
                 continue
+        introduction = re.fullmatch(r"([A-Z][a-z]+) is (?:my|our) (" + _PERSON_ROLE + r")", text)
+        role_name = re.fullmatch(r"(?:My|Our) (" + _PERSON_ROLE + r")(?:'s name)? is ([A-Z][a-z]+)", text)
+        if introduction or role_name:
+            name, role = introduction.groups() if introduction else role_name.groups()[::-1]
+            introduce(span, role, name)
+            antecedents = [name]
+            continue
         resolved = text
         dependency_name = None
         rich = False
@@ -478,6 +527,19 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                       entity_kind="project" if role == "project" else "asset", entity_mentions=[name]))
             known[name] = span
             resolved = name + " " + rest
+        named_person = re.fullmatch(r"(?:My|Our)\s+(?:pet\s+)?(" + _PERSON_ROLE + r")\s+([A-Z][a-z]+)\s+(.+)", text)
+        crowded = bool(named_person) and _crowded_person_clause(text, named_person[2])
+        if named_person and not named_asset:
+            role, name, rest = named_person.groups()
+            if role in _KIN_ROLES.split("|") or role in _PET_ROLES:
+                known[name] = span  # The episodic extractor already records has_family/has_pet.
+                persons.add(name)
+            else:
+                introduce(span, role, name)
+            antecedents = [name]
+            # "Anna lives in Berlin and works at Siemens": each verb phrase keeps the named subject.
+            resolved = ". ".join(piece if not piece[:1].islower() else name + " " + piece
+                                 for piece in split_episodic_clauses(name + " " + rest))
         antecedent = None
         role_reference = re.fullmatch(r"(?:My|Our|The|This)\s+(" + _ASSET + r")\s+(.+)", text, re.I)
         if role_reference and not apposition and not named_asset:
@@ -493,8 +555,23 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                 result.rejected.append({"reason": "ambiguous_entity_reference", "source_span": span.to_dict()})
                 antecedents = []
                 continue
+        pet_name = re.fullmatch(r"(?:His|Her|Its) name is ([A-Z][a-z]+)", text)
+        introduced = index and re.match(r"(?:I|We)\s+(?:have|got|adopted)\s+an?\s+(?:new\s+)?(" + _PERSON_ROLE + r")\b",
+                                        spans[index - 1].quote)
+        if pet_name and introduced and introduced[1] in _FAMILY_ROLES | _PET_ROLES:
+            introduce(span, introduced[1], pet_name[1])
+            antecedents = [pet_name[1]]
+            continue
+        pronoun = re.match(r"(He|She|His|Her)\s+", text)
+        if antecedent is None and pronoun:
+            if len(antecedents) != 1 or antecedents[0] not in persons:
+                result.rejected.append({"reason": "ambiguous_entity_reference", "source_span": span.to_dict()})
+                antecedents = []
+                continue
+            antecedent = dependency_name = antecedents[0]
+            resolved = antecedent + ("'s " if pronoun[1] in {"His", "Her"} else " ") + text[pronoun.end():]
         if antecedent is None and re.match(r"^(?:It|This (?:server|project|service|app))\s+", text, re.I):
-            if len(antecedents) != 1:
+            if len(antecedents) != 1 or antecedents[0] in persons:  # "It" never names a person or pet.
                 result.rejected.append({"reason": "ambiguous_entity_reference", "source_span": span.to_dict()})
                 antecedents = []
                 continue
@@ -524,7 +601,9 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
             accepted = False
             for fact in facts.assertions:
                 pred = re.sub(r"^(?:do_not_|does_not_|not_|no_longer_)", "", fact.predicate)
-                if pred not in _STATE_VERBS or fact.scope.get("is_hypothetical"):
+                person_key = assertion_predicate_key(fact.predicate)[0]
+                person_state = person_key in _PERSON_STATE and (fact.subject in persons or person_key == "allergic_to")
+                if (pred not in _STATE_VERBS and not person_state) or fact.scope.get("is_hypothetical"):
                     continue
                 canonical = aliases.get(mentioned, mentioned) if mentioned else fact.subject
                 extra: dict[str, Any] = {"entity_mentions": [canonical]}
@@ -533,12 +612,14 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                     dependency_name = dependency_name or antecedent
                     fact.calibration["coreference"] = {"surface": text.split()[0], "entity": canonical}
                     _attach_identity(fact, dependency_name, known, context, focus=bool(re.match(r"^It\s+", text, re.I)))
+                elif person_state and canonical in context.get("entities", {}):
+                    _attach_identity(fact, canonical, known, context)  # Identity was introduced by an earlier source.
                 if rich:
                     fact.calibration["proposal_validation"] = "structural_entailment"
                 add(fact, graph=fact.status == "active")
                 accepted = True
             if accepted:
-                antecedents = [aliases.get(mentioned, mentioned)] if mentioned else []
+                antecedents = [aliases.get(mentioned, mentioned)] if mentioned and not crowded else []
                 if rich and proposer is not None:
                     unsupported.append(span)
                 continue
@@ -576,8 +657,9 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
         )
         if provider_candidate and span.quote not in supported_clauses:
             unsupported.append(span)
-        # Unrelated intervening sentences break local pronoun resolution.
-        antecedents = []
+        # Unrelated intervening sentences break local pronoun resolution;
+        # an uncrowded person introduction remains the single antecedent.
+        antecedents = [named_person[2]] if named_person and not named_asset and not crowded else []
 
     if proposer is None or not unsupported:
         return result

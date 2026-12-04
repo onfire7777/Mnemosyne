@@ -33,7 +33,8 @@ def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
     scope = source_entity_scope(source)
     context = {"entities": {}, "aliases": {}, "roles": {}, "dependencies": {}, "policies": {},
                "trust_tiers": {}, "sensitivities": {}, "focus": [], "focus_dependencies": {}, "focus_policies": {},
-               "focus_trust_tiers": {}, "focus_sensitivities": {}, "ambiguous_names": [], "scope": scope}
+               "focus_trust_tiers": {}, "focus_sensitivities": {}, "ambiguous_names": [], "scope": scope,
+               "kinds": {}}
     read_context = {"tenant_id": source.tenant_id, "user_id": source.user_id, "principal": source.user_id}
     evidence_cache = {}
 
@@ -107,6 +108,8 @@ def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
                 context["sensitivities"][name] = row.get("sensitivity", 0)
                 context["aliases"][name] = name
             if row["subject"] == "user" and row["object"] == name:
+                if meta.get("entity_kind"):
+                    context["kinds"][name] = meta["entity_kind"]
                 role = row["predicate"].removeprefix("has_").replace("_", " ")
                 context["roles"].setdefault(role, set()).add(name)
     # Alias evidence is independently retained and checked. A shared spelling

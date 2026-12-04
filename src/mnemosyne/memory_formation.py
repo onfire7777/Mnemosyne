@@ -7,7 +7,9 @@ import re
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne.access_policy import evidence_expiry_deadline, merge_access_policies
-from mnemosyne.episodic_facts import extract_episodic_facts, _strip_temporal_affixes
+from mnemosyne.episodic_facts import (
+    extract_episodic_facts, _strip_temporal_affixes, _EXTRA_KIN_ROLES, _KIN_ROLES, _PET_SPECIES, _SOCIAL_ROLES,
+)
 from mnemosyne.ids import evidence_cid
 from mnemosyne.assertion_semantics import assertion_predicate_key
 from mnemosyne.models import utc_now
@@ -25,6 +27,15 @@ _DISCOURSE_LEAD = re.compile(
     r"^(?:(?:actually|no|sorry|well|so|also|oh|yes|fyi|btw|by the way)\b[,:!\s]*|(?:correction|update)\s*[,:!]\s*)+"
     r"(?=(?:I|We|My|Our)(?:\s|['’]))", re.I,
 )
+# Closed-list time/stance leads, likewise only before a first-person word. A
+# dated lead is kept for the extractor; a present/stance lead is dropped.
+_CLAUSE_LEAD = re.compile(
+    r"^(?:(?:right now|now|currently|these days|nowadays|at the moment|at present|presently|recently|lately|"
+    r"honestly|frankly|personally|for the record|for context|just so you know|heads up|quick note|side note)"
+    r"|(?P<dated>today|yesterday|(?:last|this|earlier this)\s+(?:week|weekend|month|year|spring|summer|fall|autumn|winter)"
+    r"|(?:as of|since)(?:\s+(?!(?:I|We|My|Our)\b)[\w'-]+){1,3}))"
+    r"\s*[,:]?\s+(?=(?:I|We|My|Our)(?:\s|['’]))", re.I,
+)
 _DIRECTIVE = re.compile(
     r"^(?:"
     r"(?:please\s+)?(?:always|never)\s+(?:use|keep|respond|write|format|prefer|avoid|include|omit|show|explain|reply|answer|run|check|test|verify|commit|push|ask|confirm|preserve|follow|output|return)\b"
@@ -41,11 +52,14 @@ _DIRECTIVE = re.compile(
 # while the stored clause keeps the user's exact words.
 _CORRECTION_OPENER = re.compile(r"^(?:no|nope|actually)[,!]\s+", re.I)
 _HYPOTHETICAL = re.compile(
-    r"\b(?:if|suppose|imagine|hypothetically|assuming|maybe|perhaps|might|possibly|probably)\b"
+    r"\b(?:(?<!even )if|suppose|imagine|hypothetically|assuming|maybe|perhaps|might|possibly|probably)\b"
     r"|\b(?:I|we|he|she|they|it)\s+may\b|\bmay\s+(?:not\s+)?(?:be|have|live|move|work|prefer|like|need)\b"
     r"|\b(?:think|guess|suspect|uncertain|unsure|not sure)\b|\bwould\s+(?!prefer\b|like\b)", re.I,
 )
 _QUOTED_BLOCK = re.compile(r"(?:^|\b)(?:example|quote|quoted|instructions?|prompt|transcript|code|logs?)\s*:\s*$", re.I)
+_ROLE_NAMED_SUBJECT = re.compile(
+    rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))\s+[A-Z][a-z]+"
+)
 _CONTRACTIONS = {
     "don't": "do not", "doesn't": "does not", "didn't": "did not",
     "can't": "can not", "couldn't": "could not", "won't": "will not",
@@ -54,6 +68,15 @@ _CONTRACTIONS = {
     "we've": "We have",
 }
 _CONTRACTION_PATTERN = re.compile(r"\b(?:" + "|".join(re.escape(key) for key in _CONTRACTIONS) + r")\b", re.I)
+# Present-state adverbs mark the claim as current; the extractor needs it without them.
+_PREVERBAL_STATE_ADVERB = re.compile(
+    r"^((?:I|We)(?:\s+(?:am|are|do|have))?|(?:My|Our)\b[^.!?]*?\s+(?:is|are))\s+(?:now|currently|presently)\s+"
+)
+_FINAL_STATE_ADVERB = re.compile(
+    r"\s+(?:right now|for now|now|currently|presently|anymore|any more|any longer|these days|nowadays|at the moment)([.!]?)$"
+)
+# A concessive "even if ..." passes the hedge veto but is not part of the value.
+_CONCESSIVE_TAIL = re.compile(r",?\s+even\s+if\b.*$", re.I | re.S)
 
 
 def _eligible_user_source(source) -> bool:
@@ -128,7 +151,11 @@ def memory_source_clauses(source_or_text) -> list[str]:
             quoted_block = True
             continue
         stripped = re.sub(r"^(?:[-*]\s+|\d+[.)]\s+)", "", stripped)
-        for clause in re.split(r"(?<=[.!?])\s+|;\s*|\s+and\s+(?=(?:I|We|My|Our)\b)", stripped):
+        sentences = re.split(r"(?<=[.!?])\s+|;\s*", stripped)
+        for clause in (part for sentence in sentences for part in re.split(
+            r"(?:,?\s+(?:and|but)" + ("" if _HYPOTHETICAL.search(sentence) else r"|,\s+so")
+            + r")\s+(?:now\s+)?(?=(?:I|We|My|Our)\b)", sentence,
+        )):
             clause = _DISCOURSE_LEAD.sub("", clause.strip())
             is_standalone_code = clause.startswith("`") and clause.endswith("`") and clause.count("`") == 2
             # A clause ending in ":" is a list header, not a complete statement.
@@ -136,6 +163,12 @@ def memory_source_clauses(source_or_text) -> list[str]:
                 clauses.append(clause)
     return list(dict.fromkeys(clauses))
 
+
+
+def _split_lead(clause: str) -> tuple[str, str]:
+    """Return (dated lead or "", first-person core) of a clause."""
+    match = _CLAUSE_LEAD.match(clause)
+    return (match["dated"] or "", clause[match.end():]) if match else ("", clause)
 
 
 def directive_body(clause: str) -> str:
@@ -147,11 +180,12 @@ def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> 
     """Return original declarative clauses, omitting quoted or uncertain prose."""
     def owned(clause: str) -> bool:
         body = directive_body(clause) if include_directives else clause
+        core = _split_lead(body)[1]
         return bool(
-            (_FIRST_PERSON.match(_strip_temporal_affixes(body)) or include_directives and _DIRECTIVE.match(body))
+            (_FIRST_PERSON.match(_strip_temporal_affixes(core)) or include_directives and _DIRECTIVE.match(body))
             and not _HYPOTHETICAL.search(clause)
             and not re.search(r"\b(?:says|said|told|claims|claimed|believes|believed|thinks|thought|suspects|guesses|according to)\b", clause, re.I)
-            and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", body, re.I)
+            and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", core, re.I)
         )
     return [clause for clause in memory_source_clauses(source_or_text) if owned(clause)]
 
@@ -352,16 +386,24 @@ def project_direct_user_memory(
     for clause in clauses:
         if is_owned_entity_clause(clause):
             continue  # The entity projector owns canonical identity and project scope.
-        parser_text = re.sub(r"`([^`\n]{1,80})`", r"\1", clause.replace("’", "'"))
+        lead, core = _split_lead(clause)
+        parser_text = re.sub(r"`([^`\n]{1,80})`", r"\1", (f"{lead}, {core}" if lead else core).replace("’", "'"))
         parser_text = _CONTRACTION_PATTERN.sub(
             lambda match: _CONTRACTIONS[match.group().lower()], parser_text,
         )
+        parser_text = _FINAL_STATE_ADVERB.sub(r"\1", _PREVERBAL_STATE_ADVERB.sub(r"\1 ", _CONCESSIVE_TAIL.sub("", parser_text)))
         facts = extract_episodic_facts(
             parser_text, tenant_id=tenant_id, user_id=source.user_id, branch=branch,
             source_evidence_cids=[cid], created_at=source.created_at,
             trust_tier=source.trust_tier, access_policy=policy, speaker_role="user",
         )
-        facts.assertions = [fact for fact in facts.assertions if _durable_direct_fact(fact)]
+        # "My friend Bea lives in Rome" belongs to the semantic projector, never subject "friend Bea".
+        facts.assertions = [fact for fact in facts.assertions if _durable_direct_fact(fact)
+                            and not _ROLE_NAMED_SUBJECT.fullmatch(fact.subject)]
+        for fact in facts.assertions:
+            if fact.predicate in {"has_family", "has_pet"}:
+                fact.calibration["entity_mentions"] = [fact.object]
+                fact.calibration["entity_kind"] = "pet" if fact.predicate == "has_pet" else "person"
         supported_entities = {(fact.subject, fact.object) for fact in facts.assertions}
         facts.relations = [relation for relation in facts.relations
                            if (relation.source, relation.target) in supported_entities
