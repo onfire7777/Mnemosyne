@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -12,6 +13,7 @@ import re
 import runpy
 import shlex
 import shutil
+import sqlite3
 import sys
 import tempfile
 import tomllib
@@ -413,6 +415,39 @@ def update_claude_hooks(settings_path: Path, hook_path: Path, backup_dir: Path) 
     return _atomic_write_bytes(settings_path.parent, settings_path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
+def _store_owner(store: Path, tenant_id: str) -> str | None:
+    """The owner an existing host store already records: its profile binding, else its one evidence author."""
+    from mnemosyne.journal import safe_tenant_filename
+
+    database = store / safe_tenant_filename(tenant_id, ".db")
+    if not database.is_file():
+        return None
+    with contextlib.closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as conn:
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'shared_profile_owner'").fetchone()
+            if row and row[0]:
+                return row[0]
+            # Provider proposals are authored by 'system'; they name no owner.
+            users = [row[0] for row in conn.execute(
+                "SELECT DISTINCT user_id FROM evidence WHERE user_id NOT IN ('', 'system')")]
+        except sqlite3.OperationalError:
+            return None
+    if len(users) > 1:
+        raise ValueError("the host store records several owners; run install.py --user <id>")
+    return users[0] if users else None
+
+
+def _owner_record(destination: Path, user: str | None, tenant_id: str, store_path) -> dict | None:
+    """The owner.json to write, or None to keep the existing one. A legacy host migrates to its effective owner."""
+    if user is None and (destination / "owner.json").is_file():
+        return None
+    user = user or os.environ.get("MNEMOSYNE_USER") or _store_owner(
+        Path(store_path or destination.parent / "codex-memory"), tenant_id)
+    if not isinstance(user, str) or not user.strip():
+        raise ValueError("no memory owner configured; run install.py --user <id>")
+    return {"tenant": tenant_id, "user": user.strip()}
+
+
 def _retained_embedding_config(config_path, *, model, dims, socket_path):
     """Resolve the exact configured provider before modifying any installed files."""
     config = runpy.run_path(str(config_path))
@@ -465,10 +500,12 @@ def install(
     branch="ALL",
     embedding_socket=None,
     reembed_provider=None,
+    user=None,
 ):
     destination, backup = Path(destination), Path(backup)
     if not (destination / "reader.json").is_file():
         raise ValueError("configure reader.json and retrieval_config.py before installing the host")
+    owner = _owner_record(destination, user, tenant_id, store_path)
     has_retrieval_config = (destination / "retrieval_config.py").is_file()
     effective_mode = embedding_mode if embedding_mode is not None else ("keep" if has_retrieval_config else "local")
     if effective_mode == "keep" and not has_retrieval_config:
@@ -509,6 +546,11 @@ def install(
     if (destination / "active-release.json").exists():
         shutil.copy2(destination / "active-release.json", backup / "active-release.json")
     manifest = {"installed_at": datetime.now(UTC).isoformat(), "files": {}}
+    if owner is not None:
+        if (destination / "owner.json").exists():
+            shutil.copy2(destination / "owner.json", backup / "owner.json")
+        manifest["owner"] = _atomic_write_bytes(
+            destination, destination / "owner.json", (json.dumps(owner) + "\n").encode("utf-8"), mode=0o600)
     for source, name in FILES.items():
         path = destination / name
         if path.exists():
@@ -691,6 +733,9 @@ if __name__ == "__main__":
     parser.add_argument("--reembed", action="store_true", help="re-embed SQLite store before switching retrieval_config")
     parser.add_argument("--store", type=Path, default=None)
     parser.add_argument("--tenant", type=str, default="personal")
+    parser.add_argument("--user", type=str, default=None,
+                        help="memory owner written to owner.json (kept when omitted; a legacy host migrates to "
+                             "MNEMOSYNE_USER or its store's single owner)")
     parser.add_argument("--branch", type=str, default="ALL")
     parser.add_argument("--embedding-socket", type=Path, default=None)
     args = parser.parse_args()
@@ -721,6 +766,7 @@ if __name__ == "__main__":
                 tenant_id=args.tenant,
                 branch=args.branch,
                 embedding_socket=args.embedding_socket,
+                user=args.user,
             ),
             indent=2,
         )

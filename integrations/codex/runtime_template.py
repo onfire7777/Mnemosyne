@@ -33,8 +33,13 @@ from mnemosyne.mcp_server import MnemosyneMcpServer, build_sdk_server, _serve_sd
 from mnemosyne.security import SessionIdentity, SessionTokenVerifier, TrustTier  # noqa: E402
 from mnemosyne.providers.extractive_decomposer import extract_hop_zero_anchor  # noqa: E402
 
-TENANT = os.environ.get('MNEMOSYNE_TENANT', 'personal')
-USER = os.environ.get('MNEMOSYNE_USER', 'jake')
+# install.py --user writes the host's owner; the environment still overrides it.
+OWNER_FILE = ROOT / 'codex/owner.json'
+OWNER = json.loads(OWNER_FILE.read_text()) if OWNER_FILE.is_file() else {}
+TENANT = os.environ.get('MNEMOSYNE_TENANT') or OWNER.get('tenant') or 'personal'
+USER = os.environ.get('MNEMOSYNE_USER') or OWNER.get('user')
+if not USER:
+    raise RuntimeError('no memory owner configured; run install.py --user <id>')
 # Which host is calling (codex, claude, ...); recorded as the session identity's agent.
 AGENT = os.environ.get('MNEMOSYNE_AGENT_ID', 'codex')
 CONFIG = dict(backend='sqlite', store_path=str(ROOT / 'codex-memory'),

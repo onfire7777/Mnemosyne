@@ -12,6 +12,11 @@ Update a configured installation with:
 .venv/bin/python integrations/codex/install.py --backup /private/path/to/new-backup
 ```
 
+Pass `--user <id>` on a first install. It writes the memory owner to `owner.json`
+(mode 0600); the runtime and warm recall server read it unless `MNEMOSYNE_USER` is
+set, and refuse to start without an owner. Updating a host that has no
+`owner.json` writes `MNEMOSYNE_USER` or the store's single existing owner.
+
 The installer atomically replaces each script and writes content hashes into the
 backup directory. Stop the maintenance LaunchAgent during deployment and start
 it afterward. Existing stdio processes must reconnect to load package changes.

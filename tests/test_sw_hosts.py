@@ -51,3 +51,71 @@ def test_install_launchagents_renders_maintenance_agent_and_keeps_an_operator_ma
                       providers_python=tmp_path / "py", launchd_label="alice")
     assert {"com.alice.mnemosyne-embedding.plist", "com.alice.mnemosyne-maintenance.plist"} <= {
         path.name for path in launchd.iterdir()}
+
+
+def _store_with_users(store: Path, *users: str) -> None:
+    from mnemosyne.models import Evidence
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(store)
+    try:
+        for user in users:
+            engine.append_evidence(Evidence(tenant_id="personal", user_id=user, actor="user", source_type="chat",
+                                            content=f"A fact from {user}."))
+    finally:
+        engine.close()
+
+
+def test_install_writes_owner_json_and_migrates_a_legacy_host_to_its_store_owner(tmp_path, monkeypatch):
+    import json
+
+    import pytest
+
+    monkeypatch.delenv("MNEMOSYNE_USER", raising=False)
+    installer = _load("integrations/codex/install.py", "install_sw_hosts_owner")
+    dest = _host(tmp_path)
+    # No owner anywhere: refuse before writing anything.
+    with pytest.raises(ValueError, match="no memory owner configured"):
+        installer.install(dest, tmp_path / "bak0", state_dir=tmp_path / "state")
+    assert not (tmp_path / "bak0").exists() and not (dest / "runtime.py").exists()
+
+    # Two owners in the store are ambiguous.
+    _store_with_users(tmp_path / "mnemosyne/codex-memory", "alice", "bob")
+    with pytest.raises(ValueError, match="several owners"):
+        installer.install(dest, tmp_path / "bak1", state_dir=tmp_path / "state")
+
+    # A legacy store with one owner (plus system proposals) migrates to that owner, mode 0600.
+    store = tmp_path / "legacy-memory"
+    _store_with_users(store, "alice", "system")
+    installer.install(dest, tmp_path / "bak2", state_dir=tmp_path / "state", store_path=store)
+    owner = dest / "owner.json"
+    assert json.loads(owner.read_text()) == {"tenant": "personal", "user": "alice"}
+    assert owner.stat().st_mode & 0o777 == 0o600
+
+    # A re-install keeps it; --user replaces it with a backup.
+    installer.install(dest, tmp_path / "bak3", store_path=tmp_path / "empty")
+    assert json.loads(owner.read_text())["user"] == "alice"
+    installer.install(dest, tmp_path / "bak4", user="carol")
+    assert json.loads(owner.read_text())["user"] == "carol"
+    assert json.loads((tmp_path / "bak4/owner.json").read_text())["user"] == "alice"
+
+
+def test_runtime_resolves_owner_from_environment_then_owner_json_and_never_defaults(tmp_path, monkeypatch):
+    import json
+
+    import pytest
+
+    for key in ("MNEMOSYNE_USER", "MNEMOSYNE_TENANT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MNEMOSYNE_HOST_ROOT", str(tmp_path))
+    monkeypatch.setenv("MNEMOSYNE_HOST_STATE", str(tmp_path / "state"))
+    with pytest.raises(RuntimeError, match="no memory owner configured"):
+        _load("integrations/codex/runtime_template.py", "runtime_sw_hosts_none")
+    (tmp_path / "codex").mkdir()
+    (tmp_path / "codex/owner.json").write_text(json.dumps({"tenant": "home", "user": "alice"}))
+    runtime = _load("integrations/codex/runtime_template.py", "runtime_sw_hosts_file")
+    assert (runtime.TENANT, runtime.USER) == ("home", "alice")
+    monkeypatch.setenv("MNEMOSYNE_USER", "bob")
+    monkeypatch.setenv("MNEMOSYNE_TENANT", "work")
+    runtime = _load("integrations/codex/runtime_template.py", "runtime_sw_hosts_env")
+    assert (runtime.TENANT, runtime.USER) == ("work", "bob")
