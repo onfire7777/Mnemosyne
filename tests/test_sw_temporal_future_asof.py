@@ -98,3 +98,53 @@ def test_future_questions_rank_plans_in_span_and_do_not_abstain(engine_name: str
         assert search("Do I have any dentist appointments next week?")["abstained"] is True
     finally:
         engine.close()
+
+
+def test_as_of_date_is_a_point_window_on_the_state_axis() -> None:
+    asked = datetime(2025, 12, 1, 12, tzinfo=UTC)
+    for question in ("As of 2025-03-15, where did I live?", "As of March 15, 2025, where did I live?"):
+        window = query_time_window(question, asked, query_timezone="UTC")
+        assert window is not None
+        assert (window.start, window.end, window.axis) == (
+            datetime(2025, 3, 15, tzinfo=UTC), datetime(2025, 3, 16, tzinfo=UTC), "state",
+        )
+        assert "as of" not in window.rest
+    # An "as of" that names no date is unchanged.
+    assert query_time_window("As of now, where do I live?", asked, query_timezone="UTC") is None
+
+
+@pytest.mark.parametrize("engine_name", ["local", "sqlite"])
+def test_as_of_question_returns_the_value_in_force_first(engine_name: str, tmp_path) -> None:
+    from mnemosyne.memory_formation import project_direct_user_memory
+
+    engine = SqliteEngine(str(tmp_path)) if engine_name == "sqlite" else LocalMemoryEngine()
+    try:
+        for text, when in [
+            ("I live in Boston.", datetime(2025, 1, 10, 12, tzinfo=UTC)),
+            ("I adopted a cat named Miso.", datetime(2025, 2, 3, 12, tzinfo=UTC)),
+            ("I moved to Seattle.", datetime(2025, 6, 12, 12, tzinfo=UTC)),
+        ]:
+            cid = engine.append_evidence(Evidence(
+                tenant_id="t", user_id="u", actor="user", source_type="conversation", content=text,
+                created_at=when, access_policy={"tenant": "t"},
+            ))
+            project_direct_user_memory(engine, "t", cid)
+
+        def ask(question: str):
+            return engine.retrieve(
+                question, tenant_id="t", record_access=False, filt={"evaluated_at": "2025-12-01T12:00:00+00:00"}
+            )
+
+        for question, expected, other in [
+            ("As of 2025-03-15, where did I live?", "I live in Boston.", "I moved to Seattle."),
+            ("As of 2025-08-01, where did I live?", "I moved to Seattle.", "I live in Boston."),
+        ]:
+            result = ask(question)
+            assert result.abstained is False
+            assert result.explain["time_window"]["axis"] == "state"
+            texts = [hit.text for hit in result.hits]
+            assert texts[0] == expected and result.hits[0].metadata["temporal_match"]["axis"] == "state"
+            assert other in texts[1:]  # the other value is still returned, after
+        assert ask("As of 2025-05-20, what did I adopt?").abstained is True  # an event, not a state
+    finally:
+        engine.close()

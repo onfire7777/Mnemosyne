@@ -2562,7 +2562,7 @@ def window_support_query(window: TimeWindow) -> str:
         rest,
         flags=re.IGNORECASE,
     )
-    if window.axis == "event":
+    if window.axis != "source":
         rest = re.sub(r"\bevents?\b", " ", rest, flags=re.IGNORECASE)
     else:
         _META_NOUN_LEAD_WORDS = frozenset(
@@ -4037,6 +4037,14 @@ _FUTURE_QUESTION_RE = re.compile(
 _PLAN_FRAME_RE = re.compile(
     r"^(?:(?:what|when|where|which) )?(?:do|does) (?:i|we|you) have (?:\w+ )?(planned|scheduled|booked)\b"
 )
+# "As of <date>" names the instant a state held at, not a range.
+_AS_OF_DATE_RE = re.compile(
+    r"(?<![\w'-])as of (?=(?:\d{4}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)? (?:of )?(?:"
+    + _MONTH_ANY_PATTERN
+    + r")|(?:"
+    + _MONTH_ANY_PATTERN
+    + r"))\b)"
+)
 _BOUNDARY_SINCE_PREPS = frozenset({"since", "ever since", "starting", "starting from"})
 # "the day before yesterday" / "the week after Monday" name a point, not a range.
 _BOUNDARY_UNIT_BEFORE = frozenset(
@@ -4513,12 +4521,20 @@ def query_time_window(
 ) -> TimeWindow | None:
     """``_point_time_window`` plus open ranges: "since / after <point>" runs to ``now``,
     "before / until <past point>" is everything up to it. A deadline ("by Friday",
-    "before Friday") names no past span and gets no window."""
+    "before Friday") names no past span and gets no window. "As of <date>" is that
+    date on the ``state`` axis: valid time, answered by the facts in force then."""
     # "20.11.2026", "2026/11/20", "20/11/2026", "2026年11月20日" -> ISO, which the parser below knows.
     query = to_iso_numeric_dates(query)
     raw_toks = list(re.finditer(r"[a-z0-9'-]+", query.replace("\u2019", "'").lower()))
     toks = [m.group(0) for m in raw_toks]
     text = " ".join(toks)
+    if as_of := _AS_OF_DATE_RE.search(text):
+        first = text[: as_of.start()].count(" ")
+        head, tail = query[: raw_toks[first].start()], query[raw_toks[first + 1].end() :]
+        point = _point_time_window(
+            f"{head}on{tail}", now, query_timezone=query_timezone
+        ) or _point_time_window(f"{head}in{tail}", now, query_timezone=query_timezone)
+        return None if point is None else replace(point, label=f"as of {point.label}", axis="state")
     for bound in _BOUNDARY_RE.finditer(text):
         first = text[: bound.start(1)].count(" ")
         last = first + bound.group(1).count(" ")
