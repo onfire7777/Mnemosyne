@@ -65,6 +65,9 @@ from mnemosyne.user_model import (
 
 
 _DEFERRED_PROFILE_ERASURE: ContextVar[Any] = ContextVar("deferred_profile_erasure", default=None)
+# Durable first-person constraints govern tasks that never name them ("I am allergic to penicillin").
+_PROFILE_CONSTRAINT_PREDICATES = frozenset({"allergic_to", "has_allergy", "constraint", "avoid", "avoids"})
+_PROFILE_CONSTRAINT_RAW_PREDICATES = frozenset({"never_use", "do_not_use"})
 
 
 def _parse_prospective_datetime(value: str, *, field: str) -> datetime:
@@ -1338,6 +1341,8 @@ class MemoryTools:
         cid, created, idempotent, formation = self._capture_evidence(
             evidence, branch, session_id, session_identity
         )
+        if actor == "user" and trust_tier == int(TrustTier.DIRECT_USER) and branch == "main" and formation:
+            self._admit_profile_constraints(tenant_id, user_id, [cid])
 
         working_item_id: str | None = None
         if mirror_turn:
@@ -4930,6 +4935,31 @@ class MemoryTools:
              user_model.mistake_events, user_model.support_strategies) = before
             raise
 
+    def _admit_profile_constraints(self, tenant_id: str, user_id: str, source_cids: list[str]) -> None:
+        """Admit the user's own durable constraint facts as standing profile rows, quoted and sourced."""
+        from mnemosyne.assertion_semantics import assertion_predicate_key
+
+        recorded = False
+        for fact in self.engine.assertions_citing(tenant_id, source_cids, branch="main"):
+            calibration = fact.calibration or {}
+            quote = calibration.get("source_quote")
+            cids = list(fact.source_evidence_cids)
+            if (fact.status != "active" or fact.user_id != user_id or fact.subject != "user"
+                    or calibration.get("projection_kind") != "direct_user"
+                    or not (assertion_predicate_key(fact.predicate)[0] in _PROFILE_CONSTRAINT_PREDICATES
+                            or fact.predicate in _PROFILE_CONSTRAINT_RAW_PREDICATES)
+                    or not isinstance(quote, str) or not quote.strip() or not set(cids) <= set(source_cids)):
+                continue
+            if not recorded:
+                self._refresh_user_model()
+                recorded = True
+            if any(entry.tenant_id == tenant_id and entry.user_id == user_id and entry.status == "active"
+                   and entry.statement == quote and set(cids) <= set(entry.source_evidence_cids)
+                   for entry in self.user_model.entries.values()):
+                continue
+            self.profile_record_explicit(tenant_id, user_id, quote, source_evidence_cids=cids,
+                                         scope={"_learning_source_cids": cids, "_standing": True})
+
     def _capture_learning_user_feedback(self, runtime, tenant_id: str, user_id: str,
                                         session_id: str, user_text: str, episode_id: str,
                                         role: WriteRole = "agent", source_trust_tier: int = 1) -> None:
@@ -4951,6 +4981,7 @@ class MemoryTools:
         if not sources:
             return
         source_cids = [source.cid for source in sources]
+        self._admit_profile_constraints(tenant_id, user_id, source_cids)
         self._refresh_user_model()
         durable_pref_re = re.compile(
             r"(?:i (?:would )?prefer|from now on|always\b|never\b|"

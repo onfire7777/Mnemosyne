@@ -95,3 +95,30 @@ def test_reprojecting_an_old_codex_reminder_keeps_it_and_adds_no_duplicate():
     report = project_commitment_memory(engine, source, source.access_policy, clauses, agent_id="claude")
     assert report["intention_ids"]
     assert [(row.agent_id, row.status) for row in engine.list_intentions("t")] == [("codex", "scheduled")]
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_captured_constraint_reaches_a_cue_free_task_and_leaves_with_its_source(kind, tmp_path):
+    tools = MemoryTools(_engine(kind, tmp_path))
+    cid = tools.capture("t", "u", "user", "chat", "I am allergic to penicillin.")["cid"]
+    tools.capture("t", "u", "user", "chat", "I like strawberry ice cream.")
+
+    ctx = tools.prepare_context("t", "u", "s1", "Write a note asking my clinic for an antibiotic prescription.",
+                                session_identity=_ident("s1"))
+    statements = [row["statement"] for row in ctx["user_model"]["authoritative"]]
+    assert any("allergic to penicillin" in text for text in statements)
+    assert not any("strawberry" in text for text in statements)  # personal tastes stay relevance-gated
+    assert "penicillin" in ctx["_context_text"]
+
+    tools.forget("t", cid, user_id="u")
+    ctx = tools.prepare_context("t", "u", "s2", "Write a note asking my clinic for an antibiotic prescription.",
+                                session_identity=_ident("s2"))
+    assert "penicillin" not in ctx["_context_text"]
+
+
+def test_observed_constraint_turn_is_admitted_to_the_profile():
+    tools = MemoryTools(LocalMemoryEngine())
+    tools.observe_turn("t", "u", "s1", "I am allergic to penicillin.", "Noted.", session_identity=_ident("s1"))
+    entries = tools.profile_context("t", "u", {"session_id": "s9"})["authoritative"]
+    assert [row["statement"].rstrip(".") for row in entries] == ["I am allergic to penicillin"]
+    assert entries[0]["source_evidence_cids"]
