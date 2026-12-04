@@ -26,6 +26,7 @@ _RECENT_TURNS_IN_HOST_CONTEXT = 8
 # Tool events parked for a turn no transcript ever completes are retired after this.
 _ORPHAN_GRACE_SECONDS = 86400
 _PENDING_EVENTS_CAP = 64
+_UNCLAIMED_BUCKETS_CAP = 16
 
 
 def _redact_tree(value, key=""):
@@ -905,7 +906,7 @@ class CodexAdapter:
         retired["last_at"] = datetime.now(UTC).isoformat()
 
     @staticmethod
-    def _orphan_tool_turns(state, completed_turn_ids, now_ts, legacy_ts):
+    def _orphan_tool_turns(state, completed_turn_ids, now_ts, legacy_ts, grace=_ORPHAN_GRACE_SECONDS):
         """Parked tool-event buckets that no turn can consume any more."""
         keep = {state.get("turn_id"), *state.get("pending_observations", {}),
                 *(set(completed_turn_ids) - set(state.get("skipped_legacy_turns", {})))}
@@ -913,7 +914,7 @@ class CodexAdapter:
         return [turn_id for turn_id in state.get("pending_tool_events", {})
                 if turn_id not in keep
                 and now_ts - (_instant(stamps.get(turn_id, legacy_ts)) or datetime.now(UTC)).timestamp()
-                >= _ORPHAN_GRACE_SECONDS]
+                >= grace]
 
     def _reconcile_late_events(self, facade, state, session):
         pending = state.get("late_tool_events", {})
@@ -1876,8 +1877,12 @@ class CodexAdapter:
                 self._observe_completed(facade, state, path, session, turn)
             self._observe_exchanges(facade, state, path, session, recovered)
             if state.get("transcript_path") or state.get("transcript_missing"):
-                for turn_id in self._orphan_tool_turns(state, {turn["turn_id"] for turn in recovered},
-                                                       datetime.now(UTC).timestamp(), loaded_ts):
+                completed, now_ts = {turn["turn_id"] for turn in recovered}, datetime.now(UTC).timestamp()
+                unclaimed = self._orphan_tool_turns(state, completed, now_ts, loaded_ts, grace=0)
+                # An ended session consumes nothing more; otherwise keep the newest buckets.
+                kept = [] if state.get("end_requested") or event == "SessionEnd" else unclaimed[-_UNCLAIMED_BUCKETS_CAP:]
+                for turn_id in {*self._orphan_tool_turns(state, completed, now_ts, loaded_ts),
+                                *(key for key in unclaimed if key not in kept)}:
                     self._count_retired(state, "retired_tool_events",
                                         len(state["pending_tool_events"].pop(turn_id)), 1)
                     state.get("pending_tool_events_at", {}).pop(turn_id, None)

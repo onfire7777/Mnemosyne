@@ -209,3 +209,67 @@ def test_prompt_time_reads_only_the_transcript_header(tmp_path, monkeypatch):
     transcript.write_text("\n".join(rows) + "\n")
     with pytest.raises(ValueError):
         host.event("UserPromptSubmit", turn_id="bad", prompt="x", transcript_path=str(transcript))
+
+
+def test_unclaimed_tool_event_buckets_are_bounded_and_cleared_at_session_end(tmp_path):
+    from mnemosyne.hosts.codex import _UNCLAIMED_BUCKETS_CAP
+
+    host = LocalHost(tmp_path)
+    transcript = _steered_transcript(tmp_path, [("user", "ship it"), ("final", "shipped")])
+    host.event("Stop", transcript_path=str(transcript))
+    path, state = _session_state(tmp_path)
+    fresh = datetime.now(UTC).isoformat()
+    state["pending_tool_events"] = {f"lost-{n}": [{"tool_use_id": f"call-{n}"}] for n in range(20)}
+    state["pending_tool_events_at"] = dict.fromkeys(state["pending_tool_events"], fresh)
+    path.write_text(json.dumps(state))
+    host.event("Stop", transcript_path=str(transcript))
+    kept = _session_state(tmp_path)[1]["pending_tool_events"]
+    assert list(kept) == [f"lost-{n}" for n in range(20 - _UNCLAIMED_BUCKETS_CAP, 20)]
+    host.event("SessionEnd", transcript_path=str(transcript))
+    state = _session_state(tmp_path)[1]
+    assert not state["pending_tool_events"] and state["ended_at"]
+    assert state["retired_tool_events"]["turns"] == 20
+
+
+def test_unchanged_queue_save_does_not_rewrite_runtime_state(tmp_path):
+    from mnemosyne.runtime_state import RuntimeState
+
+    state = RuntimeState(tmp_path / "store.runtime.json")
+    queue = state.load_queue()
+    state.save_queue(queue)
+    assert not state.path.exists()  # nothing changed, nothing written
+    state.save()
+    before = state.path.stat().st_mtime_ns
+    state.save_queue(queue)
+    assert state.path.stat().st_mtime_ns == before
+    other = RuntimeState(state.path)
+    other.data["metrics"]["counters"]["seen"] = 1
+    state.data["metrics"]["counters"]["mine"] = 1  # a dirty section is still written
+    state.save_queue(queue)
+    assert json.loads(state.path.read_text())["metrics"]["counters"]["mine"] == 1
+
+
+def test_drift_history_is_bounded_and_stays_idempotent():
+    from mnemosyne.user_model import UserModel, UserModelEntry
+
+    model = UserModel()
+    model.add_entry(UserModelEntry(id="old", tenant_id="t", user_id="u", kind="explicit_preference",
+                                   statement="prefers vim for editing", source_evidence_cids=["c0"]))
+    long = "I switched to neovim for editing. " + "Details follow. " * 300
+    for n in range(12):
+        model.add_entry(UserModelEntry(id=f"new-{n}", tenant_id="t", user_id="u", kind="explicit_preference",
+                                       statement=f"Note {n}: {long}", source_evidence_cids=[f"c{n}"]))
+    history = model.entries["old"].scope["drift_history"]
+    assert len(history) == 8
+    assert all(len(row["new_statement"]) <= 512 and len(row["old_statement"]) <= 512 for row in history)
+    # Re-adding a statement already recorded with that evidence does not decay it again.
+    model = UserModel()
+    model.add_entry(UserModelEntry(id="old", tenant_id="t", user_id="u", kind="explicit_preference",
+                                   statement="prefers vim for editing", source_evidence_cids=["c0"]))
+    model.add_entry(UserModelEntry(id="new", tenant_id="t", user_id="u", kind="explicit_preference",
+                                   statement=long, source_evidence_cids=["c1"]))
+    confidence = model.entries["old"].confidence
+    model.entries["new"].status = "superseded"  # so only the drift record can stop a second decay
+    model.add_entry(UserModelEntry(id="again", tenant_id="t", user_id="u", kind="explicit_preference",
+                                   statement=long, source_evidence_cids=["c1"]))
+    assert model.entries["old"].confidence == confidence

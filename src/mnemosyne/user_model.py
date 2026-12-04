@@ -382,6 +382,10 @@ def _same_domain_family(val_a: str, val_b: str) -> str | None:
     return None
 
 
+_DRIFT_TEXT_LIMIT = 512
+_DRIFT_HISTORY_LIMIT = 8
+
+
 def detect_preference_drift(
     entries: Sequence[UserModelEntry],
     new_statement: str,
@@ -498,8 +502,10 @@ def detect_preference_drift(
             "new_evidence_cid": new_evidence_cid,
         }
         history = list(entry.scope.get("drift_history", []))
-        history.append(dict(drift_record))
-        entry.scope["drift_history"] = history
+        # An audit hint: the source cid is kept, so bound what each record repeats.
+        history.append({**drift_record, "old_statement": str(entry.statement).strip()[:_DRIFT_TEXT_LIMIT],
+                        "new_statement": new_statement.strip()[:_DRIFT_TEXT_LIMIT]})
+        entry.scope["drift_history"] = history[-_DRIFT_HISTORY_LIMIT:]
 
         drifts.append(drift_record)
 
@@ -741,7 +747,8 @@ class UserModel:
                     history = (current.scope or {}).get("drift_history", [])
                     already_recorded = isinstance(history, list) and any(
                         isinstance(rec, dict)
-                        and str(rec.get("new_statement", "")).strip().lower() == normalized_stmt
+                        and str(rec.get("new_statement", "")).strip().lower()[:_DRIFT_TEXT_LIMIT].strip()
+                        == normalized_stmt[:_DRIFT_TEXT_LIMIT].strip()
                         and rec.get("new_evidence_cid") == new_evidence_cid
                         for rec in history
                     )
