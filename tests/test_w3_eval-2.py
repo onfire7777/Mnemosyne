@@ -21,7 +21,7 @@ class _FakeCLI:
     def capture_batch(self, path):
         self.distractors += len(path.read_text(encoding="utf-8").splitlines())
 
-    def search(self, tenant, query):
+    def search(self, tenant, query, user=None):
         # Distractor text mentions the answer, so only gold-evidence hits may count.
         hits = [{"id": "noise", "text": "Paris travel tips"}]
         if not (self.degrade and self.distractors):
