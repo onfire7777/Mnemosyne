@@ -1373,7 +1373,7 @@ def _hit_window_bounds(
     *,
     bare_happen: bool,
 ) -> tuple[datetime, datetime] | None:
-    if window.axis == "event":
+    if window.axis != "source":
         interval = _event_time_interval(hit)
         if interval is None:
             anchor_dates = _hit_temporal_anchor_dates(hit)
@@ -1433,7 +1433,7 @@ def _recorded_secondary_bounds(
     recorded = times.get(hit.id)
     anchors = _hit_temporal_anchor_dates(hit)
     if (
-        window.axis != "event" or bare_happen or hit.kind != "evidence" or recorded is None
+        window.axis == "source" or bare_happen or hit.kind != "evidence" or recorded is None
         or _event_time_interval(hit) is not None or not anchors
     ):
         return None
@@ -1570,13 +1570,16 @@ def _state_in_force_hits(
             },
         })
 
-    holding = [stamp(hit, in_force[hit.id], False, 1.35) for hit in ranked if hit.id in in_force]
     siblings = [
         stamp(hit, other[hit.id], True, 0.65)
         for hit in ranked
         if hit.id in other and hit.id not in in_force
         and (str(other[hit.id].subject).casefold(), str(other[hit.id].predicate).casefold()) in keys
     ]
+    # The value in force outranks the same fact's other values, however it is worded.
+    floor = max((float(hit.score or 0.0) for hit in siblings), default=0.0)
+    holding = [stamp(hit, in_force[hit.id], False, 1.35) for hit in ranked if hit.id in in_force]
+    holding = [replace(hit, score=max(float(hit.score or 0.0), floor)) for hit in holding]
     return holding, siblings
 
 
@@ -1690,7 +1693,7 @@ def _time_window_route(
     for hit in candidates:
         bounds = _hit_window_bounds(hit, window, times, bare_happen=bare_happen)
         if bounds is None:
-            if window.axis == "event":
+            if window.axis != "source":
                 unknown += 1
             continue
         moment, until = bounds
@@ -1758,7 +1761,7 @@ def _time_window_route(
         else:
             inside.sort(key=lambda item: item[0], reverse=True)
         explain["order"] = "latest_first"
-    allow_soft_fallback = (window.axis == "event") or (effective_filter.get("query_mode") == "passages")
+    allow_soft_fallback = (window.axis != "source") or (effective_filter.get("query_mode") == "passages")
     # "since three days ago" is an open range, not a point to rank by proximity.
     is_relative_ago = "ago" in window.label.lower() and window.label.split(" ", 1)[0] not in {
         "since", "ever", "starting", "after", "before", "until", "till", "prior", "up",
@@ -1769,13 +1772,21 @@ def _time_window_route(
     )["score"] >= QUERY_SUPPORT_THRESHOLD
     ranked_all: list[Hit] | None = None
     state_siblings: list[Hit] = []
-    if window.axis == "event" and not date_only and not bare_happen and not is_relative_ago and not answered:
-        # A state asserted before the span and still valid during it answers the span.
+    if (
+        window.axis != "source" and not date_only and not bare_happen and not is_relative_ago
+        and (window.axis == "state" or not answered)
+    ):
+        # A state asserted before the span and still valid during it answers the span;
+        # "as of <date>" asks for exactly that state, ahead of anything else said that day.
         ranked_all = _rank_subset(candidates)
         holding, state_siblings = _state_in_force_hits(
             ops, window, ranked_all, tenant_id=tenant_id, branch=branch, k=k
         )
-        if holding and query_support(window_support_query(window), holding)["score"] >= QUERY_SUPPORT_THRESHOLD:
+        # A same-fact statement from another time ("I live in Boston") shows the question asks
+        # about this fact even when the value in force is worded apart ("I moved to Seattle").
+        if holding and query_support(
+            window_support_query(window), [*holding, *state_siblings]
+        )["score"] >= QUERY_SUPPORT_THRESHOLD:
             holding_ids = {hit.id for hit in holding}
             inside = [
                 *((_parse_utc_dt(hit.metadata["temporal_match"]["start"]), hit) for hit in holding),
@@ -1783,6 +1794,9 @@ def _time_window_route(
             ]
             answered = True
             explain["state_in_force"] = len(holding)
+            if window.axis == "state":
+                # "As of <date>" asks for the value in force then: keep it first after fusion.
+                explain["order"] = "state_in_force"
         else:
             state_siblings = []
     if not date_only and not bare_happen and (is_relative_ago or not answered):
@@ -1801,12 +1815,12 @@ def _time_window_route(
         inside_ids = {hit.id for _m, hit in inside}
         fallback_scored: list[tuple[float, Hit]] = []
         for hit in ranked:
-            if window.axis == "event":
+            if window.axis != "source":
                 bounds = _hit_window_bounds(hit, window, times, bare_happen=bare_happen)
                 cand_time = bounds[0] if bounds is not None else None
             else:
                 cand_time = times.get(hit.id)
-            if cand_time is None and (window.axis != "event" or not bare_happen):
+            if cand_time is None and (window.axis == "source" or not bare_happen):
                 cand_time = (_parse_utc_dt(hit.metadata.get("mentioned_at"))
                              or _parse_utc_dt(hit.metadata.get("_candidate_created_at"))
                              or _parse_utc_dt(hit.metadata.get("created_at")))
@@ -1851,7 +1865,7 @@ def _time_window_route(
         said = [hit for hit in hits if hit.metadata.get("actor") == speaker]
         hits = said + [hit for hit in hits if hit not in said]
         explain["speaker"] = speaker
-    if window.axis == "event":
+    if window.axis != "source":
         explain["unknown_event_time"] = unknown
     explain["passages"] = len(hits)
     return hits, explain
@@ -4327,7 +4341,7 @@ def run_retrieval_pipeline(
 
         def _get_hit_time(h: Hit) -> datetime:
             val = None
-            if order_axis == "event":
+            if order_axis != "source":
                 interval = _event_time_interval(h)
                 if interval is not None:
                     val = interval[0]

@@ -2562,7 +2562,7 @@ def window_support_query(window: TimeWindow) -> str:
         rest,
         flags=re.IGNORECASE,
     )
-    if window.axis == "event":
+    if window.axis != "source":
         rest = re.sub(r"\bevents?\b", " ", rest, flags=re.IGNORECASE)
     else:
         _META_NOUN_LEAD_WORDS = frozenset(
@@ -2902,6 +2902,19 @@ def window_support_query(window: TimeWindow) -> str:
             rest,
             flags=re.IGNORECASE,
         )
+    # The question's own plan/event frame verb is not a topic: "what do I have planned",
+    # "what's coming up", "what am I doing". "What did I plan for the party" keeps "party".
+    rest = re.sub(
+        r"^(\s*(?:(?:what|which|when|anything)\s+)?(?:do|does)\s+(?:i|we|you))\s+have\b", r"\1", rest, flags=re.IGNORECASE
+    )
+    rest = re.sub(
+        r"^(\s*(?:what|which|when|anything|is|are|do|does|did|am|was|were|will|have|has)(?:['’]s)?"
+        r"(?:\s+(?:i|we|you|there|do|does|did|am|is|are|was|were|will|have|has|anything|something|else))*)"
+        r"\s+(?:plan(?:s|ned)?|schedul(?:e|ed)|coming(?: up)?|come up|upcoming|happen(?:s|ing)?|doing|going on)\b",
+        r"\1",
+        rest,
+        flags=re.IGNORECASE,
+    )
     # Topic-free recap framing: "summarize last week", "anything from yesterday?",
     # "what did we work on yesterday". "the auth discussion" or "about work" stays a topic.
     rest = re.sub(
@@ -4014,6 +4027,24 @@ _INHERENTLY_PAST = re.compile(
     + _SMALL_NUMS_PATTERN
     + r") (?:hours?|days?|weeks?|months?|years?)|past (?:hour|day|week|month|year))\b"
 )
+# A question about plans: wh-word or yes/no auxiliary first, then a future/modal frame.
+# Imperatives ("plan next week", "remind me on Monday") are not questions and get no window.
+_FUTURE_QUESTION_RE = re.compile(
+    r"^(?=(?:what's|what|when|where|which|who|do|does|am|is|are|will|have|has|anything)\b).*?"
+    r"\b(?:do (?:i|we) have|am i|are we|will (?:i|we)|what's|is there|are there|planned|scheduled"
+    r"|coming up|upcoming|on)\b"
+)
+_PLAN_FRAME_RE = re.compile(
+    r"^(?:(?:what|when|where|which) )?(?:do|does) (?:i|we|you) have (?:\w+ )?(planned|scheduled|booked)\b"
+)
+# "As of <date>" names the instant a state held at, not a range.
+_AS_OF_DATE_RE = re.compile(
+    r"(?<![\w'-])as of (?=(?:\d{4}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)? (?:of )?(?:"
+    + _MONTH_ANY_PATTERN
+    + r")|(?:"
+    + _MONTH_ANY_PATTERN
+    + r"))\b)"
+)
 _BOUNDARY_SINCE_PREPS = frozenset({"since", "ever since", "starting", "starting from"})
 # "the day before yesterday" / "the week after Monday" name a point, not a range.
 _BOUNDARY_UNIT_BEFORE = frozenset(
@@ -4059,8 +4090,13 @@ def _point_time_window(
     text = " ".join(tok_texts)
     # Only a question about what was said or done then: "I'm tired today" or "what's the
     # weather tonight" must still search all of memory.
-    has_cue = _has_query_past_cue(tok_texts, text) or _names_past_calendar_day(text, now, zone)
-    if not has_cue and not _INHERENTLY_PAST.search(text):
+    cue_toks = tok_texts
+    if plan_frame := _PLAN_FRAME_RE.match(text):
+        # "What do I have planned next week": that participle names a plan, not a past act.
+        cue_toks = (text[: plan_frame.start(1)] + text[plan_frame.end(1) :]).split()
+    has_cue = _has_query_past_cue(cue_toks, " ".join(cue_toks)) or _names_past_calendar_day(text, now, zone)
+    forward = not has_cue and not _INHERENTLY_PAST.search(text)
+    if forward and not _FUTURE_QUESTION_RE.search(text):
         return None
     local = now.astimezone(zone)
     if zone is None:
@@ -4104,6 +4140,7 @@ def _point_time_window(
         label: str,
         rest: str,
         cased_rest: str | None = None,
+        axis: str | None = None,
     ) -> TimeWindow | None:
         if found is not None:
             if between_m is not None and found.end() > between_m.start():
@@ -4116,7 +4153,7 @@ def _point_time_window(
         if zone is None:
             start, end = start.astimezone(), end.astimezone()
         return TimeWindow(
-            start, end, label, rest, _query_time_axis(text), cased_rest=cased_rest
+            start, end, label, rest, axis or _query_time_axis(text), cased_rest=cased_rest
         )
 
     iso_tokens = [token for token in text.split() if re.match(r"\d{4}-\d{2}(?:-|$)", token)]
@@ -4146,6 +4183,51 @@ def _point_time_window(
     year_expression = r"\b(?:in|during|back in) (\d{4})(?![\d-])\b"
     if _is_multi_period_or_comparative_query(query):
         return None
+    if forward:
+        # Plans: only spans that cannot be read as past. Bare weekdays and "this week" stay None.
+        try:
+            if fwd := re.search(r"\b(?:the )?day after tomorrow\b", text):
+                start = today + timedelta(days=2)
+                end = start + timedelta(days=1)
+            elif fwd := re.search(r"\btomorrow\b", text):
+                start = today + timedelta(days=1)
+                end = start + timedelta(days=1)
+            elif fwd := re.search(r"\b(?:next|this coming) (" + _WEEKDAYS_PATTERN + r")\b", text):
+                start = today + timedelta(days=(_WEEKDAYS.index(fwd.group(1)) - today.weekday()) % 7 or 7)
+                end = start + timedelta(days=1)
+            elif fwd := re.search(r"\bnext (week|month|year)\b", text):
+                if fwd.group(1) == "week":
+                    start = today + timedelta(days=7 - today.weekday())
+                    end = start + timedelta(days=7)
+                elif fwd.group(1) == "month":
+                    start = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+                    end = (start + timedelta(days=32)).replace(day=1)
+                else:
+                    start = today.replace(year=today.year + 1, month=1, day=1)
+                    end = start.replace(year=start.year + 1)
+            elif fwd := re.search(
+                r"\b(?:in|within|over) the (?:next|coming) (\d+|" + _SMALL_NUMS_PATTERN + r") (days?|weeks?)\b",
+                text,
+            ):
+                n = int(fwd.group(1)) if fwd.group(1).isdigit() else _SMALL_NUMBERS[fwd.group(1)]
+                start = local
+                end = today + timedelta(days=n * (7 if fwd.group(2).startswith("week") else 1) + 1)
+            elif (
+                fwd := re.search(r"\b(?:in|during) (" + _MONTH_ANY_PATTERN + r")\b(?! \d)", text)
+            ) and _ANCHOR_MONTH_MAP[fwd.group(1)] > local.month:
+                start = today.replace(month=_ANCHOR_MONTH_MAP[fwd.group(1)], day=1)
+                end = (start + timedelta(days=32)).replace(day=1)
+            else:
+                return None
+        except (ValueError, OverflowError):
+            return None
+        if between_m is not None or re.search(
+            r"\b(?:since|until|till|before|after|by|through|from) $", text[: fwd.start()]
+        ):
+            return None  # "before next Tuesday", "between tomorrow and Friday": a range, not the span.
+        return make_window(
+            max(start, local), end, fwd.group(0), rest_without(fwd), cased_rest_without(fwd), axis="event"
+        )
     if iso_days:
         found = iso_days[0]
         try:
@@ -4443,12 +4525,20 @@ def query_time_window(
 ) -> TimeWindow | None:
     """``_point_time_window`` plus open ranges: "since / after <point>" runs to ``now``,
     "before / until <past point>" is everything up to it. A deadline ("by Friday",
-    "before Friday") names no past span and gets no window."""
+    "before Friday") names no past span and gets no window. "As of <date>" is that
+    date on the ``state`` axis: valid time, answered by the facts in force then."""
     # "20.11.2026", "2026/11/20", "20/11/2026", "2026年11月20日" -> ISO, which the parser below knows.
     query = to_iso_numeric_dates(query)
     raw_toks = list(re.finditer(r"[a-z0-9'-]+", query.replace("\u2019", "'").lower()))
     toks = [m.group(0) for m in raw_toks]
     text = " ".join(toks)
+    if as_of := _AS_OF_DATE_RE.search(text):
+        first = text[: as_of.start()].count(" ")
+        head, tail = query[: raw_toks[first].start()], query[raw_toks[first + 1].end() :]
+        point = _point_time_window(
+            f"{head}on{tail}", now, query_timezone=query_timezone
+        ) or _point_time_window(f"{head}in{tail}", now, query_timezone=query_timezone)
+        return None if point is None else replace(point, label=f"as of {point.label}", axis="state")
     for bound in _BOUNDARY_RE.finditer(text):
         first = text[: bound.start(1)].count(" ")
         last = first + bound.group(1).count(" ")
