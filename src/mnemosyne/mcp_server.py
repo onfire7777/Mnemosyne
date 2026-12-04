@@ -731,7 +731,7 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "content": "The memory to save, self-contained and in plain language.",
     "trust_tier": "Source trust tier (0 = the user said it, 5 = untrusted external); prefer setting actor.",
     "source_identity": "Optional identifier of the source, such as a URL, file or message id.",
-    "session_id": "Conversation session this belongs to; the signed session when omitted.",
+    "session_id": "Optional conversation session this belongs to; none when omitted.",
     "metadata": "Optional key/value metadata stored with the memory.",
     "mirror_turn": "Also mirror this content into the session's working memory.",
     "subject": "Who or what the corrected fact is about.",
