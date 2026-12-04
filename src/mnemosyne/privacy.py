@@ -14,7 +14,10 @@ class ErasureMode(str, Enum):
 
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-PHONE_RE = re.compile(r"\b(?:\+?1[-. ]?)?\(?\d{3}\)?[-. ]?\d{3}[-. ]?\d{4}\b")
+# Bare digit runs (epoch timestamps, ids) are not phones: need separators, (area code) or +1.
+PHONE_RE = re.compile(
+    r"(?:\+1[-. ]?\(?\d{3}\)?[-. ]?\d{3}[-. ]?\d{4}|(?:\b1[-. ])?(?:\(\d{3}\)\s?|\b\d{3}[-. ])\d{3}[-. ]\d{4})\b"
+)
 SSN_RE = re.compile(r"\b(?!000|666|9\d{2})\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}\b")
 PAYMENT_CARD_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -25,11 +28,11 @@ DOB_RE = re.compile(
     re.I,
 )
 PASSPORT_RE = re.compile(r"\bpassport(?:\s+(?:no\.?|number|id))?\s*[:#-]?\s*[A-Z0-9]{6,9}\b", re.I)
+# A capitalised street name and suffix, so prose like "3 workers the same way" is not an address.
 STREET_ADDRESS_RE = re.compile(
-    r"\b\d{1,6}\s+[A-Za-z0-9][A-Za-z0-9 .'-]{1,60}\s+"
-    r"(?:street|st\.?|avenue|ave\.?|road|rd\.?|boulevard|blvd\.?|lane|ln\.?|"
-    r"drive|dr\.?|court|ct\.?|circle|cir\.?|way|parkway|pkwy\.?)\b",
-    re.I,
+    r"\b\d{1,6}\s+(?:[A-Za-z0-9.'-]+\s+){0,5}(?:[A-Z][A-Za-z.'-]*|\d+(?:st|nd|rd|th))\s+"
+    r"(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Boulevard|Blvd\.?|Lane|Ln\.?|"
+    r"Drive|Dr\.?|Court|Ct\.?|Circle|Cir\.?|Way|Parkway|Pkwy\.?)\b"
 )
 RESIDENCY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 

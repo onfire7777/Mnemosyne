@@ -34,3 +34,22 @@ def test_tool_result_trust_follows_its_origin(engine):
     objects = {row["object"]: row["trust_tier"] for row in export["assertions"]}
     assert not any("Zephyr" in value for value in objects)
     assert objects["Python 3.9"] == 4
+
+
+@pytest.mark.parametrize("text,tag", [
+    ("415 555 0134", "phone"), ("(415) 555-0134", "phone"), ("+1 415-555-0134", "phone"),
+    ("12 Oak Street", "street-address"), ("SSN 123-45-6789", "ssn"),
+    ("card 4111 1111 1111 1111", "payment-card"), ("mail synthetic.person@example.com", "email"),
+])
+def test_pii_detector_keeps_real_identifiers(text, tag):
+    from mnemosyne.privacy import detect_pii_tags
+
+    assert tag in detect_pii_tags(text)
+
+
+@pytest.mark.parametrize("text", ["Deploy timestamp 1733270400", "Running 3 workers the same way as before",
+                                  "27 governs how it got gated on the way"])
+def test_pii_detector_ignores_ordinary_prose(text):
+    from mnemosyne.privacy import detect_pii_tags
+
+    assert detect_pii_tags(text) == []
