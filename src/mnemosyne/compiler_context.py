@@ -1551,7 +1551,8 @@ def compile_retrieved_context(
                         lambda m: f"[ref:{m.group(1)[:8]}:{m.group(2)}-{m.group(3)}]",
                         " ".join(" ".join([*kept, line]).split()),
                     )
-                    if kept and len(flat) > 480:
+                    # Always keep the first claim line; an over-long one is truncated below as before.
+                    if len(flat) > 480 and any(row.lstrip().startswith("- ") for row in kept):
                         break
                     kept.append(line)
                 while len(kept) > 1 and (not kept[-1].strip() or kept[-1].lstrip().startswith("#")):

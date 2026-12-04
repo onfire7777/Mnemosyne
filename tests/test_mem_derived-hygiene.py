@@ -218,6 +218,12 @@ def test_compiled_knowledge_page_is_cut_at_a_claim_boundary():
     assert "…" not in kept and "..." not in kept
     assert kept.rstrip().split(" (sources:")[0].endswith("]")
 
+    # A first claim longer than the cut still delivers its truncated text, not just the title.
+    long_claim = "- Atlas keeps " + "very " * 100 + f"stable settings. [source:{cid}:0-9]"
+    page["text"] = "# Atlas\n\n## Established facts\n" + long_claim + f"\n- Second claim. [source:{cid}:1-2]"
+    text = compile_retrieved_context("atlas", knowledge_pages=[page])["text"]
+    assert "Atlas keeps very" in text and "Second claim" not in text
+
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])
 def test_restated_values_reinforce_across_case_and_punctuation(tmp_path, backend):
