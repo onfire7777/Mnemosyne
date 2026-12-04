@@ -9589,8 +9589,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             conn = self._connect(tenant_id)
             self._require_branch(conn, tenant_id, branch)
             row = conn.execute(
-                "SELECT * FROM observations WHERE tenant_id = ? AND branch = ? AND subject = ? AND topic = ? AND status = 'active'",
-                (tenant_id, branch, obs.subject, obs.topic),
+                "SELECT * FROM observations WHERE tenant_id = ? AND branch = ? AND subject = ? AND topic = ? "
+                "AND user_id = ? AND status = 'active'",
+                (tenant_id, branch, obs.subject, obs.topic, obs.user_id),
             ).fetchone()
             if row is not None:
                 existing_obs = _observation_from_row(row)

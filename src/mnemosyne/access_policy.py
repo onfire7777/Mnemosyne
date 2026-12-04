@@ -699,10 +699,17 @@ def filter_export_for_context(
         return rows
 
     def filter_preferences() -> list[dict[str, Any]]:
+        from mnemosyne.consolidation import _allowed_owner_ids
+
+        # Postgres may hand back the owner's stable-UUID alias instead of the raw user_id.
+        readers = _allowed_owner_ids(str(ctx.get("user_id") or ""))
         rows: list[dict[str, Any]] = []
         for item in exported.get("preferences", []):
             if not isinstance(item, Mapping):
                 omit("preferences", "invalid_record")
+                continue
+            if item.get("user_id") and str(item.get("user_id")) not in readers:
+                omit("preferences", "owner_mismatch")
                 continue
             source_denial = source_denial_reason(item)
             if source_denial:

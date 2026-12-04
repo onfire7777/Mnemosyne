@@ -1472,7 +1472,7 @@ def test_shared_engine_contract_filtered_export_discloses_omissions_and_masks_ra
     )
 
     raw = engine.export_tenant(tenant)
-    filtered = engine.export_tenant_filtered(tenant, {"tenant_id": tenant, "role": "agent"})
+    filtered = engine.export_tenant_filtered(tenant, {"tenant_id": tenant, "role": "agent", "user_id": user})
     raw_blob = json.dumps(raw, sort_keys=True)
     filtered_blob = json.dumps(filtered, sort_keys=True)
 

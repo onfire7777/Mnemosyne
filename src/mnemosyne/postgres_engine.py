@@ -11120,8 +11120,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 self._ensure_observations_schema(cur)
                 cur.execute(
-                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND subject = %s AND topic = %s AND status = 'active' FOR UPDATE",
-                    (db_tenant_id, branch, obs.subject, obs.topic),
+                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND subject = %s AND topic = %s "
+                    "AND user_id = %s AND status = 'active' FOR UPDATE",
+                    (db_tenant_id, branch, obs.subject, obs.topic, obs.user_id),
                 )
                 row = cur.fetchone()
                 if row is not None:

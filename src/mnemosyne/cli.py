@@ -2120,6 +2120,7 @@ def cmd_index_passages(args: argparse.Namespace) -> None:
         branch=args.branch,
         workers=args.workers,
         progress=lambda line: print(line, file=sys.stderr, flush=True),
+        user_id=args.user,
     )
     emit({"ok": True, **report})
 
@@ -3336,7 +3337,9 @@ def _read_context_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
 def _add_read_context_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--role", default="reader", choices=["reader", "agent", "consolidator", "operator"])
-    parser.add_argument("--user")
+    parser.add_argument(
+        "--user", help="the person whose memory to read; without it their first-person memories are invisible"
+    )
     parser.add_argument("--max-sensitivity", type=int)
     parser.add_argument("--capability-tag", action="append", default=[])
     parser.add_argument("--purpose")
@@ -21891,6 +21894,7 @@ def build_parser() -> argparse.ArgumentParser:
     index_passages.add_argument("--tenant", required=True)
     index_passages.add_argument("--branch", default="main")
     index_passages.add_argument("--workers", type=int, default=8)
+    index_passages.add_argument("--user", help="also index this person's owner-scoped passages")
     index_passages.set_defaults(func=cmd_index_passages)
 
     eval_query_batch = sub.add_parser("eval-query-batch")

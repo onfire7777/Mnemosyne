@@ -2601,7 +2601,7 @@ class PassageGraphIndex:
     _erased: set[str] = field(default_factory=set, repr=False)
     _live_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _live_wake: threading.Event = field(default_factory=threading.Event, repr=False)
-    _live_jobs: dict[str, tuple[Callable[[], Sequence[Hit]], Any]] = field(
+    _live_jobs: dict[tuple[str, str | None], tuple[Callable[[], Sequence[Hit]], Any]] = field(
         default_factory=dict, repr=False
     )
     _live_worker: threading.Thread | None = field(default=None, repr=False)
@@ -2797,7 +2797,8 @@ class PassageGraphIndex:
     # -- live indexing (a long-running server) ----------------------------------------------
 
     def schedule(
-        self, scope: str, collect: Callable[[], Sequence[Hit]], embedder: Any
+        self, scope: str, collect: Callable[[], Sequence[Hit]], embedder: Any,
+        owner: str | None = None,
     ) -> bool:
         """Index ``scope`` soon, in a background thread; returns at once.
 
@@ -2814,7 +2815,8 @@ class PassageGraphIndex:
         ):
             return False
         with self._live_lock:
-            self._live_jobs[scope] = (collect, embedder)
+            # One job per reader: owners' first-person passages differ within a scope.
+            self._live_jobs[(scope, owner)] = (collect, embedder)
             if self._live_worker is None or not self._live_worker.is_alive():
                 self._live_worker = threading.Thread(
                     target=self._live_loop, name="passage-index", daemon=True
@@ -2832,7 +2834,7 @@ class PassageGraphIndex:
                 self._live_jobs.clear()
                 self._live_wake.clear()
                 self._live_status["running"] = True
-            for scope, (collect, embedder) in jobs.items():
+            for (scope, _owner), (collect, embedder) in jobs.items():
                 try:
                     report = self.index(scope, collect(), embedder, workers=4)
                     summary = {
