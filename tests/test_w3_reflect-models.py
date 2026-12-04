@@ -206,3 +206,18 @@ def test_hierarchy_runs_reader_scoped_currency_check_on_automatic_pages(monkeypa
     monkeypatch.setattr(km, "automatic_page_current", not_current)
     assert resolve_hierarchical_evidence(engine, question, ctx)["resolved_layer"] != "knowledge_page"
     assert ctx in checked
+
+
+def test_as_of_skip_never_hides_an_erased_referenced_row(monkeypatch):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from mnemosyne.answering import AnswerReadContext, GroundedAnswerOrchestrator
+
+    engine = LocalMemoryEngine()
+    cid = _seed(engine, "Project Zephyr launches Monday.", created_at=datetime(2026, 6, 1, tzinfo=UTC))
+    original = engine.get_evidence
+    monkeypatch.setattr(engine, "get_evidence", lambda *a, **k: replace(original(*a, **k), erased=True))
+    ctx = AnswerReadContext("t", user_id="u", as_of=datetime(2026, 3, 1, tzinfo=UTC))
+    with pytest.raises(LookupError):
+        GroundedAnswerOrchestrator(engine, None)._authorized_rows(ctx, {cid})
