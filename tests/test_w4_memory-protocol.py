@@ -113,3 +113,21 @@ def test_list_memories_pages_forgettable_evidence_with_facts(tools):
     assert first["facts"] == ["alice likes gardening"]
     tools.forget("t1", cids[1])
     assert cids[1] not in {item["cid"] for item in tools.list_memories("t1", user_id="alice")["items"]}
+
+
+def test_tools_list_publishes_annotations_on_every_profile(tmp_path):
+    from mnemosyne.mcp_server import _DESTRUCTIVE_TOOLS, _READ_ONLY_TOOLS, MnemosyneMcpServer
+
+    for profile in ("full", "agent"):
+        server = MnemosyneMcpServer(store_path=tmp_path / f"{profile}.json", tool_profile=profile)
+        try:
+            listed = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+            hints = {tool["name"]: tool["annotations"] for tool in listed}
+            assert (_READ_ONLY_TOOLS | _DESTRUCTIVE_TOOLS) <= server.tool_names
+            assert not _READ_ONLY_TOOLS & _DESTRUCTIVE_TOOLS
+            for name in ("search", "get", "explain", "list_memories"):
+                assert hints[name]["readOnlyHint"] and not hints[name]["destructiveHint"]
+            assert hints["forget"] == {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
+            assert not hints["capture"]["readOnlyHint"]
+        finally:
+            server.close()

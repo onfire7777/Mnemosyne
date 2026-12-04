@@ -9,6 +9,8 @@ from typing import Any
 from urllib.parse import quote
 
 from mnemosyne.mcp_server import (
+    _DESTRUCTIVE_TOOLS,
+    _READ_ONLY_TOOLS,
     MCP_INSTRUCTIONS,
     MnemosyneMcpServer,
     _tool_result,
@@ -84,8 +86,8 @@ def build_owner_sdk_server(
                 "description": description,
                 "inputSchema": schema,
                 "annotations": {
-                    "readOnlyHint": name not in _WRITE_TOOLS,
-                    "destructiveHint": False,
+                    "readOnlyHint": name in _READ_ONLY_TOOLS,
+                    "destructiveHint": name in _DESTRUCTIVE_TOOLS,
                     "openWorldHint": name == "reflect",
                 },
             }
