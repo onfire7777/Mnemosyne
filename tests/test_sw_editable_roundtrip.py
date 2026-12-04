@@ -212,6 +212,7 @@ def test_subject_edit_and_reexported_plain_block(tools: MemoryTools, tmp_path: P
     root.rmdir()
     tools.source_export(TENANT, USER, str(root))
     _commit(repo, "export")
+    assert not _sync(tools, root, apply=False)["would_retire"]  # the dry run agrees with apply
     synced = _sync(tools, root)
     assert _rows(tools)[plain]["status"] == "active" and not synced["retired_assertion_ids"]
 
@@ -232,6 +233,36 @@ def test_subject_edit_and_reexported_plain_block(tools: MemoryTools, tmp_path: P
     _commit(repo, "foreign manifest")
     with pytest.raises(ValueError, match="another tenant, user or branch"):
         _sync(tools, root)
+
+
+def test_copied_block_and_merged_edit_keep_facts(tools: MemoryTools, tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    root = repo / "memory"
+    coffee = _fact(tools, "likes", "coffee", tier=0)
+    tea = _fact(tools, "likes", "tea", tier=0)
+    tools.source_export(TENANT, USER, str(root))
+    _commit(repo, "export")
+    path = root / "user.md"
+    # A copied block keeps the assertion_id: it is rejected, not applied as an edit that flips each sync.
+    text = path.read_text(encoding="utf-8")
+    block = text[text.index(f'```mnemosyne-assertion\nassertion_id = "{coffee}"'):]
+    block = block[: block.index("```", 3) + 3]
+    path.write_text(text + "\n" + block.replace('"coffee"', '"cocoa"') + "\n", encoding="utf-8", newline="\n")
+    _commit(repo, "copy")
+    for _ in range(2):
+        synced = _sync(tools, root)
+        assert synced["applied"] == 0 and {r["assertion_id"] for r in synced["rejected"]} == {coffee}
+        assert {r["object"] for r in _rows(tools).values() if r["status"] == "active"} == {"coffee", "tea"}
+    _git(repo, "reset", "--hard", "HEAD~1")
+    # Editing coffee into tea merges into tea's row; deleting the coffee block must not retire tea.
+    _edit(path, 'object = "coffee"', 'object = "tea"')
+    _commit(repo, "coffee to tea")
+    _sync(tools, root)
+    _drop_block(path, coffee)
+    _commit(repo, "drop coffee block")
+    _sync(tools, root)
+    assert {r["object"] for r in _rows(tools).values() if r["status"] == "active"} == {"tea"}
+    assert _rows(tools)[tea]["status"] == "active"
 
 
 def test_profile_memory_export_and_sync(tmp_path: Path) -> None:

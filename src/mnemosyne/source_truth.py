@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import tomllib
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -273,6 +274,8 @@ def apply_markdown_git_source(
         manifest=manifest,
     )
     seen = {(block.relative_path, block.block_id) for block in blocks}
+    # An export rewrites a synced block as an assertion_id block; the fact it names keeps its sources.
+    exported_ids = {block.assertion_id for block in blocks if block.assertion_id is not None}
     if not apply:
         # A kept block whose subject or predicate changed retires its old assertion too.
         slots = {(block.relative_path, block.block_id): (block.subject, block.predicate) for block in blocks}
@@ -283,6 +286,7 @@ def apply_markdown_git_source(
                 ids := [
                     item["id"] for item in entry["assertions"]
                     if slots.get((path, block_id)) != (item["subject"], item["predicate"])
+                    and item["id"] not in exported_ids
                 ]
             )
         ]
@@ -290,8 +294,6 @@ def apply_markdown_git_source(
     # Upsert first, retire second: a fact also backed by other evidence (chat, or the same
     # block under a shifted auto id) keeps that support through tombstone recompute.
     candidates = {item["id"] for key, entry in prior.items() if key in changed or key not in seen for item in entry["assertions"]}
-    # An export rewrites a synced block as an assertion_id block; the fact it names keeps its sources.
-    exported_ids = {block.assertion_id for block in blocks if block.assertion_id is not None}
     live_cids = {
         cid for item in _branch_assertions(engine, tenant_id, candidates, branch)
         if item.get("status") in _LIVE_STATUSES and item["id"] not in exported_ids
@@ -365,6 +367,7 @@ def _apply_exported_blocks(
         result.rejected.append({"path": block.relative_path, "assertion_id": block.assertion_id, "reason": reason})
         result.blocks.append({**row, "status": "rejected", "reason": reason})
 
+    counts = Counter(block.assertion_id for block in keyed)
     for block in keyed:
         row = {
             "assertion_id": block.assertion_id,
@@ -376,6 +379,10 @@ def _apply_exported_blocks(
             "predicate": block.predicate,
             "object": block.object_value,
         }
+        if counts[block.assertion_id] > 1:
+            # A copied block would edit the same fact twice and flip it on every sync.
+            reject(block, row, "this assertion_id is in several blocks; drop it from the copy to add a new fact")
+            continue
         record = rows.get(str(block.assertion_id))
         if record is None:
             reject(block, row, "unknown assertion_id for this tenant, user and branch")
@@ -460,11 +467,19 @@ def _apply_exported_blocks(
         result.blocks.append({**row, "cid": cid, "assertion_id": assertion_id, "status": "applied",
                               "target_assertion_id": target["id"]})
     present = {block.assertion_id for block in keyed}
+    # An edit can land on the same value as another fact and merge into its row: a block still in
+    # the tree (or written by this sync) keeps that row alive when the other block is deleted.
+    kept = {*result.assertion_ids, *(
+        item["id"] for exported_id in present if exported_id in rows for item in current(rows[exported_id])
+    )}
     for exported_id in sorted(set((manifest or {}).get("assertion_ids") or []) - present):
         record = rows.get(str(exported_id))
         if record is None:
             continue
-        retiring = [item for item in current(record) if source_trust_tier <= int(item.get("trust_tier", 0))]
+        retiring = [
+            item for item in current(record)
+            if source_trust_tier <= int(item.get("trust_tier", 0)) and item["id"] not in kept
+        ]
         if not retiring:
             continue
         if not apply:
@@ -586,15 +601,15 @@ def export_markdown_memory(
             n += 1
             name = f"{stem}-{n}.md"
         files[name] = _render_subject(subject, by_subject[subject])
+    for name in files:  # refuse before touching any file
+        if (target / name).exists() and name not in (previous.get("files") or {}):
+            raise ValueError(f"{target / name} was not written by an export; move it before exporting")
     stale = sorted(set(previous.get("files") or {}) - set(files))
     for name in stale:
         if Path(name).name == name and name.endswith(".md"):
             (target / name).unlink(missing_ok=True)
     for name, text in files.items():
-        path = target / name
-        if path.exists() and name not in (previous.get("files") or {}):
-            raise ValueError(f"{path} was not written by an export; move it before exporting")
-        path.write_text(text, encoding="utf-8", newline="\n")
+        (target / name).write_text(text, encoding="utf-8", newline="\n")
     manifest = {
         "format": EXPORT_FORMAT,
         "tenant_id": tenant_id,
