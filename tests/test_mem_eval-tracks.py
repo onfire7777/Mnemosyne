@@ -46,3 +46,18 @@ def test_write_path_frames_split_by_frame_and_score_engine_state():
     assert s["attribution_accuracy"] == 1.0
     assert 0.0 < s["extraction_recall"] <= 1.0
     assert s["update_applied"] + s["update_omitted"] + s["update_wrong"] == pytest.approx(1.0, abs=1e-3)
+
+
+def test_surface_slices_floor_and_broken_variants():
+    from eval import surface_slices
+
+    a = surface_slices.generate(11)
+    assert [(c.slice, [w.text for w in c.writes]) for c in a] == [
+        (c.slice, [w.text for w in c.writes]) for c in surface_slices.generate(11)
+    ]
+    assert surface_slices.run_suite("local", 11)["floor_failures"] == []
+    answerable = {"code", "cross_client", "multilingual", "updates", "write_path"}
+    for variant in ("no_captures", "budget_1"):
+        assert set(surface_slices.run_suite("local", 11, variant)["floor_failures"]) >= answerable
+    dropped = set(surface_slices.run_suite("local", 11, "drop_user_id")["floor_failures"])
+    assert {"cross_client", "write_path"} <= dropped
