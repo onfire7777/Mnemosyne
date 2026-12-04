@@ -4912,8 +4912,20 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             new_oracle._bm25_stats_cache = stats
             new_oracle._bm25_stats_stale = stale
             new_oracle._temporal_anchors_cache().update(next_temporal_anchors)
-            new_oracle.evidence.update(next_ev)
-            new_oracle.assertions.update(next_assertions)
+            # Bulk structural clone, then only the touched rows (next_ev's order exactly):
+            # re-inserting every row one by one was most of the patch's cost.
+            new_oracle.evidence = oracle.evidence.copy()
+            for key, ev, _blob, _rowid in ev_rows_to_apply:
+                if ev is None:
+                    new_oracle.evidence.pop(key, None)
+                else:
+                    new_oracle.evidence[key] = ev
+            new_oracle.assertions = oracle.assertions.copy()
+            for item_id, assertion, _blob, _rowid in a_rows_to_apply:
+                if assertion is None:
+                    new_oracle.assertions.pop(item_id, None)
+                else:
+                    new_oracle.assertions[item_id] = assertion
             new_oracle.preferences.update(next_prefs)
             if oracle.observations:
                 new_oracle.observations.update(oracle.observations)

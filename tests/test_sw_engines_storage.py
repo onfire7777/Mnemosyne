@@ -269,3 +269,30 @@ def test_on_read_embedding_is_one_batch_and_private_text_bypasses_shared_caches(
     # Every on-read miss went out in one batch; the only plain embed is the query.
     assert len(provider.batches) <= 1
     assert all(text not in provider.embedded for text in public)
+
+
+def test_branch_indexed_store_bulk_copy_equals_item_by_item_rebuild() -> None:
+    from mnemosyne.branch_index import BranchIndexedStore
+    from mnemosyne.cid_lists import evidence_tracked
+    from mnemosyne.models import Assertion
+
+    rows = [
+        Assertion(tenant_id=t, subject="user", predicate=p, object=f"o{i}", user_id="u", branch=b)
+        for i, (t, b, p) in enumerate(
+            [("t1", "main", "likes"), ("t2", "main", "lives_in"), ("t1", "c1", "likes"), ("t1", "main", "residence")]
+        )
+    ]
+    store = BranchIndexedStore({f"k{i}": row for i, row in enumerate(rows)}, kind="assertion")
+    clone, rebuilt = store.copy(), BranchIndexedStore(store, kind="assertion")
+    views = lambda s: (  # noqa: E731
+        list(s.items()), s._where,
+        {k: list(v) for k, v in s._branch.items()}, {k: list(v) for k, v in s._branch_any.items()},
+        {k: list(v) for k, v in s._tenant.items()}, {k: list(v) for k, v in s._peer.items()},
+    )
+    assert views(clone) == views(rebuilt)
+    clone.pop("k0")
+    assert "k0" in store and "k0" in store.in_branch("t1", "main")  # copy-on-write
+    ev = Evidence(tenant_id="t1", user_id="u", actor="user", source_type="chat", content="x")
+    evidence = BranchIndexedStore({"e": ev}, kind="evidence").copy()
+    assert evidence_tracked(evidence["e"])
+

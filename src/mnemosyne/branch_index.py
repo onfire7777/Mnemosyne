@@ -196,7 +196,20 @@ class BranchIndexedStore(dict):
         return self
 
     def copy(self) -> "BranchIndexedStore":
-        return BranchIndexedStore(self, kind=self._kind)
+        # Structural clone: the views already list their items in dict order, so copying
+        # them bucket by bucket equals re-inserting every item, without the per-item upkeep.
+        clone = BranchIndexedStore(kind=self._kind)
+        dict.update(clone, self)
+        clone._where = dict(self._where)
+        clone._branch = {slot: dict(bucket) for slot, bucket in self._branch.items()}
+        clone._branch_any = {slot: dict(bucket) for slot, bucket in self._branch_any.items()}
+        clone._tenant = {slot: dict(bucket) for slot, bucket in self._tenant.items()}
+        clone._peer = {slot: dict(bucket) for slot, bucket in self._peer.items()}
+        if self._kind == "evidence":
+            for item in dict.values(self):
+                track_evidence(item)  # each row now also sits in the clone
+            bump_evidence_epoch()
+        return clone
 
     __copy__ = copy
 
