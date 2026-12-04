@@ -2108,6 +2108,8 @@ def _run_global_sensemaking(
         confidence = min(confidence, threshold * 0.95)
     if answer_grounding_floor_active:
         confidence = min(confidence, threshold * 0.95)
+    if insufficient_support:
+        confidence = min(confidence, threshold * 0.95)
     if calibration:
         gated = (
             should_abstain(confidence, calibration, prediction_set_size=prediction_set_size)
@@ -3814,6 +3816,8 @@ def run_retrieval_pipeline(
     if ungrounded_reality_only:
         confidence = min(confidence, threshold * 0.95)
     if answer_grounding_floor_active:
+        confidence = min(confidence, threshold * 0.95)
+    if insufficient_support:
         confidence = min(confidence, threshold * 0.95)
     if calibration:
         abstained = (

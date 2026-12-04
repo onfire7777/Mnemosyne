@@ -749,18 +749,15 @@ def calibrate_retrieval_decision_confidence(
     support_threshold: float = 2.0 / 3.0,
     top_score_strength: float = 1.0,
 ) -> float:
-    """Return calibrated decision confidence for multi-hit retrieval packets.
+    """Return answer confidence for multi-hit retrieval packets.
 
-    Replaces the uncalibrated ``* 1.48`` heuristic cliff with a smooth, monotone
-    mapping aligned to empirical accuracy on supported answers and empirical
-    specificity/precision on low-support abstentions:
-    - Supported queries (``query_support_score >= support_threshold``): scales smoothly
-      with ``evidence_quality``, excess query-term coverage, and absolute top-hit score
-      strength without saturating weak matches at 0.96+.
-    - Low-support abstained queries (``query_support_score < support_threshold``):
-      confidence in the abstention decision increases monotonically as support drops
-      further below ``support_threshold`` (clearer out-of-domain signal), rather than
-      peaking right at the ambiguous boundary.
+    The value always means one thing: how well the returned evidence supports an
+    answer. It is non-decreasing in ``evidence_quality`` and ``query_support_score``.
+    - Supported queries (``query_support_score >= support_threshold``): scales with
+      ``evidence_quality``, excess query-term coverage and top-hit score strength.
+    - Low-support queries (``query_support_score < support_threshold``): the packet
+      abstains, so confidence stays near zero (at most 0.05), matching the few-hit
+      branch of ``_confidence`` and the other abstention caps.
     """
     eq = _bounded_unit(evidence_quality, default=0.0)
     qs = _bounded_unit(query_support_score, default=0.0)
@@ -768,11 +765,7 @@ def calibrate_retrieval_decision_confidence(
     thresh = max(0.05, min(0.95, float(support_threshold)))
 
     if qs < thresh:
-        # Decision = abstain. Clearer lack of support -> higher confidence in abstaining;
-        # borderline support near threshold -> lower confidence (~0.78-0.84).
-        abstain_clarity = 1.0 - (qs / thresh)
-        calibrated = eq * (1.28 + 0.14 * abstain_clarity)
-        return max(0.0, min(0.91, calibrated))
+        return min(eq, 0.05 * qs / thresh)
 
     support_excess = (qs - thresh) / max(1.0 - thresh, 0.01)
     # Smooth monotone scaling (replaces fixed 1.48x overconfidence multiplier)
