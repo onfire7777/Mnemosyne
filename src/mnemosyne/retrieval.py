@@ -36,6 +36,7 @@ from mnemosyne._temporal_anchors import (
     extract_write_time_temporal_anchors,
     lexical_index_text_for_hit,
     normalize_temporal_anchors,
+    to_english_day_words,
     to_iso_numeric_dates,
 )
 
@@ -99,8 +100,10 @@ WORKSPACE_RETRIEVAL_ADVISORY_FILTER_KEYS = (
     "apply_workspace_retrieval_advisory",
     "workspace_retrieval_advisory_mode",
 )
+# The asking workspace (a normalized path): ranking reads it, candidate filters never see it.
+WORKSPACE_SCOPE_FILTER_KEY = "workspace_scope"
 WORKSPACE_CONTROLLER_FILTER_KEYS = (
-    WORKSPACE_BROADCAST_FILTER_KEYS + WORKSPACE_RETRIEVAL_ADVISORY_FILTER_KEYS
+    WORKSPACE_BROADCAST_FILTER_KEYS + WORKSPACE_RETRIEVAL_ADVISORY_FILTER_KEYS + (WORKSPACE_SCOPE_FILTER_KEY,)
 )
 WORKING_MEMORY_ROUTE_VERSION = "working-memory-route.v1"
 WORKING_MEMORY_TASK_WEIGHT = 0.75
@@ -322,13 +325,11 @@ QUERY_SUPPORT_STOPWORDS = {
     "been",
     "being",
     "by",
-    "capital",
     "did",
     "do",
     "does",
     "drink",
     "during",
-    "fast",
     "for",
     "from",
     "happened",
@@ -340,11 +341,8 @@ QUERY_SUPPORT_STOPWORDS = {
     "it",
     "its",
     "kind",
-    "language",
-    "level",
     "manually",
     "me",
-    "memory",
     "my",
     "now",
     "of",
@@ -352,15 +350,9 @@ QUERY_SUPPORT_STOPWORDS = {
     "or",
     "our",
     "over",
-    "own",
-    "owned",
-    "owns",
     "please",
-    "procedure",
-    "produce",
     "relation",
     "should",
-    "style",
     "tell",
     "that",
     "the",
@@ -371,7 +363,6 @@ QUERY_SUPPORT_STOPWORDS = {
     "through",
     "till",
     "to",
-    "travel",
     "type",
     "until",
     "use",
@@ -423,8 +414,6 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
     "even",
     "everyth",
     "everything",
-    "film",
-    "films",
     "find",
     "first",
     "four",
@@ -443,15 +432,14 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
     "know",
     "last",
     "latest",
+    "least",
     "list",
     "long",
     "many",
     "mention",
     "month",
     "months",
-    "movi",
-    "movie",
-    "movies",
+    "most",
     "much",
     "name",
     "number",
@@ -473,9 +461,6 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
     "show",
     "since",
     "six",
-    "song",
-    "songs",
-    "spent",
     "than",
     "there",
     "three",
@@ -496,19 +481,6 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
 
 QUERY_SUPPORT_STOPWORDS = (
     set(QUERY_SUPPORT_STOPWORDS) | QUERY_SUPPORT_QUESTION_STOPWORDS
-)
-
-# Content words on the lists above. Query-support scoring counts them as terms,
-# so evidence about a different thing cannot fully support the question.
-# shortcut: only the support term loop un-stops them; the other readers of the
-# list are unchanged. Delete the entries outright once the full suite covers it.
-# "drink" keeps its own factual-verb rule and "user" stays deictic for the owner.
-_QUERY_SUPPORT_CONTENT_STOPWORDS = frozenset(
-    {
-        "capital", "fast", "film", "films", "movie", "movies", "movi", "song", "songs",
-        "language", "travel", "level", "style", "procedure", "memory",
-        "own", "owned", "owns", "spent", "produce",
-    }
 )
 
 _SCHEMA_NAME_RE = r"([A-Z][A-Za-z0-9_-]*)"
@@ -4529,6 +4501,8 @@ def query_time_window(
     date on the ``state`` axis: valid time, answered by the facts in force then."""
     # "20.11.2026", "2026/11/20", "20/11/2026", "2026年11月20日" -> ISO, which the parser below knows.
     query = to_iso_numeric_dates(query)
+    # "ayer", "gestern", "昨天" -> "yesterday"; "11月20日" -> the latest such ISO day.
+    query = to_english_day_words(query, now.astimezone(resolve_query_timezone(query_timezone)).date())
     raw_toks = list(re.finditer(r"[a-z0-9'-]+", query.replace("\u2019", "'").lower()))
     toks = [m.group(0) for m in raw_toks]
     text = " ".join(toks)
@@ -30435,7 +30409,7 @@ def _compute_query_support(
             for t in _slot_rest
             if len(t) > 2
             and t not in _slot_norms
-            and (t not in QUERY_SUPPORT_STOPWORDS or t in _QUERY_SUPPORT_CONTENT_STOPWORDS)
+            and t not in QUERY_SUPPORT_STOPWORDS
         } or {
             # A slot-only question ("What editor do I use?") is tied to its verb.
             t
@@ -30478,7 +30452,6 @@ def _compute_query_support(
             len(term) <= 2
             or (
                 term in QUERY_SUPPORT_STOPWORDS
-                and term not in _QUERY_SUPPORT_CONTENT_STOPWORDS
                 and not (term in {"tell", "told"} and _has_factual_tell)
                 and not (term == "drink" and _has_factual_drink)
                 and not (term == "find" and _has_factual_find)

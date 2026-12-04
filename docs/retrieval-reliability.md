@@ -18,6 +18,11 @@ within the existing candidate and token budgets. The explanation includes
 Session source labels and process evaluation flags do not disable the route.
 This deterministic name lookup is not a general multi-step reasoning engine.
 
+Deep reads (`deep_search`, `retrieve(deep=True)`) on a source-only store take
+the same route: scoped BM25 over the readable sources plus this bridge, with the
+deep result size. Before, they ranked by hash vectors and the local reranker,
+which put the hop-1 memory last. Deep and `as_of` reads still name no time window.
+
 ## Time, privacy and confidence
 
 - Candidate dates are canonical UTC strings. Invalid event metadata is omitted;

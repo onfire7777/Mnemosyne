@@ -428,11 +428,59 @@ def to_iso_numeric_dates(text: str) -> str:
     return _NUMERIC_DATE_FORMS_RE.sub(_sub, text)
 
 
+# Yearless CJK M月D日; the full YYYY年M月D日 form is _NUMERIC_DATE_FORMS_RE's.
+_CJK_MONTH_DAY_RE = re.compile(r"(?<![\d年])(?P<cj_m>0?[1-9]|1[0-2])月(?P<cj_d>0?[1-9]|[12]\d|3[01])日")
+# Closed table of non-English day words that collide with nothing: yesterday-type words on both
+# sides, the unambiguous tomorrow words (offset > 0) on the write side only. Left out on purpose:
+# de/nl "hier" (here), de "morgen" and es "mañana" (also "morning"), ja 明日 (names), every "today".
+_FOREIGN_DAY_OFFSETS = {
+    "ayer": -1, "anteayer": -2, "gestern": -1, "vorgestern": -2, "hier": -1, "ontem": -1, "ieri": -1,
+    "вчера": -1, "昨天": -1, "前天": -2, "昨日": -1, "一昨日": -2, "demain": 1, "明天": 1,
+}
+_FOREIGN_DAY_RE = re.compile(
+    # 前天 not as the tail of 以前/目前/之前... nor before 气: 目前天气 is "the current weather".
+    r"(?<![\w-])(?:anteayer|ayer|vorgestern|gestern|hier|ontem|ieri|вчера|demain)(?![\w-])"
+    r"|一昨日|昨天|(?<![以之目提当眼先从此事面])前天(?!气)|昨日|明天",
+    re.IGNORECASE,
+)
+# French "hier" (yesterday) only beside a French cue: in German and Dutch it means "here".
+_FRENCH_CUE_RE = re.compile(r"\b(?:j['’]ai|nous avons|qu['’]est)\b", re.IGNORECASE)
+
+
+def _foreign_day_offset(m: re.Match[str], text: str) -> int | None:
+    word = m.group(0).lower()
+    if word == "hier" and not _FRENCH_CUE_RE.search(text):
+        return None
+    return _FOREIGN_DAY_OFFSETS[word]
+
+
+def to_english_day_words(text: str, today: date) -> str:
+    """Query side: the table's yesterday words become English, a yearless M月D日 the latest such ISO day not after ``today``."""
+
+    def _day(m: re.Match[str]) -> str:
+        offset = _foreign_day_offset(m, text)
+        if offset is None or offset > 0:
+            return m.group(0)
+        return " yesterday " if offset == -1 else " the day before yesterday "
+
+    def _month_day(m: re.Match[str]) -> str:
+        try:
+            d = date(today.year, int(m.group("cj_m")), int(m.group("cj_d")))
+            if d > today:
+                d = d.replace(year=d.year - 1)
+        except ValueError:
+            return m.group(0)
+        return f" {d.isoformat()} "
+
+    return _CJK_MONTH_DAY_RE.sub(_month_day, _FOREIGN_DAY_RE.sub(_day, text))
+
+
 _TEMPORAL_FAST_PRECHECK_RE = re.compile(
     r"(?:ago|earlier|before|prior|later|after|yesterday|tomorrow|"
     r"days?|weeks?|months?|years?|night|morning|afternoon|evening|"
     r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-    r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d-\d|\d/\d|\d\.\d|年)",
+    r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d-\d|\d/\d|\d\.\d|年|月|"
+    r"ayer|gestern|hier|ontem|ieri|вчера|demain|昨|前天|明天)",
     re.IGNORECASE,
 )
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -609,6 +657,11 @@ def resolve_inline_temporal_expressions(
             d = anchor_date + timedelta(days=2)
         _add(m.group(0), d, f"relative to {_format_date_with_wd(anchor_date)}", m.span())
 
+    for m in _FOREIGN_DAY_RE.finditer(text):
+        offset = _foreign_day_offset(m, text)
+        if offset is not None:
+            _add(m.group(0), anchor_date + timedelta(days=offset), f"relative to {_format_date_with_wd(anchor_date)}", m.span())
+
     for m in _DAY_DEICTIC_RE.finditer(text):
         kw = m.group("kw").lower()
         d = anchor_date - timedelta(days=1) if kw.startswith("last") else anchor_date
@@ -720,8 +773,12 @@ def resolve_inline_temporal_expressions(
         d for d in _DAY_MONTH_DATE_RE.finditer(text)
         if not any(d.start() < m.end() and m.start() < d.end() for m in month_first)
     ]
-    for m in (*month_first, *day_first):
-        if m.group("full_month"):
+    for m in (*month_first, *day_first, *_CJK_MONTH_DAY_RE.finditer(text)):
+        if m.re is _CJK_MONTH_DAY_RE:
+            mon_name = next(name for name, num in _MONTH_MAP.items() if num == int(m.group("cj_m")))
+            day_num = int(m.group("cj_d"))
+            yr_raw = None
+        elif m.group("full_month"):
             mon_name = m.group("full_month")
             day_num = int(m.group("f_day"))
             yr_raw = m.group("f_year")

@@ -57,6 +57,7 @@ from mnemosyne.calibration import (
 )
 from mnemosyne.cid_lists import shared_or_copy
 from mnemosyne.context_composer import _history_request, _words, is_conversational_request
+from mnemosyne.local_paths import normalize_workspace, same_workspace
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Hit, RetrievalResult, is_passage, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
@@ -70,6 +71,7 @@ from mnemosyne.retrieval import (
     PROSPECTIVE_MEMORY_CHANNEL,
     RetrievalAdapters,
     WORKING_MEMORY_CHANNEL,
+    WORKSPACE_SCOPE_FILTER_KEY,
     _extract_user_grounding_text,
     DENSE_BACKGROUND_KEYS,
     activation_explain,
@@ -347,6 +349,7 @@ def _result_cache_key(
     k: int,
     graph_k: int,
     policy: OperatingPolicy,
+    workspace_scope: str | None = None,
 ) -> tuple[Any, ...] | None:
     if retrieval_result_cache_size() <= 0 or deep or workspace_broadcast.get("applied"):
         return None
@@ -384,6 +387,7 @@ def _result_cache_key(
         _cache_fingerprint(effective_filter),
         _cache_fingerprint(policy.to_dict()),
         _adapter_cache_key(ops),
+        workspace_scope,
     )
 
 
@@ -906,6 +910,112 @@ _ORDER_CUE_RE = re.compile(
 )
 
 
+def _best_round_word_span(hit: Hit) -> tuple[int, int] | None:
+    """First and last word number in ``hit.text`` of its ``multi_granularity`` best round, or None."""
+    receipt = hit.metadata.get("multi_granularity")
+    if not isinstance(receipt, Mapping) or not float(receipt.get("max_round_score") or 0.0) > 0.0:
+        return None
+    round_text = receipt.get("best_round_text")
+    if not isinstance(round_text, str):
+        return None
+    hay = " " + " ".join(hit.text.split()) + " "
+    span: tuple[int, int] | None = None
+    pos = 0
+    for line in round_text.splitlines():
+        # The ranker writes each turn's speaker as "User:"/"Assistant:"; the text may write it otherwise.
+        words = re.sub(r"^\s*(?:User|Assistant):", "", line).split()
+        if not words:
+            continue
+        needle = " " + " ".join(words) + " "
+        at = hay.find(needle, pos)
+        if at < 0:
+            return None
+        first = hay.count(" ", 0, at + 1) - 1
+        span = (span[0] if span else first, first + len(words) - 1)
+        pos = at + len(needle) - 1
+    return span
+
+
+#: Score multiplier for hits captured in the asking workspace (boost only, never a penalty).
+WORKSPACE_AFFINITY_FACTOR = 1.15
+
+
+def _boost_same_workspace(
+    ops: RetrievalPipelineOps, hits: list[Hit], workspace: str, *, tenant_id: str, branch: str, width: int
+) -> tuple[list[Hit], dict[str, Any]]:
+    """Lift the top ``width`` hits captured in ``workspace`` (or a parent or subdirectory of it).
+
+    Evidence reads its own metadata, a derived hit its sources' (any match counts). Erased or
+    missing rows have no workspace. Boosted hits move up past lower scores; nothing moves down.
+    """
+    head = hits[:width]
+    sources = {
+        # shortcut: a derived hit is judged by its first 8 sources, so a get_evidence fallback stays
+        # bounded per query; read them all once every engine has evidence_metadata_many.
+        (hit.kind, hit.id): [hit.id] if hit.kind == "evidence"
+        else [cid for cid in hit.provenance if isinstance(cid, str)][:8]
+        for hit in head
+    }
+    cids = list(dict.fromkeys(cid for cited in sources.values() for cid in cited))
+    meta_many = getattr(ops, "evidence_metadata_many", None)
+    if callable(meta_many):
+        metas = meta_many(tenant_id, cids, branch) if cids else {}
+    else:
+        metas = {}
+        for cid in cids:
+            row = ops.get_evidence(tenant_id, cid, branch)
+            if row is not None and not getattr(row, "erased", False):
+                metas[cid] = row.metadata
+
+    def captured_here(cid: str) -> bool:
+        meta = metas.get(cid)
+        if not isinstance(meta, Mapping):
+            return False
+        tool = meta.get("tool_observation")
+        where = meta.get("workspace") or (tool.get("cwd") if isinstance(tool, Mapping) else None)
+        return same_workspace(normalize_workspace(where), workspace)
+
+    boosted = {
+        (hit.kind, hit.id) for hit in head
+        if math.isfinite(hit.score) and hit.score > 0 and any(map(captured_here, sources[(hit.kind, hit.id)]))
+    }
+    report = {"applied": bool(boosted), "factor": WORKSPACE_AFFINITY_FACTOR,
+              "boosted_ids": [hit.id for hit in head if (hit.kind, hit.id) in boosted]}
+    if not boosted:
+        return hits, report
+    up = [replace(hit, score=hit.score * WORKSPACE_AFFINITY_FACTOR) for hit in head if (hit.kind, hit.id) in boosted]
+    rest = [hit for hit in head if (hit.kind, hit.id) not in boosted]
+    merged: list[Hit] = []
+    while up and rest:  # both keep their own order; a lifted hit passes only lower scores
+        merged.append(up.pop(0) if up[0].score > rest[0].score else rest.pop(0))
+    return merged + up + rest + hits[width:], report
+
+
+def _score_cliff(hits: list[Hit], ratio: float | None, skip: str | None) -> tuple[list[Hit], dict[str, Any]]:
+    """Where a relative score cutoff falls in ``hits`` (always reported); it trims only when ``ratio`` is set.
+
+    Priority working memory, due reminders and required hits are never cut, and the best hit stays.
+    """
+    report: dict[str, Any] = {"applied": False, "ratio": ratio}
+    scores = [float(hit.score) for hit in hits]
+    if skip is None and not all(math.isfinite(score) and score > 0 for score in scores):
+        skip = "non_positive_or_non_finite_score"  # signed reranker logits have no ratio
+    if skip is not None or len(hits) < 2:
+        report["skipped"] = skip or "fewer_than_two_hits"
+        return hits, report
+    drops = [scores[i + 1] / scores[i] for i in range(len(scores) - 1)]
+    at = min(range(len(drops)), key=drops.__getitem__)
+    report.update({"cliff_after_rank": at + 1, "cliff_ratio": round(drops[at], 6)})
+    protected = [_is_priority_working(hit) or bool(hit.metadata.get("required")) for hit in hits]
+    top = max((score for score, keep in zip(scores, protected) if not keep), default=0.0)
+    kept = [hit for hit, score, keep in zip(hits, scores, protected) if keep or score >= (ratio or 0.0) * top]
+    report["would_keep"] = len(kept)
+    if ratio is None or len(kept) == len(hits):
+        return hits, report
+    report["applied"] = True
+    return kept, report
+
+
 def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
     """Trim an oversized multi-turn session text to its highest-scoring passage window (~600 tokens),
     preserving hit ID, kind, score, metadata, provenance, and channel."""
@@ -948,7 +1058,7 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
     q_norms = {normalise_query_term(t) for t in q_terms}
     para_norms = [{normalise_query_term(t) for t in tokenize(p)} & q_norms for p in paragraphs]
     best_start = best_end = 0
-    best_score: tuple[float, float, float] = (-1.0, -1.0, -1.0)
+    best_score: tuple[float, ...] = (-1.0, -1.0, -1.0, -math.inf, -1.0)
     target_tokens = max(80, max_tokens - 20)
 
     # A window scores the distinct query terms it covers, each weighted by its rarity across this
@@ -960,14 +1070,23 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         for term in q_norms
         for df in [sum(term in norms for norms in para_norms)]
     }
+    # The passage ranker's best round for this hit, as a word range of the text: windows holding
+    # all of it come first, then the term weights, then the one centred on it (the most context
+    # on its thinner side).
+    anchor = _best_round_word_span(hit)
     # Sliding window over prefix sums (linear: the cap can be budget // 4, so windows are long).
     # Same lengths as the incremental `(window + "\n\n" + p).strip()` build: a window of 2+
     # paragraphs loses the first one's leading and every later one's trailing whitespace.
-    len_sum, trail_sum, overlap_sum = [0], [0], [0]
+    len_sum, trail_sum, overlap_sum, anchor_sum = [0], [0], [0], [0]
+    word_at = 0
     for p in paragraphs:
         len_sum.append(len_sum[-1] + len(p))
         trail_sum.append(trail_sum[-1] + len(p) - len(p.rstrip()))
         overlap_sum.append(overlap_sum[-1] + sum(1 for t in tokenize(p) if t in q_terms))
+        n_words = len(p.split())
+        anchor_sum.append(anchor_sum[-1] + bool(anchor and word_at <= anchor[1] and anchor[0] < word_at + n_words))
+        word_at += n_words
+    anchored = [idx for idx in range(n_par) if anchor_sum[idx + 1] > anchor_sum[idx]]
 
     # A dense segment hit (metadata["dense_segment"], a char span of this text) breaks ties
     # between windows covering the same query terms: the one holding it wins.
@@ -1011,9 +1130,13 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         while lo < i:
             covered.subtract(para_norms[lo])
             lo += 1
+        inside = anchor_sum[end] - anchor_sum[i]
         current_score = (
+            # All of the round, or (a round longer than any window) only the round.
+            float(bool(anchored) and inside == min(len(anchored), end - i)),
             sum(term_weight[t] for t, n in covered.items() if n > 0),
             _holds_segment(i, end),
+            float(min(anchored[0] - i, end - 1 - anchored[-1])) if anchored and inside == len(anchored) else 0.0,
             float(overlap_sum[end] - overlap_sum[i]),
         )
         j = end
@@ -3226,6 +3349,7 @@ def run_retrieval_pipeline(
                 raise ValueError("learned policy cannot weaken abstention")
         policy = replace(policy, **overrides)
     workspace_broadcast = workspace_broadcast_from_context(filt)
+    workspace_scope = normalize_workspace((filt or {}).get(WORKSPACE_SCOPE_FILTER_KEY))
     effective_filter = strip_workspace_broadcast_filter(filt)
     effective_filter.update({"tenant_id": tenant_id, "branch": branch, "_retrieval_deep": deep})
     historical_time = effective_filter.get("as_of")
@@ -3311,6 +3435,7 @@ def run_retrieval_pipeline(
             k=k,
             graph_k=graph_k,
             policy=policy,
+            workspace_scope=workspace_scope,
         )
     )
     if cache_key is not None:
@@ -3347,6 +3472,7 @@ def run_retrieval_pipeline(
                 k=k,
                 graph_k=graph_k,
                 policy=policy,
+                workspace_scope=workspace_scope,
             )
             stored = current_cache_key == cache_key
             result.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=False, stored=stored)
@@ -3364,8 +3490,9 @@ def run_retrieval_pipeline(
     # "What did I ask you yesterday?": a question that names a time span is answered from the
     # authorized passages made inside it. Ordinary default search can use the
     # local lexical passage route without a graph/provider. Explicit deep/as_of
-    # reads retain their historical semantics; existing passage/graph routes
-    # continue to support their time-window questions.
+    # reads name no time window (deep still takes the source-only BM25 route and
+    # its entity bridge below); existing passage/graph routes continue to support
+    # their time-window questions.
     window = (
         query_time_window(query, retrieval_instant, query_timezone=effective_filter.get("query_timezone"))
         if (passage_graph is not None or passage_mode or (query_mode is None and not deep))
@@ -3800,7 +3927,7 @@ def run_retrieval_pipeline(
             )
         )
     if (
-        window is None and query_mode is None and not deep and not effective_filter.get("as_of")
+        window is None and query_mode is None and not effective_filter.get("as_of")
         and passage_graph is None
         and (_source_only_local_routes(ops.adapters, ranked_routes) or empty_local_passage_probe)
     ):
@@ -4132,6 +4259,51 @@ def run_retrieval_pipeline(
                 }
                 if bridge_added:
                     fused = fused + bridge_added
+    if cosine_ranked and window is None and k > 1 and fused and effective_filter.get("multi_hop") is True:
+        # Opt-in only: the embeddings-only cosine order stays final. The lexical entity bridge
+        # (no extra embedding call) seats a few hits right after their seed, labelled
+        # entity_bridge; one found only by the bridge scores 0.0, as it has no cosine.
+        query_tokens_e = set(tokenize(query))
+        bridges_e: dict[str, tuple[str, Hit]] = {}
+        for seed in fused[:2]:
+            for entity in _bridge_entities(seed.text):
+                entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
+                if entity_tokens and not entity_tokens.issubset(query_tokens_e):
+                    bridges_e.setdefault(entity.casefold(), (entity, seed))
+        bridge_filt_e = effective_filter if include_operational else {**effective_filter, "_exclude_operational_evidence": True}
+        taken = {(h.kind, h.id) for h in fused[:2]}
+        in_fused = {(h.kind, h.id): h for h in fused}
+        for entity, seed in list(bridges_e.values())[:2]:
+            terms = set(tokenize(entity))
+            found = _relevant_memory_hits(
+                ops.lexical_search(entity, max(k, 8), {**bridge_filt_e, "query_mode": "passages"}), include_operational
+            )
+            for bh in [
+                hit for hit in found
+                if hit.tenant_id == tenant_id and hit.branch == branch
+                and hit.trust_tier <= max_trust and hit.sensitivity <= max_sensitivity
+                and (include_quarantined or not hit.metadata.get("quarantine_reason"))
+                and (hit.kind, hit.id) not in taken and terms.issubset(set(tokenize(hit.text)))
+            ][: max(1, k // 4)]:
+                if sum(map(len, bridge_after.values())) >= max(1, k // 2):
+                    break
+                taken.add((bh.kind, bh.id))
+                # One the cosine ranking already holds keeps its cosine; it only moves up.
+                known = in_fused.get((bh.kind, bh.id))
+                bridge_after.setdefault((seed.kind, seed.id), []).append(replace(
+                    known or bh, score=known.score if known else 0.0, channel="entity_bridge",
+                    metadata={**(known or bh).metadata, "bridged_from": seed.id},
+                ))
+        seated_e = [bh for hits in bridge_after.values() for bh in hits]
+        if bridges_e:
+            bridge_report = {"applied": bool(seated_e), "entity_count": len(bridges_e), "candidate_count": len(seated_e)}
+        if seated_e:
+            seated_keys = {(bh.kind, bh.id) for bh in seated_e}
+            fused = [
+                item
+                for hit in fused if (hit.kind, hit.id) not in seated_keys
+                for item in (hit, *bridge_after.get((hit.kind, hit.id), ()))
+            ]
     # Passage and graph-ranked search keep their relevance order: the local hashing
     # reranker and MMR would re-sort it by surface tokens.
     relevance_order = (
@@ -4377,6 +4549,12 @@ def run_retrieval_pipeline(
     else:
         reranked, schema_fast_path = schema_fast_path_rerank(query, reranked, policy)
     reranked = drop_session_digests_with_sources(reranked)
+    workspace_affinity: dict[str, Any] | None = None
+    # Not on an embeddings-only index: its cosine order and score scale are final.
+    if workspace_scope and window is None and not chronological_window and not cosine_ranked:
+        reranked, workspace_affinity = _boost_same_workspace(
+            ops, reranked, workspace_scope, tenant_id=tenant_id, branch=branch, width=max(k * 2, policy.rerank_width)
+        )
     if semantic:
         diversified = _cap_fact_hits(reranked, slots=max(1, k // 4))[:k]
     elif window is not None or passage_mode or source_ranked is not None or semantic_fusion:
@@ -4507,7 +4685,10 @@ def run_retrieval_pipeline(
         priority_sub_budget = reserved_sub_budget
         kept_priority, used_priority = ops._fit_budget(priority_candidates, reserved_sub_budget)
         remaining_budget = max(0, token_budget - used_priority)
-        kept_general, used_general = _fit_budget_packed(ops, general_candidates, remaining_budget, query=query)
+        kept_general, used_general = _fit_budget_packed(
+            ops, general_candidates, remaining_budget, query=query,
+            cap_oversized=TOKEN_BUDGET_FILTER_KEY in effective_filter,
+        )
         leftover_budget = max(0, remaining_budget - used_general)
         if leftover_budget > 0:
             kept_priority_set = {id(h) for h in kept_priority}
@@ -4539,6 +4720,14 @@ def run_retrieval_pipeline(
             ops, ordered, token_budget, query=query,
             cap_oversized=TOKEN_BUDGET_FILTER_KEY in effective_filter,
         )
+    # Shadow here; the cut itself waits for the abstention decision below, made on every hit.
+    cliff_kept, score_cliff = _score_cliff(
+        budgeted, policy.relative_score_cutoff,
+        "deep" if deep else "passage_mode" if passage_mode else "time_window" if window is not None
+        else "chronological_order" if chronological_order else "facet_expansion" if query_facets
+        else "temporal_bucket_spread" if temporal_spread_explain else None,
+    )
+    cliff_keys = {(hit.kind, hit.id) for hit in cliff_kept}
     enumeration = None
     if window is None and not semantic and not passage_mode and diversified and _ENUMERATION_CUE_RE.search(query):
         enumeration = _enumeration_rows(query, budgeted, reranked, 0.55 * float(diversified[-1].score or 0.0),
@@ -4565,7 +4754,9 @@ def run_retrieval_pipeline(
     read_marks = (
         {"assertions": 0, "evidence": 0}
         if not record_access
-        else ops._record_retrieval_access(budgeted)
+        else ops._record_retrieval_access(
+            [hit for hit in budgeted if (hit.kind, hit.id) in cliff_keys] if score_cliff["applied"] else budgeted
+        )
     )
     calibration = ops._calibration_for(tenant_id, "fact")
     threshold = conformal_threshold(calibration) if calibration else policy.abstention_threshold
@@ -4761,7 +4952,16 @@ def run_retrieval_pipeline(
                 }
                 support_score = max(support_score, QUERY_SUPPORT_THRESHOLD)
     insufficient_support = support_score < QUERY_SUPPORT_THRESHOLD
-    confidence = ops._confidence(query, unechoed, support_score=support_score)
+    # The workspace boost orders hits; confidence is judged on their own scores, best first.
+    boosted_ids = set((workspace_affinity or {}).get("boosted_ids", ()))
+    confidence = ops._confidence(
+        query,
+        sorted(
+            (replace(h, score=h.score / WORKSPACE_AFFINITY_FACTOR) if h.id in boosted_ids else h for h in unechoed),
+            key=lambda h: -h.score,
+        ) if boosted_ids else unechoed,
+        support_score=support_score,
+    )
     isotonic_cal = ops._isotonic_for(tenant_id, "fact") if hasattr(ops, "_isotonic_for") else None
     confidence, neural_cal_info = calibrate_neural_margin_confidence(
         unechoed,
@@ -4827,6 +5027,14 @@ def run_retrieval_pipeline(
         note = "Retrieved evidence did not cover enough query terms; abstaining until stronger support is available."
     elif abstained:
         note = "Evidence is too thin, low-trust, or conflicting for a confident answer."
+    if score_cliff["applied"] and abstained:
+        score_cliff.update(applied=False, skipped="abstained")  # an abstention shows every hit it weighed
+    elif score_cliff["applied"]:
+        used -= sum(
+            approx_tokens(hit.text) + approx_tokens(str((hit.metadata.get("paired_turn") or {}).get("text") or ""))
+            for hit in budgeted if (hit.kind, hit.id) not in cliff_keys
+        )
+        budgeted = [hit for hit in budgeted if (hit.kind, hit.id) in cliff_keys]
     dense_key, lexical_key, graph_key = ops.retrieval_explain_channel_keys
     channels = {
         dense_key: len(dense),
@@ -4923,6 +5131,9 @@ def run_retrieval_pipeline(
         explain["temporal_bucket_spread"] = temporal_spread_explain
     if observation_dedup_report is not None:
         explain["observation_dedup"] = observation_dedup_report
+    explain["score_cliff"] = score_cliff
+    if workspace_affinity is not None:
+        explain["workspace_affinity"] = workspace_affinity
     if enumeration is not None:
         explain["enumeration"] = enumeration
     result = RetrievalResult(
@@ -4947,6 +5158,7 @@ def run_retrieval_pipeline(
             k=k,
             graph_k=graph_k,
             policy=policy,
+            workspace_scope=workspace_scope,
         )
         stored = current_cache_key == cache_key and rerank_skipped is None
         result.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=False, stored=stored)
