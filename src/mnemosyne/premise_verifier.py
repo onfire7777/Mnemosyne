@@ -67,7 +67,7 @@ class PremiseVerificationResult:
 
 # Regular expressions for presupposition deconstruction
 _ROLE_TITLE_RE = re.compile(
-    r"\b(?:role|position|job|title|promotion|promoted\s+to|working\s+as|hired\s+as|serving\s+as|lead\s+as)"
+    r"\b(?:role|position|job|title|promot(?:ed|ion)\s+to|promotion|working\s+as|hired\s+as|serving\s+as|lead\s+as)"
     r"\s+(?:as\s+)?(?:a\s+|an\s+|the\s+)?"
     r"(?P<title>[A-Za-z][A-Za-z0-9/&-]{1,25}(?:\s+[A-Za-z][A-Za-z0-9/&-]{1,25}){0,4}?)"
     r"(?:\?|,|\.|;|\s+(?:how|when|where|what|who|which|in\s+my|at|for|since|after|before|recently|last|this|and|but)\b|$)",
@@ -106,6 +106,22 @@ _UNQUOTED_LEAD_VERB_SKIP = frozenset(
         "list", "recall", "remember", "summarize", "tell", "verify",
     }
 )
+_RECALL_LEAD_VERBS = _UNQUOTED_LEAD_VERB_SKIP | {
+    "remind", "show", "find", "give", "name", "identify", "count", "confirm", "say",
+}
+_SEGMENT_SPLIT = frozenset({"and", "or", "for", "to"})
+_ENTITY_PREPOSITIONS = frozenset({"in", "on", "for", "to", "at", "by"})
+
+
+def _is_instruction(query: str) -> bool:
+    # Presupposition checks apply to questions and recall requests, not to tasks that introduce new artifacts.
+    if "?" in query:
+        return False
+    words = [w.lower() for w in re.findall(r"[A-Za-z']+", query)]
+    if words[:1] == ["please"]:
+        words = words[1:]
+    return bool(words) and words[0] not in (_SENTENCE_LEAD_CAP_SKIP | _RECALL_LEAD_VERBS | {"am"})
+
 _TEMPORAL_MODIFIER_PREFIXES = frozenset(
     {"last", "next", "this", "every", "each", "past", "previous", "following", "coming"}
 )
@@ -626,6 +642,13 @@ class PremiseConsistencyVerifier:
         evaluated_at: datetime | None = None,
     ) -> PremiseVerificationResult:
         """Deconstruct and verify query premises, returning structured mismatches and clean abstention."""
+        if _is_instruction(query):
+            return PremiseVerificationResult(
+                is_consistent=True,
+                abstention_recommended=False,
+                mismatches=(),
+                clean_abstention_text=None,
+            )
         mismatches: list[PremiseMismatch] = []
         at = _utc(evaluated_at)
         if at is not None:
@@ -781,8 +804,18 @@ class PremiseConsistencyVerifier:
             # query-time title cannot refute an unspecified historical role.
             return None
 
-        presupposed_title = _clean_str(m.group("title"))
+        # Keep the leading capitalised title ("Release Manager involve" -> "Release Manager").
+        lead = re.match(
+            r"[A-Z][A-Za-z0-9/&-]*(?:\s+(?:(?:of|and|for|&)\s+)?[A-Z][A-Za-z0-9/&-]*)*",
+            _clean_str(m.group("title")),
+        )
+        if lead is None:
+            return None
+        presupposed_title = lead.group(0)
         presupposed_norm = presupposed_title.lower()
+        # The user said this title in their own words; never claim they did not.
+        if any(re.search(r"\b" + re.escape(presupposed_norm) + r"\b", text, re.IGNORECASE) for text in evidence_texts):
+            return None
 
         # Collect eligible user titles, not the first role returned by retrieval.
         titles: set[str] = set()
@@ -808,7 +841,7 @@ class PremiseConsistencyVerifier:
         # Raw self-reports can corroborate structured facts or expose ambiguity.
         if evidence_texts:
             title_pattern = re.compile(
-                r"\b(?:[Pp]romoted\s+to|[Ss]tarted\s+(?:a\s+|my\s+)?(?:new\s+)?(?:role|position|job)\s+as|[Rr]ole\s+as|[Tt]itle\s+as|[Pp]osition\s+as|[Ww]orking\s+as|[Hh]ired\s+as|[Ss]erving\s+as)"
+                r"\b(?:[Pp]romoted\s+to|[Mm]y\s+(?:new\s+)?(?:title|role|position)\s+is|[Ss]tarted\s+(?:a\s+|my\s+)?(?:new\s+)?(?:role|position|job)\s+as|[Rr]ole\s+as|[Tt]itle\s+as|[Pp]osition\s+as|[Ww]orking\s+as|[Hh]ired\s+as|[Ss]erving\s+as)"
                 r"\s+(?:a\s+|an\s+|the\s+)?"
                 r"([A-Z][a-zA-Z0-9/&-]+(?:\s+(?:of|and|for|[A-Z][a-zA-Z0-9/&-]+)){0,5})"
                 r"(?:[.,;!\n?]|\s+(?:at|in|for|since|recently|last|this|and|but|where|when)\b|$)"
@@ -821,7 +854,7 @@ class PremiseConsistencyVerifier:
                         # Third-party, hypothetical, negated, and former roles are
                         # not a current exclusive user title.
                         if not re.fullmatch(
-                            r"(?:I(?:\s+(?:am|was|have|been|just|recently|currently|now|also))*|my)?",
+                            r"(?:I(?:['’]ve|['’]m|\s+(?:am|was|have|been|got|get|just|recently|currently|now|also|finally))*|my)?",
                             prefix, re.IGNORECASE,
                         ):
                             continue
@@ -924,6 +957,7 @@ class PremiseConsistencyVerifier:
                 continue
             non_person_q_canon = {_LOC_MOTION_IRREG_BASE.get(st, st) for st in non_person_q_stems}
 
+            others: dict[str, tuple[str, str]] = {}
             for sent in sentences:
                 sent_stems = _content_tokens(sent)
                 sent_canon = {_LOC_MOTION_IRREG_BASE.get(st, st) for st in sent_stems}
@@ -963,16 +997,19 @@ class PremiseConsistencyVerifier:
                     if not anchor_aligned:
                         continue
                     if actual_low != q_loc_low:
-                        return PremiseMismatch(
-                            mismatch_type="location_conflict",
-                            query_premise=f"{prep} {q_loc}",
-                            factual_grounding=f"{ev_prep} {actual_loc}",
-                            confidence=0.90,
-                            candidate_unanswerability_signal=(
-                                f"The chat history does not mention {q_loc}; "
-                                f"your records refer to {actual_loc}."
-                            ),
-                        )
+                        others.setdefault(actual_low, (ev_prep, actual_loc))
+            # Two or more other places mean several trips or events, not a contradiction.
+            if len(others) == 1:
+                ev_prep, actual_loc = next(iter(others.values()))
+                return PremiseMismatch(
+                    mismatch_type="location_conflict",
+                    query_premise=f"{prep} {q_loc}",
+                    factual_grounding=f"{ev_prep} {actual_loc}",
+                    confidence=0.90,
+                    candidate_unanswerability_signal=(
+                        f"No record mentions {q_loc}; the related record mentions {actual_loc}."
+                    ),
+                )
         return None
 
     def _check_entity_conflict(
@@ -1049,6 +1086,7 @@ class PremiseConsistencyVerifier:
         role_spans = [m.span("title") for m in _ROLE_TITLE_RE.finditer(query)]
         combined_norm = " ".join("\n".join(all_evidence_texts).lower().split())
 
+        candidates: list[list[str]] = []
         for m in _UNQUOTED_SPAN_RE.finditer(query):
             s_start, s_end = m.span("span")
             if any(not (s_end <= rs or s_start >= re_idx) for rs, re_idx in role_spans):
@@ -1332,11 +1370,37 @@ class PremiseConsistencyVerifier:
                     at_span_start = False
                     at_sent_start = False
                     continue
+                # Sentence-initial capitalisation is not evidence of a name ("Fix", "Migrate", "As").
+                if at_sent_start and len(tokens) >= 2 and not any(
+                    re.search(rf"\b{re.escape(tokens[0])}\b", text) for text in all_evidence_texts
+                ):
+                    tokens.pop(0)
+                    at_span_start = False
+                    at_sent_start = False
+                    continue
                 break
             while tokens and tokens[0].lower() in {"and", "or"}:
                 tokens.pop(0)
             while tokens and tokens[-1].lower() in _TITLE_CONNECTORS:
                 tokens.pop()
+            # "Redis for the Orders API" names two entities; "Night at the Museum" is one title.
+            parts: list[list[str]] = [[]]
+            for tok in tokens:
+                if tok.lower() in _ENTITY_PREPOSITIONS:
+                    parts.append([])
+                else:
+                    parts[-1].append(tok)
+            parts = [part[next((i for i, t in enumerate(part) if t.lower() not in {"the", "a", "an"}), len(part)):] for part in parts]
+            if len(parts) > 1 and all(
+                sum(t[0].isupper() for t in part) >= 2
+                or (len(part) == 1 and any(re.search(rf"\b{re.escape(part[0])}\b", text) for text in all_evidence_texts))
+                for part in parts
+            ):
+                candidates.extend(parts)
+            else:
+                candidates.append(tokens)
+
+        for tokens in candidates:
             if len(tokens) < 2:
                 continue
             cap_words = [
@@ -1353,10 +1417,10 @@ class PremiseConsistencyVerifier:
             # Coordinated proper entities ("Sarah and David", "Bank of America and Chase",
             # "Alice and the Queen of Hearts") must not be treated as a single contiguous
             # title when each coordinated segment has capitalized content grounded separately.
-            if any(t.lower() in {"and", "or"} for t in tokens):
+            if any(t.lower() in _SEGMENT_SPLIT for t in tokens):
                 segments: list[list[str]] = [[]]
                 for tok in tokens:
-                    if tok.lower() in {"and", "or"}:
+                    if tok.lower() in _SEGMENT_SPLIT:
                         if segments[-1]:
                             segments.append([])
                     else:
@@ -1503,7 +1567,7 @@ class PremiseConsistencyVerifier:
             return None
 
         any_compatible = False
-        first_conflict: str | None = None
+        conflicts: dict[tuple[int, int | None, int | None], str] = {}
 
         for text, stamp in entries:
             for sent in re.split(r"[.!?;\n]+", text):
@@ -1535,6 +1599,11 @@ class PremiseConsistencyVerifier:
                             continue
                         rd = anchor.resolved_date
                         sent_dates.append(((rd.year, rd.month, rd.day), rd.isoformat()))
+                # An undated mention written on the queried date can be that event.
+                if not sent_dates and stamp is not None:
+                    sd = stamp.date()
+                    if qy == sd.year and qm in (None, sd.month) and qd in (None, sd.day):
+                        any_compatible = True
 
                 for (ey, em, ed), ev_label in sent_dates:
                     compatible = (
@@ -1544,17 +1613,19 @@ class PremiseConsistencyVerifier:
                     )
                     if compatible:
                         any_compatible = True
-                    elif first_conflict is None:
-                        first_conflict = ev_label
+                    else:
+                        conflicts.setdefault((ey, em, ed), ev_label)
 
-        if not any_compatible and first_conflict is not None:
+        # Several dated mentions mean recurring events, not a contradiction.
+        if not any_compatible and len(conflicts) == 1:
+            first_conflict = next(iter(conflicts.values()))
             return PremiseMismatch(
                 mismatch_type="temporal_event_conflict",
                 query_premise=q_date_label,
                 factual_grounding=first_conflict,
                 confidence=0.90,
                 candidate_unanswerability_signal=(
-                    f"The chat history places that event in {first_conflict}, not {q_date_label}."
+                    f"No record of that event on {q_date_label} was found; the related record is dated {first_conflict}."
                 ),
             )
         return None
