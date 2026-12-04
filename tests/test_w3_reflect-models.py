@@ -184,3 +184,25 @@ def test_reflect_authorizes_by_keyed_export_never_full_tenant(monkeypatch):
     assert result["answer"] == "Friday"
     assert full and not any(full)
     assert "PRIVATE" not in str(provider.reads) and "SECRET" not in str(provider.reads)
+
+
+def test_hierarchy_runs_reader_scoped_currency_check_on_automatic_pages(monkeypatch):
+    import mnemosyne.knowledge_maintenance as km
+    from mnemosyne.answering import AnswerReadContext, resolve_hierarchical_evidence
+    from tests.test_automatic_knowledge import seed as seed_atlas
+
+    engine = LocalMemoryEngine()
+    ctx = AnswerReadContext("tenant", user_id="alice", role="agent", source_trust_tier=1)
+    seed_atlas(engine)
+    assert km.KnowledgeMaintenanceWorker(engine, ctx).run_once()["created"] == 1
+    question = "What does Atlas run and host?"
+    assert resolve_hierarchical_evidence(engine, question, ctx)["resolved_layer"] == "knowledge_page"
+    checked = []
+
+    def not_current(_engine, page, context=None):
+        checked.append(context)
+        return context is None  # current for its saved context, not for this reader
+
+    monkeypatch.setattr(km, "automatic_page_current", not_current)
+    assert resolve_hierarchical_evidence(engine, question, ctx)["resolved_layer"] != "knowledge_page"
+    assert ctx in checked

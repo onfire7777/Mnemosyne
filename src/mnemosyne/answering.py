@@ -1497,7 +1497,9 @@ class GroundedAnswerOrchestrator:
                     return None
                 maint = page_dict.get("maintenance")
                 if isinstance(maint, Mapping):
-                    if maint.get("schema") == "automatic-knowledge/v1":
+                    from mnemosyne.knowledge_maintenance import SCHEMA as automatic_schema
+
+                    if maint.get("schema") == automatic_schema:
                         try:
                             from mnemosyne.knowledge_maintenance import automatic_page_current
 
@@ -2629,7 +2631,9 @@ def resolve_hierarchical_evidence(
             ):
                 continue
             maint = page_dict.get("maintenance")
-            if isinstance(maint, Mapping) and maint.get("schema") == "automatic-knowledge/v1":
+            from mnemosyne.knowledge_maintenance import SCHEMA as automatic_schema
+
+            if isinstance(maint, Mapping) and maint.get("schema") == automatic_schema:
                 try:
                     from mnemosyne.knowledge_maintenance import automatic_page_current
 
