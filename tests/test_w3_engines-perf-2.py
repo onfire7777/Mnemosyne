@@ -50,3 +50,30 @@ def test_postgres_passage_search_and_capture_never_export_the_tenant() -> None:
     tools.capture(tenant, user, "user", "chat", "I keep my canoe next to the kayak.")
     tools.search(tenant, "where is the kayak", user_id=user)
     assert calls == []
+
+
+def _access_count(engine, tenant: str, cid: str) -> int:
+    ev = engine.get_evidence(tenant, cid)
+    return int(((ev.metadata or {}).get("lifecycle") or {}).get("access_count", 0))
+
+
+def test_local_search_keeps_access_marks_in_memory_until_write_or_close(tmp_path) -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+
+    store = tmp_path / "store.json"
+    engine = LocalMemoryEngine(store_path=store)
+    tools = MemoryTools(engine)
+    cid = tools.capture("t", "u", "user", "chat", "The kayak is stored in the blue garage.")["cid"]
+    stamp = store.stat().st_mtime_ns
+    tools.search("t", "where is the kayak stored", user_id="u")
+    assert store.stat().st_mtime_ns == stamp  # a read no longer rewrites the whole store
+    assert _access_count(engine, "t", cid) >= 1
+
+    tools.capture("t", "u", "user", "chat", "The canoe is in the shed.")  # next real write persists the marks
+    assert _access_count(LocalMemoryEngine(store_path=store, read_only=True), "t", cid) >= 1
+
+    tools.search("t", "where is the kayak stored", user_id="u")
+    marks = _access_count(engine, "t", cid)
+    engine.close()
+    assert _access_count(LocalMemoryEngine(store_path=store, read_only=True), "t", cid) == marks

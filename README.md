@@ -144,7 +144,7 @@ uv run --locked mneme-mcp --help
 Recommended for Streamable HTTP clients:
 
 ```bash
-uv run --locked mneme-mcp --store .mnemosyne/mcp-store.json \
+uv run --locked mneme-mcp --backend sqlite --store ~/.mnemosyne/sqlite \
   --sdk-streamable-http --http-host 127.0.0.1 --http-port 8765
 ```
 
@@ -155,8 +155,11 @@ The SDK transport is distinct from the legacy `--http` JSON-RPC endpoint.
 For a local stdio client:
 
 ```bash
-uv run --locked mneme-mcp --store .mnemosyne/mcp-store.json --sdk
+uv run --locked mneme-mcp --backend sqlite --store ~/.mnemosyne/sqlite --sdk
 ```
+
+For durable personal memory shared across clients, prefer `mneme profile init` and
+`mneme profile connect` above, which write absolute home-based store paths.
 
 A deterministic stdio shim is also available without `--sdk`. Authentication, signed sessions,
 TLS and mTLS options are described by server help and the

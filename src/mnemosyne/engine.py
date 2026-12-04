@@ -1716,6 +1716,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
     """
 
     _disk_stamp: tuple[int, int, int] | None = None  # of the store file this engine last loaded or wrote
+    _access_marks_dirty = False  # read-path access marks not yet written to the store file
     _writer_owners_lock = threading.Lock()
     _writer_owners: weakref.WeakValueDictionary[str, LocalMemoryEngine] = (
         weakref.WeakValueDictionary()
@@ -1952,6 +1953,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         writer_path_key = getattr(self, "_writer_path_key", None)
         if writer_path_key is None:
             return
+        if self._access_marks_dirty and self.store_path and not self._read_only:
+            try:
+                self._persist_source_change(False)
+            except Exception:
+                pass  # telemetry only; close (and __del__) must not raise
         with self._writer_owners_lock:
             if self._writer_owners.get(writer_path_key) is self:
                 del self._writer_owners[writer_path_key]
@@ -3178,6 +3184,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 tmp.unlink(missing_ok=True)
                 raise
             self._disk_stamp = _file_stamp(self.store_path)
+            self._access_marks_dirty = False
 
     @contextmanager
     def defer_persistence(self):
@@ -6435,7 +6442,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 hits, assertions_map, evidence_map
             )
             if result["assertions"] or result["evidence"]:
-                self._persist()
+                # Access marks are lifecycle telemetry, not source content: keep them
+                # in memory and let the next real write (or close) persist them.
+                self._store_version = getattr(self, "_store_version", 0) + 1
+                self._access_marks_dirty = True
             return result
 
     def _filter_graph_adapter_hits(
