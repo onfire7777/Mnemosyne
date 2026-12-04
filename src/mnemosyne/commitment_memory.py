@@ -324,7 +324,7 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
         # Prospective storage currently has no branch column. Do not leak
         # speculative branch commitments into the live main schedule.
         return report
-    timezone = timezone or source.metadata.get("timezone") or source.metadata.get("time_zone")
+    timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
     changes = commitment_changes(source, clauses, timezone)
 
     def cancel_predecessor(previous, identifier):

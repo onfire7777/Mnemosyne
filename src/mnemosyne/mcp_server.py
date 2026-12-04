@@ -2291,6 +2291,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.hosted_oauth and (not args.sdk_streamable_http or args.self_test):
         parser.error("--hosted-oauth requires serving with --sdk-streamable-http")
+    from mnemosyne.commitment_memory import default_source_timezone
+
     config = {
         "store_path": args.store,
         "auth_token": args.auth_token,
@@ -2323,6 +2325,8 @@ def main(argv: list[str] | None = None) -> None:
         "queue_tenant": args.queue_tenant,
         "stateless": args.stateless,
         "production_profile": args.production_profile,
+        # None on a UTC server, so dated commitments stay unresolved rather than shifted.
+        "source_timezone": default_source_timezone(),
     }
     if args.self_test:
         report = run_self_test(sdk=args.sdk, **config)

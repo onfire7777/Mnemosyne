@@ -965,12 +965,18 @@ def load_tools(
         media_embedding_provider=load_media_embedding_provider(args),
         max_ingest_bytes=max_ingest_bytes(args),
     )
-    return MemoryTools(
+    tools = MemoryTools(
         engine,
         ingestion=ingestion,
         runtime_state=resolved_runtime_state,
         parametric=load_parametric_tier(args),
     )
+    from mnemosyne.commitment_memory import default_source_timezone
+    from mnemosyne.experience.integration import configure_learning
+
+    # The CLI runs on the owner's machine: dated commitments resolve in its zone.
+    configure_learning(engine, source_timezone=default_source_timezone())
+    return tools
 
 
 def gate_case_id(signature: str, query: str, expected_substring: str) -> str:

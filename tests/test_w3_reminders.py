@@ -199,3 +199,25 @@ def test_read_path_honours_trigger_semantics():
     _intention(engine, "overdue", {"type": "memory_commitment", "text": "pay rent"}, trigger_type="time_window",
                trigger=window(two_days_ago, day_ago), due_at=two_days_ago)
     assert _due(engine, AGENT) == ["daily", "open", "overdue"]
+
+
+def test_generic_mcp_capture_resolves_in_the_configured_zone_and_source_zone_wins(tmp_path, monkeypatch):
+    from mnemosyne.mcp_server import MnemosyneMcpServer
+    from mnemosyne import mcp_server
+
+    monkeypatch.setenv("MNEMOSYNE_TIMEZONE", "Europe/London")
+    seen = {}
+    monkeypatch.setattr(mcp_server, "run_self_test", lambda **config: seen.update(config) or {"ok": True})
+    with pytest.raises(SystemExit):
+        mcp_server.main(["--self-test", "--store", str(tmp_path / "s.json")])
+    assert seen["source_timezone"] == "Europe/London"
+
+    with MnemosyneMcpServer(store_path=str(tmp_path / "store.json"), source_timezone="Europe/London") as server:
+        def capture(content, **metadata):
+            return server.call_tool("capture", {"tenant_id": "t", "user_id": "u", "content": content, "actor": "user",
+                                                "source_type": "chat", "trust_tier": 1, "metadata": metadata})
+        capture("Remind me to send the report on 2030-07-10 at 9am.")
+        capture("Remind me to pay rent on 2030-07-11 at 9am.", timezone="Asia/Tokyo")
+        due = {item.action["text"]: item.due_at for item in server.engine.list_intentions("t")}
+    assert due["send the report"] == datetime(2030, 7, 10, 9, tzinfo=ZoneInfo("Europe/London"))
+    assert due["pay rent"] == datetime(2030, 7, 11, 9, tzinfo=ZoneInfo("Asia/Tokyo"))
