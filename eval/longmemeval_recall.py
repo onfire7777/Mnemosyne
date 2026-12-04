@@ -129,6 +129,7 @@ def main() -> None:
                 tenant_id=tenant, user_id="longmemeval", actor="user",
                 source_type=f"longmemeval:{document['session_id']}", source_identity=document["session_id"],
                 content=document["content"], created_at=created_at, access_policy={"tenant": tenant},
+                metadata={"source_timezone": "UTC"},  # write-side twin of query_timezone below
             ))
             session_of[cid] = document["session_id"]
             cid_to_idx.setdefault(cid, pos_idx)

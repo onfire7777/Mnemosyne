@@ -420,6 +420,7 @@ class MemoryContextCompiler:
                             source_identity=f"sess-{sess.index}",
                             content=full_text,
                             created_at=sess.timestamp,
+                            metadata={"source_timezone": "UTC"},  # matches query_timezone below
                             access_policy={"tenant": tenant_id},
                         )
                     )

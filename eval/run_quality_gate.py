@@ -308,6 +308,7 @@ def _evaluate_qa_item(
             source_identity=sid,
             content=txt,
             created_at=created_at,
+            metadata={"source_timezone": "UTC"},  # write-side twin of query_timezone below
             access_policy={"tenant": tenant},
         ))
         session_of[cid] = sid

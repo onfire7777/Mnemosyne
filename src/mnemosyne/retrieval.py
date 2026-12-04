@@ -5333,7 +5333,10 @@ def _hit_query_anchor_matches(
                 created_val = hit.metadata.get("_candidate_created_at") or hit.metadata.get("created_at")
                 if created_val is not None:
                     raw_anchors = extract_write_time_temporal_anchors(
-                        user_hit_texts[idx], created_at=created_val, actor="user"
+                        user_hit_texts[idx],
+                        created_at=created_val,
+                        actor="user",
+                        tz=hit.metadata.get("_candidate_source_timezone"),
                     )
                 else:
                     # Fail closed when a dialogue-tagged hit lacks created_at: only trust

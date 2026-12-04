@@ -76,6 +76,7 @@ from mnemosyne.assertion_semantics import (
     assertion_predicate_key,
 )
 from mnemosyne._temporal_anchors import (
+    TEMPORAL_ANCHOR_VERSION,
     extract_iso_dates_from_text,
     extract_write_time_temporal_anchors,
     format_temporal_anchor_index_text,
@@ -454,6 +455,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
             ev.content,
             created_at=ev.created_at,
             actor=ev.actor,
+            tz=ev.metadata.get("source_timezone"),
         )
         anchor_text = format_temporal_anchor_index_text(anchors)
     return (
@@ -1024,7 +1026,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         # branch exists, avoid acquiring a BEGIN IMMEDIATE write lock on open.
         try:
             schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-            expected_stamp = f"{_SCHEMA_FAST_STAMP}:{schema_ver}"
+            expected_stamp = f"{_SCHEMA_FAST_STAMP}:{schema_ver}:{TEMPORAL_ANCHOR_VERSION}"
             stamp_row = conn.execute(
                 "SELECT value FROM meta WHERE key = 'schema_fast_stamp'"
             ).fetchone()
@@ -1163,6 +1165,39 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     """,
                     (tenant_id,),
                 )
+            # One recompute per anchor-resolver version: rows written by an older
+            # resolver keep their stored dates otherwise. Erased rows are never
+            # re-derived; evidence_fts_au reindexes only the rows that change.
+            anchor_ver = conn.execute(
+                "SELECT value FROM meta WHERE key = 'temporal_anchor_version'"
+            ).fetchone()
+            if anchor_ver is None or anchor_ver[0] != str(TEMPORAL_ANCHOR_VERSION):
+                anchor_updates: list[tuple[str, int]] = []
+                for erow in conn.execute(
+                    "SELECT rowid, content, created_at, actor, metadata, temporal_anchors FROM evidence "
+                    "WHERE source_type != 'learning_tool_result' AND erased = 0 AND content != ''"
+                ):
+                    try:
+                        source_tz = json.loads(erow["metadata"] or "{}").get("source_timezone")
+                    except (ValueError, AttributeError):
+                        source_tz = None
+                    anchor_text = format_temporal_anchor_index_text(
+                        extract_write_time_temporal_anchors(
+                            erow["content"] or "",
+                            created_at=erow["created_at"],
+                            actor=erow["actor"] or "user",
+                            tz=source_tz,
+                        )
+                    )
+                    if anchor_text != (erow["temporal_anchors"] or ""):
+                        anchor_updates.append((anchor_text, erow["rowid"]))
+                conn.executemany(
+                    "UPDATE evidence SET temporal_anchors = ? WHERE rowid = ?", anchor_updates
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('temporal_anchor_version', ?)",
+                    (str(TEMPORAL_ANCHOR_VERSION),),
+                )
             # Migrate legacy memory_source_relations_update trigger to skip no-op rewrites.
             rel_upd_row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
@@ -1273,7 +1308,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0])
             conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_fast_stamp', ?)",
-                (f"{_SCHEMA_FAST_STAMP}:{schema_ver}",),
+                (f"{_SCHEMA_FAST_STAMP}:{schema_ver}:{TEMPORAL_ANCHOR_VERSION}",),
             )
 
     def close(self) -> None:

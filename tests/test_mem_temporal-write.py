@@ -1,0 +1,93 @@
+"""Focused regressions for the temporal-write batch (write-time anchors)."""
+
+from __future__ import annotations
+
+import time
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from mnemosyne import Evidence, LocalMemoryEngine
+from mnemosyne._temporal_anchors import TEMPORAL_ANCHOR_VERSION
+from mnemosyne._temporal_anchors import extract_write_time_temporal_anchors as anchors
+from mnemosyne.sqlite_engine import SqliteEngine
+
+LA = ZoneInfo("America/Los_Angeles")
+
+
+def _evidence(content: str, created_at: datetime, identity: str, **metadata: str) -> Evidence:
+    return Evidence(
+        tenant_id="t", user_id="u", actor="user", source_type="chat", source_identity=identity,
+        content=content, created_at=created_at, metadata=dict(metadata), access_policy={"tenant": "t"},
+    )
+
+
+def test_anchors_use_the_writers_calendar_day(monkeypatch):
+    evening = datetime(2026, 12, 3, 20, 30, tzinfo=LA)
+    assert anchors("I went yesterday", created_at=evening, tz="America/Los_Angeles") == ["2026-12-02"]
+    assert anchors("The demo is tomorrow", created_at=evening, tz="America/Los_Angeles") == ["2026-12-04"]
+    tokyo = datetime(2026, 12, 3, 8, 0, tzinfo=ZoneInfo("Asia/Tokyo"))
+    assert anchors("I ran 10k yesterday", created_at=tokyo, tz="Asia/Tokyo") == ["2026-12-02"]
+    assert anchors("I went yesterday", created_at=evening, tz="UTC") == ["2026-12-03"]
+    assert anchors("I went yesterday", created_at=datetime(2026, 12, 3, 23, 0)) == ["2026-12-02"]
+    assert anchors("I went yesterday", created_at=date(2026, 12, 3)) == ["2026-12-02"]
+    # Unknown or absent zone: the machine zone, never an exception.
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    try:
+        assert anchors("I went yesterday", created_at=evening.astimezone(UTC), tz="Not/AZone") == ["2026-12-02"]
+        assert anchors("I went yesterday", created_at=evening.astimezone(UTC).isoformat()) == ["2026-12-02"]
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_source_timezone_reaches_stored_anchors_and_date_recall(backend, tmp_path):
+    engine = LocalMemoryEngine() if backend == "local" else SqliteEngine(tmp_path / "sq")
+    for hour in (20, 12):
+        engine.append_evidence(_evidence(
+            f"I went to the dentist yesterday and got filling number {hour}.",
+            datetime(2026, 12, 3, hour, 30, tzinfo=LA), f"s{hour}", source_timezone="America/Los_Angeles",
+        ))
+    res = engine.retrieve(
+        "Where did I go on 2026-12-02?", tenant_id="t", record_access=False,
+        filt={"role": "reader", "query_timezone": "America/Los_Angeles", "evaluated_at": "2026-12-06T20:00:00Z"},
+    )
+    assert len(res.hits) == 2
+    assert all(h.metadata["temporal_anchors"] == ["2026-12-02"] for h in res.hits)
+
+
+def test_sqlite_recomputes_stale_anchor_text_once(tmp_path):
+    engine = SqliteEngine(tmp_path / "sq")
+    cid = engine.append_evidence(_evidence(
+        "I went to the dentist yesterday.", datetime(2026, 12, 3, 20, 30, tzinfo=LA), "s",
+        source_timezone="America/Los_Angeles",
+    ))
+    gone = engine.append_evidence(_evidence("I flew home yesterday.", datetime(2026, 12, 3, 12, tzinfo=UTC), "g"))
+    engine.forget("t", gone)
+
+    def stored(eng: SqliteEngine, c: str) -> str:
+        return eng._connect("t").execute("SELECT temporal_anchors FROM evidence WHERE cid = ?", (c,)).fetchone()[0]
+
+    def reopen(eng: SqliteEngine, anchor_text: str, *, drop_marker: bool) -> SqliteEngine:
+        with eng._connect("t") as conn:
+            conn.execute("UPDATE evidence SET temporal_anchors = ? WHERE cid = ?", (anchor_text, cid))
+            conn.execute("DELETE FROM meta WHERE key = 'schema_fast_stamp'")
+            if drop_marker:
+                conn.execute("DELETE FROM meta WHERE key = 'temporal_anchor_version'")
+        eng.close()
+        return SqliteEngine(tmp_path / "sq")
+
+    assert stored(engine, cid).startswith("2026-12-02")
+    # What the old resolver wrote, in a store that predates the marker.
+    engine = reopen(engine, "2026-12-03 2026 12 03 December 2026", drop_marker=True)
+    assert stored(engine, cid).startswith("2026-12-02") and stored(engine, gone) == ""
+    marker = engine._connect("t").execute("SELECT value FROM meta WHERE key = 'temporal_anchor_version'").fetchone()
+    assert marker[0] == str(TEMPORAL_ANCHOR_VERSION)
+    assert any(h.id == cid for h in engine.lexical_search("2026-12-02", 5, {"tenant_id": "t", "branch": "main"}))
+    # Marker present: a later open leaves rows alone.
+    engine = reopen(engine, "kept", drop_marker=False)
+    assert stored(engine, cid) == "kept"
+    engine.close()

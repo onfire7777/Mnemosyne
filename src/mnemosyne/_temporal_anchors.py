@@ -6,8 +6,9 @@ import calendar
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo
 
 _NUMBER_WORDS: dict[str, int] = {
     "a": 1,
@@ -82,6 +83,9 @@ _MONTH_MAP: dict[str, int] = {
     "december": 12,
     "dec": 12,
 }
+
+# Bump when resolution rules change so stores recompute persisted anchor text once.
+TEMPORAL_ANCHOR_VERSION = 2
 
 _WEEKDAY_ABBR = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
@@ -430,26 +434,51 @@ def resolve_inline_temporal_expressions(
     return sorted(found, key=lambda a: (a.source_start, a.source_end))
 
 
-def coerce_utc_date(created_at: datetime | date | str | None) -> date | None:
-    """Coerce ``created_at`` to a UTC calendar ``date`` (or ``None`` if invalid)."""
-    if created_at is None:
+def valid_source_timezone(tz: Any) -> tzinfo | None:
+    """Return a usable zone for an IANA name (or ``tzinfo``), else ``None``. Never raises."""
+    if isinstance(tz, tzinfo):
+        return tz
+    if not isinstance(tz, str) or not tz.strip():
         return None
-    if isinstance(created_at, datetime):
-        return (created_at.astimezone(UTC) if created_at.tzinfo is not None else created_at).date()
-    if isinstance(created_at, date):
-        return created_at
+    try:
+        return ZoneInfo(tz.strip())
+    except Exception:
+        return None
+
+
+def coerce_local_date(
+    created_at: datetime | date | str | None, tz: str | tzinfo | None = None
+) -> date | None:
+    """Coerce ``created_at`` to the writer's calendar ``date``.
+
+    An aware instant is read in ``tz`` when that is a valid zone, otherwise in
+    the machine's local zone (the rule ``query_time_window`` applies to an
+    unspecified ``query_timezone``). Naive datetimes, dates and date-only
+    strings are already wall-clock values and pass through unchanged.
+    """
     if isinstance(created_at, str):
         raw = created_at.strip()
         if not raw:
             return None
         try:
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            return (dt.astimezone(UTC) if dt.tzinfo is not None else dt).date()
+            created_at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             try:
                 return date.fromisoformat(raw[:10])
             except ValueError:
                 return None
+    if isinstance(created_at, datetime):
+        if created_at.tzinfo is None:
+            return created_at.date()
+        zone = valid_source_timezone(tz)
+        try:
+            if zone is not None:
+                return created_at.astimezone(zone).date()
+            return datetime.fromtimestamp(created_at.timestamp()).date()
+        except (OverflowError, OSError, ValueError):
+            return created_at.astimezone(UTC).date()
+    if isinstance(created_at, date):
+        return created_at
     return None
 
 
@@ -487,13 +516,22 @@ def extract_write_time_temporal_anchors(
     *,
     created_at: datetime | date | str | None,
     actor: str = "user",
+    tz: str | tzinfo | None = None,
 ) -> list[str]:
-    """Extract deduplicated ordered ISO ``YYYY-MM-DD`` anchors relative to ``created_at``."""
+    """Extract deduplicated ordered ISO ``YYYY-MM-DD`` anchors relative to ``created_at``.
+
+    Relative expressions ("yesterday", "last Friday") are resolved against the
+    writer's calendar day: ``created_at`` read in ``tz`` (IANA name, normally the
+    evidence's ``metadata["source_timezone"]``). When ``tz`` is missing or
+    invalid the machine's local zone is used, the same default the query side
+    applies to an unspecified ``query_timezone``; hosted and multi-user writers
+    must therefore send ``source_timezone``.
+    """
     if not content or not isinstance(content, str):
         return []
     if not _TEMPORAL_FAST_PRECHECK_RE.search(content):
         return []
-    anchor_d = coerce_utc_date(created_at)
+    anchor_d = coerce_local_date(created_at, tz)
     if anchor_d is None:
         return []
     speaker = (actor or "user").strip().lower() or "user"
