@@ -57,6 +57,7 @@ from eval.source_provenance import (  # noqa: E402
     compare_source_provenance,
     validate_report_outputs,
 )
+from eval.state_tracking import run_suite as run_state_tracking  # noqa: E402
 from mnemosyne.engine import LocalMemoryEngine  # noqa: E402
 from mnemosyne.mcp_tools import MemoryTools  # noqa: E402
 from mnemosyne.models import Evidence  # noqa: E402
@@ -338,7 +339,7 @@ def _evaluate_qa_item(
             # Reward ranking current above stale and in top-k; penalize stale above current
             superseded_excluded = bool(rank_cur < rank_stale and rank_cur < k)
         else:
-            superseded_excluded = True
+            superseded_excluded = None  # missing ids: not a pass
 
     if is_unanswerable:
         correct = abstained
@@ -776,7 +777,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if cat_name == "knowledge_updates_supersession":
             excl_rates = [r.superseded_excluded for r in rows if r.superseded_excluded is not None]
-            ku_rate = round(sum(1 for e in excl_rates if e) / len(excl_rates), 4) if excl_rates else 1.0
+            ku_rate = round(sum(1 for e in excl_rates if e) / len(excl_rates), 4) if excl_rates else 0.0
+            # Session-level ranking only; the two older keys stay as aliases for published reports.
+            cat_block["current_above_stale_rank"] = ku_rate
+            cat_block["current_above_stale_n"] = len(excl_rates)
             cat_block["superseded_exclusion_rate"] = ku_rate
             cat_block["supersession_accuracy"] = ku_rate
 
@@ -988,6 +992,10 @@ def main(argv: list[str] | None = None) -> int:
             ],
         },
         "split_breakdown": split_breakdown,
+        # Report-only (not in the composite or verdicts): natural-language update tracking.
+        "state_tracking": run_state_tracking(
+            args.backend, {"held-out": "heldout"}.get(args.split, args.split), postgres_dsn=args.postgres_dsn,
+        )["summary"],
         "verdicts": verdicts,
         "query_details": [
             {

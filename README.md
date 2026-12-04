@@ -43,7 +43,7 @@ works with any model, and is the memory behind [BurnOS](https://github.com/onfir
 | Confidence calibration error (ECE, lower is better) | **0.136** (target ≤ 0.05 not met) | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md) |
 | Memory-poisoning attacks blocked | **59 / 59**, with 0 / 8 false alarms on benign controls | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md#5-safety--guardrails-verification) |
 | Abstention on unanswerable questions (balanced accuracy) | **0.79** | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md) |
-| Current value ranked above a superseded one | **1.00** | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md) |
+| Current value ranked above a superseded one (10 session-level cases, ranking only) | **1.00** | [Quality gate report](eval/reports/QUALITY_GATE_SUMMARY.md) |
 | Regression validation | 8,668 selected cases, with pass/skip accounting across Local, SQLite and live PostgreSQL | [Validation report](docs/learning-integration-validation.md#2026-11-06-reliability-follow-up) |
 
 Every number links to its receipt. The LongMemEval-S score comes from one frozen run, tuned only on a
