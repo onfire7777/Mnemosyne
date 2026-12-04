@@ -130,3 +130,62 @@ def test_graph_cache_key_is_versioned():
 
     legacy = sha256(json.dumps(["pepper"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert graph_ppr_seed_hash({"pepper"}) != legacy
+
+
+def _passage_engine(texts):
+    from mnemosyne.policy import OperatingPolicy
+
+    engine = LocalMemoryEngine(policy=OperatingPolicy(top_k=8))
+    for text in texts:
+        engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="doc", content=text,
+            created_at=T0,
+        ))
+    return engine
+
+
+DIRECT = [
+    "Tavomi enjoys hiking in the mountains with friends on weekends.",
+    "Tavomi recently adopted a small grey cat from the shelter downtown.",
+    "Tavomi prefers green tea over coffee during long afternoon meetings.",
+]
+
+
+@pytest.mark.parametrize("neighbours", [12, 60])
+def test_hub_answer_entity_does_not_push_direct_matches_out(neighbours):
+    seed, answer = "Tavomi is managed by Rekuso.", "Rekuso lives in Bazaville."
+    hub = [f"Resident{i:02d} lives in Bazaville." for i in range(neighbours)]
+    engine = _passage_engine([seed, answer, *DIRECT, *hub])
+    result = engine.retrieve("Which city does Tavomi's manager live in?", "t", record_access=False)
+    texts = [h.text for h in result.hits[:8]]
+    assert texts[:2] == [seed, answer]
+    assert set(DIRECT) <= set(texts)
+    assert result.explain["bridge_expansion"]["candidate_count"] <= 6
+
+
+def test_hub_middle_entity_keeps_the_next_hop():
+    chain = [
+        "Kirova works at Belmacorp.",
+        "Belmacorp is headquartered next to Zunari Tower.",
+        "Zunari Tower was designed by architects from Polburg.",
+    ]
+    mentions = [f"Engineer{i:02d} works at Belmacorp as an engineer." for i in range(40)]
+    engine = _passage_engine([*chain, *mentions])
+    result = engine.retrieve(
+        "Which architects designed the tower next to Kirova's company?", "t", record_access=False
+    )
+    assert chain[2] in [h.text for h in result.hits[:5]]
+
+
+def test_hop2_entity_keeps_all_its_own_facts():
+    seed, link = "Tavomi leads the Orchid project.", "Orchid is owned by the platform group."
+    facts = [
+        "Orchid ships its beta in March.",
+        "Orchid budget was cut by ten percent.",
+        "Orchid uses the shared staging cluster.",
+        "Orchid review happens every Friday.",
+    ]
+    engine = _passage_engine([seed, link, *facts, *DIRECT])
+    result = engine.retrieve("What happens with Tavomi's project?", "t", record_access=False)
+    assert result.explain["bridge_expansion"]["applied"]
+    assert set(facts) <= {h.text for h in result.hits}

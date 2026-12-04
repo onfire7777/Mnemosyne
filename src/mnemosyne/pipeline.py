@@ -3733,6 +3733,20 @@ def run_retrieval_pipeline(
                     break
             bridge_lists: list[list[Hit]] = []
             bridge_seeds: list[Hit] = []
+            direct_rank = {s.id: i for i, s in enumerate(sources)}
+
+            def hub_bounded(hits: list[Hit], uncovered: set[str]) -> list[Hit]:
+                # A hub entity (more rows than the caller sees) keeps its rows that carry a
+                # still-uncovered question term plus its best two others: the rest only push
+                # direct matches out. Smaller lists, e.g. a hop-2 entity's own facts, stay whole.
+                if len(hits) <= k:
+                    return hits
+                # Ties by direct BM25 rank: it stems, raw token overlap does not.
+                hits = sorted(hits, key=lambda h: (
+                    -len(uncovered & set(tokenize(h.text))), direct_rank.get(h.id, len(direct_rank))
+                ))
+                return [h for i, h in enumerate(hits) if i < 2 or uncovered & set(tokenize(h.text))]
+
             for entity, seed in list(bridges.values()):
                 terms = set(tokenize(entity))
                 uncovered_for_seed = salient - set(tokenize(seed.text))
@@ -3748,6 +3762,7 @@ def run_retrieval_pipeline(
                     hits.sort(
                         key=lambda h: -len(uncovered_for_seed & set(tokenize(h.text)))
                     )
+                hits = hub_bounded(hits, uncovered_for_seed)
                 if hits:
                     bridge_lists.append(hits)
                     bridge_seeds.append(seed)
@@ -3770,6 +3785,10 @@ def run_retrieval_pipeline(
                             and hit.trust_tier <= max_trust and hit.sensitivity <= max_sensitivity
                             and (include_quarantined or not hit.metadata.get("quarantine_reason"))
                         ]
+                        hits = hub_bounded(
+                            hits,
+                            salient - set(tokenize(bridge_seeds[0].text)) - set(tokenize(hop2_seed.text)),
+                        )
                         if hits:
                             bridge_lists.append(hits)
                             bridge_seeds.append(hop2_seed)
