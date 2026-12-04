@@ -5477,15 +5477,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
-        """Every source passage ``filt`` may read (fresh rows from the scan oracle)."""
-        from mnemosyne.passages import is_passage
-
+        """Every source passage ``filt`` may read, as memoized read-only rows - clone to change."""
         scoped = {**filt, "query_mode": "passages"}
-        return [
-            hit
-            for hit in self._scan_oracle(scoped)._candidate_hits(scoped)
-            if is_passage(hit)
-        ]
+        return self._scan_oracle(scoped).passage_candidates(scoped)
 
     def _get_projection_for_adapter(
         self,
@@ -5543,7 +5537,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             from mnemosyne.passages import rank_passages
 
             return self._mark_retrieved_text_as_data(
-                rank_passages(self, query, self.passage_candidates(filt), k)
+                [
+                    _clone_candidate_hit(hit)
+                    for hit in rank_passages(self, query, self.passage_candidates(filt), k)
+                ]
             )
         oracle = self._scan_oracle(filt)
         templates = oracle._candidate_templates(filt)

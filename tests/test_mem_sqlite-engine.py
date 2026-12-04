@@ -193,3 +193,27 @@ def test_filter_variants_share_one_packed_dense_buffer(
         assert got == [_sig(fresh.vector_search("helios checklist topic2", 10, f)) for f in variants]
     finally:
         fresh.close()
+
+
+def test_sqlite_passage_search_clones_only_the_returned_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mnemosyne.sqlite_engine as sqlite_module
+
+    engine = SqliteEngine(tmp_path)
+    try:
+        _seed(engine, 40)
+        filt = {**FILT, "query_mode": "passages"}
+        first = engine.lexical_search("helios launch checklist", 5, filt)
+        clones = []
+        real_clone = sqlite_module._clone_candidate_hit
+        monkeypatch.setattr(
+            sqlite_module, "_clone_candidate_hit", lambda hit: clones.append(hit) or real_clone(hit)
+        )
+        again = engine.lexical_search("helios launch checklist", 5, filt)
+        assert first and len(clones) <= 5
+        again[0].metadata["poisoned"] = True
+        assert "poisoned" not in engine.lexical_search("helios launch checklist", 5, filt)[0].metadata
+        assert _sig(again) == _sig(first)
+    finally:
+        engine.close()
