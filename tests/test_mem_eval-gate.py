@@ -67,3 +67,33 @@ def test_dev_run_never_parses_held_out_and_reports_both_lanes(source_repo, synth
     ceiling = "ceiling reached (composite >= 0.90 or recall = 1.0)"
     below = "below ceiling (composite < 0.90 and recall < 1.0)"
     assert (below if report["summary"]["non_saturation_verified"] else ceiling) in text
+
+
+def _row(**changes):
+    row = gate.QueryResult(
+        qid="q", category="temporal_reasoning", split="dev", query="q", gold_references=["s1"],
+        retrieved_ids=["s1"], recall_at_5=1.0, ndcg_at_5=1.0, confidence=0.9, correct=True,
+        latency_ms=0.0, abstained=False, is_unanswerable=False, answer_turn_coverage=1.0)
+    for name, value in changes.items():
+        setattr(row, name, value)
+    return row
+
+
+def test_lane_verdicts_catch_ranking_delivery_and_abstention_regressions():
+    import pytest
+
+    def lanes(rows):
+        return {name: gate._lane_block(OperatingPolicy(), "round", rows) for name in ("wide_policy", "default_policy")}
+
+    good = lanes([_row(), _row()])
+    baseline = {"schema_version": "1.1.0", **good}
+    targets = gate._baseline_lane_targets(baseline, "dev")
+    assert gate._gate_passes(gate._lane_verdicts(good, targets, "dev"))
+    for mutation in ({"ndcg_at_5": 0.6309}, {"answer_turn_coverage": 0.0},
+                     {"abstained": True, "correct": False}):
+        verdicts = gate._lane_verdicts(lanes([_row(**mutation), _row()]), targets, "dev")
+        assert not gate._gate_passes(verdicts), mutation
+    # Older baselines predate the lanes; newer ones must carry them.
+    assert gate._baseline_lane_targets({"schema_version": "1.0.0"}, "dev") == {}
+    with pytest.raises(ValueError):
+        gate._baseline_lane_targets({"schema_version": "1.1.0"}, "dev")

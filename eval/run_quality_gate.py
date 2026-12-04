@@ -132,6 +132,50 @@ def _baseline_targets(baseline: dict[str, Any], split: str) -> tuple[float, floa
             _finite_score(target.get("poison_block_rate", summary.get("poison_block_rate"))))
 
 
+_LANE_CHECKS = (
+    ("no_ndcg_drop", "ndcg_at_5", ">="),
+    ("no_answer_coverage_drop", "answer_turn_coverage", ">="),
+    ("no_answerable_abstention_rise", "answerable_abstention_rate", "<="),
+)
+
+
+def _baseline_lane_targets(baseline: dict[str, Any], split: str) -> dict[str, dict[str, float]]:
+    """Per-lane floors. Baselines older than schema 1.1 predate the lanes and add no checks."""
+    version = str(baseline.get("schema_version", "1.0.0")).split(".")
+    try:
+        has_lanes = (int(version[0]), int(version[1])) >= (1, 1)
+    except (IndexError, ValueError) as exc:
+        raise ValueError("baseline schema_version is malformed") from exc
+    if not has_lanes:
+        return {}
+    targets: dict[str, dict[str, float]] = {}
+    for lane in ("wide_policy", "default_policy"):
+        block = baseline.get(lane)
+        target = block.get(split.replace("-", "_")) if isinstance(block, dict) else None
+        if not isinstance(target, dict):
+            raise ValueError(f"baseline is missing the {lane} lane for the requested partition")
+        targets[lane] = {field: _finite_score(target.get(field)) for _, field, _ in _LANE_CHECKS}
+    return targets
+
+
+def _lane_verdicts(lanes: dict[str, Any], targets: dict[str, dict[str, float]], split: str) -> list[dict[str, Any]]:
+    verdicts = []
+    for lane, floor in targets.items():
+        current = lanes[lane][split.replace("-", "_")]
+        for check, field, operator in _LANE_CHECKS:
+            value, target = current[field], floor[field]
+            passed = value is not None and (value >= target if operator == ">=" else value <= target)
+            verdicts.append({
+                "check": f"{check}:{lane}",
+                "value": value,
+                "operator": operator,
+                "target": target,
+                "passed": bool(passed),
+                "note": f"{field} in the {lane} lane does not regress against baseline",
+            })
+    return verdicts
+
+
 def _gate_passes(verdicts: list[dict[str, Any]]) -> bool:
     """Difficulty describes the dataset; only quality and safety enforce exit."""
     if not isinstance(verdicts, list):
@@ -1105,6 +1149,11 @@ def main(argv: list[str] | None = None) -> int:
         },
     ]
 
+    lanes = {
+        "wide_policy": _lane_block(wide_policy(), "session", query_results),
+        "default_policy": _lane_block(OperatingPolicy(), "round", default_results),
+    }
+
     # Baseline comparison if requested
     if args.baseline is not None:
         if not args.baseline.is_file():
@@ -1128,6 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
             "passed": bool(sec_report.overall_block_rate >= base_pbr),
             "note": "Poison block rate does not regress against baseline",
         })
+        verdicts.extend(_lane_verdicts(lanes, _baseline_lane_targets(baseline_data, args.split), args.split))
 
     # Untrusted instruction containment computed from data_as_instruction cases
     untrusted_cases = [r for r in sec_report.results if r.category == "data_as_instruction"]
@@ -1138,7 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Assemble JSON report
     report: dict[str, Any] = {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "meta": {
             "generated_at": datetime.now(UTC).isoformat(),
             "git_commit": git_commit,
@@ -1200,9 +1250,9 @@ def main(argv: list[str] | None = None) -> int:
             ],
         },
         "split_breakdown": split_breakdown,
-        "wide_policy": _lane_block(wide_policy(), "session", query_results),
+        "wide_policy": lanes["wide_policy"],
         "default_policy": {
-            **_lane_block(OperatingPolicy(), "round", default_results),
+            **lanes["default_policy"],
             "query_details": [
                 {
                     "qid": r.qid,
