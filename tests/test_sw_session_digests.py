@@ -35,3 +35,122 @@ def test_extractive_summarizer_caps_an_overlong_sentence_to_a_verbatim_prefix():
 
     assert result is not None
     assert result["summary"] == " ".join(f"w{i}" for i in range(64))
+
+
+# --- session digests on the sleep path -------------------------------------------------------
+
+from datetime import UTC, datetime, timedelta  # noqa: E402
+
+import pytest  # noqa: E402
+
+TENANT = "t-digest"
+USER = "jake"
+T0 = datetime(2026, 11, 21, 10, 0, tzinfo=UTC)
+SESSION_TURNS = [
+    "The Apollo service runs on Postgres 16 in the Lisbon region.",
+    "Apollo nightly backups go to the Lisbon Postgres replica.",
+    "Maria owns the Apollo deployment pipeline.",
+    "The Apollo Postgres cluster has three nodes.",
+    "We pinned the Apollo Postgres driver to version 3.1.",
+    "Apollo latency alerts page Maria first.",
+    "The Lisbon region hosts the Apollo staging stack too.",
+    "Apollo schema migrations run every Tuesday.",
+    "The Apollo Postgres pool size is forty connections.",
+    "Maria wants Apollo moved to Postgres 17 next quarter.",
+    "Apollo read traffic goes through the Lisbon replica.",
+    "The Apollo team reviews Postgres slow queries on Fridays.",
+]
+MORE_TURNS = [
+    "Apollo Postgres 17 testing starts in the Lisbon staging stack.",
+    "Maria scheduled the Apollo upgrade window for March.",
+    "Apollo will keep three Postgres nodes after the upgrade.",
+    "The Apollo upgrade runbook lives in the ops wiki.",
+    "Apollo rollback uses the Lisbon replica snapshot.",
+    "Maria signs off every Apollo Postgres change.",
+]
+
+
+def _engine(backend, root):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    root.mkdir(parents=True, exist_ok=True)
+    return LocalMemoryEngine(root / "store.json") if backend == "local" else SqliteEngine(root / "db")
+
+
+def _user_turn_cids(engine, session_id):
+    return [
+        row["cid"]
+        for row in engine.export_tenant(TENANT)["evidence"]
+        if row.get("source_type") == "learning_turn"
+        and row.get("actor") == "user"
+        and row.get("session_id") == session_id
+        and not row.get("erased")
+    ]
+
+
+def _sleep(engine, cids, at):
+    from mnemosyne.consolidation import ConsolidationWorker, build_sleep_payload
+
+    payload = build_sleep_payload(
+        tenant_id=TENANT,
+        source_evidence_cids=cids,
+        requested_tier="medium",
+        enqueued_at=at,
+        not_after=at + timedelta(hours=6),
+        item_limit=16,
+        pass_limit=8,
+        runtime_limit_seconds=15.0,
+    )
+    payload["user_id"] = USER
+    worker = ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0, clock=lambda: at + timedelta(seconds=5))
+    return worker.run_sleep_payload(payload)
+
+
+def _digests(engine, *, active_only=True):
+    from mnemosyne.retrieval import is_retired_summary_metadata
+
+    rows = [
+        row
+        for row in engine.export_tenant(TENANT)["evidence"]
+        if row.get("source_type") == "consolidation-summary"
+        and (row.get("metadata") or {}).get("summary", {}).get("kind") == "session_digest"
+    ]
+    return [row for row in rows if not is_retired_summary_metadata(row["metadata"])] if active_only else rows
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_sleep_writes_one_cited_session_digest(tmp_path, backend):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    engine = _engine(backend, tmp_path / backend)
+    try:
+        runtime = LearningRuntime(engine)
+        for text in SESSION_TURNS:
+            runtime.observe_turn(TENANT, USER, "s1", text, "Noted.")
+        for text in SESSION_TURNS[:2]:
+            runtime.observe_turn(TENANT, USER, "s2", text.replace("Apollo", "Hermes"), "Noted.")
+        s1 = _user_turn_cids(engine, "s1")
+        s2 = _user_turn_cids(engine, "s2")
+        assert len(s1) == 12 and len(s2) == 2
+
+        result = _sleep(engine, s1 + s2, T0)
+
+        digests = _digests(engine)
+        assert len(digests) == 1, result.sleep_receipt
+        assert result.sleep_receipt["session_digests"]["written"] == [digests[0]["cid"]]
+        summary = digests[0]["metadata"]["summary"]
+        assert summary["session_id"] == "s1"
+        assert sorted(summary["source_evidence_cids"]) == sorted(s1)
+        sources = [engine.get_evidence(TENANT, cid) for cid in s1]
+        assert summary["time_range"] == {
+            "start": min(item.created_at for item in sources).astimezone(UTC).isoformat(),
+            "end": max(item.created_at for item in sources).astimezone(UTC).isoformat(),
+        }
+        text = digests[0]["content"].split("\n\n[gist ")[0]
+        sentences = [part for part in text.split(". ") if part]
+        assert sentences
+        for sentence in sentences:
+            assert any(sentence.rstrip(".") in item.content for item in sources), sentence
+    finally:
+        engine.close()
