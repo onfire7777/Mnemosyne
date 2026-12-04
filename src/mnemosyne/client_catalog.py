@@ -188,6 +188,11 @@ def client_recipe(client: str, command: str, args: list[str], *, name: str = "mn
         recipe["instructions"] = ("Use a personal gateway whose agents may access this owner's memory, "
                                   "its settings file, and an executable reachable on its host. "
                                   "Run openclaw mcp doctor " + name + " --probe to check it.")
+    elif client == "claude-code":
+        # Not installed here: the hook needs the local host's runtime.py and recall server.
+        recipe["instructions"] += (" On a local host install, run integrations/codex/install.py with --claude-hooks "
+                                   "to add the UserPromptSubmit and Stop memory hooks (integrations/claude_code/hook.py) "
+                                   "to ~/.claude/settings.json; without it the installer prints the hook entries.")
     return recipe
 
 
