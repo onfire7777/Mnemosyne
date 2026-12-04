@@ -145,3 +145,13 @@ def test_this_project_memory_citing_missing_file_is_flagged(kind, tmp_path):
     assert "not found in workspace: src/auth/session.py" in result["compiled_context"]["text"]
     for where in (None, "/hosted/client/repo"):
         assert not any(ask(where, "q-" + str(where))[1].values())
+
+
+def test_missing_cited_paths_skips_paths_relative_to_another_base(tmp_path):
+    from mnemosyne.local_paths import missing_cited_paths
+
+    (tmp_path / "src").mkdir()
+    root = str(tmp_path / "src")  # cwd is a subdirectory; the memory cites repo-root paths
+    assert missing_cited_paths("Edit src/auth/session.py and see github.com/org/repo.git", root) == []
+    (tmp_path / "src" / "auth").mkdir()
+    assert missing_cited_paths("Edit auth/session.py", root) == ["auth/session.py"]

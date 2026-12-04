@@ -50,7 +50,10 @@ def missing_cited_paths(text, root, limit=8):
         if os.path.commonpath([root, path]) != root:
             continue
         checked += 1
-        if not os.path.lexists(path):
+        rel = os.path.relpath(path, root)
+        # Flag only when the path's top folder exists here: otherwise it is relative to another base
+        # (a repo-root path asked from a subdirectory) or a scheme-less URL such as github.com/a/b.py.
+        if not os.path.lexists(path) and (os.sep not in rel or os.path.isdir(os.path.join(root, rel.split(os.sep)[0]))):
             missing.append(token)
         if checked >= limit:
             break
