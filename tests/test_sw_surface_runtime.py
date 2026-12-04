@@ -38,3 +38,24 @@ def test_prepare_context_puts_normalized_workspace_scope_on_the_retrieval_filter
     # The controller key is not a row filter: the same hits come back with or without it.
     scoped = [h.id for h in retrieve("run the tests", tenant_id="t", filt=seen[0]).hits]
     assert scoped and scoped == [h.id for h in retrieve("run the tests", tenant_id="t", filt=seen[2]).hits]
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_prepare_context_record_false_is_a_read_only_preview(kind, tmp_path):
+    import copy
+
+    tools = MemoryTools(_engine(kind, tmp_path))
+    tools.capture("t", "u", "user", "chat", "We run the tests with make check.")
+    query = "how do we run the tests?"
+    recorded = tools.prepare_context("t", "u", "s1", query, session_identity=_ident("s1"))
+    runtime = tools._learning_runtime()
+    before = copy.deepcopy(runtime.writer.read("t"))
+
+    preview = tools.prepare_context("t", "u", "s1", query, session_identity=_ident("s1"), record=False)
+
+    assert preview["receipt_id"] is None
+    assert runtime.writer.read("t") == before  # no receipt, no trial draw, no state write
+    assert "make check" in preview["compiled_context"]["text"]
+    assert preview["compiled_context"]["text"] == recorded["compiled_context"]["text"]
+    assert preview["_context_text"] == recorded["_context_text"].replace(
+        '"' + recorded["receipt_id"] + '"', "null")

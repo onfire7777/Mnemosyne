@@ -527,7 +527,9 @@ class LearningRuntime:
         supplemental_context: dict | None = None,
         delivery_envelope: dict | None = None,
         exclude_recent_session_turns: int = 0,
+        record: bool = True,
     ) -> dict:
+        # record=False is a read-only preview: no receipt, no trial or exploration draws, no access stats.
         tools = available_tools or []
         task = classify(query, tools, task_type)
         if risk_level not in {None, "low", "normal", "high"}:
@@ -547,7 +549,7 @@ class LearningRuntime:
             source_is_live=lambda cids: self._sources_live(tenant_id, cids, user_id),
             proposer=getattr(self.engine, "_learning_configuration", {}).get("semantic_contract_proposer"),
         )
-        if self.skill_store is not None and self._collects(state, "selective_import"):
+        if record and self.skill_store is not None and self._collects(state, "selective_import"):
             from .candidates import register_import
 
             for candidate in self.skill_store.learning_context(
@@ -715,7 +717,8 @@ class LearningRuntime:
         )
         rng = random.Random(seed)
         exploration = (
-            not high_risk
+            record
+            and not high_risk
             and self._enabled(state, "exploration")
             and rng.random()
             < max(
@@ -741,7 +744,7 @@ class LearningRuntime:
             and best_known["lower_bound"] >= 0.8
             and not state["policy"].get("surprised", {}).get(task)
         )
-        comparison_sample = fast_eligible and rng.random() < getattr(
+        comparison_sample = fast_eligible and record and rng.random() < getattr(
             self.engine.policy, "learning_goal_check_comparison_rate", 0.05
         )
         full_retrieval_performed = not fast_eligible or comparison_sample
@@ -751,7 +754,7 @@ class LearningRuntime:
             # Leading, so question focus does not split them off as a sentence of their own.
             retrieval = self.engine.retrieve(
                 ("(" + " ".join(names) + ") " if names else "") + query,
-                tenant_id=tenant_id, filt=retrieval_filter, record_access=True
+                tenant_id=tenant_id, filt=retrieval_filter, record_access=record
             )
             hits = [hit.to_dict() for hit in retrieval.hits]
             # Coverage abstention fires on most task prompts and is ignored here; low grounding
@@ -890,7 +893,8 @@ class LearningRuntime:
         )
         explicit_trial_rate = configured_rate >= 0.5
         if (
-            not high_risk
+            record
+            and not high_risk
             and self._enabled(state, "exploration")
             and (explicit_withholding or explicit_trial_rate)
         ):
@@ -968,7 +972,8 @@ class LearningRuntime:
             and not item.get("ab_trial")
         ]
         standalone_trial = (
-            not active
+            record
+            and not active
             and bool(probation)
             and not high_risk
             and self._enabled(state, "exploration")
@@ -996,7 +1001,7 @@ class LearningRuntime:
             active = [{**candidates[0], "exploration": True}] + active
         selected = active[:3]
         revision_trial = None
-        for candidate in sorted(artifacts, key=lambda item: item["id"]):
+        for candidate in sorted(artifacts, key=lambda item: item["id"]) if record else ():
             trial = candidate.get("ab_trial", {})
             if candidate["state"] != "probation" or trial.get("status") != "pending":
                 continue
@@ -1306,7 +1311,7 @@ class LearningRuntime:
                     + [row for row in extra.get("knowledge_pages", []) if current_sources(row)],
                 "user_model": profiles,
                 "verification_requests": requests,
-                "receipt_id": receipt["id"], "task_class": task,
+                "receipt_id": receipt["id"] if record else None, "task_class": task,
                 "prediction": prediction, "mode": mode,
                 "goal_checked": mode == "fast", "exploration": chosen_exploration,
                 "capability_gated": capability_gated,
@@ -1395,7 +1400,8 @@ class LearningRuntime:
                  for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())} |
                 set((rendered.get("last_session") or {}).get("source_cids", ())) |
                 {cid for row in rendered.get("due", ()) for cid in row["source_cids"]})
-            current["receipts"][receipt["id"]] = receipt
+            if record:
+                current["receipts"][receipt["id"]] = receipt
             result = {key: rendered.get(key, []) for key in
                       ("hits", "observations", "mental_models", "lessons", "procedures", "skills", "knowledge_pages", "verification_requests")}
             # Explicit API consumers retain diagnostic details for admitted
@@ -1426,14 +1432,14 @@ class LearningRuntime:
                 result["last_session"] = rendered["last_session"]
             if rendered.get("due"):
                 result["due"] = rendered["due"]
-            if rendered.get("memory_use_reporting"):
+            if record and rendered.get("memory_use_reporting"):
                 result["memory_use_reporting"] = rendered["memory_use_reporting"]
                 result["reporting_references"] = reporting_references(receipt["items"])
             result["_context_text"] = composed["text"]
             result["context_delivery"] = receipt["context_delivery"]
             return result
 
-        return self.writer.apply(tenant_id, "capture", capture)
+        return self.writer.apply(tenant_id, "capture", capture) if record else capture(state)
 
     def _is_superseded_source(self, tenant_id: str, cid: str, branch: str = "main") -> bool:
         """Return True if any superseded assertion (with valid_to) cites ``cid``."""
