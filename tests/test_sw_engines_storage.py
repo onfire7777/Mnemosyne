@@ -296,3 +296,53 @@ def test_branch_indexed_store_bulk_copy_equals_item_by_item_rebuild() -> None:
     evidence = BranchIndexedStore({"e": ev}, kind="evidence").copy()
     assert evidence_tracked(evidence["e"])
 
+
+def test_sqlite_embedding_backfill_keeps_templates_and_rebuilds_only_packed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import struct
+    from dataclasses import replace
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.retrieval import HashingEmbeddingProvider
+    from mnemosyne.text import hashing_embedding
+
+    if os.environ.get("MNEMOSYNE_CANDIDATE_MEMO") == "0":
+        pytest.skip("the carry needs the candidate memo")
+    tenant, filt = "t-sw-es-backfill", {"tenant_id": "t-sw-es-backfill", "branch": "main"}
+
+    def open_engine() -> SqliteEngine:
+        engine = SqliteEngine(tmp_path / "sqlite")
+        engine.adapters = replace(engine.adapters, embedding=HashingEmbeddingProvider(dims=64))
+        return engine
+
+    def results(engine: SqliteEngine) -> list[Any]:
+        return [
+            [(h.id, struct.pack("<d", h.score), h.channel) for h in engine.vector_search("orbit launch window", 8, f)]
+            for f in (filt, {**filt, "query_mode": "passages"})
+        ]
+
+    engine = open_engine()
+    cids = [
+        engine.append_evidence(Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat",
+                                        content=f"Note {i}: orbit launch window item {i}", access_policy={"tenant": tenant}))
+        for i in range(10)
+    ]
+    results(engine)
+    before = engine._scan_oracle(dict(filt))
+    scans: list[Any] = []
+    real = LocalMemoryEngine._candidate_hits_uncached
+
+    def counting(self: Any, f: Any, **kwargs: Any) -> Any:
+        if kwargs.get("evidence_items") is None and kwargs.get("assertion_items") is None:
+            scans.append(f)
+        return real(self, f, **kwargs)
+
+    monkeypatch.setattr(LocalMemoryEngine, "_candidate_hits_uncached", counting)
+    assert engine.set_evidence_embedding(tenant, cids[3], hashing_embedding("orbit launch window", dims=64))
+    patched = results(engine)
+    after = engine._scan_oracle(dict(filt))
+    assert after is not before and scans == []  # templates carried; only the packed buffer rebuilt
+    assert patched[0][0][0] == cids[3]
+    monkeypatch.setattr(LocalMemoryEngine, "_candidate_hits_uncached", real)
+    assert patched == results(open_engine())

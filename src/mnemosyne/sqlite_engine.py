@@ -4751,6 +4751,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         # Only in that strict case may we carry forward the packed dense buffer
         # and candidate memo; any other mutation invalidates them fail-closed.
         lifecycle_only = not p_rows_to_apply
+        # An embedding backfill of a text row (custody unchanged) also keeps every
+        # template; only the packed dense buffers, which hold the vectors, are rebuilt.
+        embedding_changed = False
         touched_ev_lifecycle: dict[str, dict[str, Any] | None] = {}
         touched_a_lifecycle: dict[str, tuple[str | None, int]] = {}
         if lifecycle_only:
@@ -4760,10 +4763,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     ev is None
                     or old_ev is None
                     or not self._evidence_graph_custody_equal(old_ev, ev)
-                    or raw_blobs.get(key) != blob
+                    or (raw_blobs.get(key) != blob and ev.modality != "text")
                 ):
                     lifecycle_only = False
                     break
+                embedding_changed = embedding_changed or raw_blobs.get(key) != blob
                 if ev.cid:
                     lc = ev.metadata.get("lifecycle")
                     touched_ev_lifecycle[ev.cid] = dict(lc) if isinstance(lc, dict) else None
@@ -4965,7 +4969,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     if memo_key in oracle._candidate_memo_filts:
                         new_oracle._candidate_memo_filts[memo_key] = oracle._candidate_memo_filts[memo_key]
                     id_remap[id(old_templates)] = id(updated_templates)
-                for p_key, p_val in old_packed.items():
+                for p_key, p_val in old_packed.items() if not embedding_changed else ():
                     new_tid = id_remap.get(p_key[0])
                     if new_tid is not None:
                         new_oracle._packed_dense_cache[(new_tid, *p_key[1:])] = p_val
