@@ -73,3 +73,33 @@ def test_owner_supersede_replaces_captured_note_and_guards_trust(tmp_path):
         assert _call(server, "supersede", {"id": revised.structured_content["id"], "content": "x"}).is_error
     finally:
         server.mnemosyne_mcp_facade.close()
+
+
+def test_owner_forget_erases_own_memory_and_refuses_foreign_ids(tmp_path):
+    pytest.importorskip("mcp")
+    from mnemosyne.owner_mcp import build_owner_sdk_server
+    from mnemosyne.security import SessionIdentity
+
+    # A plain (unclaimed) store can hold another person's rows in the same tenant.
+    identity = SessionIdentity(tenant_id="t", user_id="lee", agent_id="agent-a", role="agent",
+                               source_trust_tier=1, session_id="agent-a-1")
+    server = build_owner_sdk_server(lambda _ctx, _name: server.identity, backend="sqlite", store_path=tmp_path / "s")
+    server.identity = identity
+    try:
+        engine = server.mnemosyne_mcp_facade.engine
+        tenant = server.identity.tenant_id
+        cid = _call(server, "capture", {"content": "My locker code is 4471.", "actor": "user"}).structured_content["cid"]
+        foreign = engine.append_evidence(Evidence(tenant_id=tenant, user_id="someone-else", actor="user",
+                                                  source_type="chat", content="Locker code 9902."))
+        assert _call(server, "forget", {"cid": foreign}).is_error
+        assert _call(server, "forget", {"cid": "0" * 64}).is_error
+        erased = _call(server, "forget", {"cid": cid})
+        assert not erased.is_error, erased.content
+        assert erased.structured_content["erased"] is True
+        assert engine.get_evidence(tenant, cid) is None
+        assert _call(server, "get", {"id": cid}).is_error
+        assert engine.get_evidence(tenant, foreign) is not None
+        server.identity = replace(server.identity, role="reader")
+        assert _call(server, "forget", {"cid": foreign}).is_error
+    finally:
+        server.mnemosyne_mcp_facade.close()

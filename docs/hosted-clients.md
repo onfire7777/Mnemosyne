@@ -72,7 +72,7 @@ Open `https://memory.example.com/.well-known/oauth-protected-resource/mcp`. The 
 
 1. In a write-enabled account, select Mnemosyne and ask it to remember that the fictional garden key hangs beside the marigolds. Confirm that `capture` returns a stored evidence ID.
 2. In a second account, select Mnemosyne and ask where the garden key hangs. The hosted `search` result contains evidence IDs and citation URLs. `fetch` returns the authorized source text. Its ID should match the capture from the first account.
-3. For the native ranked response, call `deep_search`. For record provenance, call `get` with the evidence ID. `reflect` requires a configured grounded-answer provider. The tool definition exposes no owner, role or privilege argument.
+3. For the native ranked response, call `deep_search`. For record provenance, call `get` with the evidence ID. `reflect` requires a configured grounded-answer provider. The tool definition exposes no owner, role or privilege argument. A write-enabled account can also call `supersede` to replace an outdated memory and `forget` to erase one; both require `memory:write`.
 
 Each captured record carries the authenticated agent label and an opaque connection identifier. A hosted connection may span several conversations or change on token renewal. Evidence URLs require the same authorized access as the underlying source. The hosted `search(query)` and `fetch(id)` responses use OpenAI's citation format for company knowledge and deep research. [Search and fetch compatibility](https://developers.openai.com/api/docs/mcp)
 

@@ -26,9 +26,10 @@ _FIELDS = {
     "get": ("id",),
     "reflect": ("question",),
     "supersede": ("id", "content", "actor"),
+    "forget": ("cid",),
 }
 _ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
-_WRITE_TOOLS = {"capture", "supersede"}
+_WRITE_TOOLS = {"capture", "supersede", "forget"}
 
 
 def build_owner_sdk_server(
@@ -66,7 +67,7 @@ def build_owner_sdk_server(
                 "additionalProperties": False,
             }
             description = spec["description"]
-            if name in _WRITE_TOOLS:
+            if "actor" in fields:
                 schema["properties"]["actor"] = {
                     "type": "string",
                     "enum": list(_ACTOR_TIERS),
@@ -85,13 +86,18 @@ def build_owner_sdk_server(
                     "Replace a saved memory (a cid from search or capture) that the user says is outdated or wrong "
                     "with corrected text; the old text stays in history and stops being recalled."
                 )
+            if name == "forget":
+                description = (
+                    "Erase one saved memory (a cid) and everything derived from it, on every branch. "
+                    "Call only when the user asks to forget it."
+                )
             tool = {
                 "name": name,
                 "description": description,
                 "inputSchema": schema,
                 "annotations": {
                     "readOnlyHint": name not in _WRITE_TOOLS,
-                    "destructiveHint": False,
+                    "destructiveHint": name == "forget",
                     "openWorldHint": name == "reflect",
                 },
             }
@@ -151,8 +157,9 @@ def build_owner_sdk_server(
                 if name in _WRITE_TOOLS:
                     if identity.role == "reader":
                         raise PermissionError(
-                            "Saving a memory requires write permission."
+                            "Changing memory requires write permission."
                         )
+                if "actor" in schemas[name]["properties"]:
                     actor = args.setdefault("actor", "assistant")
                     identity = replace(
                         identity,
@@ -167,6 +174,14 @@ def build_owner_sdk_server(
                         session_id=identity.session_id,
                         metadata={"agent_id": identity.agent_id},
                     )
+                if name == "forget":
+                    record = facade.engine.get_evidence(identity.tenant_id, args["cid"])
+                    if record is None or record.user_id != identity.user_id:
+                        raise KeyError("Memory unavailable.")
+                    # Safe elevation: an explicit erasure of the owner's own memory on the owner's
+                    # connection; the audit event and erasure manifest name the requesting agent.
+                    identity = replace(identity, role="operator", source_trust_tier=0)
+                    args["requested_by"] = identity.agent_id
                 bound = facade._bind_session_identity(name, args, identity)
                 response = facade.call_tool(name, bound)
                 if name == "capture" and after_capture is not None:

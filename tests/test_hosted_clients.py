@@ -137,6 +137,7 @@ def test_hosted_clients_share_only_their_linked_owner(tmp_path, installation):
                     "reflect",
                     "capture",
                     "supersede",
+                    "forget",
                 }
                 capture = next(tool for tool in listed.tools if tool.name == "capture")
                 assert capture.meta["securitySchemes"][0]["scopes"] == [

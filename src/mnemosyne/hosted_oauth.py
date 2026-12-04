@@ -231,7 +231,7 @@ class HostedOAuth:
             raise PermissionError("OAuth authentication is required.")
         token = user.access_token
         if tool_name in _WRITE_TOOLS and WRITE_SCOPE not in token.scopes:
-            raise PermissionError("Saving a memory requires memory:write.")
+            raise PermissionError("Changing memory requires memory:write.")
         owner = self.owners[token.subject]
         return SessionIdentity(
             **owner,
