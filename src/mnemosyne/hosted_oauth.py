@@ -155,7 +155,7 @@ class HostedOAuth:
             audience=str(self.resource_url),
             jwks_loader=oidc_jwks_loader(**jwks),
             jwks_cache_ttl_seconds=300,
-            refresh_on_unknown_kid=False,
+            refresh_on_unknown_kid=True,
             leeway_seconds=0,
         )
 

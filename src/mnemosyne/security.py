@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import logging
 import subprocess
 import threading
 import time
@@ -81,6 +82,7 @@ def is_write_tainted(capability_tags: Sequence[str] | None) -> bool:
 
 
 WriteRole = Literal["reader", "agent", "consolidator", "operator"]
+_LOG = logging.getLogger(__name__)
 _WRITE_ROLES = {"reader", "agent", "consolidator", "operator"}
 
 PROSPECTIVE_SCHEDULER_CAPABILITY = "prospective:evaluate"
@@ -765,14 +767,19 @@ class OidcJwtVerifier:
         refresh_on_unknown_kid: bool = True,
         expected_kid_sha256: Sequence[str] | None = None,
         authorization_policy: OidcAuthorizationPolicy | None = None,
+        jwks_max_stale_seconds: int = 86400,
     ):
         if not issuer:
             raise SessionAuthError("OIDC issuer is required")
         if not audience:
             raise SessionAuthError("OIDC audience is required")
         self._jwks_lock = threading.RLock()
+        # Held only while fetching, so verification never waits on the network.
+        self._jwks_refresh_lock = threading.Lock()
         self._jwks_loader = jwks_loader
         self._jwks_loaded_at = int(time.time())
+        self._jwks_last_success = self._jwks_loaded_at
+        self._jwks_last_forced = 0
         self.issuer = issuer
         self.audience = audience
         self.tenant_claim = tenant_claim
@@ -789,6 +796,9 @@ class OidcJwtVerifier:
         self.jwks_cache_ttl_seconds = None if jwks_cache_ttl_seconds is None else int(jwks_cache_ttl_seconds)
         if self.jwks_cache_ttl_seconds is not None and self.jwks_cache_ttl_seconds < 0:
             raise SessionAuthError("OIDC JWKS cache TTL must be non-negative")
+        self.jwks_max_stale_seconds = int(jwks_max_stale_seconds)
+        if self.jwks_max_stale_seconds < 0:
+            raise SessionAuthError("OIDC JWKS max stale must be non-negative")
         self.refresh_on_unknown_kid = bool(refresh_on_unknown_kid)
         self.expected_kid_sha256 = self._normalize_kid_pins(expected_kid_sha256)
         self.authorization_policy = authorization_policy
@@ -855,6 +865,7 @@ class OidcJwtVerifier:
         with self._jwks_lock:
             self.keys_by_id = keys_by_id
             self._jwks_loaded_at = loaded_at
+            self._jwks_last_success = loaded_at
 
     def refresh_jwks(self, *, now: int | None = None, force: bool = False) -> bool:
         if self._jwks_loader is None:
@@ -866,14 +877,31 @@ class OidcJwtVerifier:
             if not force and self.jwks_cache_ttl_seconds is not None:
                 if now_ts - self._jwks_loaded_at < self.jwks_cache_ttl_seconds:
                     return False
+            if force:
+                # Unknown-kid tokens are attacker-chosen: at most one forced fetch per minute.
+                if now_ts - self._jwks_last_forced < 60:
+                    return False
+                self._jwks_last_forced = now_ts
+        if not self._jwks_refresh_lock.acquire(blocking=False):
+            return False  # Another thread is fetching; keep verifying with the installed keys.
+        try:
             try:
-                jwks = self._jwks_loader()
-            except SessionAuthError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - exchange must fail closed on loader failures.
-                raise SessionAuthError("OIDC JWKS refresh failed") from exc
-            self._install_jwks(jwks, loaded_at=now_ts)
+                self._install_jwks(self._jwks_loader(), loaded_at=now_ts)
+            except Exception as exc:  # noqa: BLE001 - classified below.
+                with self._jwks_lock:
+                    if now_ts - self._jwks_last_success >= self.jwks_max_stale_seconds:
+                        if isinstance(exc, SessionAuthError):
+                            raise
+                        raise SessionAuthError("OIDC JWKS refresh failed") from exc
+                    # An IdP blip keeps the last good keys and retries no sooner than 30 s;
+                    # a bad or pin-mismatched document is never installed.
+                    if self.jwks_cache_ttl_seconds is not None:
+                        self._jwks_loaded_at = now_ts - self.jwks_cache_ttl_seconds + 30
+                _LOG.warning("OIDC JWKS refresh failed; keeping cached keys: %s", type(exc).__name__)
+                return False
             return True
+        finally:
+            self._jwks_refresh_lock.release()
 
     def verify(self, token: str, *, now: int | None = None) -> SessionIdentity:
         now_ts = int(time.time()) if now is None else int(now)
@@ -884,13 +912,13 @@ class OidcJwtVerifier:
         """Return authenticated claims after signature, issuer, audience and time checks."""
         now_ts = int(time.time()) if now is None else int(now)
         header, payload, signing_input, signature = self._decode_compact_jwt(token)
-        self.refresh_jwks(now=now_ts)
         algorithm = str(header.get("alg") or "")
         if algorithm not in self.allowed_algorithms:
             raise SessionAuthError("OIDC token alg is not allowed")
         key_id = str(header.get("kid") or "")
         if not key_id:
             raise SessionAuthError("OIDC token kid is required")
+        self.refresh_jwks(now=now_ts)
         with self._jwks_lock:
             key = self.keys_by_id.get(key_id)
         if key is None and self.refresh_on_unknown_kid:
