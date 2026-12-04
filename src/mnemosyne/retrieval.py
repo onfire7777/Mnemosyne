@@ -67,6 +67,7 @@ from mnemosyne.security import TrustTier, sanitize_retrieved_text, trust_weight
 from mnemosyne.text import (
     _BM25_IRREGULAR_STEMS,
     TAXONOMIC_EXPANSIONS,
+    bm25_lexical_scan,
     cosine,
     damerau_levenshtein_at_most_one,
     hashing_embedding,
@@ -47844,10 +47845,14 @@ class LocalSimilarityReranker:
         query_vec = embed_query(self.embedding_provider, query)
         semantic_dense = not is_hashing_embedding_provider(self.embedding_provider)
         scored: list[Hit] = []
-        for hit in hits:
-            index_text = lexical_index_text_for_hit(hit)
+        texts = [lexical_index_text_for_hit(hit) for hit in hits]
+        # Candidate-pool BM25 scaled by the query's own score: a rare answer
+        # term must outweigh notes that only echo the query's common words.
+        bm25 = bm25_lexical_scan(query, [*texts, query])
+        bm25_query = bm25[-1] or 1.0
+        for hit, index_text, bm25_hit in zip(hits, texts, bm25):
             dense = cosine(query_vec, self.embedding_provider.embed(index_text))
-            lexical = lexical_score(query, index_text)
+            lexical = min(1.0, bm25_hit / bm25_query)
             meta = {
                 **hit.metadata,
                 "reranker": self.name,
