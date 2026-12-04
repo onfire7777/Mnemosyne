@@ -56,7 +56,18 @@ quotation or a deterministic synthesis operation. Span offsets index Unicode
 code points in the source string; `slice_sha256` hashes the cited substring's
 UTF-8 bytes. Raw evidence bodies and private read-context fields are not returned
 in the trace. Retrieval, reader, or replay failures produce an abstention;
-missing/invalid provider configuration is an explicit configuration error.
+an invalid provider configuration is an explicit configuration error.
+
+When no grounded reader is configured at all (no provider factory and neither
+`MNEMOSYNE_GROUNDED_READER_PROVIDER` nor `MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER`
+set), reflection runs the same multi-hop assembly with the built-in extractive
+decomposer and returns `mode: "evidence_pack"` instead of an answer: `answer` is
+empty, `claims` is empty, and `evidence_pack` holds `text` (one dated line per
+authorized record, oldest first, with short citation handles), `items`,
+`citation_map` (handle to full CID), `truncated`, and `omitted`. The pack holds
+only windows the caller is already authorized to read, the same scope `search`
+returns; the calling model does the reading and counting. `abstained` is true
+only when no authorized evidence was found.
 
 ## Provider setup
 

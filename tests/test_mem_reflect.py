@@ -122,3 +122,30 @@ def test_abstention_premise_check_does_not_scan_the_whole_tenant(monkeypatch):
     result = _answer(engine, "zqxv?", RecordingReader())
     assert result.abstained is True
     assert calls < 400
+
+
+def test_reflect_without_a_configured_reader_returns_a_dated_evidence_pack(monkeypatch):
+    from datetime import UTC, datetime
+
+    from mnemosyne.mcp_tools import MemoryTools
+
+    for key in ("MNEMOSYNE_GROUNDED_READER_PROVIDER", "MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    engine = LocalMemoryEngine()
+    visits = []
+    for day in (20, 3, 11):
+        visits.append(engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="chat",
+            content=f"I visited the climbing gym on March {day}.",
+            created_at=datetime(2026, 3, day, tzinfo=UTC),
+            access_policy={"tenant": "t", "allow_principals": ["u"]},
+        )))
+    _seed(engine, "Other user's climbing gym visit.", user="other")
+
+    result = MemoryTools(engine).reflect("t", "How many times did I visit the climbing gym?", user_id="u")
+    pack = result["evidence_pack"]
+    assert result["mode"] == "evidence_pack" and result["abstained"] is False
+    assert result["claims"] == [] and result["reader"] == {}
+    assert [item["id"] for item in pack["items"]] == [visits[1], visits[2], visits[0]]
+    assert "Other user" not in pack["text"]
+    assert set(pack["citation_map"].values()) == set(visits)

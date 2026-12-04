@@ -155,6 +155,7 @@ def test_default_provider_is_loaded_lazily_and_fresh_for_each_call(monkeypatch):
         created.append(provider)
         return provider
 
+    monkeypatch.setenv("MNEMOSYNE_GROUNDED_READER_PROVIDER", "command")  # configured install
     monkeypatch.setattr(CommandGroundedProvider, "from_environment", classmethod(factory))
     tools = MemoryTools(seeded_engine())
     assert created == []
@@ -168,6 +169,8 @@ def test_missing_provider_configuration_is_an_actionable_error(monkeypatch):
     for key in ("MNEMOSYNE_QUERY_DECOMPOSER_COMMAND", "MNEMOSYNE_GROUNDED_READER_COMMAND",
                 "MNEMOSYNE_GROUNDED_READER_PROVIDER"):
         monkeypatch.delenv(key, raising=False)
+    # Absent configuration now returns an evidence pack; a present but broken one still fails.
+    monkeypatch.setenv("MNEMOSYNE_GROUNDED_READER_PROVIDER", "command")
     with pytest.raises(ValueError, match="reflect.*provider.*configur"):
         MemoryTools(seeded_engine()).reflect("tenant-a", "Ada", user_id="user-a")
 
@@ -200,6 +203,7 @@ def test_cli_reflect_runs_the_normal_persisted_memory_path(tmp_path, monkeypatch
     path = tmp_path / "store.json"
     seeded_engine(path)
     before = path.read_bytes()
+    monkeypatch.setenv("MNEMOSYNE_GROUNDED_READER_PROVIDER", "command")  # configured install
     monkeypatch.setattr(CommandGroundedProvider, "from_environment", classmethod(lambda cls: FixtureProvider()))
     assert cli.main(["--store", str(path), "reflect", "--tenant", "tenant-a", "--user", "user-a",
                      "--question", "When does Ada's project launch?"]) == 0

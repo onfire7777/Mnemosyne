@@ -3261,6 +3261,70 @@ def compile_answer_context(
     )
 
 
+def reflect_evidence_pack(
+    engine: MemoryEngine, request: AnswerRequest, *, limits: AnswerLimits | None = None
+) -> dict[str, Any]:
+    """Provider-free reflect: dated, cited, chronological authorized evidence, no answer.
+
+    The calling model reads and aggregates; nothing is generated or written here.
+    """
+    from mnemosyne.compiler_context import _coerce_utc_datetime, compile_retrieved_context
+    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
+
+    limits = limits or AnswerLimits()
+    assembled = GroundedAnswerOrchestrator(
+        engine, ExtractiveQueryDecomposer(), limits=limits
+    ).assemble(request)
+    q_terms = _query_substantive_terms(request.question)
+    epoch = datetime.min.replace(tzinfo=UTC)
+
+    def _when(row: AnswerEvidence) -> datetime:
+        return _coerce_utc_datetime(row.valid_from or row.created_at) or epoch
+
+    rows = []
+    for row in sorted(assembled.evidence, key=lambda row: (_when(row), row.cid)):
+        # Window within the already-authorized content only; a projection-bounded
+        # row is never re-hydrated from its whole source here.
+        _, _, window = _concise_query_span(row.content, q_terms)
+        rows.append(
+            {
+                "id": row.cid,
+                "kind": "evidence",
+                "text": window,
+                "actor": row.actor,
+                "created_at": row.created_at,
+                "valid_from": row.valid_from,
+                "valid_to": row.valid_to,
+                "provenance": [row.cid],
+                "metadata": {
+                    "memory_type": "evidence",
+                    "actor": row.actor,
+                    "created_at": row.created_at,
+                    "valid_from": row.valid_from,
+                    "valid_to": row.valid_to,
+                },
+            }
+        )
+    compiled = compile_retrieved_context(
+        request.question,
+        hits=rows,
+        max_items=limits.max_evidence,
+        max_bytes=limits.max_characters,
+    )
+    omitted = len(rows) - int(compiled["item_count"])
+    result = public_grounded_answer(assembled, {})
+    result["mode"] = "evidence_pack"
+    result["evidence_pack"] = {
+        "text": compiled["text"],
+        "items": compiled["items"],
+        "citation_map": compiled["citation_map"],
+        # shortcut: assembly does not report rows it left out, so reaching the evidence cap counts as truncated
+        "truncated": omitted > 0 or len(rows) >= limits.max_evidence,
+        "omitted": omitted,
+    }
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class ReflectToolStep:
     """One bounded read-only step executed by the Agentic Reflect Controller."""
