@@ -901,6 +901,32 @@ _ORDER_CUE_RE = re.compile(
 )
 
 
+def _best_round_word_span(hit: Hit) -> tuple[int, int] | None:
+    """First and last word number in ``hit.text`` of its ``multi_granularity`` best round, or None."""
+    receipt = hit.metadata.get("multi_granularity")
+    if not isinstance(receipt, Mapping) or not float(receipt.get("max_round_score") or 0.0) > 0.0:
+        return None
+    round_text = receipt.get("best_round_text")
+    if not isinstance(round_text, str):
+        return None
+    hay = " " + " ".join(hit.text.split()) + " "
+    span: tuple[int, int] | None = None
+    pos = 0
+    for line in round_text.splitlines():
+        # The ranker writes each turn's speaker as "User:"/"Assistant:"; the text may write it otherwise.
+        words = re.sub(r"^\s*(?:User|Assistant):", "", line).split()
+        if not words:
+            continue
+        needle = " " + " ".join(words) + " "
+        at = hay.find(needle, pos)
+        if at < 0:
+            return None
+        first = hay.count(" ", 0, at + 1) - 1
+        span = (span[0] if span else first, first + len(words) - 1)
+        pos = at + len(needle) - 1
+    return span
+
+
 def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
     """Trim an oversized multi-turn session text to its highest-scoring passage window (~600 tokens),
     preserving hit ID, kind, score, metadata, provenance, and channel."""
@@ -943,7 +969,7 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
     q_norms = {normalise_query_term(t) for t in q_terms}
     para_norms = [{normalise_query_term(t) for t in tokenize(p)} & q_norms for p in paragraphs]
     best_start = best_end = 0
-    best_score: tuple[float, float] = (-1.0, -1.0)
+    best_score: tuple[float, ...] = (-1.0, -1.0, -math.inf, -1.0)
     target_tokens = max(80, max_tokens - 20)
 
     # A window scores the distinct query terms it covers, each weighted by its rarity across this
@@ -955,14 +981,23 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         for term in q_norms
         for df in [sum(term in norms for norms in para_norms)]
     }
+    # The passage ranker's best round for this hit, as a word range of the text: windows holding
+    # all of it come first, then the term weights, then the one centred on it (the most context
+    # on its thinner side).
+    anchor = _best_round_word_span(hit)
     # Sliding window over prefix sums (linear: the cap can be budget // 4, so windows are long).
     # Same lengths as the incremental `(window + "\n\n" + p).strip()` build: a window of 2+
     # paragraphs loses the first one's leading and every later one's trailing whitespace.
-    len_sum, trail_sum, overlap_sum = [0], [0], [0]
+    len_sum, trail_sum, overlap_sum, anchor_sum = [0], [0], [0], [0]
+    word_at = 0
     for p in paragraphs:
         len_sum.append(len_sum[-1] + len(p))
         trail_sum.append(trail_sum[-1] + len(p) - len(p.rstrip()))
         overlap_sum.append(overlap_sum[-1] + sum(1 for t in tokenize(p) if t in q_terms))
+        n_words = len(p.split())
+        anchor_sum.append(anchor_sum[-1] + bool(anchor and word_at <= anchor[1] and anchor[0] < word_at + n_words))
+        word_at += n_words
+    anchored = [idx for idx in range(n_par) if anchor_sum[idx + 1] > anchor_sum[idx]]
 
     def _fits(i: int, e: int) -> bool:  # paragraphs[i:e], e - i >= 2
         chars = len_sum[e] - len_sum[i] + 2 * (e - i - 1)
@@ -987,8 +1022,12 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         while lo < i:
             covered.subtract(para_norms[lo])
             lo += 1
+        inside = anchor_sum[end] - anchor_sum[i]
         current_score = (
+            # All of the round, or (a round longer than any window) only the round.
+            float(bool(anchored) and inside == min(len(anchored), end - i)),
             sum(term_weight[t] for t, n in covered.items() if n > 0),
+            float(min(anchored[0] - i, end - 1 - anchored[-1])) if anchored and inside == len(anchored) else 0.0,
             float(overlap_sum[end] - overlap_sum[i]),
         )
         j = end
@@ -4372,7 +4411,10 @@ def run_retrieval_pipeline(
         priority_sub_budget = reserved_sub_budget
         kept_priority, used_priority = ops._fit_budget(priority_candidates, reserved_sub_budget)
         remaining_budget = max(0, token_budget - used_priority)
-        kept_general, used_general = _fit_budget_packed(ops, general_candidates, remaining_budget, query=query)
+        kept_general, used_general = _fit_budget_packed(
+            ops, general_candidates, remaining_budget, query=query,
+            cap_oversized=TOKEN_BUDGET_FILTER_KEY in effective_filter,
+        )
         leftover_budget = max(0, remaining_budget - used_general)
         if leftover_budget > 0:
             kept_priority_set = {id(h) for h in kept_priority}

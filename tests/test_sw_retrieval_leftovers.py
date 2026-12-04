@@ -60,3 +60,92 @@ def test_colliding_and_future_foreign_words_name_no_span(question) -> None:
 )
 def test_write_side_reads_the_same_closed_table(content, anchors) -> None:
     assert extract_write_time_temporal_anchors(content, created_at=_NOW, tz="UTC") == anchors
+
+
+# --- sota-systems:5: a long hit returns its best window, centred on the passage ranker's best round.
+
+_TOPICS = {
+    "garden": ("We talked about the tomato beds and the drip irrigation timer in the back garden.",
+               "The compost bin needs turning every week once the weather warms up."),
+    "car": ("The sedan's brake pads squeal when it is cold in the morning.",
+            "The mechanic suggested rotating the tyres at the next oil change."),
+    "budget": ("The quarterly budget review moved to Friday after the finance sync.",
+               "Travel expenses for the conference must be filed within thirty days."),
+}
+_FACT = "user: My locker combination at the climbing gym is 31-07-44, please remember it."
+
+
+def _three_topic_session(position: str) -> str:
+    lines = []
+    for ti, topic in enumerate(_TOPICS):
+        for r in range(12):
+            lines.append(f"user: {_TOPICS[topic][r % 2]} Round {ti}-{r}.")
+            lines.append(f"assistant: Noted about the {topic}. {_TOPICS[topic][(r + 1) % 2]}")
+    at = {"head": 2, "mid": len(lines) // 2, "tail": len(lines) - 2}[position]
+    lines[at:at] = [_FACT, "assistant: Saved, the climbing gym locker combination is noted."]
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("position", ["head", "mid", "tail"])
+def test_a_long_hit_is_capped_to_its_best_window_under_a_token_budget(position) -> None:
+    from dataclasses import replace
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+    from mnemosyne.text import approx_tokens
+
+    engine = LocalMemoryEngine()
+    try:
+        content = _three_topic_session(position)
+        cid = engine.append_evidence(
+            Evidence(tenant_id="t", user_id="u", actor="user", source_type="conversation", content=content)
+        )
+        for i in range(80):
+            engine.append_evidence(Evidence(
+                tenant_id="t", user_id="u", actor="user", source_type="conversation",
+                content=f"user: Short note {i}: the climbing gym was busy on errand day {i}.",
+            ))
+        query = "What is my locker combination at the climbing gym?"
+        budgeted = engine.retrieve(query, tenant_id="t", filt={"token_budget": 4096}, record_access=False)
+        assert len(budgeted.hits) >= 5  # five hits fit: the cap alone trims it
+        hit = next(h for h in budgeted.hits if h.id == cid)
+        cap = max(600, 4096 // 4)
+        assert approx_tokens(hit.text) <= cap < approx_tokens(content)
+        assert "31-07-44" in hit.text and hit.metadata["text_window"]["trimmed"] is True
+        assert engine.get_evidence("t", cid).content == content
+        # The benchmark runner's budget scales the cap past the item: the whole text, as before.
+        engine.policy = replace(engine.policy, token_budget=262_144)
+        large = engine.retrieve(query, tenant_id="t", filt={"token_budget": 262_144}, record_access=False)
+        whole = next(h for h in large.hits if h.id == cid)
+        assert whole.text == content and "text_window" not in whole.metadata
+    finally:
+        engine.close()
+
+
+def test_the_window_is_centred_on_the_multi_granularity_best_round() -> None:
+    from dataclasses import replace
+
+    from mnemosyne.models import Hit
+    from mnemosyne.pipeline import _trim_hit_window
+
+    lines = []
+    for r in range(40):
+        lines.append(f"user: Status update {r} on the database migration and the deploy pipeline.")
+        lines.append(f"assistant: Acknowledged update {r}, the migration plan stays the same.")
+    lines[60:60] = ["user: The database migration owner is now Priya from the platform team.",
+                    "assistant: Noted, Priya owns the migration."]
+    text = "\n".join(lines)
+    receipt = {"max_round_score": 3.2, "best_round_text": "User: " + lines[60][6:] + "\n" + lines[61]}
+    hit = Hit(id="s", kind="evidence", tenant_id="t", branch="main", text=text, score=1.0, channel="lexical_bm25",
+              metadata={"multi_granularity": receipt})
+    query = "What is the status of the database migration?"
+    centred = _trim_hit_window(hit, query, max_tokens=300)
+    assert "Priya" in centred.text
+    window = centred.metadata["text_window"]
+    fact_at = text.index("Priya")
+    assert window["char_start"] < fact_at < window["char_end"]
+    # Context on both sides of the round, not the round at the window's edge.
+    assert fact_at - window["char_start"] > 200 and window["char_end"] - fact_at > 200
+    # Without the receipt the term-overlap window stays as before.
+    plain = _trim_hit_window(replace(hit, metadata={}), query, max_tokens=300)
+    assert "Priya" not in plain.text
