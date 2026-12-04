@@ -3074,13 +3074,22 @@ class MemoryTools:
         tenant_id: str,
         user_id: str,
         id: str,
-        new: dict[str, Any],
+        new: dict[str, Any] | None = None,
         branch: str = "main",
         confidence: float = 0.95,
         role: WriteRole = "agent",
         source_trust_tier: int = int(TrustTier.USER_AUTHORED),
         valid_from: str | None = None,
+        content: str | None = None,
+        actor: str | None = None,
+        session_identity: SessionIdentity | None = None,
     ) -> dict[str, Any]:
+        if content is not None:
+            return self._revise_evidence(
+                tenant_id, user_id, id, content, branch, role, source_trust_tier, actor, session_identity
+            )
+        if new is None:
+            raise ValueError("supersede requires new (an assertion value) or content (a memory source)")
         decision = self._authorize(
             "supersede",
             role=role,
@@ -3140,6 +3149,59 @@ class MemoryTools:
             "tenant_id": tenant_id,
             "user_id": user_id,
             "branch": branch,
+            "security": decision,
+        }
+
+    def _revise_evidence(
+        self,
+        tenant_id: str,
+        user_id: str,
+        cid: str,
+        content: str,
+        branch: str,
+        role: WriteRole,
+        source_trust_tier: int,
+        actor: str | None,
+        session_identity: SessionIdentity | None,
+    ) -> dict[str, Any]:
+        """Replace a captured memory source with new text and retire the old one as history."""
+        decision = self._authorize(
+            "supersede", role=role, source_trust_tier=source_trust_tier, target_sink="evidence_revision"
+        )
+        _require_text(content, field="content")
+        if self.get(tenant_id, cid, branch=branch, user_id=user_id, role=role)["kind"] != "evidence":
+            raise ValueError("supersede content replaces a memory source; pass new to replace an assertion")
+        old = self.engine.get_evidence(tenant_id, cid, branch)
+        if old is None or old.retired_at is not None:
+            raise KeyError(f"memory source {cid!r} is not current")
+        if old.user_id != user_id:
+            raise PermissionError("replacement target belongs to another user")
+        # Poison guard: a weaker writer can never retire a more trusted (e.g. user-stated) memory.
+        if source_trust_tier > int(old.trust_tier):
+            raise PermissionError("a less trusted writer cannot replace this memory")
+        if content == old.content:
+            raise ValueError("replacement content is identical to the current memory")
+        captured = self.capture(
+            tenant_id,
+            user_id,
+            actor or old.actor,
+            old.source_type,
+            content,
+            branch=branch,
+            trust_tier=source_trust_tier,
+            source_identity=session_identity.agent_id if session_identity else old.source_identity,
+            session_id=session_identity.session_id if session_identity else None,
+            metadata={"replaces": cid},
+            session_identity=session_identity,
+        )
+        self.engine.retire_evidence(tenant_id, cid, branch, actor=str(role))
+        return {
+            "id": captured["cid"],
+            "supersedes": cid,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "branch": branch,
+            "memory_formation": captured["memory_formation"],
             "security": decision,
         }
 

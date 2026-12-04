@@ -4615,6 +4615,32 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
         return True
 
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
+    ) -> bool:
+        """Close a live source's transaction time; its text stays readable as history."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._source_operation_scope(tenant_id, branch), self._source_connection(tenant_id, branch) as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                self._acquire_tenant_source_write_lock(cur, db_tenant_id)
+                cur.execute(
+                    "UPDATE evidence SET retired_at = now() WHERE tenant_id = %s AND branch = %s "
+                    "AND cid = %s AND erased = false AND retired_at IS NULL "
+                    "RETURNING trust_tier, capability_tags",
+                    (db_tenant_id, branch, _cid_to_bytes(cid)),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return False
+                self._scrub_automatic_knowledge(cur, db_tenant_id, branch, {cid})
+                self._invalidate_mental_models(cur, db_tenant_id, branch)
+                self._audit(cur, db_tenant_id, actor, "retire_evidence", cid, {"branch": branch},
+                            source="evidence_revision", trust_tier=row["trust_tier"],
+                            capability_tags=list(row["capability_tags"] or []))
+        self._passage_bm25_index = None
+        return True
+
     def backfill_evidence_privacy(
         self,
         tenant_id: str,

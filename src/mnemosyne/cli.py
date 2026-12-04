@@ -3259,6 +3259,8 @@ def cmd_supersede(args: argparse.Namespace) -> None:
             role=args.role,
             source_trust_tier=args.source_trust_tier,
             valid_from=args.valid_from,
+            content=args.content,
+            actor=args.actor,
         )
     )
 
@@ -22164,12 +22166,14 @@ def build_parser() -> argparse.ArgumentParser:
     supersede.add_argument("--tenant", required=True)
     supersede.add_argument("--user", required=True)
     supersede.add_argument("--id", required=True)
-    supersede.add_argument("--new", required=True, help="JSON object containing object_value/object and optional assertion fields")
+    supersede.add_argument("--new", help="JSON object containing object_value/object and optional assertion fields")
     supersede.add_argument("--branch", default="main")
     supersede.add_argument("--confidence", type=float, default=0.95)
     supersede.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
     supersede.add_argument("--source-trust-tier", type=int, default=0)
     supersede.add_argument("--valid-from")
+    supersede.add_argument("--content", help="Corrected text replacing a memory source (evidence cid) instead of --new")
+    supersede.add_argument("--actor", help="Actor of the replacement source; defaults to the replaced source's actor")
     supersede.set_defaults(func=cmd_supersede)
 
     correct = sub.add_parser("correct")

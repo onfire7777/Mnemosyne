@@ -136,6 +136,7 @@ def test_hosted_clients_share_only_their_linked_owner(tmp_path, installation):
                     "deep_search",
                     "reflect",
                     "capture",
+                    "supersede",
                 }
                 capture = next(tool for tool in listed.tools if tool.name == "capture")
                 assert capture.meta["securitySchemes"][0]["scopes"] == [
@@ -187,6 +188,11 @@ def test_hosted_clients_share_only_their_linked_owner(tmp_path, installation):
                 assert record["trust_tier"] == 1
                 assert record["session_id"].startswith("oauth-")
                 denied = await reader.call_tool("capture", {"content": "read-only"})
+                assert (
+                    denied.is_error
+                    and "memory:write" in denied.meta["mcp/www_authenticate"][0]
+                )
+                denied = await reader.call_tool("supersede", {"id": cid, "content": "moved"})
                 assert (
                     denied.is_error
                     and "memory:write" in denied.meta["mcp/www_authenticate"][0]

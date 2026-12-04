@@ -25,8 +25,10 @@ _FIELDS = {
     "deep_search": ("query", "token_budget", "lean", "multi_hop"),
     "get": ("id",),
     "reflect": ("question",),
+    "supersede": ("id", "content", "actor"),
 }
 _ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
+_WRITE_TOOLS = {"capture", "supersede"}
 
 
 def build_owner_sdk_server(
@@ -64,30 +66,38 @@ def build_owner_sdk_server(
                 "additionalProperties": False,
             }
             description = spec["description"]
-            if name == "capture":
+            if name in _WRITE_TOOLS:
                 schema["properties"]["actor"] = {
                     "type": "string",
                     "enum": list(_ACTOR_TIERS),
                     "default": "assistant",
                     "description": "Use user for a fact the user supplied, assistant for an inference, or external for imported material.",
                 }
+            if name == "capture":
                 schema["required"] = ["content"]
                 description = (
                     "Save one durable memory for the connected owner with provenance."
+                )
+            if name == "supersede":
+                schema["properties"]["content"] = {"type": "string"}
+                schema["required"] = ["id", "content"]
+                description = (
+                    "Replace a saved memory (a cid from search or capture) that the user says is outdated or wrong "
+                    "with corrected text; the old text stays in history and stops being recalled."
                 )
             tool = {
                 "name": name,
                 "description": description,
                 "inputSchema": schema,
                 "annotations": {
-                    "readOnlyHint": name != "capture",
+                    "readOnlyHint": name not in _WRITE_TOOLS,
                     "destructiveHint": False,
                     "openWorldHint": name == "reflect",
                 },
             }
             if oauth_metadata_url:
                 scopes = (
-                    [READ_SCOPE, WRITE_SCOPE] if name == "capture" else [READ_SCOPE]
+                    [READ_SCOPE, WRITE_SCOPE] if name in _WRITE_TOOLS else [READ_SCOPE]
                 )
                 tool["_meta"] = {
                     "securitySchemes": [{"type": "oauth2", "scopes": scopes}]
@@ -138,7 +148,7 @@ def build_owner_sdk_server(
                     return types.CallToolResult.model_validate(
                         _tool_result(fetch_source(identity, args["id"]))
                     )
-                if name == "capture":
+                if name in _WRITE_TOOLS:
                     if identity.role == "reader":
                         raise PermissionError(
                             "Saving a memory requires write permission."
@@ -150,6 +160,7 @@ def build_owner_sdk_server(
                             identity.source_trust_tier, _ACTOR_TIERS[actor]
                         ),
                     )
+                if name == "capture":
                     args.update(
                         source_type="chat",
                         source_identity=identity.agent_id,
@@ -186,7 +197,7 @@ def build_owner_sdk_server(
                 if oauth_metadata_url:
                     scopes = (
                         f"{READ_SCOPE} {WRITE_SCOPE}"
-                        if name == "capture"
+                        if name in _WRITE_TOOLS
                         else READ_SCOPE
                     )
                     challenge = f'Bearer error="insufficient_scope", resource_metadata="{oauth_metadata_url}", scope="{scopes}"'

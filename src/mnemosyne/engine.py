@@ -1620,6 +1620,11 @@ class MemoryEngine(Protocol):
     ) -> bool:
         raise NotImplementedError
 
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
+    ) -> bool:
+        raise NotImplementedError
+
 
 #: Kill-switch for the candidate-scan memo (default ON — byte-parity-proven in
 #: tests/test_engine_perf_lanes.py; registered in CONFIG-DRIFT-CHECKS.md).
@@ -5117,6 +5122,31 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
                 self._scrub_automatic_knowledge(tenant_id, branch, {cid})
                 self._persist_source_change((tenant_id, "evidence", branch, cid))
+            return True
+
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
+    ) -> bool:
+        """Close a live source's transaction time; its text stays readable as history."""
+        with self._source_operation(tenant_id, branch), self._lock:
+            key = self._evidence_key(tenant_id, branch, cid)
+            ev = self.evidence.get(key)
+            if ev is None or ev.erased or ev.retired_at is not None:
+                return False
+            with self._evidence_mutation_guard(key):
+                ev.retired_at = utc_now()
+                try:
+                    self._scrub_automatic_knowledge(tenant_id, branch, {cid})
+                    for model_id, model in list(self.mental_models.items()):
+                        if model_id[:2] == (tenant_id, branch):
+                            self.mental_models[model_id] = invalidate_model_record(model)
+                    self._audit(tenant_id, actor, "retire_evidence", cid, {"branch": branch},
+                                source="evidence_revision", trust_tier=ev.trust_tier,
+                                capability_tags=ev.capability_tags)
+                    self._persist_source_change((tenant_id, "evidence", branch, cid))
+                except BaseException:
+                    ev.retired_at = None
+                    raise
             return True
 
     def backfill_evidence_privacy(
