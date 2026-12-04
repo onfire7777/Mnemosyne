@@ -28868,11 +28868,12 @@ def _compute_query_support(
             pp_toks += 1
         return -1
 
+    # Read later even when no Latin-script word was found (Cyrillic, Greek queries).
+    _is_yesno_qa = False
+    _is_perf_qa_aux = False
+    _is_subj_wh_finite_qa = False
+    _wh_obj_heads: list[int] = []
     if _qa_orig:
-        _is_yesno_qa = False
-        _is_perf_qa_aux = False
-        _is_subj_wh_finite_qa = False
-        _wh_obj_heads: list[int] = []
         if _is_qa_aux_at(0) and len(_qa_orig) >= 3:
             _qa_aux_tok_i = 0
             _qa_v_idx = _consume_qa_subj(1, out_ambig_pairs=_wh_ambig_pair_groups)

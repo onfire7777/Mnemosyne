@@ -181,3 +181,8 @@ def test_facet_backfill_with_memoised_hit_stems_matches_across_engines(tmp_path)
     assert results[0] == results[1]
     for facet in ("bike", "guitar", "kayak"):
         assert any(facet in text for text in results[0])
+
+
+@pytest.mark.parametrize("query", ["Где работает моя сестра?", "Πού δουλεύει η αδερφή μου;", "сестра работает"])
+def test_non_latin_queries_do_not_crash_support(query: str) -> None:
+    assert 0.0 <= query_support(query, [_hit("Моя сестра работает в больнице.")])["score"] <= 1.0
