@@ -67,3 +67,20 @@ def test_compiler_context_recall_path_does_not_import_numpy():
     )
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_engines_take_self_generation_helpers_from_standing_without_workspace():
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "import mnemosyne.engine, mnemosyne.sqlite_engine\n"
+        "assert 'mnemosyne.workspace' not in sys.modules\n"
+        "from mnemosyne import standing, workspace\n"
+        "assert workspace.source_backed_summary is standing.source_backed_summary\n"
+        "assert workspace.self_generation_budget_report is standing.self_generation_budget_report\n"
+        "assert standing.self_generation_budget_report(current_events=2)['reason'] == 'self_generation_budget_exceeded'\n"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

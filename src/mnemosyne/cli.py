@@ -179,7 +179,7 @@ RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS: dict[str, tuple[str, ...]] = {
     "multimodal-ops-check": ("bundle", "requirements", "checks", "findings"),
     "gate-suite-check": ("suite", "requirements", "failures"),
     "projection-recompute-once": ("queue", "enqueued_job", "job", "metrics"),
-    "worker-run": ("worker", "summary", "queue", "cycles", "jobs", "metrics", "workspace_heartbeat"),
+    "worker-run": ("worker", "summary", "queue", "cycles", "jobs", "metrics"),
     "ops-dashboard-check": ("mode", "source", "checks", "findings", "redaction"),
     "parametric-trainer-check": ("bundle", "requirements", "checks", "findings"),
     "worker-ops-check": ("bundle", "requirements", "checks", "findings", "redaction"),
@@ -10199,135 +10199,6 @@ def _persist_worker_state(
     tools._refresh_user_model()
 
 
-def _runtime_workspace_service() -> Any:
-    from mnemosyne.workspace import ShadowWorkspaceService
-
-    return ShadowWorkspaceService()
-
-
-def _worker_workspace_items(
-    jobs: Sequence[Any], *, tenant_id: str, cycle: int, limit: int
-) -> list[Any]:
-    from mnemosyne.workspace import WorkspaceItem
-
-    rows = []
-    for job in jobs[: max(0, limit)]:
-        status = str(job.status)
-        outcome_class = status if status in {"complete", "retry", "dead"} else "other"
-        rows.append(
-            WorkspaceItem(
-                id=str(job.id),
-                priority=1.0,
-                content="worker job metadata",
-                source="worker_cycle",
-                metadata={
-                    "tenant_id": tenant_id,
-                    "job_id": str(job.id),
-                    "kind": str(job.kind),
-                    "status": status,
-                    "cycle": cycle,
-                    "outcome_class": outcome_class,
-                },
-            )
-        )
-    return rows
-
-
-def _workspace_heartbeat_projection(
-    report: Any,
-    *,
-    cycle: int,
-    attempted_ticks: int,
-    lifecycle: str = "running",
-    failure_code: str | None = None,
-) -> dict[str, Any]:
-    safety = dict(report.heartbeat_safety)
-    projection = {
-        "schema_version": "worker-workspace-heartbeat.v1",
-        "ok": failure_code is None and safety.get("hard_stop") is False,
-        "lifecycle": lifecycle,
-        "cycle": cycle,
-        "attempted_ticks": attempted_ticks,
-        "tick_count": int(report.tick_count),
-        "stopped_reason": str(safety.get("stopped_reason") or "continue"),
-        "failure_code": failure_code,
-        "heartbeat_safety": {
-            key: safety.get(key)
-            for key in (
-                "schema_version",
-                "tick_count",
-                "max_cycles",
-                "max_idle_ticks",
-                "tick_ms",
-                "estimated_compute_ms",
-                "compute_budget_ms",
-                "compute_bounded",
-                "compute_reported",
-                "hard_stop",
-                "used_for_control_flow",
-                "data_not_instructions",
-            )
-        },
-        "shadow_only": bool(report.shadow_only),
-        "critical_path": bool(report.critical_path),
-        "production_mutation": bool(report.production_mutation),
-        "promotion_gate_required": bool(report.promotion_gate_required),
-    }
-    if _workspace_heartbeat_findings(projection):
-        projection["ok"] = False
-        projection["lifecycle"] = "unhealthy"
-        projection["failure_code"] = failure_code or "workspace_heartbeat_invalid"
-    return projection
-
-
-def _workspace_heartbeat_findings(value: Any) -> list[str]:
-    if not isinstance(value, Mapping):
-        return ["workspace heartbeat must be an object"]
-    safety = value.get("heartbeat_safety")
-    findings = []
-    if value.get("schema_version") != "worker-workspace-heartbeat.v1":
-        findings.append("workspace heartbeat schema is invalid")
-    if not isinstance(safety, Mapping) or safety.get("schema_version") != "always-on-heartbeat-safety.v1":
-        findings.append("workspace heartbeat safety schema is invalid")
-        return findings
-    integers = {}
-    for key in ("cycle", "attempted_ticks", "tick_count"):
-        item = value.get(key)
-        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
-            findings.append(f"workspace heartbeat {key} must be a nonnegative integer")
-        else:
-            integers[key] = item
-    for key in ("tick_count", "max_cycles", "max_idle_ticks", "tick_ms", "estimated_compute_ms", "compute_budget_ms"):
-        item = safety.get(key)
-        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
-            findings.append(f"workspace heartbeat safety {key} must be a nonnegative integer")
-    if value.get("shadow_only") is not True or value.get("promotion_gate_required") is not True:
-        findings.append("workspace heartbeat shadow and promotion rails are required")
-    if value.get("critical_path") is not False or value.get("production_mutation") is not False:
-        findings.append("workspace heartbeat must not gain runtime authority")
-    if safety.get("data_not_instructions") is not True or safety.get("used_for_control_flow") is not False:
-        findings.append("workspace heartbeat data/control rails are invalid")
-    if safety.get("compute_bounded") is not True or safety.get("compute_reported") is not True:
-        findings.append("workspace heartbeat compute must be bounded and reported")
-    tick_count = safety.get("tick_count")
-    max_cycles = safety.get("max_cycles")
-    estimate = safety.get("estimated_compute_ms")
-    budget = safety.get("compute_budget_ms")
-    if isinstance(tick_count, int) and isinstance(max_cycles, int) and tick_count > max_cycles:
-        findings.append("workspace heartbeat tick count exceeds bound")
-    if isinstance(estimate, int) and isinstance(budget, int) and estimate > budget:
-        findings.append("workspace heartbeat compute exceeds budget")
-    if integers.get("tick_count") != tick_count:
-        findings.append("workspace heartbeat tick counts disagree")
-    if value.get("ok") is True and (
-        safety.get("hard_stop") is True
-        or value.get("lifecycle") == "unhealthy"
-        or value.get("failure_code") is not None
-    ):
-        findings.append("workspace heartbeat health contradicts lifecycle evidence")
-    return findings
-
-
 def cmd_consolidate_once(args: argparse.Namespace) -> None:
     from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB
 
@@ -10357,12 +10228,6 @@ def cmd_worker_run(args: argparse.Namespace) -> None:
     with _local_store_lock(args):
         runtime_state, queue, tools, metrics, worker = _runtime_worker_components(args)
         stamps = _local_store_stamps(args)
-    workspace_service = _runtime_workspace_service()
-    workspace_service.start()
-    workspace_frozen = False
-    workspace_unhealthy = False
-    workspace_attempts = 0
-    workspace_projection: dict[str, Any] | None = None
     cycles: list[dict[str, Any]] = []
     processed_jobs: list[dict[str, Any]] = []
     idle_cycles = 0
@@ -10390,76 +10255,6 @@ def cmd_worker_run(args: argparse.Namespace) -> None:
             idle_cycles = 0
         else:
             idle_cycles += 1
-        if not workspace_frozen:
-            workspace_attempts += 1
-            heartbeat_started = time.monotonic()
-            metrics.increment("workspace.heartbeat.ticks")
-            metrics.increment(
-                "workspace.heartbeat.productive_ticks" if cycle_jobs else "workspace.heartbeat.idle_ticks"
-            )
-            try:
-                heartbeat_report = workspace_service.tick(
-                    tenant_id=runtime_state_tenant(args),
-                    items=_worker_workspace_items(
-                        cycle_jobs,
-                        tenant_id=runtime_state_tenant(args),
-                        cycle=cycle_number,
-                        limit=int(workspace_service.controller.max_items_per_tick),
-                    ),
-                )
-                workspace_projection = _workspace_heartbeat_projection(
-                    heartbeat_report, cycle=cycle_number, attempted_ticks=workspace_attempts
-                )
-                metrics.gauge(
-                    "workspace.heartbeat.estimated_compute_ms",
-                    float(workspace_projection["heartbeat_safety"]["estimated_compute_ms"]),
-                )
-                if workspace_projection["heartbeat_safety"]["hard_stop"] is True:
-                    workspace_frozen = True
-                    workspace_unhealthy = True
-                    metrics.increment("workspace.heartbeat.hard_stops")
-                    metrics.increment("workspace.heartbeat.unhealthy")
-                    workspace_projection["lifecycle"] = "unhealthy"
-                    workspace_projection["ok"] = False
-                    workspace_projection["failure_code"] = "workspace_heartbeat_hard_stop"
-            except Exception:
-                workspace_frozen = True
-                workspace_unhealthy = True
-                metrics.increment("workspace.heartbeat.unhealthy")
-                workspace_projection = {
-                    "schema_version": "worker-workspace-heartbeat.v1",
-                    "ok": False,
-                    "lifecycle": "unhealthy",
-                    "cycle": cycle_number,
-                    "attempted_ticks": workspace_attempts,
-                    "tick_count": 0,
-                    "stopped_reason": "failure",
-                    "failure_code": "workspace_heartbeat_failure",
-                    "heartbeat_safety": {
-                        "schema_version": "always-on-heartbeat-safety.v1",
-                        "tick_count": 0,
-                        "max_cycles": int(workspace_service.controller.max_cycles),
-                        "max_idle_ticks": int(workspace_service.controller.max_idle_ticks),
-                        "tick_ms": int(workspace_service.controller.tick_ms),
-                        "estimated_compute_ms": 0,
-                        "compute_budget_ms": int(workspace_service.controller.max_cycles)
-                        * int(workspace_service.controller.tick_ms),
-                        "compute_bounded": True,
-                        "compute_reported": True,
-                        "hard_stop": False,
-                        "used_for_control_flow": False,
-                        "data_not_instructions": True,
-                    },
-                    "shadow_only": True,
-                    "critical_path": False,
-                    "production_mutation": False,
-                    "promotion_gate_required": True,
-                }
-            finally:
-                metrics.observe(
-                    "workspace.heartbeat.duration_ms",
-                    round((time.monotonic() - heartbeat_started) * 1000, 3),
-                )
         cycles.append(
             {
                 "cycle": cycle_number,
@@ -10468,7 +10263,6 @@ def cmd_worker_run(args: argparse.Namespace) -> None:
                 "duration_ms": round((time.monotonic() - cycle_started) * 1000, 3),
                 "queue": queue.snapshot(),
                 "jobs": [job.to_dict() for job in cycle_jobs],
-                "workspace_heartbeat": dict(workspace_projection or {}),
             }
         )
         if not cycle_jobs and args.idle_exit_after and idle_cycles >= args.idle_exit_after:
@@ -10478,13 +10272,7 @@ def cmd_worker_run(args: argparse.Namespace) -> None:
             time.sleep(args.poll_interval)
 
     final_queue = queue.snapshot()
-    workspace_service.stop()
-    if workspace_projection is not None and not workspace_unhealthy:
-        workspace_projection = dict(workspace_projection)
-        workspace_projection["lifecycle"] = "stopped"
-        workspace_projection["ok"] = True
-    # the shadow heartbeat's normal window end must not fail the worker; only a heartbeat exception does
-    ok = not (args.fail_on_dead and int(final_queue.get("dead", 0)) > 0) and (workspace_projection or {}).get("failure_code") != "workspace_heartbeat_failure"
+    ok = not (args.fail_on_dead and int(final_queue.get("dead", 0)) > 0)
     report = {
         "ok": ok,
         "worker": {
@@ -10508,7 +10296,6 @@ def cmd_worker_run(args: argparse.Namespace) -> None:
         "cycles": cycles,
         "jobs": processed_jobs,
         "metrics": metrics.snapshot().to_dict(),
-        "workspace_heartbeat": workspace_projection,
     }
     emit(report)
     if not ok:
@@ -12766,7 +12553,6 @@ def _release_worker_run_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
     cycles = stdout_json.get("cycles")
     jobs = stdout_json.get("jobs")
     metrics = stdout_json.get("metrics")
-    workspace_heartbeat = stdout_json.get("workspace_heartbeat")
     missing_sections = [
         name
         for name, value in (
@@ -12776,28 +12562,19 @@ def _release_worker_run_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
             ("cycles", cycles),
             ("jobs", jobs),
             ("metrics", metrics),
-            ("workspace_heartbeat", workspace_heartbeat),
         )
         if (isinstance(value, Mapping) and not value)
         or (isinstance(value, list) and not value)
         or value is None
     ]
     if missing_sections:
-        if missing_sections == ["workspace_heartbeat"]:
-            findings.append(
-                _release_finding(
-                    "required_worker_runtime_evidence_incomplete",
-                    "worker-run workspace heartbeat evidence is missing or empty",
-                )
+        findings.append(
+            _release_finding(
+                "required_worker_runtime_evidence_incomplete",
+                "worker-run evidence has empty runtime sections: " + ", ".join(missing_sections),
             )
-        else:
-            findings.append(
-                _release_finding(
-                    "required_worker_runtime_evidence_incomplete",
-                    "worker-run evidence has empty runtime sections: " + ", ".join(missing_sections),
-                )
-            )
-            return findings
+        )
+        return findings
     summary_cycles = as_int(summary.get("cycles")) if isinstance(summary, Mapping) else None
     summary_processed = as_int(summary.get("processed")) if isinstance(summary, Mapping) else None
     if summary_cycles is None or summary_cycles < 1:
@@ -12866,130 +12643,6 @@ def _release_worker_run_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
                 "worker-run jobs must include kind and status evidence",
             )
         )
-    heartbeat_messages = _workspace_heartbeat_findings(workspace_heartbeat)
-    cycle_heartbeats: list[Mapping[str, Any]] = []
-    if isinstance(cycles, list):
-        for index, cycle in enumerate(cycles, start=1):
-            heartbeat = cycle.get("workspace_heartbeat") if isinstance(cycle, Mapping) else None
-            if not isinstance(heartbeat, Mapping):
-                heartbeat_messages.append(f"workspace heartbeat missing from cycle {index}")
-                continue
-            heartbeat_messages.extend(_workspace_heartbeat_findings(heartbeat))
-            if heartbeat.get("cycle") != cycle.get("cycle"):
-                heartbeat_messages.append(f"workspace heartbeat cycle {index} does not match worker cycle")
-            cycle_heartbeats.append(heartbeat)
-
-    terminal_heartbeat: Mapping[str, Any] | None = None
-    previous_attempts = 0
-    previous_ticks = 0
-    safety_keys = (
-        "tick_count",
-        "max_cycles",
-        "max_idle_ticks",
-        "tick_ms",
-        "estimated_compute_ms",
-        "compute_budget_ms",
-        "hard_stop",
-    )
-    for index, heartbeat in enumerate(cycle_heartbeats, start=1):
-        attempts = heartbeat.get("attempted_ticks")
-        ticks = heartbeat.get("tick_count")
-        safety = heartbeat.get("heartbeat_safety")
-        safety_max_cycles = safety.get("max_cycles") if isinstance(safety, Mapping) else None
-        counters_valid = all(
-            not isinstance(value, bool) and isinstance(value, int) and value >= 0
-            for value in (attempts, ticks)
-        )
-        if counters_valid:
-            if attempts > index:
-                heartbeat_messages.append("workspace heartbeat attempted ticks exceed worker cycle")
-            if summary_cycles is not None and attempts > summary_cycles:
-                heartbeat_messages.append("workspace heartbeat attempted ticks exceed summary cycle count")
-            if worker_max_cycles is not None and attempts > worker_max_cycles:
-                heartbeat_messages.append("workspace heartbeat attempted ticks exceed worker max cycles")
-            if (
-                not isinstance(safety_max_cycles, bool)
-                and isinstance(safety_max_cycles, int)
-                and attempts > safety_max_cycles
-            ):
-                heartbeat_messages.append("workspace heartbeat attempted ticks exceed safety max cycles")
-            if attempts < previous_attempts:
-                heartbeat_messages.append("workspace heartbeat attempted ticks must be monotonic")
-            if attempts > previous_attempts + 1:
-                heartbeat_messages.append(
-                    "workspace heartbeat attempted ticks must advance by at most one per live cycle"
-                )
-            if ticks < previous_ticks:
-                heartbeat_messages.append("workspace heartbeat tick counts must be monotonic")
-            if ticks > previous_ticks + 1:
-                heartbeat_messages.append(
-                    "workspace heartbeat tick counts must advance by at most one per live cycle"
-                )
-            if ticks > attempts:
-                heartbeat_messages.append("workspace heartbeat tick count cannot exceed attempted ticks")
-
-        if terminal_heartbeat is not None:
-            terminal_safety = terminal_heartbeat.get("heartbeat_safety")
-            terminal_resumed = (
-                attempts != terminal_heartbeat.get("attempted_ticks")
-                or ticks != terminal_heartbeat.get("tick_count")
-                or heartbeat.get("ok") is not False
-                or heartbeat.get("lifecycle") != "unhealthy"
-                or heartbeat.get("failure_code") != terminal_heartbeat.get("failure_code")
-                or not isinstance(safety, Mapping)
-                or not isinstance(terminal_safety, Mapping)
-                or any(safety.get(key) != terminal_safety.get(key) for key in safety_keys)
-            )
-            if terminal_resumed:
-                heartbeat_messages.append(
-                    "workspace heartbeat terminal evidence cannot resume, advance, or erase failure state"
-                )
-        elif (
-            heartbeat.get("ok") is False
-            or heartbeat.get("lifecycle") == "unhealthy"
-            or heartbeat.get("failure_code") is not None
-            or (isinstance(safety, Mapping) and safety.get("hard_stop") is True)
-        ):
-            terminal_heartbeat = heartbeat
-
-        if counters_valid:
-            previous_attempts = attempts
-            previous_ticks = ticks
-
-    if cycle_heartbeats and isinstance(workspace_heartbeat, Mapping):
-        last = cycle_heartbeats[-1]
-        final_safety = workspace_heartbeat.get("heartbeat_safety")
-        last_safety = last.get("heartbeat_safety")
-        expected = terminal_heartbeat or last
-        expected_safety = expected.get("heartbeat_safety")
-        final_mismatch = (
-            workspace_heartbeat.get("cycle") != expected.get("cycle")
-            or workspace_heartbeat.get("attempted_ticks") != expected.get("attempted_ticks")
-            or workspace_heartbeat.get("tick_count") != expected.get("tick_count")
-            or workspace_heartbeat.get("failure_code") != expected.get("failure_code")
-            or not isinstance(final_safety, Mapping)
-            or not isinstance(expected_safety, Mapping)
-            or any(final_safety.get(key) != expected_safety.get(key) for key in safety_keys)
-        )
-        if terminal_heartbeat is not None:
-            final_mismatch = final_mismatch or (
-                workspace_heartbeat.get("ok") is not False
-                or workspace_heartbeat.get("lifecycle") != "unhealthy"
-            )
-        else:
-            final_mismatch = final_mismatch or (
-                workspace_heartbeat.get("ok") != last.get("ok")
-                or workspace_heartbeat.get("lifecycle") not in {last.get("lifecycle"), "stopped"}
-                or not isinstance(last_safety, Mapping)
-            )
-        if final_mismatch:
-            heartbeat_messages.append(
-                "workspace heartbeat final evidence must preserve the last or terminal cycle"
-            )
-    if stdout_json.get("ok") is True and isinstance(workspace_heartbeat, Mapping) and workspace_heartbeat.get("ok") is not True:
-        heartbeat_messages.append("worker ok contradicts unhealthy workspace heartbeat")
-    for message in sorted(set(heartbeat_messages)):
-        findings.append(_release_finding("required_worker_runtime_evidence_incomplete", message))
     return findings
 
 

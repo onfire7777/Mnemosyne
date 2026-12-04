@@ -4711,8 +4711,8 @@ def test_worker_run_heartbeat_mount_is_public_runtime_scoped() -> None:
     import mnemosyne.cli as cli
 
     source = inspect.getsource(cli.cmd_worker_run)
-    assert "_runtime_workspace_service" in source
-    assert "workspace_heartbeat" in source
+    assert "_runtime_workspace_service" not in source
+    assert "workspace_heartbeat" not in source
     assert "cmd_worker_run" not in inspect.getsource(MnemosyneMcpServer)
 
 

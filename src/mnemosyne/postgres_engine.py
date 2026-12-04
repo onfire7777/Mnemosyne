@@ -181,7 +181,7 @@ from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
 from mnemosyne.text import cosine, hashing_embedding, lexical_score, tokenize
-from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
+from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 
 
 class PostgresUnavailableError(RuntimeError):

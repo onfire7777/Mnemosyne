@@ -144,7 +144,7 @@ from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
 from mnemosyne.text import SparseCosine, cosine, tokenize
-from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
+from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
     RoutePlan as RoutePlan,
     _EngineCommonMixin,
