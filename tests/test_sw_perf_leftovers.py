@@ -154,3 +154,27 @@ def test_recapture_on_a_branch_copy_keeps_retired_rows_retained(tmp_path):
     project_direct_user_memory(engine, "t", cid, branch="b")
     assert branch_assertions() == copied
     engine.close()
+
+
+def test_local_lexical_search_owns_its_bm25_stats_and_forget_purges_them(monkeypatch):
+    from mnemosyne import text
+    from mnemosyne.engine import LocalMemoryEngine
+
+    engine = LocalMemoryEngine()
+    cids = [engine.append_evidence(Evidence(
+        tenant_id="t", user_id="u", actor="user", source_type="note",
+        content=f"The garden plot {index} grows tomatoes.", access_policy={"tenant": "t"}))
+        for index in range(5)]
+    filt = {"tenant_id": "t", "branch": "main"}
+    first = [(hit.id, hit.score) for hit in engine.lexical_search("tomatoes garden", 5, filt)]
+    assert engine._bm25_stats_cache
+    text._bm25_doc_stats.cache_clear()
+    calls = []
+    real = text.tokenize
+    monkeypatch.setattr(text, "tokenize", lambda value: calls.append(value) or real(value))
+    assert [(hit.id, hit.score) for hit in engine.lexical_search("tomatoes garden", 5, filt)] == first
+    # Only the query is tokenized: documents come from the engine's own text-keyed stats.
+    assert calls == ["tomatoes garden"]
+    monkeypatch.undo()
+    engine.forget("t", cids[0])
+    assert not any("plot 0" in key for key in engine._bm25_stats_cache)
