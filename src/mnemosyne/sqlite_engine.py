@@ -230,6 +230,7 @@ from mnemosyne.retrieval import (
     stored_vector_in_space,
     dense_background,
     derived_evidence_readable,
+    is_hashing_embedding_provider,
     evidence_current_for_context,
     filter_derived_adapter_hits,
     read_evidence_for_context,
@@ -5963,7 +5964,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     scores = text_kernels.NATIVE.dense_scan_packed(
                         query_bytes, rows_bytes, dims, row_mask
                     )
-                    if type(self.adapters.embedding) is not HashingEmbeddingProvider:
+                    if not is_hashing_embedding_provider(self.adapters.embedding):
                         background.extend(
                             (templates[active_indices[pos]].id, score) for pos, score in enumerate(scores)
                             if templates[active_indices[pos]].kind == "evidence"
@@ -6004,7 +6005,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
             )
         kept = sorted(hits, key=lambda item: item.score, reverse=True)[:k]
-        if type(self.adapters.embedding) is not HashingEmbeddingProvider:
+        if not is_hashing_embedding_provider(self.adapters.embedding):
             bg = dense_background(background)
             for hit in kept:
                 hit.metadata.update(bg)

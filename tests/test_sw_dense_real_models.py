@@ -149,6 +149,24 @@ def test_hashing_default_stamps_no_background():
     assert hits and not any("dense_bg_p95" in hit.metadata for hit in hits)
 
 
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_subclassed_hashing_stamps_no_background(backend, tmp_path):
+    # PostgreSQL skips every hashing provider; Local and SQLite must not loosen gates for a subclass.
+    from mnemosyne.retrieval import HashingEmbeddingProvider
+
+    class OtherHashing(HashingEmbeddingProvider):
+        pass
+
+    engine = SqliteEngine(tmp_path / "db") if backend == "sqlite" else LocalMemoryEngine()
+    engine.adapters = replace(engine.adapters, embedding=OtherHashing())
+    for number in range(60):
+        append(engine, f"Observatory note {number}.")
+    hits = engine.vector_search("observatory", 5, {"tenant_id": "t", "branch": "main"})
+    assert hits and not any("dense_bg_p95" in hit.metadata for hit in hits)
+    if backend == "sqlite":
+        engine.close()
+
+
 class WideTopicEmbedding(TopicEmbedding):
     """The topic model padded to the 1024 dims PostgreSQL evidence vectors use."""
 

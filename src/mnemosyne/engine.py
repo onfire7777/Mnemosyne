@@ -117,6 +117,7 @@ from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
     DENSE_BACKGROUND_ROWS,
     embedding_space_id,
+    is_hashing_embedding_provider,
     stored_vector_in_space,
     stored_vector_stale,
     dense_background,
@@ -5733,6 +5734,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         hashing_provider = type(self.adapters.embedding) is HashingEmbeddingProvider
         # (passage id, cosine) of every scored row: the query's background (semantic embedders only).
         background: list[tuple[str, float]] = []
+        # Wrapped or subclassed hashing providers have no model background either (PostgreSQL's rule).
+        semantic_bg = not is_hashing_embedding_provider(self.adapters.embedding)
         use_quantized = bool(
             not hashing_provider
             and (
@@ -5806,7 +5809,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             q_memo.popitem(last=False)
             if cached_q is not None:
                 _, q_index, row_templates, bg_rows = cached_q
-                bg = dense_background((cid, cosine(query_vec, vec)) for cid, vec in bg_rows)
+                bg = dense_background((cid, cosine(query_vec, vec)) for cid, vec in bg_rows) if semantic_bg else {}
                 q_mode = (
                     str(filt["quantized_mode"])
                     if filt.get("quantized_mode")
@@ -5937,7 +5940,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 expand_source_vectors(self, query, hits, self._candidate_hits(filt), k, filt)
             )
         kept = sorted(hits, key=lambda item: item.score, reverse=True)[:k]
-        bg = dense_background(background)
+        bg = dense_background(background) if semantic_bg else {}
         for hit in kept:
             hit.metadata.update(bg)
         return self._mark_retrieved_text_as_data(kept)
