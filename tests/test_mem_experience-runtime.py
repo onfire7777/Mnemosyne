@@ -54,3 +54,40 @@ def test_past_questions_do_not_crowd_the_answer_out_of_prepared_context(tmp_path
     plain = engine.retrieve(wordings[0], tenant_id="t", record_access=False,
                             filt={"user_id": "u", "principal": "u"})
     assert any(hit.text in wordings for hit in plain.hits)
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_item_withholding_is_opt_in_even_after_memory_use_telemetry(opt_in):
+    engine = LocalMemoryEngine()
+    engine.policy.learning_withhold_enabled = opt_in
+    runtime = LearningRuntime(engine)
+    facts = [_note(engine, f"Launch checklist step {name}: confirm the {name} sign-off.")
+             for name in ("legal", "security", "billing", "support", "design", "infra")]
+    query = "What are the launch checklist sign-off steps?"
+    first = runtime.prepare_context("t", "u", "s0", query)
+    observed = runtime.observe_turn("t", "u", "s0", query, "ok", receipt_ids=[first["receipt_id"]])
+    # A host reported memory use once; this used to switch withholding on tenant-wide.
+    runtime.writer.apply("t", "test_cite", lambda s: s["episodes"][observed["episode_id"]].update(
+        cited_cids=[facts[0]]))
+
+    propensities, complete = [], 0
+    for i in range(40):
+        ctx = runtime.prepare_context("t", "u", f"s{i + 1}", query)
+        complete += set(facts) <= {hit["id"] for hit in ctx["hits"]}
+        receipt = runtime.writer.read("t")["receipts"][ctx["receipt_id"]]
+        propensities.append([row["propensity"] for row in receipt["selection_exposures"]
+                             if row["kind"] == "item" and row["item_id"] in facts])
+    if opt_in:
+        assert all(row[:2] == [1.0, 1.0] for row in propensities)
+        assert any(value == 0.9 for row in propensities for value in row)
+        assert complete < 40
+    else:
+        assert complete == 40
+        assert all(value == 1.0 for row in propensities for value in row)
+
+
+def test_withhold_flag_is_a_validated_policy_field():
+    assert OperatingPolicy.from_dict({"learning_withhold_enabled": True}).learning_withhold_enabled is True
+    assert OperatingPolicy.from_dict(OperatingPolicy().to_dict()).learning_withhold_enabled is False
+    with pytest.raises(ValueError):
+        OperatingPolicy.from_dict({"learning_withhold_enabled": "yes"})

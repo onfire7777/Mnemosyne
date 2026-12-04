@@ -652,11 +652,6 @@ class LearningRuntime:
             getattr(self.engine.policy, "learning_exploration_floor", 0.02),
             getattr(self.engine.policy, "learning_exploration_rate", 0.1),
         )
-        has_memory_use_telemetry = any(
-            row.get("status") != "erased"
-            and (row.get("cited_cids") or row.get("used_lessons") or row.get("used_skills"))
-            for row in state["episodes"].values()
-        )
         explicit_withholding = bool(
             getattr(self.engine.policy, "learning_withhold_enabled", False)
         )
@@ -664,7 +659,7 @@ class LearningRuntime:
         if (
             not high_risk
             and self._enabled(state, "exploration")
-            and (has_memory_use_telemetry or explicit_withholding or explicit_trial_rate)
+            and (explicit_withholding or explicit_trial_rate)
         ):
             protected_cids = {
                 cid

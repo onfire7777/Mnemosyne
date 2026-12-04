@@ -44,7 +44,7 @@ The learning arm's held-out ordered-step success was 0.8594. The existing F2 fam
 - **Probe fixes & documented runtime/policy constraints**:
   - Fixed missing `target_ids` on positive lesson verifiers in `_preference` (F3) and `_insight` (F21), and missing `phase="train"` on post-change training turns in `_nonstationary` (F8).
   - **F10 / F22 / F26 (`has_incumbent`)**: Active incumbents applying to the same `task_class` and query block standalone `probation_trial` for new candidates (`runtime.py`), preserving `test_learning_sampling_calibration.py`.
-  - **F12 (`learning_withhold_enabled`)**: Default `OperatingPolicy` suppresses rank-1 withholding without `memory_use` telemetry, `learning_withhold_enabled=True`, or `learning_exploration_rate >= 0.5`.
+  - **F12 (`learning_withhold_enabled`)**: Default `OperatingPolicy` withholds nothing; item withholding requires `learning_withhold_enabled=True` or `learning_exploration_rate >= 0.5`.
   - **F15 (`_update_goal_state`)**: `surprised[task]` clears only on a verified success matching `artifact["goal"]` (`test_learning_review_completion.py`).
   - **F4 / F8 / F19**: `_patch_parent` requires `SequenceMatcher >= 0.85` (or `exact_query` in `_corrected_revisions`), and `_breaker()` freezes the tenant after 20 consecutive failures.
   - **F14 / F24**: `ScriptedAgent` 10% on-policy exploration yields `calibration_error ~ 0.36` (F14) and `ranking_error ~ 0.49` (F24) against the strict `<= 0.1` acceptance gate.
