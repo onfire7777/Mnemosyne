@@ -259,3 +259,13 @@ def test_restated_fact_relations_fold_into_their_assertion(engine):
 
     apart = [relation("a", ["c1"]), relation("b", ["c2"]), relation("c", ["c1"], trust=1)]
     assert _collapse_restated_facts(apart) == (apart, 0)
+
+
+def test_budget_trim_keeps_the_rare_answer_sentence_over_a_generic_dense_region():
+    from mnemosyne.pipeline import _trim_hit_window
+
+    generic = [f"We talked about the hotel booking for the trip again, option {n}, nothing decided." for n in range(90)]
+    answer = "Final answer: I booked the Seaview hotel in Zanzibar for the trip."
+    text = "\n\n".join([*generic[:60], answer, *generic[60:]])
+    trimmed = _trim_hit_window(hit("s", text), "Which hotel did I book for the Zanzibar trip?", max_tokens=600)
+    assert answer in trimmed.text

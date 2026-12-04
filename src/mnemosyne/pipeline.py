@@ -829,37 +829,36 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         paragraphs = [hit.text]
 
     q_terms = set(tokenize(query)) - QUERY_SUPPORT_STOPWORDS
-    best_start = 0
+    # A window scores the query terms it covers, each weighted by its rarity across this
+    # hit's paragraphs (BM25 IDF): the rare word locates the answer, a generic one recurs.
+    paragraph_terms = [set(tokenize(p)) & q_terms for p in paragraphs]
+    term_weight = {}
+    for term in q_terms:
+        df = sum(term in terms for terms in paragraph_terms)
+        term_weight[term] = math.log((len(paragraphs) - df + 0.5) / (df + 0.5) + 1.0)
+    best_start = best_end = 0
     best_score = -1.0
     target_tokens = max(80, max_tokens - 20)
 
     for i in range(len(paragraphs)):
         window_text = ""
-        current_score = 0.0
+        covered: set[str] = set()
         j = i
         while j < len(paragraphs):
             cand_p = paragraphs[j]
-            cand_tokens = tokenize(cand_p)
-            overlap = sum(1 for t in cand_tokens if t in q_terms)
             test_text = (window_text + "\n\n" + cand_p).strip() if window_text else cand_p
             if approx_tokens(test_text) > target_tokens and window_text:
                 break
             window_text = test_text
-            current_score += overlap
+            covered |= paragraph_terms[j]
             j += 1
+        current_score = sum(term_weight[term] for term in covered)
         if current_score > best_score:
             best_score = current_score
-            best_start = i
+            best_start, best_end = i, j
 
-    trimmed_parts: list[str] = []
-    accum_tokens = 0
-    for idx in range(best_start, len(paragraphs)):
-        p = paragraphs[idx]
-        p_cost = approx_tokens(p)
-        if accum_tokens + p_cost > target_tokens and trimmed_parts:
-            break
-        trimmed_parts.append(p)
-        accum_tokens += p_cost
+    # Emit exactly the window that was scored.
+    trimmed_parts = paragraphs[best_start:best_end]
 
     prefix = "[... truncated for budget ...]\n\n" if best_start > 0 else ""
     suffix = "\n\n[... truncated for budget ...]" if (best_start + len(trimmed_parts)) < len(paragraphs) else ""
