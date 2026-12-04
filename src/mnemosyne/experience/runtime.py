@@ -1568,7 +1568,11 @@ class LearningRuntime:
         source_cids: list[str] | None = None,
         observation_id: str | None = None,
         agent_id: str | None = None,
+        mentioned_at: str | None = None,
     ) -> dict:
+        if mentioned_at is not None:  # when the host says the turn happened; created_at stays the write time
+            from mnemosyne._temporal_anchors import parse_mentioned_at
+            mentioned_at = parse_mentioned_at(mentioned_at).isoformat()
         # Redact before any other logic so episode state, evidence and source checks agree.
         # NUL becomes U+FFFD here, as in every new Evidence, so source checks and episode text match the stored rows.
         user_text = strip_nul(redact_secret_tree(user_text))
@@ -1752,6 +1756,7 @@ class LearningRuntime:
                             **({"prefix_hash": prefix_hash} if prefix_hash else {}),
                             # The writing client, as metadata only: source_identity is the corroboration root.
                             **({"agent_id": agent_id} if agent_id else {}),
+                            **({"mentioned_at": mentioned_at, "mentioned_at_source": "host"} if mentioned_at else {}),
                             **({"source_timezone": self.engine._learning_configuration["source_timezone"]}
                                if getattr(self.engine, "_learning_configuration", {}).get("source_timezone") else {}),
                         },

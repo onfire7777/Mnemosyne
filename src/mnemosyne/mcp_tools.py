@@ -5164,7 +5164,8 @@ class MemoryTools:
                      used_lessons: list[str] | None = None, role: WriteRole = "agent",
                      source_trust_tier: int = 1,
                      session_identity: SessionIdentity | None = None,
-                     observation_id: str | None = None) -> dict[str, Any]:
+                     observation_id: str | None = None,
+                     mentioned_at: str | None = None) -> dict[str, Any]:
         self._learning_session(tenant_id, user_id, session_id, session_identity)
         self._learning_access("observe_turn", role, source_trust_tier)
         if tool_events and source_trust_tier > 1:
@@ -5177,6 +5178,7 @@ class MemoryTools:
             used_lessons=used_lessons,
             observation_id=observation_id,
             agent_id=session_identity.agent_id if session_identity else None,
+            mentioned_at=mentioned_at,
             feedback=lambda episode_id: self._capture_learning_user_feedback(
                 runtime, tenant_id, user_id, session_id, user_text, episode_id,
                 role, source_trust_tier))

@@ -191,3 +191,24 @@ def test_hits_expose_only_a_valid_unredacted_mentioned_at(projection) -> None:
     for index in ("1", "2", "3"):
         assert seen[index] == (None, ["2026-10-21"])
     engine.close()
+
+
+def test_observed_turn_keeps_the_hosts_turn_time_and_codex_sends_it() -> None:
+    from mnemosyne.hosts.codex import _turn_mentioned_at
+    from mnemosyne.security import SessionIdentity
+
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    identity = SessionIdentity("t", "u", "operator", 1, agent_id="codex", session_id="s")
+    args = dict(tenant_id="t", user_id="u", session_id="s", user_text="Yesterday I finished the Atlas plan.",
+                assistant_text="Noted.", session_identity=identity)
+    with pytest.raises(ValueError):
+        tools.observe_turn(**args, observation_id="late:bad", mentioned_at="2999-01-01T00:00:00+00:00")
+    before = datetime.now(UTC)
+    tools.observe_turn(**args, observation_id="late:one", mentioned_at=SAID)
+    [user_turn] = [row for row in engine.export_tenant("t")["evidence"] if row["actor"] == "user"]
+    assert user_turn["metadata"]["mentioned_at"] == SAID
+    assert user_turn["metadata"]["mentioned_at_source"] == "host"
+    assert datetime.fromisoformat(user_turn["created_at"]) >= before
+    assert _turn_mentioned_at({"started_at": "2025-03-10T12:00:00Z"}) == {"mentioned_at": SAID}
+    assert _turn_mentioned_at({"started_at": None}) == _turn_mentioned_at({"started_at": "2999-01-01T00:00:00Z"}) == {}

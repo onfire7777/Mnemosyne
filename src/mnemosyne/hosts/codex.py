@@ -74,6 +74,15 @@ def _instant(value):
     return None
 
 
+def _turn_mentioned_at(turn):
+    """The transcript's start time for a turn, so a late-recovered turn keeps the day it was said."""
+    from mnemosyne._temporal_anchors import parse_mentioned_at
+    try:
+        return {"mentioned_at": parse_mentioned_at(_instant(turn.get("started_at"))).isoformat()}
+    except ValueError:
+        return {}
+
+
 def _is_subagent(metadata):
     source = metadata.get("source")
     return bool(
@@ -1364,6 +1373,7 @@ class CodexAdapter:
                 "used_skills": list(dict.fromkeys(record.get("used_skills", []))),
                 "used_lessons": used_lessons,
                 "observation_id": "codex:" + turn_id,
+                **_turn_mentioned_at(record),
             }, session)
         observed[turn_id] = result.get("episode_id", result.get("id"))
         if record.get("exchanges"):
@@ -1402,6 +1412,7 @@ class CodexAdapter:
                     "assistant_text": exchange["assistant_text"], "tool_events": [],
                     "receipt_ids": [], "used_skills": [], "used_lessons": [],
                     "observation_id": f"codex:{turn_id}#{index}",
+                    **_turn_mentioned_at(turn),
                 }, session)
                 done.append(index)
                 self._save(path, state)

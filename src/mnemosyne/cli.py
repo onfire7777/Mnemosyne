@@ -20632,6 +20632,7 @@ def cmd_observe_turn(args: argparse.Namespace) -> None:
         observation_id=getattr(args, "observation_id", None),
         role=args.role,
         source_trust_tier=args.source_trust_tier,
+        mentioned_at=args.mentioned_at,
     ))
 
 def cmd_record_signal(args: argparse.Namespace) -> None:
