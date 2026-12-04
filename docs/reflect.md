@@ -123,6 +123,12 @@ feature does not imply that an external provider is free or local.
 
 The fixed server-side limits are three hops, four queries per hop, twenty
 evidence records, 24,000 evidence characters, and a 2,000-character question.
+The first hop retrieves with the question itself plus any named anchors from
+it. Later hops follow new named entities found in the admitted evidence, and
+fall back to plain words only when no new entity exists. Each hop admits rows in
+retrieval-rank order, up to half the evidence budget on the first hop and a
+quarter on each later hop; rows past the evidence or character budget are left
+out rather than failing the request. Too many queries still fail closed.
 Provider commands have per-command timeouts; these limits do not impose one
 overall wall-clock deadline for the complete request.
 The same immutable authorization context applies to every retrieval. Evidence

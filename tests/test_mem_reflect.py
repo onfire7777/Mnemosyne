@@ -73,3 +73,34 @@ def test_hierarchy_observation_needs_reader_validation_and_is_capped():
     result = _answer(engine, "When does my gym membership renewal come up?", reader)
     assert len(reader.reads[0]["evidence"]) <= 5
     assert result.abstained is True
+
+
+def _seed(engine, text: str, user: str = "u") -> str:
+    return engine.append_evidence(Evidence(
+        tenant_id="t", user_id=user, actor="user", source_type="chat", content=text,
+        access_policy={"tenant": "t", "allow_principals": [user]},
+    ))
+
+
+def test_assembly_uses_the_question_and_truncates_instead_of_failing_on_busy_stores():
+    engine = LocalMemoryEngine()
+    owner = _seed(engine, "Ada owns project Zephyr.")
+    launch = _seed(engine, "Project Zephyr launches Friday.")
+    refund = _seed(engine, "Our refund policy allows returns within thirty days.")
+    topics = ["painting", "hiking", "cooking", "chess", "running", "gardening", "jazz", "sailing"]
+    for index in range(300):
+        topic = topics[index % len(topics)]
+        _seed(engine, f"Note {index}: she enjoys {topic} on weekends with friend number {index}.")
+    context = AnswerReadContext(tenant_id="t", user_id="u")
+    orchestrator = GroundedAnswerOrchestrator(engine, ExtractiveQueryDecomposer())
+
+    two_hop = orchestrator.assemble(AnswerRequest("When does Ada's project launch?", context))
+    assert two_hop.failure_kind is None and not two_hop.abstained
+    assert {owner, launch} <= {row.cid for row in two_hop.evidence}
+    assert len(two_hop.evidence) <= orchestrator.limits.max_evidence
+    # Rank-ordered truncation is deterministic, so the replay reproduces it.
+    assert orchestrator.assemble(AnswerRequest("When does Ada's project launch?", context)) == two_hop
+
+    # A deny-term question with no hop-0 anchor still retrieves by the question itself.
+    policy = orchestrator.assemble(AnswerRequest("What is our refund policy?", context))
+    assert refund in {row.cid for row in policy.evidence}

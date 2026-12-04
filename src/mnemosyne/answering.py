@@ -299,15 +299,27 @@ def _source_bound_anchors(
 
 
 def _later_hop_anchors(
-    proposals: list[str], sources: tuple[str, ...], seen: set[str], limits: AnswerLimits
+    proposals: list[str],
+    sources: tuple[str, ...],
+    seen: set[str],
+    limits: AnswerLimits,
+    *,
+    question: str = "",
 ) -> tuple[str, ...]:
     selected = _source_bound_anchors(
         proposals, sources, limits, expand_literal_tokens=True
     )
+    # Sources arrive in admission (rank) order. Bridge on new entities first; a
+    # literal token from an incidental hit is a weak bridge, so only fall back to
+    # literals when no fresh entity exists.
     catalog = tuple(
         anchor
         for source in sources
-        for anchor in (*_entity_spans(source), *_authorized_literal_tokens(source))
+        for anchor in _entity_spans(source)
+        if _comparison(anchor) not in seen
+        and not (question and _contains_token_span(question, anchor))
+    ) or tuple(
+        anchor for source in sources for anchor in _authorized_literal_tokens(source)
     )
     ordered: list[str] = []
     keys = set(seen)
@@ -1023,10 +1035,15 @@ class GroundedAnswerOrchestrator:
     def _assemble(self, request: AnswerRequest) -> GroundedAnswer:
         if len(request.question) > self.limits.max_query_characters:
             raise ValueError("question budget exceeded")
-        queries = self._queries(
+        anchors = self._queries(
             self.decomposer.decompose({"question": request.question, "evidence": []}),
             sources=(request.question,),
         )
+        # The caller's own question is the strongest hop-0 query; anchors follow.
+        hop_zero: dict[str, str] = {}
+        for query in (request.question, *anchors):
+            hop_zero.setdefault(_comparison(query), query)
+        queries = tuple(hop_zero.values())[: self.limits.max_queries_per_hop]
         seen_queries: set[str] = set()
         authorized: dict[str, dict[str, Any]] = {}
         hop_maps: list[dict[str, dict[str, Any]]] = []
@@ -1041,27 +1058,13 @@ class GroundedAnswerOrchestrator:
             if len(fresh_queries) > self.limits.max_queries_per_hop:
                 raise ValueError("query budget exceeded")
             seen_queries.update(_comparison(query) for query in fresh_queries)
-            referenced: set[str] = set()
-            windows: dict[str, str] = {}
-            channels: set[str] = set()
-            for query in fresh_queries:
-                query_refs, query_channels = self._retrieve(
-                    query, request.context, windows=windows
-                )
-                referenced.update(query_refs)
-                channels.update(query_channels)
-            current = self._authorized_rows(request.context, referenced, windows=windows)
+            current, channels = self._admit_hop(
+                fresh_queries, request.context, authorized, hop_index
+            )
             hop_maps.append(current)
             for cid, row in current.items():
                 authorized.setdefault(cid, row)
                 cid_hop.setdefault(cid, hop_index)
-            if len(authorized) > self.limits.max_evidence:
-                raise ValueError("evidence budget exceeded")
-            if (
-                sum(len(row["content"]) for row in authorized.values())
-                > self.limits.max_characters
-            ):
-                raise ValueError("character budget exceeded")
             hops.append(
                 AnswerHop(
                     index=hop_index,
@@ -1078,13 +1081,15 @@ class GroundedAnswerOrchestrator:
                 "question": request.question,
                 "evidence": [
                     {"cid": cid, "content": row.get("content", "")}
-                    for cid, row in sorted(authorized.items())
+                    for cid, row in authorized.items()
                 ],
             }
             response = self.decomposer.decompose(payload)
             sources = tuple(row["content"] for row in payload["evidence"])
             proposals = self._query_proposals(response)
-            queries = _later_hop_anchors(proposals, sources, seen_queries, self.limits)
+            queries = _later_hop_anchors(
+                proposals, sources, seen_queries, self.limits, question=request.question
+            )
             if not queries:
                 break
         if not authorized:
@@ -1093,15 +1098,8 @@ class GroundedAnswerOrchestrator:
         replayed: dict[str, dict[str, Any]] = {}
         try:
             for hop, original_hop_map in zip(hops, hop_maps, strict=True):
-                replayed_refs: set[str] = set()
-                replayed_windows: dict[str, str] = {}
-                for query in hop.queries:
-                    query_refs, _ = self._retrieve(
-                        query, request.context, windows=replayed_windows
-                    )
-                    replayed_refs.update(query_refs)
-                replayed_hop_map = self._authorized_rows(
-                    request.context, replayed_refs, windows=replayed_windows
+                replayed_hop_map, _ = self._admit_hop(
+                    hop.queries, request.context, replayed, hop.index
                 )
                 if (
                     set(replayed_hop_map) != set(original_hop_map)
@@ -1136,6 +1134,55 @@ class GroundedAnswerOrchestrator:
             trace=AnswerTrace(tuple(hops), fingerprint),
             abstained=False,
         )
+
+    def _admit_hop(
+        self,
+        queries: Sequence[str],
+        context: AnswerReadContext,
+        prior: Mapping[str, Mapping[str, Any]],
+        hop_index: int,
+    ) -> tuple[dict[str, dict[str, Any]], set[str]]:
+        """Retrieve, authorize and admit one hop's rows in rank order within budget.
+
+        Shared by the forward pass and the replay so both truncate identically.
+        """
+        ranked_per_query: list[list[str]] = []
+        windows: dict[str, str] = {}
+        channels: set[str] = set()
+        for query in queries:
+            query_refs, query_channels = self._retrieve(query, context, windows=windows)
+            ranked_per_query.append(query_refs)
+            channels.update(query_channels)
+        # Interleave by rank so every query of the hop gets a share of the budget.
+        ranked: dict[str, None] = {}
+        for rank in range(max((len(refs) for refs in ranked_per_query), default=0)):
+            for refs in ranked_per_query:
+                if rank < len(refs):
+                    ranked.setdefault(refs[rank])
+        rows = self._authorized_rows(context, set(ranked), windows=windows)
+        cap = max(
+            1, self.limits.max_evidence // (2 if hop_index == 0 else 4)
+        )
+        admitted = len(prior)
+        characters = sum(len(row["content"]) for row in prior.values())
+        current: dict[str, dict[str, Any]] = {}
+        new_rows = 0
+        for cid in ranked:
+            row = rows.get(cid)
+            if row is None:
+                continue
+            if cid in prior:
+                current[cid] = row
+                continue
+            if new_rows >= cap or admitted >= self.limits.max_evidence:
+                continue
+            if characters + len(row["content"]) > self.limits.max_characters:
+                continue
+            current[cid] = row
+            new_rows += 1
+            admitted += 1
+            characters += len(row["content"])
+        return current, channels
 
     def _authorized_rows(
         self, context: AnswerReadContext, referenced: set[str] | None,
@@ -1216,7 +1263,7 @@ class GroundedAnswerOrchestrator:
     def _retrieve(
         self, query: str, context: AnswerReadContext,
         *, windows: dict[str, str] | None = None,
-    ) -> tuple[set[str], set[str]]:
+    ) -> tuple[list[str], set[str]]:
         if not query or len(query) > self.limits.max_query_characters:
             raise ValueError("query budget exceeded")
         retrieve_filter = {**context.to_filter(), "include_synthesized": True}
@@ -1254,14 +1301,14 @@ class GroundedAnswerOrchestrator:
                 or not explain.get("confidence", {}).get("query_support")
             ):
                 raise _NoAuthorizedEvidence("retrieval abstained")
-        referenced: set[str] = set()
+        referenced: dict[str, None] = {}  # hit-rank order
         channels: set[str] = set()
         for hit in result.hits:
             channels.add(str(hit.channel))
             if hit.kind == "evidence":
                 if hit.provenance and set(hit.provenance) != {hit.id}:
                     raise ValueError("evidence hit has invalid provenance")
-                referenced.add(str(hit.id))
+                referenced.setdefault(str(hit.id))
                 if windows is not None and (
                     str(hit.id) not in windows
                     or isinstance(windows[str(hit.id)], _ProjectionWindow)
@@ -1283,7 +1330,7 @@ class GroundedAnswerOrchestrator:
                 )
                 if quote_windows is None:
                     continue
-                referenced.update(source_cids)
+                referenced.update(dict.fromkeys(source_cids))
                 if windows is not None:
                     for cid in source_cids:
                         if cid in quote_windows and (
@@ -1302,14 +1349,14 @@ class GroundedAnswerOrchestrator:
             )
             if set(str(cid) for cid in hit.provenance) != set(source_cids):
                 raise ValueError("projection hit provenance is inconsistent")
-            referenced.update(source_cids)
+            referenced.update(dict.fromkeys(source_cids))
             if windows is not None:
                 for cid in source_cids:
                     # Projection provenance authorizes a lookup, not disclosure
                     # of its entire source. Require the selected projection text
                     # to resolve canonically just like a direct evidence hit.
                     windows.setdefault(cid, _ProjectionWindow(hit.text))
-        return referenced, channels
+        return list(referenced), channels
 
     def _validated_synthesized_windows(
         self,
@@ -3694,7 +3741,8 @@ class AgenticReflectController:
                             )._query_proposals(decomp_resp)
                             follow_queries.extend(
                                 _later_hop_anchors(
-                                    proposals, sources_tuple, seen_q, self.limits
+                                    proposals, sources_tuple, seen_q, self.limits,
+                                    question=request.question,
                                 )
                             )
                         except Exception:

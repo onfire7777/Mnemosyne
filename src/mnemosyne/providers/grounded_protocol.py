@@ -9,13 +9,16 @@ from typing import Any
 from mnemosyne.providers.extractive_decomposer import SPEC as EXTRACTIVE_DECOMPOSER_SPEC
 
 
-VERSION = "phase12-candidate-v19"
+VERSION = "phase12-candidate-v20"
 MODEL_SELECTOR = "qwen3:8b"
 MODEL_CONTENT_SHA256 = "500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41"
 ANCHOR_NORMALIZER_SPEC = {
-    "id": "source-bound-atomic-anchors-v1",
+    "id": "source-bound-atomic-anchors-v2",
     "comparison_normalization": "NFKC-whitespace-casefold",
-    "source_scope": {"hop0": "question", "later_hops": "authorized-evidence"},
+    "source_scope": {
+        "hop0": "question-text-first-then-question-anchors",
+        "later_hops": "authorized-evidence",
+    },
     "selection": "entity-span-or-exact-literal-proposal-fallback",
     "entity_classes": ["proper-name", "multiword-proper-name", "acronym", "mixed-alnum"],
     "possessive_matching": True,
@@ -32,8 +35,9 @@ ANCHOR_NORMALIZER_SPEC = {
     "all_queries_must_pass_retrieval": True,
     "consume_abstained_hits": False,
     "max_queries": 4,
-    "later_hop_traversal": "authorized-catalog-source-order-unseen-first",
-    "later_hop_literal_catalog": "safe-substantive-tokens-reverse-source-order",
+    "later_hop_traversal": "unseen-non-question-entities-in-admission-order-first",
+    "later_hop_literal_catalog": "safe-substantive-tokens-reverse-source-order-only-without-fresh-entity",
+    "evidence_admission": "rank-order-interleaved-per-query-half-budget-hop0-quarter-later-truncate-not-fail",
 }
 READER_SCHEMA_SPEC = {
     "id": "exact-quote-selector-v1",
