@@ -1,0 +1,109 @@
+"""Offline checks for the LongMemEval product-path, pipeline, oracle and pooled tracks (synthetic data only)."""
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def runner(monkeypatch, tmp_path):
+    path = ROOT / "eval/longmemeval_s/run_bench_LongMemEval.py"
+    monkeypatch.syspath_prepend(str(path.parent))
+    spec = importlib.util.spec_from_file_location("bench_tracks_test_runner", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "HERE", tmp_path / "results")
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("a dry run must not call a model or open an embedding cache")
+
+    for name in ("open_cache", "openrouter", "read_with_codex"):
+        monkeypatch.setattr(module, name, unexpected_call)
+    monkeypatch.setattr(module.urllib.request, "urlopen", unexpected_call)
+    return module
+
+
+def synthetic_row():
+    return {
+        "question_id": "synthetic-q1",
+        "question_type": "single-session-user",
+        "question": "Which city is my destination?",
+        "question_date": "2024/08/20 (Tue) 12:00",
+        "answer": "Vienna",
+        "answer_session_ids": ["session-gold"],
+        "haystack_session_ids": ["session-filler", "session-gold", "session-later"],
+        "haystack_dates": ["2024/08/01 (Thu) 09:00", "2024/08/12 (Mon) 12:00", "2024/09/01 (Sun) 12:00"],
+        "haystack_sessions": [
+            [
+                {"role": "user", "content": "Can you suggest a pasta recipe?"},
+                {"role": "assistant", "content": "Try a simple carbonara."},
+            ],
+            [
+                {"role": "user", "content": "My destination city is Vienna.", "has_answer": True},
+                {"role": "assistant", "content": "Vienna is a lovely destination."},
+            ],
+            [{"role": "user", "content": "My destination city is now Oslo."}],
+        ],
+        "_evidence_turns": {("session-gold", 0)},
+    }
+
+
+def test_tools_track_captures_dated_turns_and_reads_within_budget(runner, monkeypatch):
+    stored = []
+    original = runner.MemoryTools._capture_evidence
+
+    def spy(self, evidence, branch, session_id, session_identity):
+        stored.append(evidence)
+        return original(self, evidence, branch, session_id, session_identity)
+
+    monkeypatch.setattr(runner.MemoryTools, "_capture_evidence", spy)
+    row = synthetic_row()
+    found = runner.retrieve_tools(row, [4096], "default")[4096]
+
+    assert [(e.actor, e.created_at.date().isoformat()) for e in stored] == [
+        ("user", "2024-08-01"), ("assistant", "2024-08-01"),
+        ("user", "2024-08-12"), ("assistant", "2024-08-12"),
+    ]  # the session dated after the question is never stored
+    assert {e.session_id for e in stored} == {runner._opaque("session-filler"), runner._opaque("session-gold")}
+    assert all("session" not in (e.source_identity or "") for e in stored)
+    assert found["policy"] == "default"
+    assert 0 < found["used_tokens"] <= 4096
+    cover = runner.turn_coverage(row, found["verbatim"], found["derived"], row["_evidence_turns"])
+    assert cover["evidence_turns_verbatim"] == 1
+    assert cover["all_evidence_turns"] is True
+
+
+def test_tools_track_dry_run_reports_each_budget_and_refuses_scored_runs(runner, monkeypatch, tmp_path):
+    row = synthetic_row()
+    row.pop("_evidence_turns")
+    path = tmp_path / "longmemeval_s_cleaned.json"
+    path.write_text(json.dumps([row]), encoding="utf-8")
+    (tmp_path / "longmemeval_oracle.json").write_text(json.dumps([row]), encoding="utf-8")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    argv = ["longmemeval", "--data", str(path), "--context", "tools", "--run", "tools-test"]
+    monkeypatch.setattr(sys, "argv", argv + ["--dry-run", "--budget", "2000,8000"])
+    runner.main()
+    report = json.loads((runner.HERE / "LongMemEval-results/tools-test.dryrun.json").read_text())
+    assert report["context_effective"] == "tools"
+    assert report["coverage"]["2000"]["policy"] == "default"
+    assert report["coverage"]["8000"]["policy"] == "non-default token_budget"
+    assert report["coverage"]["8000"]["evidence_turn_coverage"] == 1.0
+
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="--context tools"):
+        runner.main()
+
+
+def test_capture_tool_keeps_no_timestamp_argument():
+    import inspect
+
+    from mnemosyne.mcp_tools import TOOL_SPEC, MemoryTools
+
+    spec = next(tool for tool in TOOL_SPEC if tool["name"] == "capture")
+    assert "created_at" not in spec["arguments"]
+    assert "created_at" not in inspect.signature(MemoryTools.capture).parameters

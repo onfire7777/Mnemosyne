@@ -57,6 +57,7 @@ from eval.longmemeval_recall import benchmark_timestamp, split_of  # noqa: E402
 from eval.longmemeval_s.lme_embeddings import CachedProvider, open_cache, query_text  # noqa: E402
 from mnemosyne.compiler_context import MemoryContextCompiler, sanitize_sessions  # noqa: E402
 from mnemosyne.engine import LocalMemoryEngine  # noqa: E402
+from mnemosyne.mcp_tools import MemoryTools  # noqa: E402
 from mnemosyne.models import Evidence  # noqa: E402
 from mnemosyne.policy import OperatingPolicy  # noqa: E402
 from mnemosyne.quantized_vectors import discover_local_reranker  # noqa: E402
@@ -302,6 +303,109 @@ def retrieve_rounds(row: dict, mode: str) -> list[tuple[int, list[int]]]:
     return ranked
 
 
+def retrieve_tools(row: dict, budgets: list[int], mode: str) -> dict[int, dict]:
+    """Product path, per budget: each turn stored as the MCP capture tool stores it (same
+    code, memory formation included) but with its haystack date, then read through
+    MemoryTools.search. search clamps token_budget to the policy budget, so budgets above the
+    default 4096 run on an OperatingPolicy(token_budget=budget) and are labelled non-default."""
+    tenant = f"longmemeval:{_opaque(row['question_id'])}"
+    evaluated_at = benchmark_timestamp(row["question_date"], "question_date")
+    default_budget = OperatingPolicy().token_budget
+    stores: dict[int, tuple[MemoryTools, dict[str, tuple[int, list[int]]]]] = {}
+    result: dict[int, dict] = {}
+    for budget in budgets:
+        policy_budget = max(default_budget, budget)
+        if policy_budget not in stores:
+            tools = MemoryTools(LocalMemoryEngine(policy=OperatingPolicy(token_budget=policy_budget)))
+            unit_of: dict[str, tuple[int, list[int]]] = {}
+            for index, (session_id, session) in enumerate(
+                zip(row["haystack_session_ids"], row["haystack_sessions"])
+            ):
+                created_at = benchmark_timestamp(row["haystack_dates"][index], f"haystack_dates[{index}]")
+                if created_at > evaluated_at:
+                    continue
+                session_key = _opaque(session_id)
+                for number, turn in enumerate(session):
+                    content = str(turn.get("content") or "")
+                    if not content.strip():
+                        continue
+                    cid = tools._capture_evidence(
+                        Evidence(
+                            tenant_id=tenant,
+                            user_id="longmemeval",
+                            actor="user" if turn["role"] == "user" else "assistant",
+                            source_type="chat",
+                            source_identity=f"{session_key}#turn-{number}",
+                            session_id=session_key,
+                            content=content,
+                            trust_tier=0,  # capture's default tier
+                            access_policy={"tenant": tenant},
+                            created_at=created_at,
+                        ),
+                        "main",
+                        session_key,
+                        None,
+                    )[0]
+                    unit_of.setdefault(cid, (index, [number]))
+            stores[policy_budget] = (tools, unit_of)
+        tools, unit_of = stores[policy_budget]
+        payload = tools.search(
+            tenant,
+            row["question"],
+            user_id="longmemeval",
+            token_budget=budget,
+            evaluated_at=evaluated_at.isoformat(),
+            query_timezone="UTC",
+            **({"query_mode": "passages"} if mode == "passages" else {}),
+        )
+        verbatim, derived = _reached_turns(
+            ((hit["id"], hit["provenance"]) for hit in payload["hits"]), unit_of
+        )
+        result[budget] = {
+            "verbatim": verbatim,
+            "derived": derived,
+            "used_tokens": payload["used_tokens"],
+            "policy": "default" if policy_budget == default_budget else "non-default token_budget",
+        }
+    return result
+
+
+def _reached_turns(
+    records, unit_of: dict[str, tuple[int, list[int]]]
+) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
+    """(session position -> turns) a list of (record id, source ids) hands over verbatim, and the
+    turns reached only through a derived record's provenance."""
+    verbatim: dict[int, set[int]] = defaultdict(set)
+    derived: dict[int, set[int]] = defaultdict(set)
+    for record_id, sources in records:
+        if record_id in unit_of:
+            index, turns = unit_of[record_id]
+            verbatim[index].update(turns)
+            continue
+        for cid in sources or ():
+            if cid in unit_of:
+                index, turns = unit_of[cid]
+                derived[index].update(turns)
+    return verbatim, derived
+
+
+def turn_coverage(
+    row: dict,
+    verbatim: dict[int, set[int]],
+    derived: dict[int, set[int]],
+    evidence: set[tuple[str, int]],
+) -> dict:
+    """coverage() of the verbatim turns, plus gold turns reached only through derived records."""
+    ids = row["haystack_session_ids"]
+    shown = {(ids[index], turn) for index, turns in verbatim.items() for turn in turns}
+    via = {(ids[index], turn) for index, turns in derived.items() for turn in turns}
+    chunks = {index: sorted(turns) for index, turns in verbatim.items()}
+    return coverage(row, chunks, evidence) | {
+        "evidence_turns_verbatim": len(evidence & shown),
+        "evidence_turns_derived_only": len(evidence & (via - shown)),
+    }
+
+
 def _turns_json(row: dict, index: int, turns: list[int]) -> str:
     session = row["haystack_sessions"][index]
     return json.dumps(
@@ -493,6 +597,17 @@ def run_one(row: dict, split: str, args: argparse.Namespace, key: str) -> dict:
         ]
         record["core_sessions"] = len(plan.core_session_indices)
         record["extended_sessions"] = len(plan.extended_session_indices)
+    elif args.context == "tools":
+        per_budget = {}
+        for budget, found in retrieve_tools(row, args.budgets, args.mode).items():
+            per_budget[budget] = turn_coverage(row, found["verbatim"], found["derived"], evidence) | {
+                "used_tokens": found["used_tokens"],
+                "policy": found["policy"],
+            }
+        return record | {
+            "budgets": per_budget,
+            "seconds": round(time.perf_counter() - started, 2),
+        }
     elif args.context == "rounds":
         ranked = retrieve_rounds(row, args.mode)
         if args.dry_run:
@@ -887,9 +1002,10 @@ def main() -> None:
     )
     ap.add_argument(
         "--context",
-        choices=("sessions", "rounds", "compiled"),
+        choices=("sessions", "rounds", "compiled", "tools"),
         default="sessions",
-        help="store and hand over whole sessions (default), single rounds, or compiled tiered context",
+        help="store and hand over whole sessions (default), single rounds, compiled tiered context, "
+        "or tools: the product path (capture each turn, MemoryTools.search; --dry-run only)",
     )
     ap.add_argument(
         "--budget",
@@ -944,6 +1060,8 @@ def main() -> None:
             f"--mode {args.mode} does not support --dry-run: missing vectors require model calls. "
             "Use --mode default or --mode passages for a dry run."
         )
+    if args.context == "tools" and not (args.dry_run and args.mode in {"default", "passages"}):
+        raise SystemExit("--context tools is a coverage track: use it with --dry-run and --mode default or passages")
     if args.inference_provider == "codex" and args.mode in {"dense", "compiler"}:
         raise SystemExit(
             "Codex inference supports --mode default or passages; dense embeddings require a separate provider"
@@ -1041,7 +1159,7 @@ def main() -> None:
     shape = (
         f"compiled{args.top_k}"
         if args.context == "compiled"
-        else (f"top{args.top_k}" if args.context == "sessions" else f"rounds{args.budgets[0]}")
+        else (f"top{args.top_k}" if args.context == "sessions" else f"{args.context}{args.budgets[0]}")
     )
     if args.mode == "dense":
         shape = f"compiled{args.top_k}-budget{args.budgets[0]}"
@@ -1160,7 +1278,22 @@ def main() -> None:
             )
 
     if args.dry_run:
-        if args.context == "rounds":
+        if args.context == "tools":
+            report = {
+                str(budget): {
+                    "gold_session_coverage": _mean([row["budgets"][budget]["evidence_recall"] for row in new]),
+                    "evidence_turn_coverage": _mean([row["budgets"][budget]["evidence_turn_coverage"] for row in new]),
+                    "evidence_turns_verbatim": sum(row["budgets"][budget]["evidence_turns_verbatim"] for row in new),
+                    "evidence_turns_derived_only": sum(
+                        row["budgets"][budget]["evidence_turns_derived_only"] for row in new
+                    ),
+                    "evidence_turns": sum(row["budgets"][budget]["evidence_turns"] for row in new),
+                    "avg_used_tokens": _mean([row["budgets"][budget]["used_tokens"] for row in new]),
+                    "policy": new[0]["budgets"][budget]["policy"],
+                }
+                for budget in args.budgets
+            }
+        elif args.context == "rounds":
             report = {
                 str(budget): {
                     "gold_session_coverage": _mean(
