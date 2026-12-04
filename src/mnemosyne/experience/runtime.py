@@ -924,6 +924,18 @@ class LearningRuntime:
         # First turn only: mid-session "next step?" means this session, already in the host's context.
         handoff = self.last_session_handoff(tenant_id, user_id, session_id, workspace, state=state) if (
             turn_index == 0 and _RESUME_CUE.search(query)) else None
+        from mnemosyne.context_composer import encode
+        from mnemosyne.retrieval import prospective_memory_hits
+
+        # Due reminders apply without sharing a word with the prompt, so they skip the relevance
+        # gates; the owner binding and per-source read checks are prospective_memory_hits' own.
+        due: list[dict] = []
+        for hit in prospective_memory_hits(self.engine, query, 3, retrieval_filter, as_of=now()):
+            row = {"id": hit.id, "text": hit.text, "due_at": hit.metadata["due_at"],
+                   "source_cids": list(hit.provenance)}
+            if len(encode(due + [row]).encode()) > 400:
+                break
+            due.append(row)
         served = []
         for rank, hit in enumerate(hits, 1):
             channels = hit.get("metadata", {}).get("channels") or str(
@@ -1193,6 +1205,8 @@ class LearningRuntime:
                 packet["uncertainty_note"] = grounding_note
             if handoff:
                 packet["last_session"] = handoff
+            if due:
+                packet["due"] = due
             if comparison_sample:
                 packet["verification_requests"] = requests + [{"kind": "goal_comparison",
                     "receipt_id": receipt["id"], "query": query,
@@ -1269,7 +1283,8 @@ class LearningRuntime:
                 {cid for row in (live_enumeration or {}).get("rows", ()) for cid in row["source_cids"]} |
                 {cid for section in ("user_model", "verification_requests") for row in rendered.get(section, ())
                  for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())} |
-                set((rendered.get("last_session") or {}).get("source_cids", ())))
+                set((rendered.get("last_session") or {}).get("source_cids", ())) |
+                {cid for row in rendered.get("due", ()) for cid in row["source_cids"]})
             current["receipts"][receipt["id"]] = receipt
             result = {key: rendered.get(key, []) for key in
                       ("hits", "observations", "mental_models", "lessons", "procedures", "skills", "knowledge_pages", "verification_requests")}
@@ -1299,6 +1314,8 @@ class LearningRuntime:
                 result["uncertainty_note"] = rendered["uncertainty_note"]
             if rendered.get("last_session"):
                 result["last_session"] = rendered["last_session"]
+            if rendered.get("due"):
+                result["due"] = rendered["due"]
             if rendered.get("memory_use_reporting"):
                 result["memory_use_reporting"] = rendered["memory_use_reporting"]
                 result["reporting_references"] = reporting_references(receipt["items"])

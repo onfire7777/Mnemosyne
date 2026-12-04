@@ -1472,7 +1472,7 @@ def compact_host_fallback(context, sections, citations):
 
     references = context.get("reporting_references") or {}
     for section in ("hits", "observations", "mental_models", "knowledge_pages",
-                    "lessons", "procedures", "skills", "verification_requests", "user_model", "last_session"):
+                    "lessons", "procedures", "skills", "verification_requests", "user_model", "last_session", "due"):
         if section not in packet:
             continue
         packet[section] = compact(packet[section], section)
@@ -1516,6 +1516,8 @@ def compile_host_sections(context: Mapping[str, Any], citations: Mapping[str, st
             sections["user_model"] = selected
     if isinstance(context.get("last_session"), Mapping):
         sections["last_session"] = with_handles(context["last_session"])
+    if context.get("due"):
+        sections["due"] = [with_handles(row) for row in context["due"]]
     requests = [with_handles(row) for row in (context.get("verification_requests") or ())
                 if isinstance(row, Mapping) and row.get("kind") != "policy_variant"]
     if requests:

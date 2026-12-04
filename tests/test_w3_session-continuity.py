@@ -1,5 +1,6 @@
 """Session continuity: resume handoff, follow-up queries and resume-intent search."""
 
+import json
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -174,3 +175,44 @@ def test_pronoun_follow_up_carries_the_previous_prompts_name(runtime):
                     if runtime.engine.get_evidence("t", cid).actor == "user")
     runtime.engine.forget("t", user_cid)
     assert runtime._followup_names(runtime.writer.read("t"), "u", "s-Maya", follow_up) == []
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+def test_due_intention_reaches_a_prompt_sharing_no_word_with_it(tmp_path, engine_kind):
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.engine import Intention
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.models import Evidence
+    from mnemosyne.security import SessionIdentity
+
+    engine = LocalMemoryEngine() if engine_kind == "local" else SqliteEngine(tmp_path / "store")
+    tools = MemoryTools(engine)
+    now = datetime.now(UTC)
+
+    def schedule(identifier, text, due, user="u", agent="codex"):
+        source = engine.append_evidence(Evidence(
+            tenant_id="t", user_id=user, actor="user", source_type="chat", content=f"Remind me to {text}.",
+            trust_tier=1, access_policy={"tenant": "t", "allow_principals": [user]}))
+        engine.schedule_intention(Intention(identifier, "t", user, agent, "exact_time", {"at": due.isoformat()},
+                                            {"text": text}, due, evidence_ids=[source]))
+        return source
+
+    source = schedule("passport", "renew my passport", now - timedelta(seconds=1))
+    schedule("later", "water the garden", now + timedelta(days=2))
+    schedule("other-agent", "call the bank", now - timedelta(seconds=1), agent="hermes")
+    schedule("other-user", "pay the rent", now - timedelta(seconds=1), user="v")
+    identity = SessionIdentity("t", "u", "agent", 1, agent_id="codex", session_id="session")
+
+    result = tools.prepare_context("t", "u", "session", "Good morning! What should I focus on?",
+                                   session_identity=identity)
+    assert [row["id"] for row in result["due"]] == ["passport"]
+    assert "renew my passport" in result["_context_text"]
+    assert "renew my passport" in json.dumps(result["compiled_context"]["host_sections"])
+    receipt = tools._learning_runtime().writer.read("t")["receipts"][result["receipt_id"]]
+    assert source in receipt["source_cids"]
+
+    engine.forget("t", source)
+    erased = tools.prepare_context("t", "u", "session", "Good morning! What should I focus on?",
+                                   session_identity=identity)
+    assert "due" not in erased and "passport" not in erased["_context_text"]
