@@ -1357,6 +1357,73 @@ class MemoryTools:
             trust_tier=trust_tier,
             access_policy={"tenant": tenant_id},
         )
+        cid, created, idempotent, formation = self._capture_evidence(
+            evidence, branch, session_id, session_identity
+        )
+
+        working_item_id: str | None = None
+        if mirror_turn:
+            if not isinstance(session_identity, SessionIdentity):
+                raise PermissionError("working memory turn mirroring requires verified session identity")
+            target_session = session_id or session_identity.session_id
+            if not target_session or session_identity.session_id != target_session:
+                raise PermissionError("working memory turn mirroring session mismatch")
+            if session_identity.tenant_id != tenant_id:
+                raise PermissionError("working memory turn mirroring tenant mismatch")
+
+            turn_created = datetime.now(UTC)
+            if idempotent:
+                active_working = self.engine.list_working(tenant_id, target_session, as_of=turn_created)
+                matching = [
+                    it for it in active_working
+                    if cid in it.evidence_ids and it.kind == "conversation_turn"
+                    and getattr(it, "status", "active") == "active"
+                ]
+                if matching:
+                    working_item_id = matching[0].item_id
+
+            if working_item_id is None:
+                working_item = WorkingMemoryItem(
+                    item_id=new_id(),
+                    tenant_id=tenant_id,
+                    session_id=target_session,
+                    user_id=user_id,
+                    agent_id=session_identity.agent_id or actor,
+                    kind="conversation_turn",
+                    task_id=str((metadata or {}).get("task_id", "conversation")),
+                    content=content,
+                    created_at=turn_created,
+                    expires_at=turn_created + timedelta(seconds=3600),
+                    evidence_ids=[cid],
+                    trust_tier=trust_tier,
+                    access_policy={"tenant": tenant_id},
+                    metadata={"branch": branch, "actor": actor, "source_type": source_type},
+                    salience=0.5,
+                )
+                self.engine.put_working(working_item)
+                working_item_id = working_item.item_id
+
+        return {
+            "cid": cid,
+            "branch": branch,
+            "created": created,
+            "idempotent": idempotent,
+            "working_item_id": working_item_id,
+            "memory_formation": formation,
+        }
+
+    def _capture_evidence(
+        self,
+        evidence: Evidence,
+        branch: str,
+        session_id: str | None,
+        session_identity: SessionIdentity | None,
+    ) -> tuple[str, bool, bool, Any]:
+        """Store a built Evidence and run memory formation, as `capture` does after its checks.
+
+        Separate so an offline replay can store a pre-dated Evidence through the same path."""
+        tenant_id, user_id, actor = evidence.tenant_id, evidence.user_id, evidence.actor
+        source_type, content = evidence.source_type, evidence.content
         # `append_evidence` returns a cid even when it stores nothing. An
         # erased-replay block and a self-generation budget deferral both hand
         # back the expected cid and leave no live row; `get_evidence` hides
@@ -1411,57 +1478,7 @@ class MemoryTools:
                 agent_id=session_identity.agent_id if session_identity else "codex",
                 session_id=session_id,
             )
-
-        working_item_id: str | None = None
-        if mirror_turn:
-            if not isinstance(session_identity, SessionIdentity):
-                raise PermissionError("working memory turn mirroring requires verified session identity")
-            target_session = session_id or session_identity.session_id
-            if not target_session or session_identity.session_id != target_session:
-                raise PermissionError("working memory turn mirroring session mismatch")
-            if session_identity.tenant_id != tenant_id:
-                raise PermissionError("working memory turn mirroring tenant mismatch")
-
-            turn_created = datetime.now(UTC)
-            if idempotent:
-                active_working = self.engine.list_working(tenant_id, target_session, as_of=turn_created)
-                matching = [
-                    it for it in active_working
-                    if cid in it.evidence_ids and it.kind == "conversation_turn"
-                    and getattr(it, "status", "active") == "active"
-                ]
-                if matching:
-                    working_item_id = matching[0].item_id
-
-            if working_item_id is None:
-                working_item = WorkingMemoryItem(
-                    item_id=new_id(),
-                    tenant_id=tenant_id,
-                    session_id=target_session,
-                    user_id=user_id,
-                    agent_id=session_identity.agent_id or actor,
-                    kind="conversation_turn",
-                    task_id=str((metadata or {}).get("task_id", "conversation")),
-                    content=content,
-                    created_at=turn_created,
-                    expires_at=turn_created + timedelta(seconds=3600),
-                    evidence_ids=[cid],
-                    trust_tier=trust_tier,
-                    access_policy={"tenant": tenant_id},
-                    metadata={"branch": branch, "actor": actor, "source_type": source_type},
-                    salience=0.5,
-                )
-                self.engine.put_working(working_item)
-                working_item_id = working_item.item_id
-
-        return {
-            "cid": cid,
-            "branch": branch,
-            "created": created,
-            "idempotent": idempotent,
-            "working_item_id": working_item_id,
-            "memory_formation": formation,
-        }
+        return cid, created, idempotent, formation
 
     def ingest(
         self,
