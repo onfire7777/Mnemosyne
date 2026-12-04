@@ -35,6 +35,7 @@ import re
 import sys
 import urllib.request
 
+from mnemosyne.answering import locate_quote
 from mnemosyne.network_safety import safe_urlopen, validate_fetch_url
 from mnemosyne.providers.grounded_protocol import (
     DECODING_OPTIONS,
@@ -289,6 +290,7 @@ def grounded_reader(request: dict) -> dict:
     claims = parsed["claims"]
     if not isinstance(claims, list) or len(claims) > 20:
         raise ValueError("model returned invalid grounded-reader claims")
+    kept = []
     for row in claims:
         if not isinstance(row, dict) or set(row) != {"spans"}:
             raise ValueError("model returned invalid claim schema")
@@ -296,8 +298,14 @@ def grounded_reader(request: dict) -> dict:
         if not isinstance(spans, list) or not spans or len(spans) > 3:
             raise ValueError("model returned invalid claim spans")
         for item in spans:
-            if not isinstance(item, dict) or set(item) != {"cid", "quote"} or item["cid"] not in cids or not isinstance(item["quote"], str) or not item["quote"] or len(item["quote"]) > 2_000 or item["quote"] not in content_by_cid[item["cid"]]:
+            if not isinstance(item, dict) or set(item) != {"cid", "quote"} or item["cid"] not in cids or not isinstance(item["quote"], str) or not item["quote"] or len(item["quote"]) > 2_000:
                 raise ValueError("model returned invalid exact quote")
+        # A claim whose quote cannot be placed is dropped; Mnemosyne revalidates the rest.
+        if all(locate_quote(content_by_cid[item["cid"]], item["quote"]) is not None for item in spans):
+            kept.append(row)
+    if claims and not kept:
+        raise ValueError("model returned invalid exact quote")
+    claims = kept
     if _model_content_digest() != model_content_digest:
         raise ValueError("configured Ollama model changed during generation")
     return {

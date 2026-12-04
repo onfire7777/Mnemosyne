@@ -425,10 +425,10 @@ def test_reauthorization_detects_access_drift_without_disclosing_reason(monkeypa
     original = engine.export_tenant_filtered
     calls = 0
 
-    def drifting(tenant_id: str, context: dict[str, object]) -> dict[str, object]:
+    def drifting(tenant_id: str, context: dict[str, object], ids: set[str] | None = None) -> dict[str, object]:
         nonlocal calls
         calls += 1
-        value = original(tenant_id, context)
+        value = original(tenant_id, context, ids)
         if calls > 1:
             value["evidence"] = []
         return value
@@ -615,10 +615,10 @@ def test_synthesis_reader_abstains_with_replayed_evidence_on_drift_or_failure(
     original = engine.export_tenant_filtered
     calls = 0
 
-    def drifting(tenant_id: str, context: dict[str, object]) -> dict[str, object]:
+    def drifting(tenant_id: str, context: dict[str, object], ids: set[str] | None = None) -> dict[str, object]:
         nonlocal calls
         calls += 1
-        value = original(tenant_id, context)
+        value = original(tenant_id, context, ids)
         if calls > 1:
             value["evidence"] = []
         return value
@@ -779,7 +779,7 @@ def test_two_hop_access_swap_with_same_union_fails_per_hop_replay() -> None:
             hit = Hit(cid, "evidence", "tenant-a", "main", cid, 1.0, "lexical", [cid])
             return RetrievalResult(query, [hit], 1.0, False, None, 10, 1, {})
 
-        def export_tenant_filtered(self, _tenant: str, _context: dict[str, object]) -> dict[str, object]:
+        def export_tenant_filtered(self, _tenant: str, _context: dict[str, object], _ids: set[str] | None = None) -> dict[str, object]:
             return {
                 "evidence": [
                     {

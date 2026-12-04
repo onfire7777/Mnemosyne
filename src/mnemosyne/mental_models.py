@@ -282,9 +282,11 @@ def _question_clock(question: str, context: AnswerReadContext) -> str | None:
     if re.search(r"\b(today|tonight|yesterday|tomorrow|this week|last week)\b", question, re.I):
         return now.astimezone().date().isoformat()
     if re.search(r"\b(now|currently|last \d+ (?:hours?|minutes?))\b", question, re.I):
-        if context.as_of is None:
+        if context.as_of is not None:
+            return now.isoformat()
+        if re.search(r"\blast \d+ (?:hours?|minutes?)\b", question, re.I):
             raise ValueError("moving-window mental model questions require an explicit as_of")
-        return now.isoformat()
+        # Present-status questions stay current through dependency and source-change staleness.
     return None
 
 
@@ -867,6 +869,10 @@ class MentalModelService:
                 ready, stale = False, True
         payload = record.get("answer") if ready else {}
         refresh_error = record.get("refresh_error")
+        revisions = record.get("revisions")
+        refreshed_at = next((entry.get("at") for entry in reversed(revisions if isinstance(revisions, list) else [])
+                             if isinstance(entry, dict) and entry.get("event") == "refresh"
+                             and entry.get("status") in ("ready", "abstained")), None)
         return {
             "model_id": record["model_id"], "name": record["name"], "question": record["question"],
             "version": record["version"], "created_at": record["created_at"], "updated_at": record["updated_at"],
@@ -875,6 +881,7 @@ class MentalModelService:
             "source_evidence_cids": list(record.get("source_evidence_cids", [])) if ready else [],
             "reader": _reader_disclosure(payload.get("reader", {})),
             "refresh_schedule": public_schedule(record),
+            "refreshed_at": refreshed_at if isinstance(refreshed_at, str) else None,
             "refresh_error": refresh_error if isinstance(refresh_error, str) and refresh_error in {
                 "source_changed_during_refresh", "provider_or_source_unavailable", "refresh_abstained"} else None,
         }
@@ -920,6 +927,33 @@ class MentalModelService:
                 else:
                     snapshot = self._snapshot(context)
             return [self._view(record, context, snapshot) for record in records]
+
+    def deliverable(self, context: AnswerReadContext) -> list[dict[str, Any]]:
+        """Ready, fresh models of the caller's owner, for read-only delivery.
+
+        Models are saved under writer roles, so a reader's exact scope never matches.
+        Freshness and citation validity are judged under each model's own saved scope
+        (and its own snapshot cache key); the caller must still check every cited
+        source under its own context before showing a model.
+        """
+        caller_as_of = _scope(context).get("as_of")
+        result = []
+        with self._lock():
+            for record in self.engine.list_mental_model_records(context.tenant_id, context.branch):
+                scope = record.get("scope")
+                if (record.get("owner_id") != context.user_id or record.get("status") != "ready"
+                        or not isinstance(scope, dict) or scope.get("as_of") != caller_as_of):
+                    continue
+                try:
+                    own = self._context_from_record(record)
+                    if _scope(own) != scope:
+                        continue  # remapped legacy scope
+                    view = self._view(record, own)
+                except Exception:
+                    continue
+                if view["status"] == "ready" and not view["stale"]:
+                    result.append(view)
+        return result
 
     def history(self, context: AnswerReadContext, model_id: str) -> list[dict[str, Any]]:
         # History deliberately contains no old answers, question text or source excerpts.
