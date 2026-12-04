@@ -1078,12 +1078,16 @@ def build_sdk_server(**kwargs: Any) -> Any:
     """Build an official MCP SDK server around the Mnemosyne tool facade."""
 
     try:
+        import anyio
         import mcp_types as types
         from mcp.server.lowlevel import Server
     except ImportError as exc:  # pragma: no cover - exercised when optional extra is absent.
         raise RuntimeError("Official MCP SDK mode requires `mnemosyne-memory[mcp]`.") from exc
 
     facade = MnemosyneMcpServer(**kwargs)
+    # Facade work runs off the event loop (health, OAuth and pings stay live) but one call at a
+    # time, as the stdlib transport's facade_lock does: the stateful facade is not thread-safe.
+    limiter = anyio.CapacityLimiter(1)
     try:
         tool_specs = facade.tool_specs
         schemas_by_name = {item["name"]: item["inputSchema"] for item in tool_specs}
@@ -1130,7 +1134,7 @@ def build_sdk_server(**kwargs: Any) -> Any:
             except ValueError as exc:
                 return _sdk_tool_error(types, str(exc))
             try:
-                return facade.call_tool(name, raw_arguments)
+                return await anyio.to_thread.run_sync(facade.call_tool, name, raw_arguments, limiter=limiter)
             except Exception as exc:  # noqa: BLE001 - SDK tool calls report failures as tool results.
                 return _sdk_tool_error(types, str(exc))
 
@@ -1146,24 +1150,28 @@ def build_sdk_server(**kwargs: Any) -> Any:
                 return tools._skills()
 
         async def list_prompts(_ctx: Any, _params: Any) -> Any:
+            found = await anyio.to_thread.run_sync(lambda: skills().search("")["skills"], limiter=limiter)
             return types.ListPromptsResult(prompts=[types.Prompt(name=s["name"], description=s["applicability"] or None)
-                                                    for s in skills().search("")["skills"]])
+                                                    for s in found])
 
         async def get_prompt(_ctx: Any, params: Any) -> Any:
             # shortcut: the first 20000 characters; a longer document is read on with skill_get.
-            got = skills().get(params.name, section="document", limit=20000)
+            got = await anyio.to_thread.run_sync(
+                lambda: skills().get(params.name, section="document", limit=20000), limiter=limiter)
             return types.GetPromptResult(description=f"The skill {got['name']}", messages=[types.PromptMessage(
                 role="user", content=types.TextContent(type="text", text=got["text"]))])
 
         async def list_resources(_ctx: Any, _params: Any) -> Any:
-            store = skills()
-            return types.ListResourcesResult(resources=[
-                types.Resource(uri=f"skill://{s['skill_id']}/{f}", name=f"{s['name']}/{f}")
-                for s in store.search("")["skills"] for f in store.files(s["skill_id"])])
+            def listed() -> list[Any]:
+                store = skills()
+                return [types.Resource(uri=f"skill://{s['skill_id']}/{f}", name=f"{s['name']}/{f}")
+                        for s in store.search("")["skills"] for f in store.files(s["skill_id"])]
+            return types.ListResourcesResult(resources=await anyio.to_thread.run_sync(listed, limiter=limiter))
 
         async def read_resource(_ctx: Any, params: Any) -> Any:
             skill_id, _, path = str(params.uri).removeprefix("skill://").partition("/")
-            got = skills().get(skill_id, attachment=path, limit=20000)
+            got = await anyio.to_thread.run_sync(
+                lambda: skills().get(skill_id, attachment=path, limit=20000), limiter=limiter)
             return types.ReadResourceResult(contents=[types.TextResourceContents(
                 uri=str(params.uri), text=got["text"], mime_type="text/plain")])
 
@@ -1173,6 +1181,7 @@ def build_sdk_server(**kwargs: Any) -> Any:
                         on_list_resources=list_resources, on_read_resource=read_resource)
         server.mnemosyne_call_tool = call_tool  # the dispatch itself, for in-process callers and tests
         server.mnemosyne_mcp_facade = facade
+        server.mnemosyne_limiter = limiter
     except BaseException:
         # Release without masking the construction error.
         with suppress(Exception):

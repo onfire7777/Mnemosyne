@@ -38,12 +38,16 @@ def build_owner_sdk_server(
     **facade_kwargs: Any,
 ) -> Any:
     """Use a local profile or a verified HTTP principal to supply all authority fields."""
+    import anyio
     import mcp_types as types
     from mcp.server.lowlevel import Server
 
     from mnemosyne.buildinfo import build_version
 
     facade = MnemosyneMcpServer(fresh_local_embeddings=True, lean_reads_default=True, **facade_kwargs)
+    # Facade work runs off the event loop so health, OAuth and other clients stay live, one call at
+    # a time: the stateful facade is not thread-safe.
+    limiter = anyio.CapacityLimiter(1)
     try:
         if facade.auth_token or facade.require_session or facade.production_profile:
             raise ValueError(
@@ -131,7 +135,8 @@ def build_owner_sdk_server(
         async def call_tool(ctx: Any, params: Any) -> Any:
             name = params.name
             args = dict(params.arguments or {})
-            try:
+
+            def dispatch() -> Any:
                 _validate_tool_arguments(name, args, schemas)
                 identity = identity_provider(ctx, name)
                 if name == "fetch":
@@ -181,6 +186,9 @@ def build_owner_sdk_server(
                             )
                     response = {"results": results}
                 return types.CallToolResult.model_validate(_tool_result(response))
+
+            try:
+                return await anyio.to_thread.run_sync(dispatch, limiter=limiter)
             except PermissionError as exc:
                 meta = None
                 if oauth_metadata_url:
@@ -211,6 +219,7 @@ def build_owner_sdk_server(
         )
         server.mnemosyne_mcp_facade = facade
         server.mnemosyne_call_tool = call_tool
+        server.mnemosyne_limiter = limiter
         if resource_url:
             server.mnemosyne_fetch_source = fetch_source
         return server

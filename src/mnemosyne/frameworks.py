@@ -2581,7 +2581,7 @@ class AutoMemorySession:
                 user_text, assistant_text, tool_events=tool_events,
                 receipt_ids=[receipt] if receipt else [],
                 source_cids=([cid_user] if user_stored else []) + ([cid_asst] if assistant_stored else []),
-                used_skills=used_skills, used_lessons=used_lessons,
+                used_skills=used_skills, used_lessons=used_lessons, agent_id=self.agent_id,
                 feedback=lambda episode_id: self._learning_tools._capture_learning_user_feedback(
                     self.learning_runtime, self.tenant_id, self.user_id, self.session_id,
                     user_text, episode_id, self.role, 1))
