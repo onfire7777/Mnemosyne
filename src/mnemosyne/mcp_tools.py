@@ -4989,7 +4989,10 @@ class MemoryTools:
             except Exception:  # noqa: BLE001 - the next skill call tries again
                 continue
             skills.passages_read(row["skill_id"], row["revision"], cids)
+            # a book's passages are its source custody; ingesting units twice duplicates every hit
+            skills.sources_read(row["skill_id"], row["revision"], cids)
             self._forget_older_skill_memory(skills, row, where, "passages")
+            self._forget_older_skill_memory(skills, row, where, "source_cids")
         for row in skills.unremembered():
             where = json.loads(row["memory"])
             try:

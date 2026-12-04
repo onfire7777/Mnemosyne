@@ -184,3 +184,31 @@ def test_procedure_search_ranks_reworded_queries():
     assert rank("alias drift") == ["Procedure for alias drift"]
     assert rank("quantum chromodynamics") == []
     assert len(rank("")) == 3 and len(rank("procedure", limit=1)) == 1
+
+
+def test_book_passages_are_ingested_once(tmp_path, monkeypatch):
+    import zipfile
+
+    from mnemosyne.mcp_server import MnemosyneMcpServer
+    from mnemosyne.skills import SkillStore
+
+    monkeypatch.setattr(SkillStore, "_convert", lambda self, s, r: None)  # the framework never comes
+    monkeypatch.delenv("MNEMOSYNE_SKILLS_DB", raising=False)
+    book = tmp_path / "Garden.epub"
+    with zipfile.ZipFile(book, "w") as z:
+        z.writestr("META-INF/container.xml", '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                   '<rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>')
+        z.writestr("OEBPS/content.opf", '<package xmlns="http://www.idpf.org/2007/opf"><manifest>'
+                   '<item id="a" href="one.xhtml"/><item id="b" href="two.xhtml"/></manifest>'
+                   '<spine><itemref idref="a"/><itemref idref="b"/></spine></package>')
+        z.writestr("OEBPS/one.xhtml", "<html><body><p>Let compost rest for six weeks.</p></body></html>")
+        z.writestr("OEBPS/two.xhtml", "<html><body><p>Water seedlings at dawn.</p></body></html>")
+    with MnemosyneMcpServer(store_path=tmp_path / "store.json") as server:
+        tools = server.tools
+        imported = tools.framework_import(str(book), tenant_id="t", user_id="u")
+        tools.framework_status(imported["skill_id"])
+        rows = [r for r in tools.engine.export_tenant("t")["evidence"]
+                if "compost" in r.get("content", "") and not r.get("retired_at")]
+        assert [r["source_type"] for r in rows] == ["book-passage"]
+        memory = json.loads(tools.skill_store._skill(imported["skill_id"])["memory"])
+        assert memory["source_cids"] == memory["passages"] and len(memory["passages"]) >= 1

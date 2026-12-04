@@ -1853,10 +1853,10 @@ class SkillStore:
             )
 
     def unremembered_sources(self) -> list[dict[str, Any]]:
-        """Imported source units awaiting custody records in their owning tenant."""
+        """Imported source units awaiting custody records in their owning tenant (a book's are its passages)."""
         return self._rows(
             "SELECT * FROM skill_revisions WHERE memory IS NOT NULL "
-            "AND json_extract(memory, '$.source_cids') IS NULL"
+            "AND json_extract(memory, '$.source_cids') IS NULL AND json_extract(meta, '$.book') IS NULL"
         )
 
     def sources_read(self, skill_id: str, revision: int, cids: list[str]) -> None:
