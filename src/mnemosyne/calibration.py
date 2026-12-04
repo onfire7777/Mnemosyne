@@ -754,7 +754,8 @@ def calibrate_retrieval_decision_confidence(
     The value always means one thing: how well the returned evidence supports an
     answer. It is non-decreasing in ``evidence_quality`` and ``query_support_score``.
     - Supported queries (``query_support_score >= support_threshold``): scales with
-      ``evidence_quality``, excess query-term coverage and top-hit score strength.
+      ``evidence_quality``, excess query-term coverage and top-hit score strength,
+      compressed smoothly towards 0.95 instead of a flat clamp.
     - Low-support queries (``query_support_score < support_threshold``): the packet
       abstains, so confidence stays near zero (at most 0.05), matching the few-hit
       branch of ``_confidence`` and the other abstention caps.
@@ -770,7 +771,11 @@ def calibrate_retrieval_decision_confidence(
     support_excess = (qs - thresh) / max(1.0 - thresh, 0.01)
     # Smooth monotone scaling (replaces fixed 1.48x overconfidence multiplier)
     multiplier = 1.21 + 0.10 * support_excess + 0.04 * strength
-    return max(0.0, min(0.91, eq * multiplier))
+    raw = eq * multiplier
+    if raw <= 0.8:
+        return max(0.0, raw)
+    # Soft knee: identity below 0.8, then approaches 0.95 without a flat region.
+    return 0.8 + 0.15 * (1.0 - math.exp(-(raw - 0.8) / 0.15))
 
 
 def _is_neural_rerank_metadata(metadata: Mapping[str, Any] | None) -> bool:

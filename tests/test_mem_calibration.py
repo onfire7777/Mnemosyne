@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from eval.harness.metrics import discrimination_auroc
+from eval.harness.metrics import brier_skill_score, discrimination_auroc
 from mnemosyne.calibration import calibrate_retrieval_decision_confidence
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence, Hit
@@ -50,3 +50,27 @@ def test_auroc_separates_constant_from_discriminative_confidence() -> None:
     assert discrimination_auroc([0.9] * 5, labels) == 0.5
     assert discrimination_auroc([0.9, 0.8, 0.7, 0.1, 0.0], labels) == 1.0
     assert discrimination_auroc([0.5, 0.5], [True, True]) != discrimination_auroc([0.5, 0.5], [True, True])
+
+
+def test_supported_confidence_has_no_flat_region() -> None:
+    values = [calibrate_retrieval_decision_confidence(eq / 100, 1.0) for eq in range(50, 96, 5)]
+    assert all(a < b for a, b in zip(values, values[1:]))
+    assert max(values) < 0.95
+
+
+def test_brier_skill_rejects_constant_and_rewards_separation() -> None:
+    labels = [True, True, True, False, False]
+    assert abs(brier_skill_score([0.6] * 5, labels)) < 1e-12
+    assert brier_skill_score([0.9] * 5, labels) < 0
+    assert brier_skill_score([1.0, 1.0, 1.0, 0.0, 0.0], labels) == 1.0
+
+
+def test_explain_decision_score_mirrors_abstention() -> None:
+    engine = LocalMemoryEngine()
+    engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="doc",
+        content="The garden shed key hangs by the back door."))
+    for query in ("Where does the garden shed key hang?", "Which airline flew to the conference?"):
+        res = engine.retrieve(query, "t", record_access=False)
+        conf = res.explain["confidence"]
+        expected = 1.0 - res.confidence if res.abstained else res.confidence
+        assert conf["answer_score"] == res.confidence and conf["decision_score"] == expected

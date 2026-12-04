@@ -28,6 +28,10 @@ This deterministic name lookup is not a general multi-step reasoning engine.
 - Confidence uses evidence quality, trust, provenance, relative relevance and query
   support. Word overlap no longer forces a 96–100% confidence floor. These remain
   heuristic confidence scores, not a demonstrated probability of correctness.
+- `confidence` always means how well the returned evidence supports an answer. An
+  abstained packet carries a confidence below the abstention threshold (near zero
+  when query support is insufficient); `explain.confidence.decision_score` gives
+  the certainty of the answer-or-abstain decision itself.
 - Date parsing normalizes supported date/datetime values and rejects unsupported
   types instead of silently treating them as missing timestamps.
 

@@ -2168,6 +2168,7 @@ def _run_global_sensemaking(
         "confidence": {
             "score": confidence,
             "answer_score": confidence,
+            "decision_score": 1.0 - confidence if abstention_reason is not None else confidence,
             "prediction_set_size": prediction_set_size,
             "threshold": threshold,
             "source": "conformal" if calibration else "evidence_quality",
@@ -3870,6 +3871,7 @@ def run_retrieval_pipeline(
     confidence_explain = {
         "score": confidence,
         "answer_score": confidence,
+        "decision_score": 1.0 - confidence if abstained else confidence,
         "prediction_set_size": prediction_set_size,
         "threshold": threshold,
         "source": "conformal" if calibration else "evidence_quality",

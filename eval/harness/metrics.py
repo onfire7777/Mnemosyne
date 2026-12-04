@@ -208,6 +208,23 @@ def discrimination_auroc(confidences: Sequence[float], labels: Sequence[bool]) -
     return wins / (len(pos) * len(neg))
 
 
+def brier_skill_score(confidences: Sequence[float], labels: Sequence[bool]) -> float:
+    """Brier skill against the base-rate constant: > 0 only if confidence beats that constant.
+
+    NaN when the labels have a single class (the constant is then perfect).
+    """
+    assert len(confidences) == len(labels), "confidence/label length mismatch"
+    n = len(labels)
+    if n == 0:
+        return float("nan")
+    base = sum(1 for y in labels if y) / n
+    reference = base * (1.0 - base)
+    if reference == 0.0:
+        return float("nan")
+    brier = sum((c - (1.0 if y else 0.0)) ** 2 for c, y in zip(confidences, labels)) / n
+    return 1.0 - brier / reference
+
+
 def bootstrap_auroc_interval(
     confidences: Sequence[float],
     labels: Sequence[bool],
