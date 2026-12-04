@@ -1539,7 +1539,8 @@ def test_mcp_server_initializes_lists_tools_and_calls_capture_search(tmp_path: P
     assert retire_schema["properties"]["strategy_id"]["type"] == "string"
     assert "role" not in retire_schema["required"]
     supersede_schema = tools_by_name["supersede"]["inputSchema"]
-    assert supersede_schema["properties"]["new"]["type"] == "object"
+    # new is optional since supersede also takes content for a memory source.
+    assert {"type": "object", "additionalProperties": True} in supersede_schema["properties"]["new"]["anyOf"]
     assert "branch" not in supersede_schema["required"]
     assert capture["result"]["isError"] is False
     assert search["result"]["isError"] is False

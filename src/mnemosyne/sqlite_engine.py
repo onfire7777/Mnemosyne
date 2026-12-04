@@ -3304,6 +3304,32 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
             return True
 
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
+    ) -> bool:
+        """Close a live source's transaction time; its text stays readable as history."""
+        with self._source_operation(tenant_id, branch), self._lock:
+            conn = self._connect(tenant_id)
+            with self._source_write(conn):
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                ev = self._fetch_evidence(tenant_id, cid, branch)
+                if ev is None or ev.erased or ev.retired_at is not None:
+                    return False
+                conn.execute(
+                    "UPDATE evidence SET retired_at = ? WHERE tenant_id = ? AND branch = ? "
+                    "AND cid = ? AND erased = 0 AND retired_at IS NULL",
+                    (dt_to_json(utc_now()), tenant_id, branch, cid),
+                )
+                self._scrub_automatic_knowledge(conn, tenant_id, branch, {cid})
+                self._invalidate_mental_models(conn, tenant_id, branch)
+                self._audit_row(conn, tenant_id, actor, "retire_evidence", cid, {"branch": branch},
+                                source="evidence_revision", trust_tier=ev.trust_tier,
+                                capability_tags=ev.capability_tags)
+            self._passage_bm25_index = None
+            self._retrieval_result_cache_nonce = secrets.token_hex(16)
+            return True
+
     @contextmanager
     def embedding_transaction(self, tenant_id: str):
         """Commit an offline batch of embedding updates and its cache invalidation together."""

@@ -3271,6 +3271,8 @@ def cmd_supersede(args: argparse.Namespace) -> None:
             role=args.role,
             source_trust_tier=args.source_trust_tier,
             valid_from=args.valid_from,
+            content=args.content,
+            actor=args.actor,
         )
     )
 
@@ -3305,6 +3307,24 @@ def cmd_forget(args: argparse.Namespace) -> None:
             source_trust_tier=args.source_trust_tier,
             erasure_mode=args.erasure_mode,
             all_branches=args.all_branches,
+        )
+    )
+
+
+def cmd_forget_matching(args: argparse.Namespace) -> None:
+    tools = load_tools(args)
+    emit(
+        tools.forget_matching(
+            tenant_id=args.tenant,
+            query=args.query,
+            branch=args.branch,
+            dry_run=not args.confirm_token,
+            confirm_token=args.confirm_token,
+            user_id=args.user,
+            requested_by=args.requested_by,
+            role=args.role,
+            source_trust_tier=args.source_trust_tier,
+            erasure_mode=args.erasure_mode,
         )
     )
 
@@ -22200,12 +22220,14 @@ def build_parser() -> argparse.ArgumentParser:
     supersede.add_argument("--tenant", required=True)
     supersede.add_argument("--user", required=True)
     supersede.add_argument("--id", required=True)
-    supersede.add_argument("--new", required=True, help="JSON object containing object_value/object and optional assertion fields")
+    supersede.add_argument("--new", help="JSON object containing object_value/object and optional assertion fields")
     supersede.add_argument("--branch", default="main")
     supersede.add_argument("--confidence", type=float, default=0.95)
     supersede.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
     supersede.add_argument("--source-trust-tier", type=int, default=0)
     supersede.add_argument("--valid-from")
+    supersede.add_argument("--content", help="Corrected text replacing a memory source (evidence cid) instead of --new")
+    supersede.add_argument("--actor", help="Actor of the replacement source; defaults to the replaced source's actor")
     supersede.set_defaults(func=cmd_supersede)
 
     correct = sub.add_parser("correct")
@@ -22236,6 +22258,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Erase from every branch holding the cid (default); --no-all-branches erases on --branch only",
     )
     forget.set_defaults(func=cmd_forget)
+
+    forget_matching = sub.add_parser(
+        "forget-matching", help="Preview, then erase, every source stating a phrase (pass the preview's --confirm-token)"
+    )
+    forget_matching.add_argument("--tenant", required=True)
+    forget_matching.add_argument("--query", required=True)
+    forget_matching.add_argument("--confirm-token", help="Token from the dry run; without it nothing is erased")
+    forget_matching.add_argument("--user")
+    forget_matching.add_argument("--branch", default="main")
+    forget_matching.add_argument("--requested-by", default="user")
+    forget_matching.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])
+    forget_matching.add_argument("--source-trust-tier", type=int, default=0)
+    forget_matching.add_argument("--erasure-mode", default="tombstone_recompute", choices=["tombstone_recompute", "hard_delete_legal"])
+    forget_matching.set_defaults(func=cmd_forget_matching)
 
     export = sub.add_parser("export")
     export.add_argument("--tenant", required=True)

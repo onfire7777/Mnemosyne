@@ -80,14 +80,15 @@ def test_forget_by_hit_id_erases_its_source_evidence(tools, kind):
             tenant_id="t1", user_id="alice", category="domain", statement="Talk about Biscuit",
             source_evidence_cids=[cid])),
     }[kind]()
-    assert tools.get("t1", record)["kind"] == kind
-    result = tools.forget("t1", record)
+    # Preferences are owner-scoped (scope-isolation), so resolve the hit as its owner.
+    assert tools.get("t1", record, user_id="alice")["kind"] == kind
+    result = tools.forget("t1", record, user_id="alice")
     assert result["erased"] and result["resolved_from"] == {"kind": kind, "id": record}
     assert result["erased_cids"] == [cid]
     with pytest.raises(KeyError):
         tools.get("t1", cid)
     try:  # the derived row is retracted, or kept only as a scrubbed, expired tombstone
-        assert "Biscuit" not in str(tools.get("t1", record))
+        assert "Biscuit" not in str(tools.get("t1", record, user_id="alice"))
     except KeyError:
         pass
     assert tools.forget("t1", "no-such-memory")["erased"] is False

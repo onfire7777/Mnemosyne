@@ -20,6 +20,7 @@ from mnemosyne.security import SessionIdentity
 
 READ_SCOPE = "memory:read"
 WRITE_SCOPE = "memory:write"
+DELETE_SCOPE = "memory:delete"
 
 _FIELDS = {
     "capture": ("content", "actor"),
@@ -30,9 +31,18 @@ _FIELDS = {
     "list_memories": ("limit", "cursor"),
     "memory": ("command", "path", "view_range", "file_text", "old_str", "new_str",
                "insert_line", "insert_text", "old_path", "new_path"),
+    "supersede": ("id", "content", "actor"),  # object_value is added below
+    "forget": ("cid",),
 }
-_WRITE_TOOLS = frozenset({"capture", "memory"})
 _ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
+# memory checks write permission per command itself (view stays readable).
+_WRITE_TOOLS = frozenset({"capture", "memory", "supersede", "forget"})
+
+
+def _scopes(name: str) -> list[str]:
+    if name == "forget":
+        return [READ_SCOPE, DELETE_SCOPE]
+    return [READ_SCOPE, WRITE_SCOPE] if name in _WRITE_TOOLS else [READ_SCOPE]
 
 
 def build_owner_sdk_server(
@@ -74,16 +84,31 @@ def build_owner_sdk_server(
                 "additionalProperties": False,
             }
             description = spec["description"]
-            if name == "capture":
+            if "actor" in fields:
                 schema["properties"]["actor"] = {
                     "type": "string",
                     "enum": list(_ACTOR_TIERS),
                     "default": "assistant",
                     "description": "Use user for a fact the user supplied, assistant for an inference, or external for imported material.",
                 }
+            if name == "capture":
                 schema["required"] = ["content"]
                 description = (
                     "Save one durable memory for the connected owner with provenance."
+                )
+            if name == "supersede":
+                schema["properties"]["content"] = {"type": "string"}
+                schema["properties"]["object_value"] = {"type": "string"}
+                schema["required"] = ["id"]
+                description = (
+                    "Replace a saved memory that the user says is outdated or wrong; the old value stays in history "
+                    "and stops being recalled. For a memory cid pass corrected content. For an assertion id pass "
+                    "object_value, with actor user: only a correction the user stated replaces an assertion."
+                )
+            if name == "forget":
+                description = (
+                    "Erase one saved memory (a cid) and everything derived from it, on every branch. "
+                    "Call only when the user asks to forget it."
                 )
             tool = {
                 "name": name,
@@ -96,9 +121,7 @@ def build_owner_sdk_server(
                 },
             }
             if oauth_metadata_url:
-                scopes = (
-                    [READ_SCOPE, WRITE_SCOPE] if name in _WRITE_TOOLS else [READ_SCOPE]
-                )
+                scopes = _scopes(name)
                 tool["_meta"] = {
                     "securitySchemes": [{"type": "oauth2", "scopes": scopes}]
                 }
@@ -149,11 +172,12 @@ def build_owner_sdk_server(
                     return types.CallToolResult.model_validate(
                         _tool_result(fetch_source(identity, args["id"]))
                     )
-                if name == "capture":
+                if name in _WRITE_TOOLS and name != "memory":
                     if identity.role == "reader":
                         raise PermissionError(
-                            "Saving a memory requires write permission."
+                            "Changing memory requires write permission."
                         )
+                if "actor" in schemas[name]["properties"]:
                     actor = args.setdefault("actor", "assistant")
                     identity = replace(
                         identity,
@@ -161,12 +185,31 @@ def build_owner_sdk_server(
                             identity.source_trust_tier, _ACTOR_TIERS[actor]
                         ),
                     )
+                if name == "capture":
                     args.update(
                         source_type="chat",
                         source_identity=identity.agent_id,
                         session_id=identity.session_id,
                         metadata={"agent_id": identity.agent_id},
                     )
+                if name == "supersede":
+                    if ("content" in args) == ("object_value" in args):
+                        raise ValueError("Pass content for a memory cid or object_value for an assertion id.")
+                    if "object_value" in args:
+                        if args["actor"] != "user":
+                            raise PermissionError("Only a correction the user stated can replace an assertion.")
+                        args["new"] = {"object_value": args.pop("object_value")}
+                        del args["actor"]
+                        # A user-stated correction on the owner's connection carries correction authority.
+                        identity = replace(identity, source_trust_tier=0)
+                if name == "forget":
+                    record = facade.engine.get_evidence(identity.tenant_id, args["cid"])
+                    if record is None or record.user_id != identity.user_id:
+                        raise KeyError("Memory unavailable.")
+                    # Safe elevation: an explicit erasure of the owner's own memory on the owner's
+                    # connection; the audit event and erasure manifest name the requesting agent.
+                    identity = replace(identity, role="operator", source_trust_tier=0)
+                    args["requested_by"] = identity.agent_id
                 bound = facade._bind_session_identity(name, args, identity)
                 response = facade.call_tool(name, bound)
                 if name == "capture" and after_capture is not None:
@@ -198,11 +241,7 @@ def build_owner_sdk_server(
             except PermissionError as exc:
                 meta = None
                 if oauth_metadata_url:
-                    scopes = (
-                        f"{READ_SCOPE} {WRITE_SCOPE}"
-                        if name in _WRITE_TOOLS
-                        else READ_SCOPE
-                    )
+                    scopes = " ".join(_scopes(name))
                     challenge = f'Bearer error="insufficient_scope", resource_metadata="{oauth_metadata_url}", scope="{scopes}"'
                     meta = {"mcp/www_authenticate": [challenge]}
                 return types.CallToolResult(

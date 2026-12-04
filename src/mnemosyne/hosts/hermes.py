@@ -196,7 +196,6 @@ class HermesAdapter:
                 used_skills=self._used_skills.get(session, []),
                 session_identity=self._identity(session),
                 observation_id=f"hermes:{receipt}" if receipt else None,
-                agent_id="hermes",
             )
             self._pending.pop(session, None)
             self._used_skills.pop(session, None)

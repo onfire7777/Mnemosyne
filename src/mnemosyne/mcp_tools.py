@@ -17,6 +17,7 @@ and prospective-memory tools already refuse to act without one.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Callable
@@ -73,6 +74,13 @@ def _parse_prospective_datetime(value: str, *, field: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field} must be timezone-aware")
     return parsed
+
+
+#: Function words ignored when forget_matching tests whether a source states every query word.
+_ERASE_STOPWORDS = frozenset(
+    "a an the and or of to in on at for from with by about is are was were be been my our your "
+    "me i we you it its this that these those where when what which who how please forget erase".split()
+)
 
 
 def _parse_valid_from(value: str | None) -> datetime | None:
@@ -434,6 +442,11 @@ TOOL_SPEC: list[dict[str, Any]] = [
         "name": "forget",
         "description": "Use only when the user asks to erase a memory. Erase evidence content on EVERY branch holding the cid and propagate retraction or provenance trimming. Accepts an evidence cid, or the id of an assertion, relation or preference hit; a hit id erases the source memories it came from (other facts from the same source are retracted too). Reports branches_erased; pass all_branches=false to erase only the named branch.",
         "arguments": ["tenant_id", "cid"],
+    },
+    {
+        "name": "forget_matching",
+        "description": "Use when the user asks to forget a fact rather than one record. Dry run (default) lists every source stating the query phrase, including assistant restatements and hidden tiers, with a confirm_token; call again with dry_run=false and that token to erase them all through forget.",
+        "arguments": ["tenant_id", "query"],
     },
     {
         "name": "export",
@@ -1387,13 +1400,21 @@ class MemoryTools:
             sensitivity=int(evidence.sensitivity),
         )
         from mnemosyne.memory_formation import direct_user_clauses, restated_segment_id
-        if actor == "user" and direct_user_clauses(content, include_directives=True):
+        previous = self.engine.get_evidence(tenant_id, expected_cid, branch)
+        # Identical words from another person get that person's own source, never a reference to the first row;
+        # a user restating another writer's words must not collapse into that writer's lower-trust row.
+        if (actor == "user" and direct_user_clauses(content, include_directives=True)) or (
+            previous is not None and (previous.user_id != user_id or (actor == "user" and previous.actor != actor))
+        ):
             # Preserve a compatible legacy capture, but never deduplicate one
             # person's first-person statement into another person's source.
-            previous = self.engine.get_evidence(tenant_id, expected_cid, branch)
-            if previous is None or previous.user_id != user_id or previous.actor != actor:
+            if (previous is None or previous.user_id != user_id or previous.actor != actor
+                    or (session_id and previous.session_id != session_id)):
                 from mnemosyne.experience.receipts import digest
-                evidence.document_segment_id = "capture:" + digest([tenant_id, user_id, source_type])
+                # One row per session like the hook path, so a restatement keeps its own time and session.
+                evidence.document_segment_id = "capture:" + digest(
+                    [tenant_id, user_id, source_type, *([session_id] if session_id else [])]
+                )
                 evidence.document_segment_id = restated_segment_id(self.engine, evidence, branch)
                 expected_cid = evidence_cid(
                     evidence.content, tenant_id=tenant_id, user_id=user_id,
@@ -3186,13 +3207,22 @@ class MemoryTools:
         tenant_id: str,
         user_id: str,
         id: str,
-        new: dict[str, Any],
+        new: dict[str, Any] | None = None,
         branch: str = "main",
         confidence: float = 0.95,
         role: WriteRole = "agent",
         source_trust_tier: int = int(TrustTier.USER_AUTHORED),
         valid_from: str | None = None,
+        content: str | None = None,
+        actor: str | None = None,
+        session_identity: SessionIdentity | None = None,
     ) -> dict[str, Any]:
+        if content is not None:
+            return self._revise_evidence(
+                tenant_id, user_id, id, content, branch, role, source_trust_tier, actor, session_identity
+            )
+        if new is None:
+            raise ValueError("supersede requires new (an assertion value) or content (a memory source)")
         decision = self._authorize(
             "supersede",
             role=role,
@@ -3255,6 +3285,62 @@ class MemoryTools:
             "security": decision,
         }
 
+    def _revise_evidence(
+        self,
+        tenant_id: str,
+        user_id: str,
+        cid: str,
+        content: str,
+        branch: str,
+        role: WriteRole,
+        source_trust_tier: int,
+        actor: str | None,
+        session_identity: SessionIdentity | None,
+    ) -> dict[str, Any]:
+        """Replace a captured memory source with new text and retire the old one as history."""
+        decision = self._authorize(
+            "supersede", role=role, source_trust_tier=source_trust_tier, target_sink="evidence_revision"
+        )
+        _require_text(content, field="content")
+        if self.get(tenant_id, cid, branch=branch, user_id=user_id, role=role)["kind"] != "evidence":
+            raise ValueError("supersede content replaces a memory source; pass new to replace an assertion")
+        old = self.engine.get_evidence(tenant_id, cid, branch)
+        if old is None or old.retired_at is not None:
+            raise KeyError(f"memory source {cid!r} is not current")
+        if old.user_id != user_id:
+            raise PermissionError("replacement target belongs to another user")
+        # Poison guard: a weaker writer can never retire a more trusted (e.g. user-stated) memory.
+        if source_trust_tier > int(old.trust_tier):
+            raise PermissionError("a less trusted writer cannot replace this memory")
+        if content == old.content:
+            raise ValueError("replacement content is identical to the current memory")
+        captured = self.capture(
+            tenant_id,
+            user_id,
+            actor or old.actor,
+            old.source_type,
+            content,
+            branch=branch,
+            trust_tier=source_trust_tier,
+            source_identity=session_identity.agent_id if session_identity else old.source_identity,
+            session_id=session_identity.session_id if session_identity else None,
+            metadata={"replaces": cid},
+            session_identity=session_identity,
+        )
+        # An erased-replay block or a self-generation deferral stores nothing; keep the old row live then.
+        if not (captured["created"] or captured["idempotent"]):
+            raise ValueError("the replacement was not stored, so the current memory was kept")
+        self.engine.retire_evidence(tenant_id, cid, branch, actor=str(role))
+        return {
+            "id": captured["cid"],
+            "supersedes": cid,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "branch": branch,
+            "memory_formation": captured["memory_formation"],
+            "security": decision,
+        }
+
     def correct(
         self,
         tenant_id: str,
@@ -3275,6 +3361,21 @@ class MemoryTools:
             target_sink="belief_correction",
         )
         confidence = _require_unit_interval(confidence, field="confidence")
+        from mnemosyne.assertion_semantics import assertion_predicate_key
+
+        # Peers match on exact subject, so spell the owner and existing subjects the way extraction stored them.
+        if subject.strip().casefold() in {"user", "me", "i", "myself", "my", user_id.casefold()}:
+            subject = "user"
+        key = assertion_predicate_key(predicate)[0]
+        peers = [
+            row for row in self.engine.export_tenant(tenant_id).get("assertions", [])
+            if row.get("user_id") == user_id and row.get("branch", "main") == branch
+            and row.get("status") in {"active", "contested"}
+            and str(row.get("subject", "")).casefold() == subject.strip().casefold()
+            and assertion_predicate_key(str(row.get("predicate", "")))[0] == key
+        ]
+        if peers:
+            subject = str(peers[0]["subject"])
         assertion_id = self.engine.correct(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -3285,7 +3386,26 @@ class MemoryTools:
             branch=branch,
             confidence=confidence,
         )
-        return {"id": assertion_id, "branch": branch, "security": decision}
+        peer_ids = {str(row["id"]) for row in peers}
+        superseded_ids = sorted(
+            str(row["id"])
+            for row in (self.engine.export_tenant(tenant_id, peer_ids).get("assertions", []) if peer_ids else [])
+            if row.get("id") in peer_ids and row.get("branch", "main") == branch and row.get("status") == "superseded"
+        )
+        result = {
+            "id": assertion_id,
+            "branch": branch,
+            "security": decision,
+            "subject": subject,
+            "superseded_ids": superseded_ids,
+            "replaced": bool(superseded_ids),
+        }
+        if not superseded_ids:
+            result["hint"] = (
+                "no active value for this subject/predicate was replaced; "
+                "if an older value is still active, call supersede with its id"
+            )
+        return result
 
     def _branches_holding_evidence(self, tenant_id: str, cid: str, first: str) -> list[str]:
         """Every branch of ``tenant_id`` that still holds a live copy of ``cid``.
@@ -3334,8 +3454,11 @@ class MemoryTools:
         source_trust_tier: int = int(TrustTier.USER_AUTHORED),
         erasure_mode: str = "tombstone_recompute",
         all_branches: bool = True,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
-        """Erase an evidence cid, or the source evidence of an assertion, relation or preference hit id."""
+        """Erase an evidence cid, or the source evidence of an assertion, relation or preference hit id.
+
+        ``user_id`` names the owner when resolving a hit id: preferences are visible only to their owner."""
         args = (branch, requested_by, role, source_trust_tier, erasure_mode, all_branches)
         result = self._forget_cid(tenant_id, cid, *args)
         if result.get("erased") or result.get("reason") != "evidence_not_found":
@@ -3344,7 +3467,7 @@ class MemoryTools:
         # delete by hit id is not a quiet no-op. An unknown or already-erased id keeps
         # its not-erased report (retries of a finished erasure rely on it).
         try:
-            found = self.get(tenant_id, cid, role=role)
+            found = self.get(tenant_id, cid, role=role, user_id=user_id)
         except KeyError:
             return result
         cids = [c for c in found["record"].get("source_evidence_cids") or [] if c]
@@ -3476,6 +3599,78 @@ class MemoryTools:
         result["branch_results"] = per_branch
         result["security"] = decision
         return result
+
+    def forget_matching(
+        self,
+        tenant_id: str,
+        query: str,
+        branch: str = "main",
+        dry_run: bool = True,
+        confirm_token: str | None = None,
+        user_id: str | None = None,
+        requested_by: str = "user",
+        role: WriteRole = "operator",
+        source_trust_tier: int = int(TrustTier.USER_AUTHORED),
+        erasure_mode: str = "tombstone_recompute",
+    ) -> dict[str, Any]:
+        """Erase every live source that states ``query``, including assistant restatements.
+
+        A dry run (the default) lists the matches at every trust tier and actor, on every
+        branch, and returns a confirm_token; erasure needs that token and refuses a stale one.
+        Each match goes through :meth:`forget`, so the derived-row cascade is unchanged.
+        """
+        decision = self._authorize("forget", role=role, source_trust_tier=source_trust_tier, destructive=True)
+        tokens = {token for token in tokenize(query) if token not in _ERASE_STOPWORDS}
+        if not tokens:
+            raise ValueError("forget_matching needs a query with at least one content word")
+        phrase = " ".join(query.casefold().split())
+        matches = [
+            row for row in self.engine.export_tenant(tenant_id).get("evidence", [])
+            if not row.get("erased") and isinstance(row.get("content"), str)
+            and (user_id is None or row.get("user_id") == user_id)
+            and (phrase in " ".join(row["content"].casefold().split()) or tokens <= set(tokenize(row["content"])))
+        ]
+        cids = sorted({row["cid"] for row in matches})
+        token = hashlib.sha256("\n".join(cids).encode()).hexdigest()
+        if dry_run:
+            return {
+                "count": len(cids),
+                "matches": [
+                    {
+                        "cid": row["cid"],
+                        "actor": row.get("actor"),
+                        "trust_tier": row.get("trust_tier"),
+                        "branch": row.get("branch", "main"),
+                        "snippet": " ".join(row["content"].split())[:160],
+                    }
+                    for row in matches
+                ],
+                "confirm_token": token,
+                "security": decision,
+            }
+        if confirm_token != token:
+            raise ValueError("preview_stale: the matching memories changed; run a dry run again")
+        erased: list[str] = []
+        refused: list[dict[str, Any]] = []
+        still_holding: dict[str, list[str]] = {}
+        for cid in cids:
+            outcome = self.forget(
+                tenant_id, cid, branch=branch, requested_by=requested_by, role=role,
+                source_trust_tier=source_trust_tier, erasure_mode=erasure_mode,
+            )
+            if outcome.get("erased"):
+                erased.append(cid)
+            else:
+                refused.append({"cid": cid, "reason": outcome.get("reason") or outcome.get("status")})
+            if outcome.get("branches_still_holding"):
+                still_holding[cid] = outcome["branches_still_holding"]
+        return {
+            "count": len(cids),
+            "erased": erased,
+            "refused": refused,
+            "branches_still_holding": still_holding,
+            "security": decision,
+        }
 
     def export(
         self,
