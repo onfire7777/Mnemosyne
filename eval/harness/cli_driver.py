@@ -477,8 +477,9 @@ class MnemoCLI:
             args += ["--tenant", tenant]
         return self.run("merge", *args, check=check)
 
-    def export(self, tenant: str) -> dict[str, Any]:
-        return self.run("export", "--tenant", tenant).json
+    def export(self, tenant: str, *, user: str | None = None) -> dict[str, Any]:
+        # Captures are owner-scoped: export as the person they were captured for.
+        return self.run("export", "--tenant", tenant, *(["--user", user] if user else [])).json
 
     def graph_as_of(
         self,

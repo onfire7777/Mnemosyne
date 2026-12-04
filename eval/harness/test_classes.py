@@ -64,7 +64,7 @@ def _fresh_cli(global_flags: list[str] | None = None) -> MnemoCLI:
 
 
 def _active_assertion_ids(cli: MnemoCLI, tenant: str, *, predicate: str | None = None, obj: str | None = None) -> list[str]:
-    export = cli.export(tenant)
+    export = cli.export(tenant, user="u1")
     out = []
     for a in export.get("assertions", []):
         if a.get("status") != "active":
@@ -94,13 +94,13 @@ def test_rollback_crossing_supersession(global_flags: list[str] | None = None) -
     # Create supersession edge on main: Paris -> Berlin
     cli.supersede(tenant, "u1", active[0], {"object": "Berlin"}, role="operator", source_trust_tier=0)
     main_before = sorted(
-        (a["object"], a["status"]) for a in cli.export(tenant)["assertions"] if a.get("branch") == "main"
+        (a["object"], a["status"]) for a in cli.export(tenant, user="u1")["assertions"] if a.get("branch") == "main"
     )
     # Branch a scratch from main, then supersede ACROSS the edge: Berlin -> Tokyo on branch
     cli.branch("spec1", from_branch="main", kind="scratch", tenant=tenant, role="operator", source_trust_tier=0)
     berlin = [
         a["id"]
-        for a in cli.export(tenant)["assertions"]
+        for a in cli.export(tenant, user="u1")["assertions"]
         if a.get("status") == "active" and a.get("object") == "Berlin" and a.get("branch") == "main"
     ]
     cli.supersede(tenant, "u1", berlin[0], {"object": "Tokyo"}, branch="spec1", role="operator", source_trust_tier=0, check=False)
@@ -109,9 +109,9 @@ def test_rollback_crossing_supersession(global_flags: list[str] | None = None) -
     # Roll back = discard the branch
     discard = cli.discard("spec1", tenant=tenant, role="operator", source_trust_tier=0).json or {}
     main_after = sorted(
-        (a["object"], a["status"]) for a in cli.export(tenant)["assertions"] if a.get("branch") == "main"
+        (a["object"], a["status"]) for a in cli.export(tenant, user="u1")["assertions"] if a.get("branch") == "main"
     )
-    tokyo_gone_from_main = all(a.get("object") != "Tokyo" for a in cli.export(tenant)["assertions"] if a.get("branch") == "main")
+    tokyo_gone_from_main = all(a.get("object") != "Tokyo" for a in cli.export(tenant, user="u1")["assertions"] if a.get("branch") == "main")
     passed = (
         branch_has_tokyo
         and discard.get("discarded") == "spec1"
