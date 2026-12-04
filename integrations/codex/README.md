@@ -61,6 +61,14 @@ report application. Tool events that arrive during session-lock contention are
 durably spooled and remain tied to their original turn. Timeout diagnostics
 include sanitized session/turn identity and the last completed host stage.
 
+The stdio MCP server lists a compact agent surface (search, deep_search, get,
+capture, correct, supersede, forget, reflect, explain, intentions and
+profile_record_explicit) with session-bound fields left out, and answers
+`search`/`deep_search` lean unless a call passes `lean=false`. Every other tool
+stays callable by name; set `MNEMOSYNE_MCP_TOOL_PROFILE=full` to list them all.
+A `capture` or `ingest` without a trust argument whose actor is not `user` is
+stored at the authenticated-agent tier rather than as the user's own word.
+
 Completed authenticated turns mirror their existing direct-user sources into session working memory with the original one-hour expiry and stable IDs.
 
 `worker.py` recovers completed turns, advances source-grounded learning reviews,

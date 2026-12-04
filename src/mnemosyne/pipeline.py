@@ -565,6 +565,24 @@ LEAN_HIT_DIAGNOSTIC_KEYS = (
     "activation",
     "privacy",
     "lifecycle",
+    # Ranking and storage internals: the hit's own trust_tier and sensitivity
+    # already carry its least-trusted source.
+    "reranker",
+    "rerank_is_neural",
+    "rerank_score",
+    "dense_score",
+    "stored_embedding_used",
+    "stored_media_embedding",
+    "embedding_partition",
+    "standing_rank_multiplier",
+    "created_at_source",
+    "multi_granularity",
+    "content_pointer",
+    "modality",
+    "access_count",
+    "last_accessed",
+    "graph_lifted_from_relation",
+    "source_evidence_security",
 )
 
 _LEADING_STAMP_RE = re.compile(
@@ -1858,11 +1876,17 @@ def lean_retrieval_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(hit, Mapping):
             hits.append(hit)
             continue
-        trimmed = dict(hit)
+        # tenant_id and branch only echo the request.
+        trimmed = {key: value for key, value in hit.items() if key not in {"tenant_id", "branch"}}
+        if isinstance(trimmed.get("score"), float):
+            trimmed["score"] = round(trimmed["score"], 3)
         metadata = hit.get("metadata")
         if isinstance(metadata, Mapping):
             trimmed["metadata"] = {
-                key: value for key, value in metadata.items() if key not in LEAN_HIT_DIAGNOSTIC_KEYS
+                key: value
+                for key, value in metadata.items()
+                if key not in LEAN_HIT_DIAGNOSTIC_KEYS
+                and not (key == "source_evidence_cids" and value == hit.get("provenance"))
             }
         hits.append(trimmed)
     lean["hits"] = hits

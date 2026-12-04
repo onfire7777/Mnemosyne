@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import quote
 
 from mnemosyne.mcp_server import (
+    MCP_INSTRUCTIONS,
     MnemosyneMcpServer,
     _tool_result,
     _validate_tool_arguments,
@@ -41,7 +42,7 @@ def build_owner_sdk_server(
 
     from mnemosyne.buildinfo import build_version
 
-    facade = MnemosyneMcpServer(fresh_local_embeddings=True, **facade_kwargs)
+    facade = MnemosyneMcpServer(fresh_local_embeddings=True, lean_reads_default=True, **facade_kwargs)
     try:
         if facade.auth_token or facade.require_session or facade.production_profile:
             raise ValueError(
@@ -200,6 +201,7 @@ def build_owner_sdk_server(
         server = Server(
             "mnemosyne-memory",
             version=build_version(),
+            instructions=MCP_INSTRUCTIONS,
             on_list_tools=list_tools,
             on_call_tool=call_tool,
         )

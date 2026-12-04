@@ -9561,12 +9561,13 @@ def cmd_profile_retire_support_strategy(args: argparse.Namespace) -> None:
 
 def cmd_graph_neighbors(args: argparse.Namespace) -> None:
     tools = load_tools(args)
-    emit(tools.graph_neighbors(args.tenant, args.seed, branch=args.branch, k=args.k))
+    emit(tools.graph_neighbors(args.tenant, args.seed, branch=args.branch, k=args.k, **_read_context_kwargs(args)))
 
 
 def cmd_graph_query(args: argparse.Namespace) -> None:
     tools = load_tools(args)
-    emit(tools.graph_query(args.tenant, args.seed, branch=args.branch, hops=args.hops, k=args.k))
+    emit(tools.graph_query(args.tenant, args.seed, branch=args.branch, hops=args.hops, k=args.k,
+                           **_read_context_kwargs(args)))
 
 
 def cmd_graph_timeline(args: argparse.Namespace) -> None:
@@ -22621,6 +22622,7 @@ def build_parser() -> argparse.ArgumentParser:
     graph_neighbors.add_argument("--seed", action="append", required=True)
     graph_neighbors.add_argument("--branch", default="main")
     graph_neighbors.add_argument("-k", type=int, default=8)
+    _add_read_context_args(graph_neighbors)
     graph_neighbors.set_defaults(func=cmd_graph_neighbors)
 
     graph_query = sub.add_parser("graph-query")
@@ -22629,6 +22631,7 @@ def build_parser() -> argparse.ArgumentParser:
     graph_query.add_argument("--branch", default="main")
     graph_query.add_argument("--hops", type=int, default=1)
     graph_query.add_argument("-k", type=int, default=8)
+    _add_read_context_args(graph_query)
     graph_query.set_defaults(func=cmd_graph_query)
 
     graph_timeline = sub.add_parser("graph-timeline")
