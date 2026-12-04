@@ -329,6 +329,10 @@ def _corrected_revisions(state: dict) -> list[dict]:
     return proposals
 
 
+def _idle_archived(item: dict | None) -> bool:
+    return bool(item) and item["state"] == "archived" and item.get("archive_reason") == "idle"
+
+
 def _patch_parent(candidate: dict, artifacts: list[dict]) -> dict | None:
     scope = _scope_identity(candidate.get("scope_match"))
     exact_query = scope and scope.get("kind") == "exact_query"
@@ -553,6 +557,15 @@ def consolidate(runtime, tenant: str) -> dict:
             skipped_candidates += 1
             continue
         existing = snapshot["artifacts"].get(candidate["id"])
+        relearned = sorted(set(candidate["source_episode_ids"]) - set(existing.get("source_episode_ids", []))) if existing else []
+        if relearned and _idle_archived(existing) and not existing.get("pinned") and not existing.get("locked"):
+            # Idle archive is not a verdict: new evidence relearns it as a fresh gated revision.
+            candidate.update(
+                id=digest([existing["id"], "relearn", relearned]),
+                revision=existing["revision"] + 1,
+                parent_revision=existing["id"],
+            )
+            existing = snapshot["artifacts"].get(candidate["id"])
         if existing and existing["state"] != "candidate":
             continue
         if not any(
@@ -670,7 +683,9 @@ def consolidate(runtime, tenant: str) -> dict:
                     and not existing.get("pinned")
                 ):
                     parent_id = candidate.get("parent_revision")
-                    if parent_id and candidate["state"] == "probation":
+                    if parent_id and candidate["state"] == "probation" and not _idle_archived(
+                        state["artifacts"].get(parent_id)
+                    ):
                         install_revision(
                             state, candidate, parent_id, candidate["revision"] - 1
                         )
@@ -678,7 +693,10 @@ def consolidate(runtime, tenant: str) -> dict:
                         existing.update(candidate)
                 continue
             parent_id = candidate.get("parent_revision")
-            if parent_id and candidate["state"] == "probation":
+            # A relearned idle archive is an independent candidate; its parent cannot be an A/B incumbent.
+            if parent_id and candidate["state"] == "probation" and not _idle_archived(
+                state["artifacts"].get(parent_id)
+            ):
                 parent = state["artifacts"].get(parent_id)
                 if (
                     not parent
@@ -1316,7 +1334,7 @@ def _lifecycle(runtime, state: dict, tenant: str = "") -> None:
                 artifact["state"] = "active"
                 if artifact.get("parent_revision"):
                     parent = state["artifacts"][artifact["parent_revision"]]
-                    if not parent.get("pinned") and not parent.get("locked"):
+                    if not parent.get("pinned") and not parent.get("locked") and parent["state"] != "archived":
                         parent["state"] = "retired"
                         parent["superseded_by"] = artifact["id"]
                         parent.pop("pending_revision", None)
@@ -1353,9 +1371,11 @@ def _lifecycle(runtime, state: dict, tenant: str = "") -> None:
             ]
         )
         idle_days = (timestamp - datetime.fromisoformat(last_used)).days
-        if artifact.get("origin") == "learned":
+        # Proven behavior for rare tasks stays; idle aging only withdraws unsupported learning.
+        if artifact.get("origin") == "learned" and not activation_supported(runtime, state, artifact):
             if idle_days >= 30:
                 artifact["state"] = "archived"
+                artifact["archive_reason"] = "idle"
                 continue
             if idle_days >= 14:
                 artifact["state"] = "demoted"

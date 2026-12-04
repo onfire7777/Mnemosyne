@@ -56,3 +56,82 @@ def test_calibrate_job_without_scores_is_skipped_and_keeps_recall(tmp_path, back
     assert result.status == "skipped" and result.details["applied"] is False
     assert engine._calibration_for("t", "fact") is None
     assert engine.retrieve(query, tenant_id="t").abstained == before
+
+
+def _idle_lesson(days, *, verified=30, control_successes=2):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from mnemosyne.experience.runtime import stat_key
+
+    class Runtime:
+        engine = SimpleNamespace(policy=SimpleNamespace(learning_probation_outcomes={}))
+
+        def _enabled(self, state, component):
+            return False
+
+    created = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    lesson = {"id": "L1", "kind": "lesson", "revision": 1, "task_class": "T", "state": "active",
+              "origin": "learned", "created_at": created, "gate_passed": True,
+              "source_cids": ["c"], "source_episode_ids": ["e"]}
+    stats = {stat_key("lesson", "L1", 1, "T"): {
+        "alpha": 31, "beta": 1, "n": 30, "served_n": 30, "served_successes": 30,
+        "control_n": 10, "control_successes": control_successes,
+        "verified_n": verified, "verified_successes": verified, "last_outcome_at": created}}
+    state = {"artifacts": {"L1": lesson}, "stats": stats, "receipts": {}, "episodes": {},
+             "policy": {}, "credit": {}}
+    return Runtime(), state
+
+
+@pytest.mark.parametrize("days", [15, 31, 60])
+def test_supported_learned_lesson_survives_idle_time(days):
+    from mnemosyne.experience.sleep import _lifecycle
+
+    runtime, state = _idle_lesson(days)
+    _lifecycle(runtime, state, "t")
+    assert state["artifacts"]["L1"]["state"] == "active"
+
+
+@pytest.mark.parametrize(("days", "expected"), [(15, "demoted"), (31, "archived")])
+def test_unsupported_learned_lesson_still_ages_out(days, expected):
+    from mnemosyne.experience.sleep import _lifecycle
+
+    runtime, state = _idle_lesson(days, verified=0)
+    _lifecycle(runtime, state, "t")
+    lesson = state["artifacts"]["L1"]
+    assert lesson["state"] == expected
+    assert lesson.get("archive_reason") == ("idle" if expected == "archived" else None)
+
+
+def _record_correction(runtime):
+    query = "Report the nightly status"
+    context = runtime.prepare_context("t", "u", "chat", query, task_type="build-summary")
+    result = runtime.observe_turn("t", "u", "chat", query, "Build passed.",
+                                  receipt_ids=[context["receipt_id"]])
+    runtime.record_signal("t", episode_id=result["episode_id"], kind="correction",
+                          value=-1, evidence="Use a JSON object for build summaries.", final=True)
+
+
+@pytest.mark.parametrize(("state", "reason", "relearned"),
+                         [("archived", "idle", True), ("retired", None, False),
+                          ("archived", None, False)])
+def test_idle_archived_lesson_is_relearned_as_new_revision(state, reason, relearned):
+    runtime = LearningRuntime(LocalMemoryEngine())
+    _record_correction(runtime)
+    runtime.consolidate("t")
+    [lesson] = [a for a in runtime.writer.read("t")["artifacts"].values() if a["kind"] == "lesson"]
+
+    def withdraw(current):
+        current["artifacts"][lesson["id"]]["state"] = state
+        if reason:
+            current["artifacts"][lesson["id"]]["archive_reason"] = reason
+
+    runtime.writer.apply("t", "lifecycle", withdraw)
+    _record_correction(runtime)
+    runtime.consolidate("t")
+    children = [a for a in runtime.writer.read("t")["artifacts"].values()
+                if a.get("parent_revision") == lesson["id"]]
+    assert bool(children) is relearned
+    if relearned:
+        assert children[0]["revision"] == lesson["revision"] + 1
+        assert children[0]["state"] in {"candidate", "probation"}
