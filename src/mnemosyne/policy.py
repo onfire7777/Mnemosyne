@@ -118,6 +118,8 @@ class OperatingPolicy:
     # Injected digest cap: Claude Code's additionalContext limit is 10,000 chars (no override) and Codex's
     # default additionalContextLimit ~2,500 tokens (~4 bytes each); UTF-8 bytes >= UTF-16 units, so CJK-safe.
     host_injection_byte_budget: int = 9500
+    # Score multiplier for recalled turns captured in another workspace; 1.0 turns it off.
+    workspace_mismatch_factor: float = 0.6
     rrf_k: int = 60
     rerank_width: int = 32
     mmr_lambda: float = 0.72
@@ -274,6 +276,7 @@ class OperatingPolicy:
             "learning_interleave_fraction": (0, 1),
             "learning_homeostasis_budget": (0, .2),
             "learning_goal_check_comparison_rate": (.05, 1),
+            "workspace_mismatch_factor": (0, 1),
         }
         for name, (minimum, maximum) in bounds.items():
             value = getattr(self, name)

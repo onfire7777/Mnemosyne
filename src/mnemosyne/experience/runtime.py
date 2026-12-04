@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import random
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
@@ -618,10 +619,14 @@ class LearningRuntime:
                 or (explain.get("answer_grounding_floor") or {}).get("active")
                 or (explain.get("gist_support") or {}).get("applied")
             ) else None
+            from mnemosyne.local_paths import missing_cited_paths, normalize_workspace, same_workspace
+
+            ws = normalize_workspace(workspace)
+            origins: dict[int, object] = {}
             unhydrated = [
                 hit for hit in hits
                 if hit.get("kind") == "evidence"
-                and "memory_role" not in (hit.get("metadata") or {})
+                and (ws or "memory_role" not in (hit.get("metadata") or {}))
             ]
             if unhydrated:
                 meta_many = getattr(self.engine, "evidence_metadata_many", None)
@@ -651,6 +656,45 @@ class LearningRuntime:
                             hit_meta = {}
                             hit["metadata"] = hit_meta
                         hit_meta["memory_role"] = role
+                    if ws and isinstance(meta, dict):
+                        tool = meta.get("tool_observation")
+                        origins[id(hit)] = meta.get("workspace") or (tool.get("cwd") if isinstance(tool, dict) else None)
+            if ws:
+                # Project-observed claims and project facts keep their workspace on their scope;
+                # personal facts have none and stay global.
+                cited: dict[str, list[str]] = {}
+                for hit in hits:
+                    if hit.get("kind") == "assertion":
+                        cited.setdefault(hit.get("branch") or "main", []).extend(hit.get("provenance") or ())
+                scopes = {item.id: item.scope or {} for b, cids in cited.items()
+                          for item in self.engine.assertions_citing(tenant_id, list(dict.fromkeys(cids)), branch=b)}
+                for hit in hits:
+                    if hit.get("kind") == "assertion" and hit["id"] in scopes:
+                        scope = scopes[hit["id"]]
+                        entity_scope = scope.get("entity_scope")
+                        origins[id(hit)] = scope.get("workspace") or (
+                            entity_scope.get("workspace") if isinstance(entity_scope, dict) else None)
+                demoted, checked = False, 0
+                for hit in hits:
+                    src_ws = normalize_workspace(origins.get(id(hit)))
+                    if src_ws and not same_workspace(src_ws, ws):
+                        # Another project's memory: demote and label it, never drop it.
+                        if not isinstance(hit.get("metadata"), dict):
+                            hit["metadata"] = {}
+                        hit["metadata"]["other_project"] = os.path.basename(src_ws) or src_ws
+                        hit["score"] = float(hit.get("score", 0)) * self.engine.policy.workspace_mismatch_factor
+                        demoted = True
+                    # This project's memory citing files that are gone: flag it. A hosted server
+                    # cannot see the client's workspace, so the check is off when the path is absent.
+                    elif src_ws and checked < 8 and os.path.isdir(root := min(src_ws, ws, key=len)):
+                        checked += 1
+                        missing = missing_cited_paths(hit.get("text"), root)
+                        if missing:
+                            if not isinstance(hit.get("metadata"), dict):
+                                hit["metadata"] = {}
+                            hit["metadata"]["missing_workspace_paths"] = missing
+                if demoted:
+                    hits.sort(key=lambda hit: float(hit.get("score", 0)), reverse=True)
             if exclude_recent_session_turns > 0:
                 from mnemosyne.context_composer import _history_request
 
