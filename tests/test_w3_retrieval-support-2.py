@@ -154,6 +154,24 @@ def test_cjk_questions_are_gated_by_support(query: str, hit_text: str, supported
     assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
 
 
+def test_split_entity_support_keeps_a_name_linked_bridge() -> None:
+    # The attribute's hit names the instance the compound's own hit names: a bridge, not a sibling.
+    hits = [Hit(id=f"b{i}", kind="evidence", tenant_id="t", branch="main", text=text, score=0.8,
+                channel="lexical", trust_tier=0)
+            for i, text in enumerate(["Priya is leading Project Falcon this quarter.",
+                                      "Project Falcon ships on March 14.", "Project Heron ships on April 2."])]
+    report = query_support("When does Priya's project ship?", hits)
+    assert "split_entity_support" not in report["anchor_grounding"]["missing_arguments"]
+    sibling = query_support("When does Priya's project ship?", [hits[0], hits[2]])
+    assert "split_entity_support" in sibling["anchor_grounding"]["missing_arguments"]
+    # The same bridge when the attribute's hit does not repeat the head noun.
+    split = [Hit(id=f"s{i}", kind="evidence", tenant_id="t", branch="main", text=text, score=0.8,
+                 channel="lexical", trust_tier=0)
+             for i, text in enumerate(["Priya leads project Falcon.", "Falcon ships in Q2 2027."])]
+    linked = query_support("When does Priya's project ship?", split)
+    assert "split_entity_support" not in linked["anchor_grounding"]["missing_arguments"]
+
+
 def test_korean_particle_stripped_before_question_mark() -> None:
     from mnemosyne.retrieval import _cjk_query_terms
 

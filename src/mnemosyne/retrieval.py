@@ -47233,6 +47233,25 @@ def _compute_query_support(
         def _se_has(term: str, toks: Sequence[str]) -> bool:
             return _term_matches_cands(term, toks) or ("-" in term and _term_matches_cands(term.replace("-", ""), toks))
 
+        # A name two short statements share links them ("Mara leads project Helios" + "Helios ships"): a
+        # bridge to the same instance, not a sibling. One must capitalize it mid-sentence, so a sentence-initial
+        # "Sure" is no name; in a long transcript a shared capitalized word identifies nothing.
+        _se_query = {w.lower() for w in words}
+        _se_short = [len(text) <= 400 for text in term_texts]
+        _se_names = [
+            {n.lower() for n in re.findall(r"\b[A-Z][\w-]+", text)} - _se_query - QUERY_SUPPORT_STOPWORDS
+            if short else set()
+            for text, short in zip(term_texts, _se_short)
+        ]
+        _se_mid = [
+            {n.lower() for n in re.findall(r"(?<![.!?:\n])[ \t]+([A-Z][\w-]+)", text)} - _se_query - QUERY_SUPPORT_STOPWORDS
+            if short else set()
+            for text, short in zip(term_texts, _se_short)
+        ]
+
+        def _se_link(i: int, j: int) -> bool:
+            return bool((_se_mid[i] & _se_names[j]) or (_se_names[i] & _se_mid[j]))
+
         for _se_i in range(len(words) - 1):
             _se_mod, _se_head = _se_terms[_se_i], _se_terms[_se_i + 1]
             if (_se_mod == _se_head or _se_mod not in _se_content or _se_head not in _se_content
@@ -47247,11 +47266,19 @@ def _compute_query_support(
                 _se_sup = [j for j, toks in enumerate(_se_toks) if _se_has(_se_t, toks)]
                 _se_sibling = bool(_se_sup) and all(
                     _se_has(_se_head, _se_toks[j]) and not _se_has(_se_mod, _se_toks[j])
+                    and not any(_se_link(j, o) for o in _se_own)
                     for j in _se_sup
                 )
                 if _se_sibling:
                     break
-            if (not _se_own or _se_sibling) and "split_entity_support" not in missing_arguments:
+            # Parts held by two hits that name the same thing are a bridge ("Mara leads project Helios" +
+            # "Helios ships"), not a compound pooled from unrelated hits.
+            _se_linked = not _se_own and any(
+                _se_link(i, j)
+                for i, ti in enumerate(_se_toks) if _se_has(_se_mod, ti)
+                for j, tj in enumerate(_se_toks) if j != i and _se_has(_se_head, tj)
+            )
+            if ((not _se_own and not _se_linked) or _se_sibling) and "split_entity_support" not in missing_arguments:
                 missing_arguments.append("split_entity_support")
 
     # 7. Enforce Anchor Grounding Gating Rule
