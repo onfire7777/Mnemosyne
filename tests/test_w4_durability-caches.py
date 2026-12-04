@@ -222,3 +222,33 @@ def test_prefetch_keeps_no_copy_of_forgotten_memory():
     assert result.executed and result.retrieval.hits
     engine.forget("t", cid)
     assert vars(prefetcher).keys() == {"engine", "gate"}  # nothing retained between calls
+
+
+def test_query_embedding_waiter_shares_the_owner_failure_without_caching_it():
+    import time
+
+    from mnemosyne.hosts.query_embedding import ScopedQueryEmbeddingProvider
+
+    calls = []
+
+    class DownEmbedder:
+        dims, name, query_prefix = 4, "down-test", "q: "
+
+        def embed_sensitive(self, text):
+            calls.append(text)
+            time.sleep(0.3)
+            raise TimeoutError("provider timed out")
+
+        embed = embed_query = embed_sensitive
+
+    provider = ScopedQueryEmbeddingProvider(DownEmbedder())
+    provider.prefetch_query("who is my dentist")
+    time.sleep(0.05)  # the background prefetch owns the call
+    for expected_calls in (1, 2):  # a later call still reaches the provider: failures are never cached
+        try:
+            provider.embed_query("who is my dentist")
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("embed_query must raise the provider failure")
+        assert len(calls) == expected_calls
