@@ -1,0 +1,307 @@
+{
+  "asked_at": "2026-06-01T12:00:00+00:00",
+  "background": [
+    {
+      "actor": "user",
+      "at": "2026-01-01T09:00:00+00:00",
+      "id": "bg00",
+      "text": "I take my coffee black, no sugar."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-02T09:00:00+00:00",
+      "id": "bg01",
+      "text": "I'm learning to bake sourdough at weekends."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-03T09:00:00+00:00",
+      "id": "bg02",
+      "text": "My commute podcast at the moment is about history."
+    },
+    {
+      "actor": "user",
+      "at": "2026-01-04T09:00:00+00:00",
+      "id": "bg03",
+      "text": "I prefer aisle seats on trains."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-05T09:00:00+00:00",
+      "id": "bg04",
+      "text": "Our flat has a small garden with a plum tree."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-06T09:00:00+00:00",
+      "id": "bg05",
+      "text": "I'm not a fan of horror films."
+    },
+    {
+      "actor": "user",
+      "at": "2026-01-07T09:00:00+00:00",
+      "id": "bg06",
+      "text": "I go swimming on Wednesday evenings."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-08T09:00:00+00:00",
+      "id": "bg07",
+      "text": "My work email signature includes my pronouns."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-09T09:00:00+00:00",
+      "id": "bg08",
+      "text": "I collect vintage postcards."
+    },
+    {
+      "actor": "user",
+      "at": "2026-01-10T09:00:00+00:00",
+      "id": "bg09",
+      "text": "I've been meaning to repaint the hallway."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-11T09:00:00+00:00",
+      "id": "bg10",
+      "text": "My niece loves dinosaurs."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-12T09:00:00+00:00",
+      "id": "bg11",
+      "text": "I keep a paper diary as well as a calendar app."
+    },
+    {
+      "actor": "assistant",
+      "at": "2026-01-13T09:00:00+00:00",
+      "id": "bg12",
+      "text": "I've saved your packing checklist."
+    },
+    {
+      "actor": "assistant",
+      "at": "2026-02-14T09:00:00+00:00",
+      "id": "bg13",
+      "text": "Here are three options for the hallway paint colour."
+    }
+  ],
+  "cases": [
+    {
+      "answer": "Varga",
+      "id": "cf-update-doctor",
+      "kind": "update",
+      "must_exclude": [
+        "old"
+      ],
+      "must_include": [
+        "new"
+      ],
+      "query": "Who is my GP?",
+      "stale": [
+        "Mensah"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-11T09:00:00+00:00",
+          "id": "old",
+          "text": "My GP is Dr. Mensah at the Elm Road surgery."
+        },
+        {
+          "actor": "user",
+          "at": "2026-04-09T09:00:00+00:00",
+          "id": "new",
+          "text": "Registered with a new practice; Dr. Varga looks after me now."
+        }
+      ]
+    },
+    {
+      "answer": "Monzo",
+      "id": "cf-update-bank",
+      "kind": "update",
+      "must_exclude": [
+        "old"
+      ],
+      "must_include": [
+        "new"
+      ],
+      "query": "Which bank do I use?",
+      "stale": [
+        "Barclays"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-14T09:00:00+00:00",
+          "id": "old",
+          "text": "My current account is with Barclays."
+        },
+        {
+          "actor": "user",
+          "at": "2026-03-21T09:00:00+00:00",
+          "id": "new",
+          "text": "Moved my salary over to Monzo, that's my main account now."
+        }
+      ]
+    },
+    {
+      "answer": "Fridays",
+      "id": "cf-chain-meeting",
+      "kind": "update",
+      "must_exclude": [
+        "a",
+        "b"
+      ],
+      "must_include": [
+        "c"
+      ],
+      "query": "What day is the planning review?",
+      "stale": [
+        "Mondays",
+        "Wednesdays"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-06T09:00:00+00:00",
+          "id": "a",
+          "text": "The planning review is on Mondays."
+        },
+        {
+          "actor": "user",
+          "at": "2026-02-12T09:00:00+00:00",
+          "id": "b",
+          "text": "Planning review shifted to Wednesdays."
+        },
+        {
+          "actor": "user",
+          "at": "2026-04-02T09:00:00+00:00",
+          "id": "c",
+          "text": "Planning review happens on Fridays from now on."
+        }
+      ]
+    },
+    {
+      "answer": "44",
+      "id": "cf-answer-shoe",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "What shoe size should I order?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-04T09:00:00+00:00",
+          "id": "fact",
+          "text": "I'm a size 44 in running trainers."
+        }
+      ]
+    },
+    {
+      "answer": "paramedic",
+      "id": "cf-answer-brother",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "What is Luca's job?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-06T09:00:00+00:00",
+          "id": "fact",
+          "text": "My brother Luca works as a paramedic."
+        }
+      ]
+    },
+    {
+      "answer": "twice a week",
+      "id": "cf-answer-plant",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "How often should I water the fern?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-08T09:00:00+00:00",
+          "id": "fact",
+          "text": "The fern in the bathroom needs watering twice a week."
+        }
+      ]
+    },
+    {
+      "answer": null,
+      "id": "cf-none-car",
+      "kind": "unanswerable",
+      "must_exclude": [],
+      "must_include": [],
+      "query": "What colour is my car?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-10T09:00:00+00:00",
+          "id": "near",
+          "text": "I'm a size 44 in running trainers."
+        }
+      ]
+    },
+    {
+      "answer": null,
+      "id": "cf-none-brother-city",
+      "kind": "unanswerable",
+      "must_exclude": [],
+      "must_include": [],
+      "query": "Where does my brother live?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-12T09:00:00+00:00",
+          "id": "near",
+          "text": "My brother Luca works as a paramedic."
+        }
+      ]
+    },
+    {
+      "answer": "June",
+      "id": "cf-collision-jordan",
+      "kind": "collision",
+      "must_exclude": [
+        "other"
+      ],
+      "must_include": [
+        "fact"
+      ],
+      "query": "When is my cousin getting married?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-03-03T09:00:00+00:00",
+          "id": "other",
+          "text": "Jordan in IT reset my password."
+        },
+        {
+          "actor": "user",
+          "at": "2026-03-05T09:00:00+00:00",
+          "id": "fact",
+          "text": "My cousin Jordan is getting married in June."
+        }
+      ]
+    }
+  ],
+  "note": "Hand-authored everyday memories for the real-use track. Written without reference to any benchmark item. The development file may be inspected while iterating; the confirmation file is scored only on held-out/all runs and is never consulted while tuning.",
+  "schema_version": "1.0.0",
+  "split": "confirm"
+}
