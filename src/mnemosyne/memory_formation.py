@@ -77,7 +77,9 @@ def _eligible_user_source(source) -> bool:
     )
 
 
-_HOST_ENVELOPE = re.compile(r"\s*(?:<([A-Za-z][\w.-]*)(?:\s[^<>]*)?>.*?</\1>\s*)+", re.S)
+# Atomic group: each element ends at its first matching close tag, so a failed match
+# is linear instead of retrying every split of N sibling elements (2^N on observe_turn).
+_HOST_ENVELOPE = re.compile(r"\s*(?:(?><([A-Za-z][\w.-]*)(?:\s[^<>]*)?>.*?</\1>)\s*)+", re.S)
 
 
 def is_host_envelope(text: str) -> bool:

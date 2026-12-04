@@ -144,6 +144,8 @@ def test_host_envelopes_and_list_headers_are_not_user_statements():
     assert direct_user_clauses("From now on: use tabs.", include_directives=True)
     envelope = "<task-notification>\n<summary>I prefer short output. Always include the summary.</summary>\n</task-notification>"
     assert is_host_envelope(envelope) and direct_user_clauses(envelope, include_directives=True) == []
+    # Many sibling elements followed by prose must fail fast, not backtrack exponentially.
+    assert not is_host_envelope("<li>x</li>" * 200 + " please fix these")
     for prose in ("Please fix this: <div>hi</div>", "Use List<int> here.", "<b>unclosed", "a < b and c > d"):
         assert not is_host_envelope(prose)
 
