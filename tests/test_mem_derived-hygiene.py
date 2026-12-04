@@ -70,3 +70,42 @@ def test_sqlite_reopen_purges_host_amendments_from_legacy_fts(tmp_path):
     assert indexed == {keep}
     assert "learning_host_amendment" in trigger_sql
     assert not anchors
+
+
+def test_fact_extractor_rejects_pronoun_code_and_instruction_subjects():
+    from mnemosyne.consolidation import _deterministic_candidates, _extract_simple_fact
+
+    for junk in ["It is what it is.", "this is wrong", "That's what I meant", "no, I just said I wanted the shorter one",
+                 "assert response is not None", "if x is None: return",
+                 "make sure the tests are passing before you commit"]:
+        assert _extract_simple_fact(junk) == [], junk
+    for text, fact in [("My sister Dana is moving to Lisbon in March.", ("My sister Dana", "is", "moving to Lisbon in March")),
+                       ("Mara owns Helios.", ("Mara", "owns", "Helios")),
+                       ("Run DMC was an American hip hop group.", ("Run DMC", "was", "an American hip hop group")),
+                       ("Please Please Me is the debut album by the Beatles.",
+                        ("Please Please Me", "is", "the debut album by the Beatles"))]:
+        assert _extract_simple_fact(text) == [fact], text
+
+    def facts(actor, source_type):
+        ev = Evidence(tenant_id="t", user_id="u", actor=actor, source_type=source_type, cid="c1",
+                      content="Dana is moving to Lisbon. Please make sure Redis is running.", access_policy={"tenant": "t"})
+        return {c["candidate_subject"] for c in _deterministic_candidates({}, [ev])}
+
+    assert facts("user", "learning_turn") == {"Dana"}
+    assert facts("external", "document") == {"Dana", "Please make sure Redis"}
+
+
+def test_configuration_leaves_are_bounded_and_never_durable_roles():
+    from mnemosyne.knowledge_maintenance import _durable_role
+    from mnemosyne.project_observations import _tracked_config_leaf
+
+    assert _durable_role("configuration.project.requires-python") is None
+    assert _durable_role("configuration.gate.fails_on_regression") is None
+    assert _durable_role("fails_on") == "Known failure modes"
+    data = {"tool": {"lint": {"line": 100, "deep": {"x": 1}}}, "items": [{"a": 1}],
+            "wide": {f"k{i}": i for i in range(17)}, "name": "atlas"}
+    assert _tracked_config_leaf(data, ("name",))
+    assert _tracked_config_leaf(data, ("tool", "lint", "line"))
+    assert not _tracked_config_leaf(data, ("tool", "lint", "deep", "x"))
+    assert not _tracked_config_leaf(data, ("items", "0", "a"))
+    assert not _tracked_config_leaf(data, ("wide", "k3"))

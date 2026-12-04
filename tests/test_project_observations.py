@@ -205,7 +205,10 @@ def test_configuration_reconciliation_respects_owner_and_file_scope(engine):
 
 
 def test_large_configuration_projects_every_supported_leaf(engine):
-    content = json.dumps({f"feature_{i}": i for i in range(160)})
+    # No count cap: 10 sections of 16 keys are configuration; a single 160-key table is data.
+    wide = capture(engine, json.dumps({f"feature_{i}": i for i in range(160)}), command="cat wide.json")
+    assert project_observed_memory(engine, "t", wide)["created_count"] == 0
+    content = json.dumps({f"section_{s}": {f"feature_{s}_{i}": i for i in range(16)} for s in range(10)})
     cid = capture(engine, content, command="cat settings.json")
     assert project_observed_memory(engine, "t", cid)["created_count"] == 160
     assert len([row for row in rows(engine) if row["status"] == "active"]) == 160

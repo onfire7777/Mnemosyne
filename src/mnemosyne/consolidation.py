@@ -5343,12 +5343,41 @@ _FUNCTION_WORDS = frozenset(
 )
 
 
+_PERSONAL_PRONOUNS = frozenset("i me we us you he him she her it they them".split())
+# Closed-class words that cannot open a factual subject: pronouns, demonstratives,
+# expletives, wh-words and subordinators ("That is what I meant", "If x is None").
+_NON_SUBJECT_OPENERS = _PERSONAL_PRONOUNS | frozenset(
+    "this that these those there what who whom whose which where when why how "
+    "if whether because since unless although though while".split()
+)
+_DETERMINERS = frozenset("a an the this that these those my your our their his her its".split())
+_PREPOSITIONS = frozenset(
+    "of in on at for from with to by about into onto over under between after before during".split()
+)
+_CODE_LINE = re.compile(
+    r"^(?:\$|>>>)|\\$|==|!=|:=|^(?:assert|return|import|raise|def|class|elif|except|lambda|yield)\b"
+)
+
+
 def _entity_span(span: str) -> str:
     """A capitalised span without leading function words or a trailing possessive."""
     words = span.split()
-    while words and words[0].lower() in _FUNCTION_WORDS:
+    while words and re.sub(r"'s?$", "", words[0]).lower() in _FUNCTION_WORDS:
         words.pop(0)
-    return re.sub(r"'s?$", "", " ".join(words))
+    entity = re.sub(r"'s?$", "", " ".join(words))
+    return "" if entity.lower() in _PERSONAL_PRONOUNS else entity
+
+
+def _factual_subject(subject: str) -> bool:
+    """A copular subject names something; it is not a pronoun, clause or instruction."""
+    tokens = [re.sub(r"'s?$", "", token) for token in subject.lower().split()]
+    if not tokens or tokens[0] in _NON_SUBJECT_OPENERS or len(tokens) > 6:
+        return False
+    # "make sure the tests": a determiner inside the subject not opened by a preposition.
+    return not any(
+        token in _DETERMINERS and tokens[index - 1] not in _PREPOSITIONS
+        for index, token in enumerate(tokens[1:], start=1)
+    )
 
 
 def _extract_simple_fact(
@@ -5357,6 +5386,13 @@ def _extract_simple_fact(
     lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
     if strip_title and lines:
         lines = lines[1:]
+    prose, in_fence = [], False
+    for line in lines:
+        if line.startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and not _CODE_LINE.search(line):
+            prose.append(line)
+    lines = prose
     sentences = [
         sentence
         for line in lines
@@ -5377,7 +5413,8 @@ def _extract_simple_fact(
         if copular:
             subject = copular.group("subject").strip()
             object_value = copular.group("object").strip()
-            if subject and object_value:
+            if (subject and object_value and _factual_subject(subject)
+                    and subject.casefold() != object_value.casefold()):
                 facts.add((subject, copular.group("predicate").lower(), object_value))
             continue
 
@@ -5392,6 +5429,7 @@ def _extract_simple_fact(
             if (
                 not subject
                 or not obj
+                or subject.casefold() == obj.casefold()
                 or not words
                 or len(words) > 4
                 or any(word in {"and", "or", "but"} or len(word) == 1 for word in words)
@@ -7243,14 +7281,24 @@ def _deterministic_candidates(payload: dict[str, Any], evidence: Sequence[Eviden
     }
     if required_candidate_fields <= set(payload):
         return [dict(payload)]
+    from mnemosyne.context_composer import _single_request_only, _split_request_sentences
+    from mnemosyne.memory_formation import _USER_SOURCE_TYPES
+
     candidates: list[dict[str, Any]] = []
     for item in evidence:
         strip_title = item.source_type.startswith("hipporag:") or (
             isinstance(item.metadata, dict)
             and item.metadata.get("content_layout") == "title-newline-body"
         )
+        content = item.content
+        if item.actor == "user" and item.source_type in _USER_SOURCE_TYPES:
+            # Requests inside a conversational turn are instructions, not facts about the world.
+            content = "\n".join(
+                sentence for sentence in _split_request_sentences(content)
+                if not _single_request_only(sentence)
+            )
         for subject, predicate, object_value in _extract_simple_fact(
-            item.content, strip_title=strip_title
+            content, strip_title=strip_title
         ):
             entity_label = _entity_label(subject)
             entity_key = _entity_key(entity_label)

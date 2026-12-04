@@ -102,6 +102,8 @@ def _terms(text: str) -> set[str]:
 
 
 def _durable_role(predicate: str) -> str | None:
+    if predicate.casefold().startswith("configuration."):
+        return None  # a config key name is not a decision, constraint or failure mode
     terms = set(re.findall(r"\w+", predicate.casefold().replace("_", " ")))
     if terms & {"decide", "decides", "decided", "deciding", "decision", "decisions", "chose", "chosen", "rationale"}:
         return "Decisions"
@@ -816,6 +818,7 @@ class KnowledgeMaintenanceWorker:
                         demand_terms.update(_terms(source.content[:4000]) - _terms(titles[key]))
                 seen = set()
                 page_tokens = 0
+                observed_counts: dict[str, int] = defaultdict(int)
                 admitted = []
                 for row in sorted(rows, key=lambda r: (_claim_priority(r, demand_terms), r.get("transaction_time", ""), r["id"]), reverse=True):
                     if monotonic() >= deadline:
@@ -833,6 +836,11 @@ class KnowledgeMaintenanceWorker:
                         break
                     if combined_tokens > self.max_tokens:
                         continue
+                    if claim["section"] in {"Observed configuration", "Observed command outcomes"}:
+                        # Machine-observed leaves are capped per page; highest demand first.
+                        if observed_counts[claim["section"]] >= max(2, self.max_claims // 6):
+                            continue
+                        observed_counts[claim["section"]] += 1
                     seen.add(text_key)
                     claims.append(claim)
                     page_tokens = combined_tokens
@@ -871,7 +879,7 @@ class KnowledgeMaintenanceWorker:
                              branch=self.context.branch, filt=self.context.to_filter(), policy=self.engine.policy)][:12]
                 cids = sorted(set(cids).union(*(link["source_evidence_cids"] for link in links)))
                 identity = _embedding_identity(self.engine)
-                fingerprint = _digest([[c["fingerprint"] for c in claims], links, identity, 3])
+                fingerprint = _digest([[c["fingerprint"] for c in claims], links, identity, 4])
                 embedding_allowed = bool(claims) and all(c["embedding_allowed"] for c in claims)
                 if previous and previous.status == "active" and previous.maintenance.get("fingerprint") == fingerprint:
                     retry_at = parse_dt(previous.maintenance.get("embedding_retry_at"))
@@ -893,7 +901,7 @@ class KnowledgeMaintenanceWorker:
                     status="active" if claims else "stale",
                     maintenance={"schema": SCHEMA, "topic_key": canonical_key, "context": asdict(self.context),
                                  "claims": claims, "fingerprint": fingerprint, "related_topics": links,
-                                 "derivation_version": 3, "embedding": embedding, "embedding_identity": identity,
+                                 "derivation_version": 4, "embedding": embedding, "embedding_identity": identity,
                                  "embedding_retry_at": (utc_now() + timedelta(seconds=60)).isoformat() if embedding_allowed and not embedding else None})
                 if not claims:
                     if previous is None or (previous.status == "stale" and not previous.content_markdown):
