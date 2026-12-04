@@ -24708,54 +24708,6 @@ def _directly_attested_predicate(question: str, predicate: str, statements: Sequ
     return False
 
 
-_ACHIEVEMENT_NOUNS = frozenset({"achievement", "breakthrough", "milestone", "accomplishment"})
-_FIRST_ACHIEVEMENT_RE = re.compile(
-    r"\bI\s+(?:(?:just|finally|recently|successfully)\s+)*"
-    r"(?:signed|won|earned|completed|finished|published|sold|secured|landed|opened|launched|built)"
-    r"\b[^.!?;\n]{0,65}\b(?:my|our|the)\s+first\s+[a-z]+", re.I
-)
-_NONFACTUAL_ACHIEVEMENT_RE = re.compile(
-    r"\b(?:if|unless|whether|wish|suppose|imagine|pretend|not|never|might|would)\b", re.I
-)
-
-
-def _personal_summary_support(query_terms, term_texts, missing_terms):
-    """Resolve descriptive query terms against a speaker's explicit examples."""
-    supported = set()
-    # A derivational adjective can describe an attested category. Require both
-    # the root and another substantive query term within the same user passage.
-    for term in missing_terms:
-        if len(term) < 6 or not term.endswith("ical"):
-            continue
-        root = term[:-2]
-        peers = set(query_terms) - {term} - QUERY_SUPPORT_STOPWORDS
-        for passage in term_texts:
-            for sentence in re.split(r"[.!?;\n]", passage):
-                tokens = {normalise_query_term(token) for token in tokenize(sentence)}
-                if root in tokens and peers.intersection(tokens):
-                    supported.add(term)
-                    break
-            if term in supported:
-                break
-
-    event_nouns = set(query_terms) & _ACHIEVEMENT_NOUNS
-    if event_nouns:
-        modifiers = {"significant", "important", "major", "notable", "big"}
-        topics = set(query_terms) - event_nouns - modifiers
-        for passage in term_texts:
-            for sentence in re.split(r"(?<=[.!?;])\s+|\n", passage):
-                if (sentence.endswith("?") or not _FIRST_ACHIEVEMENT_RE.search(sentence)
-                        or _NONFACTUAL_ACHIEVEMENT_RE.search(sentence)):
-                    continue
-                # Use the surrounding first-person account to disambiguate the
-                # domain, retaining the ordinary matcher for inflection and spelling.
-                words = {normalise_query_term(w) for w in tokenize(passage)}
-                if all(any(similar_query_terms(topic, word) for word in words) for topic in topics):
-                    supported.update(event_nouns | (modifiers & set(query_terms)))
-                    return supported
-    return supported
-
-
 # Fixed grammar vocabularies are shared by every grounding check.
 _NOUN_WOUND_PREVS = frozenset(
     {
@@ -30506,14 +30458,6 @@ def _compute_query_support(
         if _term_matches_cands(term, evidence_terms)
     ]
     missing_terms = [term for term in query_terms if term not in matched_terms]
-    inferred: set[str] = set()
-    if personal_recall and missing_terms and (
-        _ACHIEVEMENT_NOUNS.intersection(query_terms) or any(t.endswith("ical") for t in missing_terms)
-    ):
-        inferred = _personal_summary_support(query_terms, user_hit_texts, missing_terms)
-        if inferred:
-            matched_terms = [t for t in query_terms if t in matched_terms or t in inferred]
-            missing_terms = [t for t in missing_terms if t not in inferred]
 
     _matched_act_set = {t.lower() for t in matched_terms}
     _or_satisfied_terms = {
@@ -47082,11 +47026,6 @@ def _compute_query_support(
             and _attested_wh_subject(query, user_hit_texts)):
         missing_arguments.clear()
         missing_focal.clear()
-
-    if inferred and _ACHIEVEMENT_NOUNS.intersection(inferred):
-        # A signed first contract or a first publication grounds the event's
-        # significance even when the speaker did not call it "significant".
-        missing_focal = [term for term in missing_focal if term not in inferred]
 
     # 7. Enforce Anchor Grounding Gating Rule
     anchor_satisfied = not (

@@ -227,3 +227,16 @@ def test_latin_extended_and_identifier_near_misses_stay_unsupported(query: str, 
 )
 def test_a_song_or_album_is_not_an_artist(query: str, evidence: str) -> None:
     assert query_support(query, [_hit(evidence)])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "evidence"),
+    [
+        ("What was the significant business milestone I mentioned?",
+         "user: I finally finished the business plan and bought my first stapler."),
+        ("What musical instrument did I say I play?", "user: I love music and I play tennis."),
+        ("What political party did I join?", "user: I read about politics and joined a book club."),
+    ],
+)
+def test_descriptive_terms_are_not_inferred_from_loose_examples(query: str, evidence: str) -> None:
+    assert query_support(query, [_hit(evidence)])["score"] < QUERY_SUPPORT_THRESHOLD
