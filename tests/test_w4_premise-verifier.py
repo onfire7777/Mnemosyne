@@ -77,3 +77,27 @@ def test_role_conflict_quotes_only_the_title() -> None:
     res = PremiseConsistencyVerifier().verify("What does my role as Release Manager involve?", evidence_rows=rows)
     assert res.is_consistent is False
     assert res.mismatches[0].query_premise == "role as Release Manager"
+
+
+UNQUOTED_STORE = [
+    "The Payment Service calls the billing backend.",
+    "We use Postgres for the Orders API and Redis for caching.",
+    "The Auth Service was migrated to Kubernetes.",
+]
+
+
+@pytest.mark.parametrize(
+    ("query", "missing"),
+    [
+        ("Fix the Payment Service timeout", None),
+        ("Migrate the Orders API from Postgres to the new Aurora Cluster", None),
+        ("How do I configure Redis for the Orders API?", None),
+        ("Deploy the Auth Service to the EU Cluster", None),
+        ("Fix the Pyment Service timeout", "Pyment Service"),
+        ("How do I configure Redis for the Orders Gateway?", "Orders Gateway"),
+    ],
+)
+def test_unquoted_entity_drops_leading_verbs_and_splits_prepositions(query: str, missing: str | None) -> None:
+    # Called directly: verify() already skips imperative tasks before this detector runs.
+    res = PremiseConsistencyVerifier()._check_unquoted_entity(query, UNQUOTED_STORE, UNQUOTED_STORE)
+    assert (res.query_premise if res else None) == missing

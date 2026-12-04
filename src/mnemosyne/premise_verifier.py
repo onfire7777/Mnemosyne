@@ -110,6 +110,7 @@ _RECALL_LEAD_VERBS = _UNQUOTED_LEAD_VERB_SKIP | {
     "remind", "show", "find", "give", "name", "identify", "count", "confirm", "say",
 }
 _SEGMENT_SPLIT = frozenset({"and", "or", "for", "to"})
+_ENTITY_PREPOSITIONS = frozenset({"in", "on", "for", "to", "at", "by"})
 
 
 def _is_instruction(query: str) -> bool:
@@ -1081,6 +1082,7 @@ class PremiseConsistencyVerifier:
         role_spans = [m.span("title") for m in _ROLE_TITLE_RE.finditer(query)]
         combined_norm = " ".join("\n".join(all_evidence_texts).lower().split())
 
+        candidates: list[list[str]] = []
         for m in _UNQUOTED_SPAN_RE.finditer(query):
             s_start, s_end = m.span("span")
             if any(not (s_end <= rs or s_start >= re_idx) for rs, re_idx in role_spans):
@@ -1364,11 +1366,37 @@ class PremiseConsistencyVerifier:
                     at_span_start = False
                     at_sent_start = False
                     continue
+                # Sentence-initial capitalisation is not evidence of a name ("Fix", "Migrate", "As").
+                if at_sent_start and len(tokens) >= 2 and not any(
+                    re.search(rf"\b{re.escape(tokens[0])}\b", text) for text in all_evidence_texts
+                ):
+                    tokens.pop(0)
+                    at_span_start = False
+                    at_sent_start = False
+                    continue
                 break
             while tokens and tokens[0].lower() in {"and", "or"}:
                 tokens.pop(0)
             while tokens and tokens[-1].lower() in _TITLE_CONNECTORS:
                 tokens.pop()
+            # "Redis for the Orders API" names two entities; "Night at the Museum" is one title.
+            parts: list[list[str]] = [[]]
+            for tok in tokens:
+                if tok.lower() in _ENTITY_PREPOSITIONS:
+                    parts.append([])
+                else:
+                    parts[-1].append(tok)
+            parts = [part[next((i for i, t in enumerate(part) if t.lower() not in {"the", "a", "an"}), len(part)):] for part in parts]
+            if len(parts) > 1 and all(
+                sum(t[0].isupper() for t in part) >= 2
+                or (len(part) == 1 and any(re.search(rf"\b{re.escape(part[0])}\b", text) for text in all_evidence_texts))
+                for part in parts
+            ):
+                candidates.extend(parts)
+            else:
+                candidates.append(tokens)
+
+        for tokens in candidates:
             if len(tokens) < 2:
                 continue
             cap_words = [
