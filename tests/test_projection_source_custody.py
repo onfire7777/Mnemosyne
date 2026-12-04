@@ -196,7 +196,7 @@ def test_preference_uses_the_same_source_gate(backend, tmp_path):
     store = engine, "preference-custody"
     cited = source(store)
     preference = engine.add_preference(Preference(
-        tenant_id=store[1], user_id="author", category="security", statement="The secret launch code is amber.",
+        tenant_id=store[1], user_id="reader", category="security", statement="The secret launch code is amber.",
         source_evidence_cids=[cited],
     ))
     assert preference in {hit.id for hit in read(store, "lexical")}
