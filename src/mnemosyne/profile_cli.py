@@ -107,6 +107,60 @@ async def _doctor(path: Path) -> dict:
                         "transport": "stdio", "tools": [tool.name for tool in tools.tools]}
 
 
+def _selects_mnemosyne(config: Path) -> bool:
+    try:
+        text = config.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        from ruamel.yaml import YAML
+
+        memory = (YAML(typ="safe").load(text) or {}).get("memory")
+        return isinstance(memory, dict) and memory.get("provider") == "mnemosyne"
+    except Exception:  # ruamel is optional (mcp extra); unparseable YAML gets the same line check
+        return any(line.strip() == "provider: mnemosyne" for line in text.splitlines())
+
+
+def _hermes_health(profile_path: Path) -> list[dict]:
+    """Report each Hermes home that selects Mnemosyne: which store it uses and whether the provider loads."""
+    import shutil
+    import subprocess
+
+    base = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+    hermes = shutil.which("hermes")
+    report = []
+    for home in [base, *sorted(base.glob("profiles/*"))]:
+        if not _selects_mnemosyne(home / "config.yaml"):
+            continue
+        link = home / "mnemosyne-profile.json"
+        if not link.exists():
+            store = ("profile-local (not shared with your other clients; run `hermes memory setup` "
+                     "and enter the path from `mneme profile show`)")
+        else:
+            try:
+                linked = Path(json.loads(link.read_text(encoding="utf-8"))["profile"]).expanduser().resolve()
+                store = "shared" if linked == profile_path else "other-profile"
+            except (OSError, ValueError, KeyError, TypeError):
+                store = "invalid-link"
+        entry = {"home": str(home), "store": store, "status": "unverified"}
+        if hermes:
+            try:
+                done = subprocess.run([hermes, "memory", "status"], capture_output=True, text=True, timeout=20,
+                                      env={**os.environ, "HERMES_HOME": str(home)})
+                output = (done.stdout or "") + (done.stderr or "")
+                entry.update(exit_code=done.returncode, output=output.strip().splitlines()[-5:])
+                lowered = output.lower()
+                if "failed to load" in lowered or "no provider instance" in lowered:
+                    entry.update(status="broken", fix="install this checkout or wheel into Hermes's Python "
+                                 "(the hermes_agent.memory_providers entry point), then restart Hermes")
+                elif done.returncode == 0:
+                    entry["status"] = "active"
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                entry["output"] = [type(exc).__name__]
+        report.append(entry)
+    return report
+
+
 def _run(args: argparse.Namespace) -> dict | None:
     path = (args.profile or default_profile_path()).expanduser().resolve()
     command = args.profile_command
@@ -156,7 +210,10 @@ def _run(args: argparse.Namespace) -> dict | None:
         installed = install_client(args.client, executable, argv, name=args.name, path=args.config)
         return {**installed, "profile": str(path), "agent": agent}
     if command == "doctor":
-        return {**asyncio.run(_doctor(path)), "profile": str(path)}
+        from mnemosyne.buildinfo import build_version
+
+        return {**asyncio.run(_doctor(path)), "profile": str(path),
+                "hosts": {"mnemosyne_version": build_version(), "hermes": _hermes_health(path)}}
     if command == "maintain":
         bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
         return {**_profile_tick(profile), "profile": str(path)}

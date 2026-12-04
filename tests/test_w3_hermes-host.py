@@ -60,3 +60,27 @@ def test_nonprimary_hermes_memory_write_and_rewind_leave_no_stale_state(tmp_path
         assert "s" not in adapter._pending
     finally:
         adapter.shutdown()
+
+
+def test_profile_doctor_reports_hermes_store_and_broken_provider(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+
+    from mnemosyne.profile_cli import _hermes_health
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text("memory:\n  provider: mnemosyne\n", encoding="utf-8")
+    profile = (tmp_path / "profile.json").resolve()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert _hermes_health(profile)[0]["store"].startswith("profile-local")
+    assert _hermes_health(profile)[0]["status"] == "unverified"
+
+    (home / "mnemosyne-profile.json").write_text(json.dumps({"profile": str(profile)}), encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/hermes")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a[0], 0, "Failed to load plugin mnemosyne: No module named mnemosyne\n", ""))
+    [entry] = _hermes_health(profile)
+    assert entry["store"] == "shared" and entry["status"] == "broken" and "entry point" in entry["fix"]
