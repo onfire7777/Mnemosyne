@@ -218,3 +218,35 @@ def test_rows_the_worker_always_skips_do_not_starve_later_rows(tmp_path, backend
     assert all(engine.get_evidence("t", cid).embedding for cid in good)
     if mode == "quarantine":
         assert not any(engine.get_evidence("t", cid).embedding for cid in bad)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_unreachable_http_embedder_stops_the_tick_without_backing_off_rows(tmp_path, backend, monkeypatch) -> None:
+    import socket
+    from dataclasses import replace
+
+    from mnemosyne import retrieval
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.retrieval_maintenance import _provider_unavailable, maintain_retrieval_index
+
+    with socket.socket() as sock:  # a port nothing listens on
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    engine = _engine(tmp_path, backend)
+    cids = [engine.append_evidence(Evidence("t", "u", "user", "chat", f"Row {i}.")) for i in range(20)]
+    for cid in cids:
+        if isinstance(engine, LocalMemoryEngine):
+            engine.evidence[engine._evidence_key("t", "main", cid)].embedding = None
+        else:
+            with engine._connect("t") as conn:
+                conn.execute("UPDATE evidence SET embedding = NULL WHERE cid = ?", (cid,))
+    calls = []
+    original = retrieval._post_json
+    monkeypatch.setattr(retrieval, "_post_json", lambda *a, **k: calls.append(1) or original(*a, **k))
+    engine.adapters = replace(engine.adapters, embedding=retrieval.HttpEmbeddingProvider(
+        url=f"http://127.0.0.1:{port}/e", cache_size=0, timeout_seconds=1, loopback_only=True))
+
+    report = maintain_retrieval_index(engine, "t", "u")
+    assert len(calls) == 1 and len(report["errors"]) == 1
+    assert not any("retrieval_index_retry" in (engine.get_evidence("t", cid).metadata or {}) for cid in cids)
+    assert _provider_unavailable(retrieval._ProviderHttpError("bad request", 400)) is False

@@ -36,6 +36,8 @@ def _retry(source):
 def _provider_unavailable(error):
     # HTTP adapters wrap status failures in ValueError subclasses as well as
     # urllib errors; preserve the status distinction without parsing messages.
+    if getattr(error, "unavailable", False) is True:
+        return True
     code = getattr(error, "code", None)
     if isinstance(error, HTTPError) or type(code) is int:
         return code in {401, 403, 404, 408, 429} or code >= 500
@@ -472,8 +474,8 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         except Exception as error:
             if _provider_unavailable(error):
                 first_source = public_batch[0]
+                # An outage is no strike against the row: no per-record backoff.
                 report["errors"].append({"cid": first_source.cid, "error": type(error).__name__})
-                _record_evidence_retry(engine, tenant_id, first_source, clock, error)
                 provider_down = True
                 public_batch = []
             # Otherwise fall back to per-item embedding to isolate a single bad input.
@@ -489,10 +491,10 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
                 persist_evidence(source, vector)
             except Exception as error:
                 report["errors"].append({"cid": source.cid, "error": type(error).__name__})
-                _record_evidence_retry(engine, tenant_id, source, clock, error)
                 if _provider_unavailable(error):
                     provider_down = True
-                    break  # A provider outage is global; malformed input is not.
+                    break  # A provider outage is global (and no strike against the row); malformed input is not.
+                _record_evidence_retry(engine, tenant_id, source, clock, error)
 
     report["pending"] -= report["indexed"]
 
