@@ -47843,10 +47843,18 @@ class LocalSimilarityReranker:
     def rerank(self, query: str, hits: Sequence[Hit], k: int) -> list[Hit]:
         query_vec = embed_query(self.embedding_provider, query)
         semantic_dense = not is_hashing_embedding_provider(self.embedding_provider)
+        index_texts = [lexical_index_text_for_hit(hit) for hit in hits]
+        # One batched call per rerank, not one model inference per candidate.
+        embed_many = getattr(self.embedding_provider, "embed_many", None)
+        doc_vecs = (
+            list(embed_many(index_texts)) if callable(embed_many) and index_texts
+            else [self.embedding_provider.embed(text) for text in index_texts]
+        )
+        if len(doc_vecs) != len(index_texts):
+            raise ValueError("embed_many must return exactly one vector per input text")
         scored: list[Hit] = []
-        for hit in hits:
-            index_text = lexical_index_text_for_hit(hit)
-            dense = cosine(query_vec, self.embedding_provider.embed(index_text))
+        for hit, index_text, doc_vec in zip(hits, index_texts, doc_vecs):
+            dense = cosine(query_vec, doc_vec)
             lexical = lexical_score(query, index_text)
             meta = {
                 **hit.metadata,
