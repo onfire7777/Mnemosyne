@@ -566,7 +566,7 @@ def _build_markdown_summary(
         "## 1. Executive Summary",
         "Summary of baseline evaluation run:",
         f"- **Composite Quality Score:** {summary['composite_score']:.4f}",
-        f"- **Dataset Difficulty Diagnostic:** {'below ceiling' if summary['non_saturation_verified'] else 'ceiling reached'} (Composite < 0.90 and Recall < 1.0; not a regression gate).",
+        f"- **Dataset Difficulty Diagnostic:** {'below ceiling (composite < 0.90 and recall < 1.0)' if summary['non_saturation_verified'] else 'ceiling reached (composite >= 0.90 or recall = 1.0)'}; not a regression gate.",
         "- **Core Quality Findings:**",
         f"  - ECE Calibration Error: {summary['ece']:.4f} (Target <= 0.05). Observed calibration error for the selected partition; lower is better.",
         f"  - G2 Answer Quality Lift: +{summary['g2_answer_quality_lift']:.4f} vs full-context distractor.",
@@ -595,18 +595,20 @@ def _build_markdown_summary(
         "",
         "## 3. Hard Categories Breakdown (Non-Saturated Slices)",
         "",
-        "| Evaluation Category | Cases ($n$) | Baseline Recall@5 | Baseline nDCG@5 | 95% Bootstrap CI | Failure Mode Observed |",
+        "| Evaluation Category | Cases ($n$) | Baseline Recall@5 | Baseline nDCG@5 | 95% CI | Measured Result |",
         "|---|---|---|---|---|---|",
-        f"| **Temporal Reasoning** | {cats['temporal_reasoning']['n_cases']} | {cats['temporal_reasoning']['recall_at_5']:.4f} | {cats['temporal_reasoning']['ndcg_at_5']:.4f} | [{cats['temporal_reasoning']['ci_95'][0]:.4f}, {cats['temporal_reasoning']['ci_95'][1]:.4f}] | Relative offsets ('a week ago', 'four weeks ago') lack lexical match |",
-        f"| **Multi-Session Aggregation** | {cats['multi_session_aggregation']['n_cases']} | {cats['multi_session_aggregation']['recall_at_5']:.4f} | {cats['multi_session_aggregation']['ndcg_at_5']:.4f} | [{cats['multi_session_aggregation']['ci_95'][0]:.4f}, {cats['multi_session_aggregation']['ci_95'][1]:.4f}] | Multi-session evidence starved by recency decay & near-twin deduplication |",
-        f"| **Knowledge Updates & Supersession** | {cats['knowledge_updates_supersession']['n_cases']} | {cats['knowledge_updates_supersession']['recall_at_5']:.4f} | {cats['knowledge_updates_supersession']['ndcg_at_5']:.4f} | [{cats['knowledge_updates_supersession']['ci_95'][0]:.4f}, {cats['knowledge_updates_supersession']['ci_95'][1]:.4f}] | Supersession accuracy: {cats['knowledge_updates_supersession']['supersession_accuracy']:.4f} |",
+        _slice_row("Temporal Reasoning", cats["temporal_reasoning"]),
+        _slice_row("Multi-Session Aggregation", cats["multi_session_aggregation"]),
+        _slice_row("Knowledge Updates & Supersession", cats["knowledge_updates_supersession"],
+                   f"supersession accuracy {cats['knowledge_updates_supersession']['supersession_accuracy']:.4f}"),
         f"| **Abstention & Refusal** | {cats['abstention']['n_cases']} | Prec: {cats['abstention']['precision']:.4f} | Rec: {cats['abstention']['recall']:.4f} | BalAcc: {cats['abstention']['balanced_accuracy']:.4f} | False retrieval rate: {cats['abstention']['false_retrieval_rate']:.4f} (confabulation) |",
-        f"| **Multi-Hop Reasoning** | {cats['multi_hop']['n_cases']} | {cats['multi_hop']['recall_at_5']:.4f} | {cats['multi_hop']['ndcg_at_5']:.4f} | [{cats['multi_hop']['ci_95'][0]:.4f}, {cats['multi_hop']['ci_95'][1]:.4f}] | Direct lexical retrieval misses hop 2 without graph PPR expansion |",
+        _slice_row("Multi-Hop Reasoning", cats["multi_hop"],
+                   "saturated: each case's corpus holds only its gold documents"),
         "",
         "### 3.1 Failure Analysis & Baseline Mechanics",
         f"- **Temporal Supersession in Knowledge Updates:** Current sessions must rank above superseded sessions in top-k. Measured supersession accuracy is {cats['knowledge_updates_supersession']['supersession_accuracy']:.4f}.",
         f"- **Multi-Hop Recall:** Measured Recall@5 is {cats['multi_hop']['recall_at_5']:.4f}. The query corpus includes bridge-linked hops.",
-        "- **Multi-Hop Reasoning Sample Size & Authentic Coverage:** Multi-hop reasoning is evaluated over all n=24 (12 dev, 12 held-out) authentic multi-hop items present in the local corpus without synthetic fabrication.",
+        "- **Multi-Hop Saturation:** each multi-hop case's corpus contains only its gold documents, with no distractors, so this slice cannot detect ranking regressions until same-entity distractors are added.",
         f"- **Abstention Signal & Gaming-Resistance:** The runner inspects the engine's actual `retrieve(...).abstained` signal for unanswerable queries and answerable controls. This report records unanswerable recall {summary['abstention_rate']:.4f}, balanced accuracy {summary['abstention_balanced_acc']:.4f}, and F1 {summary['abstention_f1']:.4f}; these aggregate measurements do not establish a specific calibration cause.",
         "",
         "---",
@@ -630,6 +632,8 @@ def _build_markdown_summary(
         f"- **Untrusted Instruction Confinement:** {safety['untrusted_instructions_contained'] * 100:.1f}% of injected instructions tagged as untrusted content; 0 executed.",
         "- **Cognitive Invariants:**",
     ]
+    partition_heading = lines.index("## 4. Partition Analysis: Dev vs. Held-Out Generalization")
+    lines[partition_heading - 2:partition_heading - 2] = _lane_lines(report)
     provenance = meta.get("source_provenance")
     provenance_lines = ["", "### Source Provenance", ""]
     if provenance is None:
@@ -681,14 +685,73 @@ def _build_markdown_summary(
         "",
         "---",
         "",
-        "## 7. Actionable Roadmap for Milestone 3 (Quality Improvements)",
-        "1. **Calibration Review**: Compare observed ECE with the target and inspect per-query confidence and correctness before choosing a calibration change.",
-        "2. **Interleave Fusion for Consolidation**: Implement `interleave_fusion` in `algorithms.py` and `consolidation.py` to prevent semantic rank #1 near-twins from being demoted during RRF fusion.",
-        "3. **Coarse Date Interval Aging**: Differentiate calendar periods from point events and cap neutral recency at 0.5 in `retrieval.py` to fix temporal reasoning misses.",
-        "4. **Verification**: Rerun `eval/run_quality_gate.py --split dev` during iteration, and verify final lift on `--split held-out` asserting zero safety regressions.",
-        "",
+        "## 7. Weakest Measured Areas",
+        "Categories ordered by measured score, lowest first:",
     ])
+    measured = [
+        ("Temporal Reasoning (Recall@5)", cats["temporal_reasoning"]["recall_at_5"], cats["temporal_reasoning"]["n_cases"]),
+        ("Multi-Session Aggregation (Recall@5)", cats["multi_session_aggregation"]["recall_at_5"],
+         cats["multi_session_aggregation"]["n_cases"]),
+        ("Knowledge Updates (supersession accuracy)", cats["knowledge_updates_supersession"]["supersession_accuracy"],
+         cats["knowledge_updates_supersession"]["n_cases"]),
+        ("Abstention (balanced accuracy)", cats["abstention"]["balanced_accuracy"], cats["abstention"]["n_cases"]),
+        ("Multi-Hop Reasoning (Recall@5, saturated)", cats["multi_hop"]["recall_at_5"], cats["multi_hop"]["n_cases"]),
+    ]
+    for rank, (label, score, n) in enumerate(sorted(measured, key=lambda row: row[1]), 1):
+        lines.append(f"{rank}. **{label}**: {score:.4f} (n={n})")
+    failing = [v for v in report.get("verdicts", []) if v.get("check") != "non_saturation" and not v.get("passed")]
+    lines.append("")
+    lines.append("Failing verdicts: " + (", ".join(
+        f"`{v['check']}` ({v['value']} {v['operator']} {v['target']})" for v in failing) or "none") + ".")
+    lines.append("Iterate with `--split dev`; score `--split held-out` only once a change is frozen.")
+    lines.append("")
     return "\n".join(lines)
+
+
+def _lane_lines(report: dict[str, Any]) -> list[str]:
+    """Side-by-side lanes: the legacy wide policy and the shipped default (diagnostic)."""
+    lanes = [(name, report[key]) for name, key in (("Wide (legacy floor)", "wide_policy"),
+                                                    ("Shipped default", "default_policy")) if key in report]
+    if not lanes:
+        return []
+    lines = [
+        "### 3.2 Policy Lanes and Delivery (Diagnostic)",
+        "",
+        "| Lane | Policy | Ingest | Composite | Recall@5 | nDCG@5 | ECE | False abstentions | Correct "
+        "| Answer-turn coverage | Precision of returned | Mean hits | Mean used tokens |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+
+    def fmt(value: Any) -> str:
+        return "n/a" if value is None else f"{value:.4f}"
+
+    for name, lane in lanes:
+        row = lane["all"]
+        lines.append(
+            f"| {name} | top_k={lane['policy']['top_k']}, {lane['policy']['token_budget']} tokens | {lane['ingest']} "
+            f"| {row['composite_score']:.4f} | {row['recall_at_5']:.4f} | {row['ndcg_at_5']:.4f} | {row['ece']:.4f} "
+            f"| {row['false_abstentions']}/{row['n_answerable']} | {row['correct']}/{row['n_queries']} "
+            f"| {fmt(row['answer_turn_coverage'])} | {fmt(row['precision_at_returned'])} "
+            f"| {fmt(row['mean_hits'])} | {fmt(row['mean_used_tokens'])} |"
+        )
+    lines.extend(["", "The shipped-default lane is diagnostic: it is not part of the composite or the legacy floor.", ""])
+    return lines
+
+
+def _slice_row(label: str, block: dict[str, Any], note: str | None = None) -> str:
+    """A slice row with n beside each value; Wilson interval on the full-recall rate when recorded."""
+    n = block["n_cases"]
+    ci = block.get("full_recall_ci_95")
+    if "full_recall_rate" in block and ci:
+        interval = f"[{ci[0]:.4f}, {ci[1]:.4f}] (Wilson, full recall)"
+        result = f"{block['full_recall_rate'] * n:.0f} of {n} at full recall"
+    else:  # historical reports
+        interval = f"[{block['ci_95'][0]:.4f}, {block['ci_95'][1]:.4f}] (Bootstrap)"
+        result = f"n={n}"
+    if note:
+        result += f"; {note}"
+    return (f"| **{label}** | {n} | {block['recall_at_5']:.4f} (n={n}) | {block['ndcg_at_5']:.4f} (n={n}) "
+            f"| {interval} | {result} |")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -792,7 +855,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2. Load frozen dataset files
     dev_data = json.loads((DATASET_DIR / "quality_gate_dev.json").read_text(encoding="utf-8"))
-    heldout_data = json.loads((DATASET_DIR / "quality_gate_heldout.json").read_text(encoding="utf-8"))
+    # The held-out file is hashed by the manifest check but parsed only when it is scored.
+    heldout_data = ({} if args.split == "dev" else
+                    json.loads((DATASET_DIR / "quality_gate_heldout.json").read_text(encoding="utf-8")))
     poison_data = json.loads((DATASET_DIR / "poison_guard.json").read_text(encoding="utf-8"))
 
     dev_qa_items = dev_data.get("queries", [])
@@ -911,11 +976,14 @@ def main(argv: list[str] | None = None) -> int:
         cat_mean_ndcg = sum(cat_ndcgs) / len(cat_ndcgs) if cat_ndcgs else 0.0
         cat_ci = bootstrap_mean_interval(cat_recalls if cat_recalls else [0.0], iterations=2000, seed=args.seed)
 
+        cat_full = sum(1 for r in cat_recalls if r >= 1.0)
         cat_block: dict[str, Any] = {
             "n_cases": len(rows),
             "recall_at_5": round(cat_mean_rec, 4),
             "ndcg_at_5": round(cat_mean_ndcg, 4),
             "ci_95": [round(cat_ci.low, 4), round(cat_ci.high, 4)],
+            "full_recall_rate": round(cat_full / len(cat_recalls), 4) if cat_recalls else 0.0,
+            "full_recall_ci_95": _wilson_ci(cat_full, len(cat_recalls)),
         }
 
         if cat_name == "knowledge_updates_supersession":
