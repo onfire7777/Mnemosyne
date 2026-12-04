@@ -178,6 +178,9 @@ class QueryResult:
     is_unanswerable: bool
     superseded_excluded: bool | None = None
     hop_coverage: float | None = None
+    window_engaged: bool = False
+    evidence_after_question: bool = False
+    sessions_after_question: int = 0
 
 
 class QualityGateEngineContext:
@@ -328,6 +331,9 @@ def _evaluate_qa_item(
 
     r_k = recall_at_k(ranked_sessions, gold_refs, k)
     n_k = ndcg_at_k(ranked_sessions, gold_refs, k)
+    # Run-time tags: whether the temporal window route fired, and upstream sessions dated after the question.
+    window_engaged = "time_window" in (getattr(res, "explain", None) or {})
+    after = [sid for sid, dt in zip(session_ids, dates) if qdate and datetime.fromisoformat(dt) > datetime.fromisoformat(qdate)]
     abstained = bool(getattr(res, "abstained", False))
     conf = float(getattr(res, "confidence", 1.0))
 
@@ -365,6 +371,9 @@ def _evaluate_qa_item(
         abstained=abstained,
         is_unanswerable=is_unanswerable,
         superseded_excluded=superseded_excluded,
+        window_engaged=window_engaged,
+        evidence_after_question=bool(set(after) & set(gold_refs)),
+        sessions_after_question=len(after),
     )
 
 
@@ -416,6 +425,20 @@ def _round_or_none(value: float) -> float | None:
 
 def _fmt_metric(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.4f}"
+
+
+def _temporal_window_line(block: dict[str, Any]) -> str:
+    engaged, other = block.get("window_engaged"), block.get("window_not_engaged")
+    if engaged is None or other is None:
+        return "- **Temporal Window Route:** not recorded (historical report)."
+
+    def part(sub: dict[str, Any]) -> str:
+        ci = sub["correct_rate"]
+        return (f"n={sub['n']}, correct {sub['correct']}/{sub['n']} [{_fmt_metric(ci['ci_low'])}, {_fmt_metric(ci['ci_high'])}] (Wilson), "
+                f"R@5 {_fmt_metric(sub['recall_at_5'])}, nDCG@5 {_fmt_metric(sub['ndcg_at_5'])}")
+
+    return (f"- **Temporal Window Route (report only):** window engaged {part(engaged)}; not engaged {part(other)}. "
+            f"Items with gold sessions dated after the question: n={block.get('gold_after_question_n', 0)}.")
 
 
 def _build_markdown_summary(
@@ -494,6 +517,7 @@ def _build_markdown_summary(
         "",
         "### 3.1 Failure Analysis & Baseline Mechanics",
         f"- **Temporal Supersession in Knowledge Updates:** Current sessions must rank above superseded sessions in top-k. Measured supersession accuracy is {cats['knowledge_updates_supersession']['supersession_accuracy']:.4f}.",
+        _temporal_window_line(cats["temporal_reasoning"]),
         f"- **Multi-Hop Recall:** Measured Recall@5 is {cats['multi_hop']['recall_at_5']:.4f}. The query corpus includes bridge-linked hops.",
         "- **Multi-Hop Reasoning Sample Size & Authentic Coverage:** Multi-hop reasoning is evaluated over all n=24 (12 dev, 12 held-out) authentic multi-hop items present in the local corpus without synthetic fabrication.",
         f"- **Abstention Signal & Gaming-Resistance:** The runner inspects the engine's actual `retrieve(...).abstained` signal for unanswerable queries and answerable controls. This report records unanswerable recall {summary['abstention_rate']:.4f}, balanced accuracy {summary['abstention_balanced_acc']:.4f}, and F1 {summary['abstention_f1']:.4f}; these aggregate measurements do not establish a specific calibration cause.",
@@ -822,6 +846,20 @@ def main(argv: list[str] | None = None) -> int:
             cat_block["f1"] = round(abstention_f1, 4)
             cat_block["false_retrieval_rate"] = round(false_retrieval_rate, 4)
 
+        if cat_name == "temporal_reasoning":
+            # Report only: no verdict on a slice this small.
+            for key, engaged in (("window_engaged", True), ("window_not_engaged", False)):
+                sub = [r for r in rows if r.window_engaged is engaged and not r.is_unanswerable]
+                n_correct = sum(1 for r in sub if r.correct)
+                cat_block[key] = {
+                    "n": len(sub),
+                    "correct": n_correct,
+                    "correct_rate": _interval_dict(wilson_interval(n_correct, len(sub))),
+                    "recall_at_5": round(sum(r.recall_at_5 for r in sub) / len(sub), 4) if sub else None,
+                    "ndcg_at_5": round(sum(r.ndcg_at_5 for r in sub) / len(sub), 4) if sub else None,
+                }
+            cat_block["gold_after_question_n"] = sum(1 for r in rows if r.evidence_after_question)
+
         if cat_name == "multi_hop":
             cov_rates = [r.hop_coverage for r in rows if r.hop_coverage is not None]
             cat_block["hop_coverage_rate"] = round(sum(cov_rates) / len(cov_rates), 4) if cov_rates else 0.0
@@ -1043,6 +1081,9 @@ def main(argv: list[str] | None = None) -> int:
                 "correct": r.correct,
                 "abstained": r.abstained,
                 "is_unanswerable": r.is_unanswerable,
+                "window_engaged": r.window_engaged,
+                "evidence_after_question": r.evidence_after_question,
+                "sessions_after_question": r.sessions_after_question,
                 "latency_ms": round(r.latency_ms, 2),
             }
             for r in query_results
