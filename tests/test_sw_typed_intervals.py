@@ -54,6 +54,7 @@ def _iv(start: str, end: str, precision: str) -> dict[str, str]:
         ("I did not go out last week.", []),
         ("I spent the last week in bed.", []),
         ("The last week of the trip was great.", []),
+        ("My last week at the old job was fun.", []),
         ("Revenue grew in Q1 FY2025.", []),
     ],
 )

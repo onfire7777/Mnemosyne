@@ -816,9 +816,12 @@ def resolve_inline_temporal_expressions(
 
 
 # Deictic periods. Separate from _LAST_WEEK_MONTH_RE, which the query side uses. "the last week"
-# (a duration) and "last week of the trip" (a named part) are not the calendar period.
+# (a duration), "last week of the trip" and "my last week at Google" (a final one) are not the
+# calendar period.
 _PERIOD_INTERVAL_RE = re.compile(
-    r"\b(?:earlier\s+this\s+(?P<earlier>week)|(?<!the )(?P<mod>last|this\s+past|this|next)\s+"
+    r"\b(?:earlier\s+this\s+(?P<earlier>week)|"
+    + "".join(rf"(?<!\b{det} )" for det in ("the", "my", "your", "his", "her", "its", "our", "their"))
+    + r"(?P<mod>last|this\s+past|this|next)\s+"
     r"(?P<unit>weekend|week|month|year))\b(?!\s+of\b)",
     re.IGNORECASE,
 )
