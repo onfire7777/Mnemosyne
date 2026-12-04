@@ -1153,6 +1153,7 @@ class LearningRuntime:
                 "delivery_byte_budget": delivery_budget,
                 "used_tokens_upper_bound": composed["used_tokens_upper_bound"],
                 "omitted": composed["omitted"], "required_overflow": composed["required_overflow"],
+                "pruned_low_support": composed["pruned_low_support"],
                 "content_hash": digest(composed["text"]),
             }
             receipt["source_cids"] = sorted(set((task_match or {}).get("source_cids", [])) |

@@ -281,8 +281,9 @@ def test_f3_t1_prepare_context_excludes_conversational_requests_on_topic_query(
         "Atlas PostgreSQL production",
     )
     hit_texts = [h["text"] for h in prepared["hits"]]
-    assert any("Atlas uses PostgreSQL 16 in production." in t for t in hit_texts)
-    assert "Atlas uses PostgreSQL 16 in production." in prepared["_context_text"]
+    # The source turn and its projection differ only by punctuation, so one of them is delivered.
+    assert any("Atlas uses PostgreSQL 16 in production" in t for t in hit_texts)
+    assert "Atlas uses PostgreSQL 16 in production" in prepared["_context_text"]
     assert not any("Is Atlas using PostgreSQL?" in t for t in hit_texts)
     assert not any("debug Atlas connection" in t for t in hit_texts)
     assert "Is Atlas using PostgreSQL?" not in prepared["_context_text"]

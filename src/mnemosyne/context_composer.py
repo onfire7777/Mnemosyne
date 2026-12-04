@@ -1134,6 +1134,10 @@ def compose_context(query, packet, budget, *, envelope=None):
     historical = _history_request(query)
     content_free = _content_free(query)
     query_echo = _echo_key(query)
+    hit_scores = [row.get("score") for row in packet.get("hits", [])]
+    top_score = max((float(s) for s in hit_scores if isinstance(s, (int, float)) and not isinstance(s, bool)
+                     and math.isfinite(s) and s > 0), default=0.0)
+    pruned = 0
     for section in ("hits", "observations", "mental_models", "lessons", "procedures", "skills", "knowledge_pages", "verification_requests"):
         for index, row in enumerate(packet.get(section, [])):
             # Omit internal policy_variant JSON noise from injected _context_text;
@@ -1174,6 +1178,21 @@ def compose_context(query, packet, budget, *, envelope=None):
             ):
                 irrelevant += 1
                 continue
+            # One shared word in a long prompt, with a fused score far below the best hit, is an
+            # incidental tail match. Unscored rows (direct callers) are never pruned.
+            score_value = row.get("score")
+            shared = len(query_words & _words(text))
+            if (
+                section == "hits" and not required and not historical and top_score
+                and row.get("kind") not in {"working", "intention", "preference"}
+                and len(query_words) >= 3 and shared <= 1
+                and relevance <= shared / len(query_words)
+                and isinstance(score_value, (int, float)) and not isinstance(score_value, bool)
+                and math.isfinite(score_value) and 0 < score_value < 0.10 * top_score
+            ):
+                irrelevant += 1
+                pruned += 1
+                continue
             priority = _salience(row, section, text)
             score = 3.0 * relevance + 0.5 * priority
             candidates.append((required, score, -index, section, compact, row))
@@ -1211,12 +1230,14 @@ def compose_context(query, packet, budget, *, envelope=None):
     if token_bound(result) > budget:
         result = {"overflow": True}
         delivery = prefix + encode(result) if token_bound(result) <= budget else ("{}" if total_budget >= 2 else "")
-        return {"packet": {}, "text": delivery, "used_tokens_upper_bound": token_bound(delivery), "omitted": total_candidates, "required_overflow": sum(r[0] for r in candidates)}
+        return {"packet": {}, "text": delivery, "used_tokens_upper_bound": token_bound(delivery), "omitted": total_candidates, "required_overflow": sum(r[0] for r in candidates), "pruned_low_support": pruned}
     seen = set()
     seen_requests = []
     omitted, required_overflow = irrelevant, 0
     for required, _, _, section, row, original in candidates:
         claim = str(row.get("text", row.get("statement", row.get("answer", row.get("content", row.get("suggestion", encode(row))))))).casefold().strip()
+        # Punctuation and spacing variants are one claim; every word (including "not") still counts.
+        claim = re.sub(r"\W+", " ", claim).strip()
         if claim in seen:
             continue
         raw_req_text = original.get("text", claim) if isinstance(original, dict) else claim
@@ -1278,4 +1299,4 @@ def compose_context(query, packet, budget, *, envelope=None):
             "knowledge_pages", "user_model", "verification_requests")
     ):
         delivery = ""
-    return {"packet": result, "text": delivery, "used_tokens_upper_bound": token_bound(delivery), "omitted": omitted, "required_overflow": required_overflow}
+    return {"packet": result, "text": delivery, "used_tokens_upper_bound": token_bound(delivery), "omitted": omitted, "required_overflow": required_overflow, "pruned_low_support": pruned}

@@ -215,3 +215,21 @@ def test_digest_calendar_follows_the_callers_zone_and_keeps_utc_by_default():
                                      session_identity=_identity("s2"), query_timezone="Asia/Tokyo")
     assert prepared["compiled_context"]["reference_timezone"] == "Asia/Tokyo"
     engine.close()
+
+
+def test_weak_tail_hits_are_pruned_and_punctuation_variants_collapse():
+    query = "how much is the rent for my flat each month"
+    rows = [{"id": "top", "kind": "evidence", "text": "The flat rent is 1200 euros.", "score": 12.0},
+            {"id": "tail", "kind": "evidence", "text": "Gym membership renews every month.", "score": 0.6},
+            {"id": "work", "kind": "working", "text": "Budget review this month.", "score": 0.6}]
+    result = compose_context(query, {"hits": rows}, 4096)
+    assert [row["id"] for row in result["packet"]["hits"]] == ["top", "work"]
+    assert result["pruned_low_support"] == 1
+    unscored = [{key: value for key, value in row.items() if key != "score"} for row in rows]
+    assert len(compose_context(query, {"hits": unscored}, 4096)["packet"]["hits"]) == 3
+    required = [rows[0], {**rows[1], "required": True}]
+    assert len(compose_context(query, {"hits": required}, 4096)["packet"]["hits"]) == 2
+    facts = [{"id": str(i), "kind": "evidence", "text": text} for i, text in enumerate(
+        ["Atlas has backups.", "Atlas has backups", "Atlas has no backups.", "Atlas had backups in 2023."])]
+    kept = [row["text"] for row in compose_context("Atlas backups", {"hits": facts}, 4096)["packet"]["hits"]]
+    assert kept == ["Atlas has backups.", "Atlas has no backups.", "Atlas had backups in 2023."]
