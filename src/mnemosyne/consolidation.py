@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
 import sqlite3
 import subprocess
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -41,7 +42,7 @@ from mnemosyne.privacy import detect_pii_tags, redact_pii_text
 from mnemosyne.retrieval import HashingEmbeddingProvider, derived_source_cids, embeddings_writable, is_retired_summary_metadata
 from mnemosyne.security import SecurityPolicy, TrustTier
 from mnemosyne.standing import standing_from_authority_state
-from mnemosyne.text import hashing_embedding
+from mnemosyne.text import hashing_embedding, tokenize
 from mnemosyne.user_model import LatentUserProfile, UserModel
 
 CONSOLIDATE_EVIDENCE_JOB = "consolidate_evidence"
@@ -6365,15 +6366,57 @@ class EvidenceSummarizer(Protocol):
 
 
 class DeterministicEvidenceSummarizer:
-    strategy = "deterministic_first_sentence"
+    """Extractive: the few most central source sentences, verbatim and in source order.
+
+    Centrality is the summed cosine of IDF-weighted term sets against every other sentence,
+    so a sentence the batch keeps returning to wins over an opening greeting. No text is made up.
+    """
+
+    strategy = "deterministic_extractive_centrality"
+    max_sentences = 3
+    max_tokens = 64
 
     def summarize(self, tenant_id: str, evidence: Sequence[Evidence]) -> dict[str, Any] | None:
         if not evidence:
             return None
-        combined = " ".join(item.content.strip() for item in evidence if item.content.strip())
-        first_sentence = re.split(r"(?<=[.!?])\s+", combined.strip())[0] if combined.strip() else ""
-        tokens = first_sentence.split()
-        summary = " ".join(tokens[:32])
+        sentences: list[str] = []
+        seen: set[str] = set()
+        for item in evidence:
+            # A child summary's provenance tag is not source text.
+            content = re.sub(r"\s*\[gist [0-9a-f]+\]\s*$", "", item.content or "")
+            for sentence in re.split(r"(?<=[.!?])\s+|\n+", content):
+                key = " ".join(sentence.split()).casefold()
+                if key and key not in seen:
+                    seen.add(key)
+                    sentences.append(sentence.strip())
+        terms = [set(tokenize(sentence)) for sentence in sentences]
+        df = Counter(term for found in terms for term in found)
+        idf = {term: math.log(1 + len(sentences) / count) for term, count in df.items()}
+        norms = [math.sqrt(sum(idf[term] ** 2 for term in found)) or 1.0 for found in terms]
+        centrality = [
+            sum(
+                sum(idf[term] ** 2 for term in terms[i] & terms[j]) / (norms[i] * norms[j])
+                for j in range(len(sentences))
+                if j != i
+            )
+            for i in range(len(sentences))
+        ]
+        chosen: list[int] = []
+        used = 0
+        for index in sorted(range(len(sentences)), key=lambda i: (-centrality[i], i)):
+            cost = len(sentences[index].split())
+            if len(chosen) >= self.max_sentences:
+                break
+            if used + cost <= self.max_tokens:
+                chosen.append(index)
+                used += cost
+        if not chosen and sentences:
+            # The most central sentence alone is over the cap: keep its verbatim opening words.
+            top = min(range(len(sentences)), key=lambda i: (-centrality[i], i))
+            cut = re.match(r"\s*(?:\S+\s+){%d}" % self.max_tokens, sentences[top])
+            sentences[top] = sentences[top][: cut.end()].rstrip() if cut else sentences[top]
+            chosen.append(top)
+        summary = " ".join(sentences[index] for index in sorted(chosen))
         return {
             "strategy": self.strategy,
             "evidence_count": len(evidence),
