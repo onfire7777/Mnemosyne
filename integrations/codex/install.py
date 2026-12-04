@@ -353,7 +353,7 @@ def claude_hook_entries(hook_path: Path) -> dict:
     """Claude Code settings.json hook entries for the installed memory hook."""
     command = shlex.join([sys.executable, str(hook_path)])
     return {event: [{"hooks": [{"type": "command", "command": command, "timeout": timeout}]}]
-            for event, timeout in (("UserPromptSubmit", 30), ("Stop", 60), ("PostToolUseFailure", 5))}
+            for event, timeout in (("UserPromptSubmit", 30), ("Stop", 60), ("PostToolUseFailure", 5), ("SubagentStart", 5))}
 
 
 def update_claude_hooks(settings_path: Path, hook_path: Path, backup_dir: Path) -> str | None:

@@ -244,3 +244,31 @@ def test_claude_tool_failure_recalls_matching_memory_read_only(tmp_path, monkeyp
     assert hook.on_tool_failure(payload, "claude-s") is None  # abstained: nothing injected
     assert hook.on_tool_failure({**payload, "error": "all good"}, "claude-s") is None
     assert not (tmp_path / "claude").exists()
+
+
+def test_claude_subagent_start_gets_memory_for_its_task_without_capture(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "claude_hook_w3_subagent", Path(__file__).resolve().parents[1] / "integrations/claude_code/hook.py")
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    monkeypatch.setattr(hook, "STATE", tmp_path / "claude")
+    calls = []
+    monkeypatch.setattr(hook, "warm_read", lambda tool, arguments, timeout: calls.append((tool, arguments)) or {
+        "abstained": False, "hits": [{"text": "Never edit files under vendor/; they are generated."}]})
+    monkeypatch.setattr(hook, "runtime", lambda *args: pytest.fail("no cold path, no capture"))
+    transcript = tmp_path / "parent.jsonl"
+    transcript.write_text(json.dumps({"timestamp": "2026-12-04T10:00:00Z", "type": "assistant", "message": {
+        "content": [{"type": "tool_use", "id": "t1", "name": "Agent",
+                     "input": {"prompt": "Audit the vendor directory for stale files."}}]}}) + "\n")
+    output = hook.on_subagent_start({"hook_event_name": "SubagentStart", "session_id": "s",
+                                     "agent_type": "general-purpose", "transcript_path": str(transcript)}, "claude-s")
+    assert "vendor/" in output["hookSpecificOutput"]["additionalContext"]
+    assert output["hookSpecificOutput"]["hookEventName"] == "SubagentStart"
+    assert calls == [("search", {"session_id": "claude-s", "query": "Audit the vendor directory for stale files."})]
+    assert not (tmp_path / "claude").exists()
+
+    from integrations.codex.install import claude_hook_entries
+    assert {"PostToolUseFailure", "SubagentStart"} <= set(claude_hook_entries(Path("/hook.py")))

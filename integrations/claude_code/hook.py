@@ -3,6 +3,7 @@
 UserPromptSubmit: inject the compiled prepare_context digest and queue the prompt for this session.
 Stop: record every queued turn (prompt, Claude's reply, its tool results, the served receipt) with observe_turn.
 PostToolUseFailure: inject earlier memory matching the error (read-only search, warm server only).
+SubagentStart: inject memory for the subagent's task the same read-only way.
 
 Never blocks Claude: on any failure it prints nothing and exits 0; errors go to claude-hook-errors.log.
 """
@@ -138,8 +139,24 @@ def failure_signature(text):
     return " ".join(line.split())[:200] or None
 
 
+def search_context(event, session, query, heading, *, limit, timeout):
+    """Read-only search on the warm server only (no receipt, no capture), so it never stalls Claude."""
+    from mnemosyne.hosts.codex import redact
+    try:
+        result = warm_read("search", {"session_id": session, "query": query}, timeout=timeout)
+    except TimeoutError:
+        return None
+    if not result or result.get("abstained"):
+        return None
+    lines = ["- " + redact(str(hit["text"]))[:300] for hit in result.get("hits", [])[:limit] if hit.get("text")]
+    if not lines:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext":
+            HEADER + "\n" + heading + "\n" + "\n".join(lines)}}
+
+
 def on_tool_failure(payload, session):
-    """Read-only recall of earlier memory about the same error; warm server only, so it never stalls Claude."""
+    """Earlier memory about the same error."""
     from mnemosyne.hosts.codex import redact
     if "mnemosyne" in str(payload.get("tool_name")):
         return None
@@ -147,17 +164,22 @@ def on_tool_failure(payload, session):
     if not signature:
         return None
     # shortcut: no per-turn debounce, so a repeated failure recalls again; add one if it proves noisy.
-    try:
-        result = warm_read("search", {"session_id": session, "query": signature}, timeout=0.5)
-    except TimeoutError:
+    return search_context("PostToolUseFailure", session, signature, "Earlier memory matching this failure:",
+                          limit=2, timeout=0.5)
+
+
+def on_subagent_start(payload, session):
+    """Memory for a subagent's task: the parent's newest Agent/Task prompt, else the subagent type."""
+    from mnemosyne.hosts.codex import redact
+    # shortcut: parallel subagents all get the newest task prompt; match by tool_use id if the payload gains one.
+    task = next((block["input"]["prompt"] for _, row in reversed(transcript_rows(payload.get("transcript_path") or ""))
+                 for block in reversed(blocks(row))
+                 if block.get("type") == "tool_use" and block.get("name") in {"Agent", "Task"}
+                 and isinstance(block.get("input"), dict) and isinstance(block["input"].get("prompt"), str)), None)
+    query = redact(str(task or payload.get("agent_type") or "")).strip()[:4000]
+    if not query:
         return None
-    if not result or result.get("abstained"):
-        return None
-    lines = ["- " + redact(str(hit["text"]))[:300] for hit in result.get("hits", [])[:2] if hit.get("text")]
-    if not lines:
-        return None
-    return {"hookSpecificOutput": {"hookEventName": "PostToolUseFailure", "additionalContext":
-            HEADER + "\nEarlier memory matching this failure:\n" + "\n".join(lines)}}
+    return search_context("SubagentStart", session, query, "Memory relevant to this task:", limit=5, timeout=2)
 
 
 def transcript_rows(path):
@@ -271,6 +293,8 @@ def main():
         return on_stop(payload, session)
     if event == "PostToolUseFailure":
         return on_tool_failure(payload, session)
+    if event == "SubagentStart":
+        return on_subagent_start(payload, session)
     return None
 
 
