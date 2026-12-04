@@ -106,10 +106,12 @@ _ASPECTUAL = re.compile(
     r"(?! (?:it|them|this|that|these|those)\b)"  # a bare pronoun names no value to store or retire
 )
 _ROLE_TAIL = re.compile(r"^(?:(?P<head>I (?:work|study) (?:at|for) .+?) as|I work as) (?:an?|the) (?P<role>[^,;]+?)[.!]?$")
+# "as a team with Bob", "as a volunteer on weekends": a qualified tail is not a job title.
+_ROLE_QUALIFIER = re.compile(r"\b(?:on|in|at|with|for|and|but|or|when|while|during|from|since|until|because|every)\b")
 _LEFT_JOB = re.compile(r"^I (?:have )?(?:quit|left) my (?:job|position|role) (?:at|with) ")
 _TRANSITION = re.compile(
     r"^I (?:have )?(?:(?:switched|changed|migrated) from (?P<old>.+?) to |replaced (?P<replaced>.+?) with "
-    r"|left (?P<left>.+?),? and (?:have )?joined )(?P<new>.+?)[.!]?$"
+    r"|(?:quit|left) (?P<job>my (?:job|position|role) (?:at|with) )?(?P<left>.+?),? and (?:have )?joined )(?P<new>.+?)[.!]?$"
 )
 
 
@@ -132,20 +134,19 @@ def _state_change_texts(text: str, prior_slot) -> list[tuple[str, str | None]]:
         text = f"I {negation}{_base_verb(match[2])}{text[match.end():]}"
     elif match := _ASPECTUAL.match(text):
         text = f"I {'no longer ' if match['stop'] else ''}{_base_verb(match['gerund'])}{text[match.end():]}"
-    if match := _ROLE_TAIL.match(text):
+    if (match := _ROLE_TAIL.match(text)) and not _ROLE_QUALIFIER.search(match["role"]):
         # The role is the user's occupation, not part of the employer's name.
         role = [(f"My occupation is {match['role']}.", None)]
         return [(f"{match['head']}.", None), *role] if match["head"] else role
-    if match := _LEFT_JOB.match(text):
-        return [("I no longer work at " + text[match.end():], None)]
     if (match := _TRANSITION.match(text)) is None:
+        if match := _LEFT_JOB.match(text):
+            return [("I no longer work at " + text[match.end():], None)]
         return [(text, None)]
     old, new = match["old"] or match["replaced"] or match["left"], _strip_temporal_affixes(match["new"])
-    if (slot := prior_slot(old)) is not None:
+    if (slot := prior_slot(old) or ("work_at" if match["job"] else None)) is not None:
         return [(f"I no longer use {old}.", slot), (f"I use {new}.", slot)]
-    if match["old"]:
-        return [(f"I switched to {new}.", None)]
-    return [(f"I joined {new}.", None)] if match["left"] else [(text, None)]
+    # "Left the party and joined my friends" names no employer: read as worded.
+    return [(f"I switched to {new}.", None)] if match["old"] else [(text, None)]
 
 
 def _eligible_user_source(source) -> bool:
@@ -588,6 +589,7 @@ def project_direct_user_memory(
         # Replays must see what the first projection saw, including the value this statement superseded.
         named = [row for row in (retained_assertions if prior_assertions is None else prior_assertions)
                  if row.get("user_id") == source.user_id and row["subject"] == "user"
+                 and not row.get("scope")  # the restated rows land unscoped; a scoped value would stay current
                  and cid not in row.get("source_evidence_cids", [])
                  and (row["status"] in {"active", "contested"} or row["status"] == "superseded" and row.get("valid_to"))
                  and not assertion_predicate_key(row["predicate"])[1]

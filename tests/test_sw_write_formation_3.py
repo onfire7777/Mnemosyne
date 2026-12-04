@@ -93,6 +93,8 @@ def test_sentiment_flip_supersedes_on_every_engine(engine, statements, expected)
     (["I use Vim.", "I replaced Vim with Zed."], {("not_use", "Vim"), ("use", "Zed")}),
     (["I work at Initech.", "I left Initech and joined Globex."], {("not_work_at", "Initech"), ("work_at", "Globex")}),
     (["I work at Initech.", "I quit my job at Initech."], {("not_work_at", "Initech")}),
+    (["I work at Initech.", "I left my job at Initech and joined Globex."],
+     {("not_work_at", "Initech"), ("work_at", "Globex")}),
     (["I use Vim.", "I stopped using Vim."], {("not_use", "Vim")}),
     (["I use Vim.", "I've quit using Vim."], {("not_use", "Vim")}),
     (["I use Python.", "I started using Rust."], {("use", "Python"), ("use", "Rust")}),
@@ -103,6 +105,7 @@ def test_sentiment_flip_supersedes_on_every_engine(engine, statements, expected)
     (["I switched from day shift to night shift."], {("switched_to", "night shift")}),
     (["I replaced the battery with a new one."], set()),
     (["I stopped by the store."], set()),
+    (["I left the party and joined my friends outside."], set()),  # no employer named
     # Activities and pronouns are not held values.
     (["I've been using Netflix for my TV series."], set()),
     (["I've started using them recently."], set()),
@@ -111,6 +114,12 @@ def test_stated_change_retires_the_old_value_and_keeps_the_new_edge(engine, stat
     say(engine, *statements)
     assert active(engine) == expected
     assert active(engine, "relations") == expected
+
+
+def test_scoped_value_is_not_restated_into_a_contradiction(engine):
+    # The unscoped "not_has_pet Rex" could never retire the species-scoped row, leaving both active.
+    say(engine, "I have a dog named Rex.", "I replaced Rex with a cat.")
+    assert active(engine) == {("has_pet", "Rex")}
 
 
 def test_change_of_state_replays_to_the_same_projection(engine):
@@ -136,6 +145,7 @@ def test_base_verb_of_gerunds():
      {("work_at", "Acme"), ("occupation", "product manager")}),
     (["I started working at Acme as an intern."], {("work_at", "Acme"), ("occupation", "intern")}),
     (["I work for Acme as needed."], {("work_for", "Acme as needed")}),  # no article: not a role
+    (["I work as a team with Bob."], set()),  # a qualified tail is not a job title
 ])
 def test_role_tail_is_the_occupation_not_part_of_the_employer(engine, statements, expected):
     say(engine, *statements)
