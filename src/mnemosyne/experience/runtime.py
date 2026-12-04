@@ -994,6 +994,9 @@ class LearningRuntime:
                 else self._policy_variants(task)[0].id,
                 mode=mode,
                 full_retrieval_performed=full_retrieval_performed,
+                # Recorded so retrieval confidence can later be calibrated on real outcomes.
+                retrieval_confidence=retrieval.confidence if full_retrieval_performed else None,
+                retrieval_abstained=retrieval.abstained if full_retrieval_performed else None,
                 comparison_sample=bool(comparison_sample),
                 goal_checked=mode == "fast",
                 exploration=chosen_exploration,

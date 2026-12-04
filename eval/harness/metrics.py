@@ -193,6 +193,65 @@ def expected_calibration_error(
     return ECEResult(ece=ece, bins=bins, n=n)
 
 
+def discrimination_auroc(confidences: Sequence[float], labels: Sequence[bool]) -> float:
+    """Rank AUROC of ``confidences`` for ``labels`` (ties count 0.5; NaN if one class is empty).
+
+    ECE alone is passed by any constant near the base rate; AUROC shows whether
+    confidence separates positives from negatives at all (0.5 = no signal).
+    """
+    assert len(confidences) == len(labels), "confidence/label length mismatch"
+    pos = [c for c, y in zip(confidences, labels) if y]
+    neg = [c for c, y in zip(confidences, labels) if not y]
+    if not pos or not neg:
+        return float("nan")
+    wins = sum(1.0 if p > q else 0.5 if p == q else 0.0 for p in pos for q in neg)
+    return wins / (len(pos) * len(neg))
+
+
+def brier_skill_score(confidences: Sequence[float], labels: Sequence[bool]) -> float:
+    """Brier skill against the base-rate constant: > 0 only if confidence beats that constant.
+
+    NaN when the labels have a single class (the constant is then perfect).
+    """
+    assert len(confidences) == len(labels), "confidence/label length mismatch"
+    n = len(labels)
+    if n == 0:
+        return float("nan")
+    base = sum(1 for y in labels if y) / n
+    reference = base * (1.0 - base)
+    if reference == 0.0:
+        return float("nan")
+    brier = sum((c - (1.0 if y else 0.0)) ** 2 for c, y in zip(confidences, labels)) / n
+    return 1.0 - brier / reference
+
+
+def bootstrap_auroc_interval(
+    confidences: Sequence[float],
+    labels: Sequence[bool],
+    *,
+    iterations: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 1234,
+) -> Interval:
+    """Percentile-bootstrap CI for :func:`discrimination_auroc` (deterministic seed)."""
+    pairs = list(zip(confidences, labels))
+    point = discrimination_auroc(confidences, labels)
+    if math.isnan(point):
+        return Interval(point, point, point, "bootstrap")
+    rng = random.Random(seed)
+    n = len(pairs)
+    stats: list[float] = []
+    for _ in range(iterations):
+        sample = [pairs[rng.randrange(n)] for _ in range(n)]
+        value = discrimination_auroc([c for c, _ in sample], [y for _, y in sample])
+        if not math.isnan(value):
+            stats.append(value)
+    if not stats:
+        return Interval(point, point, point, "bootstrap")
+    stats.sort()
+    return Interval(point, percentile(stats, alpha / 2), percentile(stats, 1 - alpha / 2), "bootstrap")
+
+
 # --------------------------------------------------------------------------- #
 # Confidence intervals
 # --------------------------------------------------------------------------- #
