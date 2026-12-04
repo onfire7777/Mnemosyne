@@ -116,7 +116,10 @@ def derived_evidence_forget_plan(
             if not affected.intersection(sources):
                 continue
             surviving_sources = sources - affected
-            if surviving_sources and not legal_blind:
+            summary = metadata.get("summary")
+            # A session digest quotes its turns verbatim: trimming its lineage would keep the erased words.
+            verbatim = isinstance(summary, Mapping) and summary.get("kind") == "session_digest"
+            if surviving_sources and not legal_blind and not verbatim:
                 retained[candidate_cid] = trim_metadata_source_cids(
                     metadata,
                     affected,

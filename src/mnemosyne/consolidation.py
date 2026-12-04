@@ -1495,8 +1495,9 @@ class ConsolidationWorker:
     ) -> dict[str, Any]:
         """One extractive digest per conversation session this sleep touched, citing its turns.
 
-        A digest re-reads the sources its active version cites, so a growing session keeps one
-        digest over all of its turns. Only host-eligible user turns the sleep gate admits count.
+        A digest re-reads its session's turns (from the learning episodes, and the sources its
+        active version cites), so a growing session keeps one digest over all of its turns. Only
+        host-eligible user turns the sleep gate admits count.
         """
         report: dict[str, Any] = {"written": [], "retired": [], "unchanged": 0}
         export_tenant = getattr(self.engine, "export_tenant", None)
@@ -1534,13 +1535,41 @@ class ConsolidationWorker:
                 continue
             prior[(owner, str(summary_meta.get("session_id") or ""))].append(row)
         assertions: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        if prior:
+        if prior or touched:
             for row in self._export_snapshot(tenant_id).get("assertions", []):
                 if isinstance(row, dict) and row.get("branch", "main") == branch:
                     for cid in {str(value) for value in row.get("source_evidence_cids", []) if value}:
                         assertions[cid].append(row)
         admitted_now = set(selected)
-        for key in sorted(touched):
+        # A digest whose cited turn this sleep refused, or whose facts were all superseded or
+        # expired since, is re-derived without that turn even when its session got no new turn.
+        stale = {
+            key
+            for key, rows in prior.items()
+            if key not in touched
+            and any(
+                cid in exclusions or self._sleep_assertion_reason(assertions.get(str(cid), []), now) is not None
+                for row in rows
+                for cid in row["metadata"]["summary"].get("source_evidence_cids") or []
+            )
+        }
+        episodes: list[Any] = []
+        if touched or stale:
+            from mnemosyne.experience.store import LearningStore
+
+            try:
+                episodes = list((LearningStore(self.engine).read(tenant_id).get("episodes") or {}).values())
+            except Exception:
+                episodes = []
+        session_turns: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for episode in sorted(
+            (ep for ep in episodes if isinstance(ep, Mapping) and str(ep.get("status") or "") != "erased"),
+            key=lambda ep: (str(ep.get("created_at") or ""), str(ep.get("id") or "")),
+        ):
+            key = (str(episode.get("user_id") or ""), str(episode.get("session_id") or ""))
+            session_turns[key].extend(str(cid) for cid in episode.get("source_cids") or [] if cid)
+        update_metadata = getattr(self.engine, "update_evidence_metadata", None)
+        for key in sorted(set(touched) | stale):
             if self._clock() >= deadline:
                 report["skipped"] = "runtime_limit"
                 break
@@ -1551,7 +1580,10 @@ class ConsolidationWorker:
             ]
             admitted = [
                 cid
-                for cid in dict.fromkeys([*cited, *touched[key]])
+                # Episodes hold user and assistant turns: twice the cap still reaches the newest turns.
+                for cid in dict.fromkeys(
+                    [*cited, *session_turns.get(key, [])[-2 * _SESSION_DIGEST_MAX_SOURCES :], *touched.get(key, [])]
+                )
                 if cid in admitted_now
                 or self._sleep_cid_reason(
                     tenant_id, branch, cid, assertions=assertions.get(cid, []), now=now, user_id=user_id
@@ -1565,6 +1597,19 @@ class ConsolidationWorker:
             )[-_SESSION_DIGEST_MAX_SOURCES:]
             source_cids = [str(item.cid) for item in sources]
             if len(sources) < _SESSION_DIGEST_MIN_SOURCES:
+                for row in prior.get(key, []) if callable(update_metadata) else []:
+                    retired = {
+                        **row["metadata"]["summary"],
+                        "status": "retired",
+                        "retired_at": _sleep_dt_json(now),
+                        "retired_by": "consolidation.session_digest",
+                        "retired_reason": "too_few_admissible_sources",
+                    }
+                    if update_metadata(
+                        tenant_id, row["cid"], {"summary": retired}, branch=branch,
+                        actor="consolidation", source="summary_refresh",
+                    ):
+                        report["retired"].append(row["cid"])
                 continue
             if any(
                 sorted(row["metadata"]["summary"].get("source_evidence_cids") or []) == sorted(source_cids)
@@ -1717,6 +1762,10 @@ class ConsolidationWorker:
             for row in assertions
             if cid in {str(value) for value in row.get("source_evidence_cids", []) if value}
         ]
+        return self._sleep_assertion_reason(sourced, now)
+
+    @staticmethod
+    def _sleep_assertion_reason(sourced: list[dict[str, Any]], now: datetime) -> str | None:
         live_support = False
         saw_superseded = False
         saw_valid_to_expired = False

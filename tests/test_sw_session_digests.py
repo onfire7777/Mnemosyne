@@ -216,3 +216,64 @@ def test_default_recall_prefers_turns_and_sensemaking_serves_the_digest(tmp_path
         assert [hit.id for hit in themes.hits] == [digest["cid"]]
     finally:
         engine.close()
+
+
+def _supersede_source(engine, cid):
+    from mnemosyne.models import Assertion
+
+    live = [
+        row for row in engine.export_tenant(TENANT)["assertions"]
+        if cid in row.get("source_evidence_cids", []) and row.get("status") != "superseded"
+    ]
+    assert not live  # the turn has no other live support, so the sleep gate now refuses it
+    engine.upsert_assertion(
+        Assertion(tenant_id=TENANT, user_id=USER, subject="apollo", predicate="note", object=cid[:8],
+                  source_evidence_cids=[cid], status="superseded")
+    )
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_stale_or_erased_sources_rederive_or_retire_the_digest(tmp_path, backend):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    engine = _engine(backend, tmp_path / backend)
+    try:
+        runtime = LearningRuntime(engine)
+        for text in SESSION_TURNS:
+            runtime.observe_turn(TENANT, USER, "s1", text, "Noted.")
+        for text in MORE_TURNS[:3]:
+            runtime.observe_turn(TENANT, USER, "s2", text.replace("Apollo", "Hermes"), "Noted.")
+        s1, s2 = _user_turn_cids(engine, "s1"), _user_turn_cids(engine, "s2")
+        _sleep(engine, s1 + s2, T0)
+        by_session = {row["metadata"]["summary"]["session_id"]: row for row in _digests(engine)}
+        assert set(by_session) == {"s1", "s2"}
+        cited = by_session["s1"]["metadata"]["summary"]["source_evidence_cids"]
+
+        # s1 gets no new turn; its superseded turn still leaves the digest stale. s2 drops below three.
+        stale_s1 = next(cid for cid in cited if cid != s1[-1])
+        _supersede_source(engine, stale_s1)
+        _supersede_source(engine, s2[0])
+        result = _sleep(engine, [s1[-1]], T0 + timedelta(hours=1))
+        report = result.sleep_receipt["session_digests"]
+        [s1_digest] = _digests(engine)
+        assert s1_digest["metadata"]["summary"]["session_id"] == "s1"
+        assert sorted(s1_digest["metadata"]["summary"]["source_evidence_cids"]) == sorted(set(s1) - {stale_s1})
+        assert sorted(report["retired"]) == sorted([by_session["s1"]["cid"], by_session["s2"]["cid"]])
+
+        # Erasure: the digest quoting a forgotten turn is erased with it, and the next sleep re-derives it.
+        quoted = s1_digest["content"].split("\n\n[gist ")[0]
+        forgotten = next(
+            cid for cid in s1_digest["metadata"]["summary"]["source_evidence_cids"]
+            if cid != s1[-1] and engine.get_evidence(TENANT, cid).content in quoted
+        )
+        engine.forget(TENANT, forgotten)
+        assert engine.evidence_is_erased(TENANT, s1_digest["cid"])
+        for filt in ({"user_id": USER}, {"user_id": USER, "query_mode": "global_sensemaking"}):
+            hits = engine.retrieve("Apollo Postgres Lisbon Maria", TENANT, filt=filt, record_access=False).hits
+            assert s1_digest["cid"] not in {hit.id for hit in hits}
+        _sleep(engine, [s1[-1]], T0 + timedelta(hours=2))
+        [rederived] = _digests(engine)
+        assert forgotten not in rederived["metadata"]["summary"]["source_evidence_cids"]
+        assert len(rederived["metadata"]["summary"]["source_evidence_cids"]) == len(s1) - 2
+    finally:
+        engine.close()
