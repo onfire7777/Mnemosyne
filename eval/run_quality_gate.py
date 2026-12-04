@@ -637,6 +637,8 @@ def _real_use_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     answerable = [r for r in rows if r["kind"] != "unanswerable"]
     unanswerable = [r for r in rows if r["kind"] == "unanswerable"]
     with_stale = [r for r in rows if r["kind"] in {"update", "collision"}]
+    # Only updates carry stale values; collisions have none to deliver and would dilute these rates.
+    updates = [r for r in rows if r["kind"] == "update"]
 
     def passed(r: dict[str, Any]) -> bool:
         hit = r["search"]
@@ -662,8 +664,8 @@ def _real_use_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "prepare_context": {
             "answer_delivered_rate": _rate(answerable, lambda r: r["prepare_context"]["answer_delivered"]),
-            "stale_delivered_rate": _rate(with_stale, lambda r: r["prepare_context"]["stale_delivered"]),
-            "stale_without_current_rate": _rate(with_stale, lambda r: r["prepare_context"]["stale_delivered"]
+            "stale_delivered_rate": _rate(updates, lambda r: r["prepare_context"]["stale_delivered"]),
+            "stale_without_current_rate": _rate(updates, lambda r: r["prepare_context"]["stale_delivered"]
                                                 and not r["prepare_context"]["answer_delivered"]),
             "mean_irrelevant_items": _mean([r["prepare_context"]["irrelevant_items"] for r in rows]),
             "unanswerable_items_injected": _mean([len(r["prepare_context"]["injected"]) for r in unanswerable]),
