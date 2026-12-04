@@ -11534,6 +11534,16 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if status != "all":
                     query += " AND status = %s"
                     params.append(status)
+                # Filter before LIMIT so other pages never take the slots (Local parity).
+                if tags:
+                    query += " AND tags @> %s::jsonb"
+                    params.append(json.dumps(list(tags)))
+                prefix = folder or path_prefix
+                if prefix is not None and prefix.isascii():
+                    exact = prefix.strip().lower()
+                    like = (exact.rstrip("/") + "/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    query += " AND (lower(path) LIKE %s ESCAPE '\\' OR lower(path) = %s)"
+                    params += [like + "%", exact]
                 query += " ORDER BY path ASC LIMIT %s"
                 params.append(limit)
                 cur.execute(query, tuple(params))

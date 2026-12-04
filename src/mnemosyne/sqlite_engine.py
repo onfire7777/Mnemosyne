@@ -9971,6 +9971,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if status != "all":
                 query += " AND status = ?"
                 params.append(status)
+            # Filter before LIMIT so other pages never take the slots (Local parity).
+            for tag in tags or []:
+                query += " AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)"
+                params.append(tag)
+            prefix = folder or path_prefix
+            if prefix is not None and prefix.isascii():
+                exact = prefix.strip().lower()
+                like = (exact.rstrip("/") + "/").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                query += " AND (lower(path) LIKE ? ESCAPE '\\' OR lower(path) = ?)"
+                params += [like + "%", exact]
             query += " ORDER BY path ASC LIMIT ?"
             params.append(limit)
             rows = conn.execute(query, tuple(params)).fetchall()

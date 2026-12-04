@@ -55,7 +55,9 @@ from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.security import SecurityPolicy, SessionIdentity, TrustTier, WriteRole
 from mnemosyne.source_truth import apply_markdown_git_source
 from mnemosyne.text import tokenize
-from mnemosyne.user_model import UserMemoryKind, UserMistakeEvent, UserModel, UserModelEntry, correction_kind
+from mnemosyne.user_model import (
+    _INTERNAL_SCOPE_KEYS, UserMemoryKind, UserMistakeEvent, UserModel, UserModelEntry, correction_kind,
+)
 
 
 _DEFERRED_PROFILE_ERASURE: ContextVar[Any] = ContextVar("deferred_profile_erasure", default=None)
@@ -1720,7 +1722,68 @@ class MemoryTools:
                 access_policy=access_policy or {},
             )
         )
-        return {"id": preference_id, "security": decision}
+        # The profile is the source of truth for standing preferences; the row is its searchable twin.
+        self._refresh_user_model()
+        linked = next((e.id for e in self.user_model.entries.values()
+                       if e.tenant_id == tenant_id and e.user_id == user_id and e.status == "active"
+                       and e.scope.get("_preference_id") == preference_id), None)
+        if linked is not None:  # a replayed write reuses its row, so it reuses its entry too
+            return {"id": preference_id, "profile_id": linked, "security": decision}
+        profile = self.profile_add(
+            tenant_id,
+            user_id,
+            kind=(UserMemoryKind.EXPLICIT_PREFERENCE if explicit else UserMemoryKind.INFERRED_PREFERENCE).value,
+            statement=statement,
+            scope={"_preference_id": preference_id},
+            confidence=confidence,
+            source_evidence_cids=source_evidence_cids,
+            role=role,
+            source_trust_tier=trust,
+        )
+        entry = self.user_model.entries[profile["id"]]
+        if "_preference_id" not in entry.scope:
+            entry.scope["_preference_id"] = preference_id
+            self._save_user_model()
+        return {"id": preference_id, "profile_id": profile["id"], "security": decision}
+
+    def _active_preference_ids(self, tenant_id: str, user_id: str, statement: str) -> list[str]:
+        """Active preferences rows of this user with the same statement (strip + casefold)."""
+        norm = statement.strip().casefold()
+        if hasattr(self.engine, "_connect") and hasattr(self.engine, "_lock"):
+            with self.engine._lock:
+                conn = self.engine._connect(tenant_id)
+                return [row[0] for row in conn.execute(
+                    "SELECT id FROM preferences WHERE tenant_id = ? "
+                    "AND json_extract(record, '$.user_id') = ? "
+                    "AND json_extract(record, '$.status') = 'active' "
+                    "AND lower(trim(json_extract(record, '$.statement'))) = ?",
+                    (tenant_id, user_id, norm),
+                ).fetchall()]
+        if isinstance(getattr(self.engine, "preferences", None), dict):
+            return [
+                p.id for p in self.engine.preferences.values()
+                if p.tenant_id == tenant_id
+                and p.user_id == user_id
+                and getattr(p, "status", "active") == "active"
+                and str(p.statement or "").strip().casefold() == norm
+            ]
+        # shortcut: Postgres has no statement fallback, only linked twins close; backfill links if legacy rows matter.
+        return []
+
+    def _close_preference_twin(self, tenant_id: str, user_id: str, entry: UserModelEntry,
+                               status: str, at: Any) -> list[str]:
+        """Close the preferences row twinned with a closed profile entry; the row is kept for history."""
+        linked = entry.scope.get("_preference_id")
+        ids = [linked] if linked else self._active_preference_ids(tenant_id, user_id, entry.statement)
+        closed = []
+        for row in self.engine.export_tenant(tenant_id, set(ids)).get("preferences", []) if ids else []:
+            if row.get("user_id") != user_id or row.get("status") != "active":
+                continue
+            twin = Preference.from_dict(row)
+            twin.status, twin.valid_to = status, at  # type: ignore[assignment]
+            self.engine.add_preference(twin)
+            closed.append(twin.id)
+        return closed
 
     def schedule_intention(
         self,
@@ -3619,6 +3682,7 @@ class MemoryTools:
         source_evidence_cids: list[str] | None = None,
         role: WriteRole = "agent",
         source_trust_tier: int | None = None,
+        session_identity: SessionIdentity | None = None,
     ) -> dict[str, Any]:
         confidence = _require_unit_interval(confidence, field="confidence")
         memory_kind = UserMemoryKind(kind)
@@ -3646,6 +3710,11 @@ class MemoryTools:
                 role=role,
                 source_trust_tier=source_trust_tier if source_trust_tier is not None else int(TrustTier.NORMAL),
             )
+        # Corroboration counters are server-side state: a caller cannot claim sessions it never had.
+        scope = {key: value for key, value in (scope or {}).items()
+                 if key.startswith("_") or key not in _INTERNAL_SCOPE_KEYS}
+        if session_identity is not None and session_identity.session_id:
+            scope["independent_sessions"] = [session_identity.session_id]
         self._refresh_user_model()
         entry_id = self.user_model.add_entry(
             UserModelEntry(
@@ -3653,7 +3722,7 @@ class MemoryTools:
                 user_id=user_id,
                 kind=memory_kind,
                 statement=statement,
-                scope=scope or {},
+                scope=scope,
                 confidence=confidence,
                 exceptions=exceptions or {},
                 source_evidence_cids=source_evidence_cids or [],
@@ -3729,6 +3798,7 @@ class MemoryTools:
             source_evidence_cids=source_evidence_cids,
             role=session_identity.role if session_identity else "agent",
             source_trust_tier=session_identity.source_trust_tier if session_identity else int(TrustTier.USER_AUTHORED),
+            session_identity=session_identity,
         )
 
     def profile_correct(
@@ -3795,6 +3865,31 @@ class MemoryTools:
         # True however it was closed: an inference already yields to the
         # statement that replaces it the moment that statement is added.
         result["superseded"] = self.user_model.entries[id].status == "superseded"
+        # The searchable preferences twin follows: the old row is closed and the
+        # corrected statement replaces it, linked to the new entry.
+        corrected = self.user_model.entries[result["id"]]
+        if corrected.scope.get("_preference_id") == prior.scope.get("_preference_id"):
+            corrected.scope.pop("_preference_id", None)  # copied with the old scope
+        result["preference_ids"] = []
+        if result["superseded"]:
+            result["preference_ids"] = self._close_preference_twin(
+                tenant_id, user_id, self.user_model.entries[id], "superseded", corrected_at)
+        if result["preference_ids"] and "_preference_id" not in corrected.scope:
+            old_twin = Preference.from_dict(
+                self.engine.export_tenant(tenant_id, {result["preference_ids"][0]})["preferences"][0])
+            corrected.scope["_preference_id"] = self.engine.add_preference(Preference(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                category=old_twin.category,
+                statement=statement,
+                scope=old_twin.scope,
+                confidence=confidence,
+                explicit=True,
+                source_evidence_cids=list(corrected.source_evidence_cids),
+                access_policy=old_twin.access_policy,
+                valid_from=corrected_at,
+            ))
+        self._save_user_model()
         return result
 
     def profile_retire(
@@ -3826,12 +3921,16 @@ class MemoryTools:
         retired = self.user_model.close_entry(
             id, tenant_id=tenant_id, user_id=user_id, status="retracted"
         )
+        preference_ids: list[str] = []
         if retired:
             self._save_user_model()
+            closed = self.user_model.entries[id]
+            preference_ids = self._close_preference_twin(tenant_id, user_id, closed, "retracted", closed.valid_to)
         return {
             "id": id,
             "retired": retired,
             "status": self.user_model.entries[id].status,
+            "preference_ids": preference_ids,
             "tenant_id": tenant_id,
             "user_id": user_id,
             "security": decision,
@@ -4610,8 +4709,9 @@ class MemoryTools:
         if not runtime._enabled(state, "lessons"):
             return
         episode = state["episodes"][episode_id]
-        from mnemosyne.memory_formation import direct_user_clauses, directive_body
-        from mnemosyne.user_model import detect_preference_drift
+        from mnemosyne.memory_formation import (
+            _DIRECTIVE, direct_user_clauses, directive_body, memory_source_clauses,
+        )
         sources = [source for cid in episode.get("source_cids", [])
                    if (source := self.engine.get_evidence(tenant_id, cid)) is not None
                    and source.actor == "user" and source.user_id == user_id
@@ -4621,29 +4721,25 @@ class MemoryTools:
             return
         source_cids = [source.cid for source in sources]
         self._refresh_user_model()
-        active_user_entries = [
-            entry
-            for entry in self.user_model.entries.values()
-            if entry.tenant_id == tenant_id
-            and entry.user_id == user_id
-            and entry.status == "active"
-        ]
-        drifted = False
-        if active_user_entries:
-            try:
-                drifts = detect_preference_drift(
-                    active_user_entries,
-                    user_text,
-                    new_evidence_cid=source_cids[0],
-                )
-                drifted = bool(drifts)
-            except Exception:
-                drifted = False
-
         durable_pref_re = re.compile(
             r"(?:i (?:would )?prefer|from now on|always\b|never\b|"
             r"i (?:really )?(?:like|love|hate|dislike)\b|"
-            r"my preferred\b|default to\b|i switched to\b)",
+            r"my preferred\b|my preference is\b|i(?:['’]d| would) rather\b|"
+            r"i(?:['’]d| would) like you to always\b|"
+            r"default to\b|i switched to\b)",
+            re.IGNORECASE,
+        )
+        # Searched, not anchored: "Use uv instead of pip from now on." is standing.
+        durable_marker_re = re.compile(
+            r"\b(?:from now on|going forward|by default|in (?:the )?future|"
+            r"for all (?:future )?(?:sessions|projects))\b",
+            re.IGNORECASE,
+        )
+        # A reaction to the current turn ("I love this, thanks!") is not a standing preference.
+        sentiment_re = re.compile(
+            r"^i (?:really )?(?:like|love|hate|dislike)\s+(?:(?:this|that|it)\b(?!\s+\w+\s+(?:is|are))"
+            r"|how you|what you|when you|that (?:this|it|you)|the way you)"
+            r"|,\s*(?:thanks|thank you|thx)\b",
             re.IGNORECASE,
         )
         session_pref_re = re.compile(
@@ -4652,7 +4748,25 @@ class MemoryTools:
             r"(?:don't|do not|avoid)\s+(?:use|include|add|write|put|modify|touch)\b)",
             re.IGNORECASE,
         )
-        for clause in direct_user_clauses(sources[0], include_directives=True):
+        clauses = direct_user_clauses(sources[0], include_directives=True)
+        # The clause splitter drops a list header ("Always include:"); keep it
+        # only together with the bullet items that directly follow it.
+        listed = set(memory_source_clauses(sources[0]))
+        lines = sources[0].content.splitlines()
+        for index, line in enumerate(lines):
+            header = line.strip()
+            if not header.endswith(":") or not direct_user_clauses(header[:-1], include_directives=True):
+                continue
+            items = []
+            for item_line in lines[index + 1:index + 9]:
+                item = re.match(r"\s*(?:[-*]|\d+[.)])\s+(.+)", item_line)
+                if not item or item[1].strip() not in listed:
+                    break
+                items.append(item[1].strip())
+            statement = f"{header} {'; '.join(items)}"
+            if items and len(statement) <= 400:
+                clauses.append(statement)
+        for clause in clauses:
             if clause.rstrip().endswith("?"):
                 continue
             # "No, use bullets instead." is matched past its opener; the profile
@@ -4660,6 +4774,11 @@ class MemoryTools:
             body = directive_body(clause)
             is_durable = bool(durable_pref_re.match(body))
             is_session_pref = bool(session_pref_re.match(body))
+            if is_session_pref or _DIRECTIVE.match(body):
+                is_durable = is_durable or bool(durable_marker_re.search(body))
+            if (body.rstrip().endswith((":", "-")) or sentiment_re.search(body)
+                    or len([w for w in re.findall(r"\w+", body) if w.casefold() != "i"]) < 2):
+                is_durable = is_session_pref = False
             scope: dict[str, Any] = {} if is_durable else {"session_id": session_id}
             scope["_learning_source_cids"] = source_cids
             if is_durable or is_session_pref:
@@ -4671,14 +4790,15 @@ class MemoryTools:
                     and set(source_cids).issubset(set(entry.source_evidence_cids))
                     for entry in self.user_model.entries.values()
                 )
+                profile_id = None
                 if not already_recorded_from_same_sources:
-                    self.profile_record_explicit(
+                    profile_id = self.profile_record_explicit(
                         tenant_id,
                         user_id,
                         clause,
                         scope=scope,
                         source_evidence_cids=source_cids,
-                    )
+                    )["id"]
                 if is_durable and hasattr(self.engine, "add_preference"):
                     try:
                         from mnemosyne.access_policy import merge_access_policies
@@ -4690,28 +4810,15 @@ class MemoryTools:
                             ],
                             tenant_id=tenant_id,
                         )
-                        norm_clause = clause.strip().casefold()
-                        dup_pref = False
-                        if hasattr(self.engine, "_connect") and hasattr(self.engine, "_lock"):
-                            with self.engine._lock:
-                                conn = self.engine._connect(tenant_id)
-                                dup_pref = (
-                                    conn.execute(
-                                        "SELECT 1 FROM preferences "
-                                        "WHERE tenant_id = ? AND user_id = ? AND status = 'active' "
-                                        "AND lower(trim(statement)) = ? LIMIT 1",
-                                        (tenant_id, user_id, norm_clause),
-                                    ).fetchone()
-                                    is not None
-                                )
-                        elif isinstance(getattr(self.engine, "preferences", None), dict):
-                            dup_pref = any(
-                                p.tenant_id == tenant_id
-                                and p.user_id == user_id
-                                and getattr(p, "status", "active") == "active"
-                                and str(p.statement or "").strip().casefold() == norm_clause
-                                for p in self.engine.preferences.values()
-                            )
+                        # The entry's own active twin comes first: Postgres has no statement lookup,
+                        # so a restated clause would otherwise add a second row retire never closes.
+                        entry = self.user_model.entries.get(profile_id) if profile_id else None
+                        linked = entry.scope.get("_preference_id") if entry else None
+                        if linked and not any(
+                                row.get("user_id") == user_id and row.get("status") == "active"
+                                for row in self.engine.export_tenant(tenant_id, {linked}).get("preferences", [])):
+                            linked = None
+                        dup_pref = [linked] if linked else self._active_preference_ids(tenant_id, user_id, clause)
                         if not dup_pref:
                             low_clause = clause.casefold()
                             if re.search(r"\b(?:bullet|concise|brief|markdown|json|yaml|summary|summaries|table|format|short|verbose|terse)\b", low_clause):
@@ -4722,7 +4829,7 @@ class MemoryTools:
                                 pref_category = "tooling"
                             else:
                                 pref_category = "workflow"
-                            self.engine.add_preference(
+                            dup_pref = [self.engine.add_preference(
                                 Preference(
                                     tenant_id=tenant_id,
                                     user_id=user_id,
@@ -4733,7 +4840,10 @@ class MemoryTools:
                                     source_evidence_cids=source_cids,
                                     access_policy=pref_policy,
                                 )
-                            )
+                            )]
+                        if entry is not None and dup_pref and entry.scope.get("_preference_id") != dup_pref[0]:
+                            entry.scope["_preference_id"] = dup_pref[0]
+                            self._save_user_model()
                     except Exception:
                         pass
             if re.match(r"(?:i (?:made (?:a|the) mistake|forgot|keep forgetting|missed|misread)|my mistake)\b",
@@ -4744,8 +4854,6 @@ class MemoryTools:
                 self.profile_record_mistake(tenant_id, user_id, pattern=clause,
                     description=clause, scope=scope, role=role,
                     source_trust_tier=int(TrustTier.USER_AUTHORED))
-        if drifted:
-            self._save_user_model()
 
     def entity_unmerge(
         self,

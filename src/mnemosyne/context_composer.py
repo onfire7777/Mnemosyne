@@ -142,6 +142,13 @@ _IMPERATIVE_VERB_RE = re.compile(
     r"revert|rerun|test|list)\b",
     re.I,
 )
+# Standing, contrastive or project-scoped wording makes an imperative a working rule, not a one-off request.
+_STANDING_IMPERATIVE_RE = re.compile(
+    r"\b(?:instead\s+of|rather\s+than|not\s+just|(?:before|after|on|for)\s+(?:every|each|any)|whenever|each\s+time|every\s+time)\b"
+    r"|,\s*(?:not|never)\s+\S"
+    r"|\b(?:for|in)\s+(?:this|our|the)\s+(?:project|repo|repository|codebase)\b",
+    re.I,
+)
 _PURE_IMPERATIVE_VERBS = frozenset({
     "verify", "continue", "proceed", "investigate", "analyze", "refactor",
 })
@@ -973,6 +980,8 @@ def _single_request_only(sentence: str) -> bool:
     if m_imp:
         if re.match(r"^\w+\s*:", value):
             return False
+        if _STANDING_IMPERATIVE_RE.search(value[m_imp.end():]):
+            return False
         if m_imp.group(0).lower() in _PURE_IMPERATIVE_VERBS:
             return True
         rest = value[m_imp.end():]
@@ -1029,7 +1038,11 @@ def _echo_key(text):
 def is_conversational_request(text, metadata=None):
     """Return True if text (or its metadata role) represents a conversational request."""
     if isinstance(metadata, dict) and metadata.get("memory_role") == "conversational_request":
-        return True
+        # Rows tagged before standing imperatives were recognised are re-read from their text.
+        value = str(text or "").strip()
+        m_imp = _IMPERATIVE_VERB_RE.match(value)
+        if not (m_imp and _STANDING_IMPERATIVE_RE.search(value[m_imp.end():])):
+            return True
     return _content_free(text) or _request_only(text)
 
 
