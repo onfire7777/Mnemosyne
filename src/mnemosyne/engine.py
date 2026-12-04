@@ -155,6 +155,8 @@ from mnemosyne._engine_common import (
     _shared_or_copy,
     _to_utc_opt,
     add_preference_transition,
+    fold_restated_relation_hit,
+    restated_relation_fold_key,
     apply_retrieval_access_marks,
     assertion_epistemic_metadata,
     evidence_hit_text,
@@ -6178,6 +6180,28 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             return security
 
         hits: list[Hit] = []
+        folded: dict[Any, int] = {}
+        folded_triples: set[tuple[str, ...]] = set()
+
+        def emit(hit: Hit, access_policy: Any) -> None:
+            # A restated triple takes one slot; its copies' ids and sources ride along.
+            # Once k slots are full, later copies still fold so the result does not depend on k.
+            key = restated_relation_fold_key(hit, access_policy) or hit.id
+            if key in folded:
+                hits[folded[key]] = fold_restated_relation_hit(hits[folded[key]], hit)
+            elif len(hits) < k:
+                folded[key] = len(hits)
+                hits.append(hit)
+                folded_triples.add(
+                    (hit.branch, *(str(hit.metadata[f]).casefold() for f in ("source", "predicate", "target")))
+                )
+
+        def cannot_fold(rel: Relation, rel_branch: str) -> bool:
+            # Cheap pre-check once full: only a copy of an emitted triple can still change hits.
+            return len(hits) >= k and (
+                rel_branch, rel.source.casefold(), rel.predicate.casefold(), rel.target.casefold()
+            ) not in folded_triples
+
         seen_relation_ids: set[str] = set()
         emitted_relations: list[tuple[Relation, str, float]] = []
         unique_relations: dict[str, tuple[Relation, Any, Any, str]] = {}
@@ -6186,6 +6210,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 unique_relations.setdefault(row[0].id, row)
         for rel, _verdict, relation_decision, rel_branch in unique_relations.values():
             if not (matches_seed(rel.source) and matches_seed(rel.target)):
+                continue
+            if cannot_fold(rel, rel_branch):
                 continue
             security = hit_security(rel, rel_branch)
             text, privacy_metadata = apply_relation_redactions(
@@ -6205,7 +6231,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             seen_relation_ids.add(rel.id)
             rel_score = float(rel.confidence)
             emitted_relations.append((rel, rel_branch, rel_score))
-            hits.append(
+            emit(
                 Hit(
                     id=rel.id,
                     kind="relation",
@@ -6234,10 +6260,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         "direct_seed_relation": True,
                         "privacy": privacy_metadata,
                     },
-                )
+                ),
+                rel.access_policy,
             )
-            if len(hits) >= k:
-                return self._mark_retrieved_text_as_data(hits)
+        if len(hits) >= k:
+            return self._mark_retrieved_text_as_data(hits)
         for seed in seed_set:
             adjacency.setdefault(seed, set())
         # Every edge was added in both directions and every seed is a key: the graph is closed.
@@ -6261,7 +6288,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 continue
             for relation_row in relation_by_node.get(node, ()):
                 rel, _verdict, relation_decision, rel_branch = relation_row
-                if rel.id in seen_relation_ids:
+                if rel.id in seen_relation_ids or cannot_fold(rel, rel_branch):
                     continue
                 security = hit_security(rel, rel_branch)
                 text, privacy_metadata = apply_relation_redactions(
@@ -6280,7 +6307,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     }
                 seen_relation_ids.add(rel.id)
                 emitted_relations.append((rel, rel_branch, float(score)))
-                hits.append(
+                emit(
                     Hit(
                         id=rel.id,
                         kind="relation",
@@ -6310,10 +6337,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             ],
                             "privacy": privacy_metadata,
                         },
-                    )
+                    ),
+                    rel.access_policy,
                 )
-                if len(hits) >= k:
-                    break
             if len(hits) >= k:
                 break
         # Live-only supporting-evidence lifting: when remaining slots < k exist, lift

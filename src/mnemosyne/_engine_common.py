@@ -7,7 +7,7 @@ import json
 import logging
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Literal
@@ -190,7 +190,57 @@ def graph_ppr_seed_hash(seed_set: set[str]) -> str:
     payload = json.dumps(
         sorted(seed_set), sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
-    return sha256(payload).hexdigest()
+    # v2: graph hits fold restated relations; payloads cached before that never match.
+    return sha256(b"graph_ppr:v2:" + payload).hexdigest()
+
+
+def restated_relation_fold_key(hit: Hit, access_policy: Any) -> tuple[Any, ...] | None:
+    """Restatements of one triple fold into one graph hit, never across security or redaction."""
+    meta = hit.metadata
+    if isinstance((meta.get("privacy") or {}).get("redacted_record"), dict):
+        return None
+    return (
+        hit.branch,
+        str(meta["source"]).casefold(),
+        str(meta["predicate"]).casefold(),
+        str(meta["target"]).casefold(),
+        json.dumps(access_policy or {}, sort_keys=True, default=str),
+        hit.trust_tier,
+        hit.sensitivity,
+        meta.get("reality_class"),
+        meta.get("source_evidence_status"),
+    )
+
+
+def fold_restated_relation_hit(kept: Hit, other: Hit) -> Hit:
+    """One hit per restated triple: the newest copy speaks and cites every copy's sources."""
+    rep, rest = (kept, other)
+    if (str(other.metadata.get("created_at") or ""), other.id) > (
+        str(kept.metadata.get("created_at") or ""), kept.id
+    ):
+        rep, rest = (other, kept)
+    cids = list(dict.fromkeys([*rep.provenance, *rest.provenance]))
+    security = list(rep.metadata.get("source_evidence_security") or [])
+    secured = {entry.get("cid") for entry in security if isinstance(entry, dict)}
+    security += [
+        entry for entry in rest.metadata.get("source_evidence_security") or []
+        if not (isinstance(entry, dict) and entry.get("cid") in secured)
+    ]
+    restated = [
+        rid for rid in (kept.id, *kept.metadata.get("restated_relation_ids", ()), other.id)
+        if rid != rep.id
+    ]
+    return replace(
+        rep,
+        score=max(float(kept.score), float(other.score)),
+        provenance=cids,
+        metadata={
+            **rep.metadata,
+            "source_evidence_cids": list(cids),
+            "source_evidence_security": security,
+            "restated_relation_ids": restated,
+        },
+    )
 
 
 def graph_ppr_as_of_key(
