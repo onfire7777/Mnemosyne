@@ -4263,13 +4263,18 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 sensitivity=int(ev.sensitivity),
                 document_segment_id=ev.document_segment_id,
             )
-            unscoped_cid = evidence_unscoped_cid(
-                ev.content,
-                tenant_id=ev.tenant_id,
-                source_type=ev.source_type,
-                content_pointer=ev.content_pointer,
-                modality=ev.modality,
-            )
+            # A tombstone written before NUL normalisation addresses the raw NUL bytes.
+            replay_contents = {ev.content, ev.content.replace("\ufffd", "\x00")}
+            unscoped_cids = {
+                evidence_unscoped_cid(
+                    content,
+                    tenant_id=ev.tenant_id,
+                    source_type=ev.source_type,
+                    content_pointer=ev.content_pointer,
+                    modality=ev.modality,
+                )
+                for content in replay_contents
+            }
             for existing in self.evidence.in_branch(ev.tenant_id, branch).values():
                 if (
                     existing.tenant_id == ev.tenant_id
@@ -4287,17 +4292,20 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         )
                     )
                 ):
-                    replay_cid = evidence_cid(
-                        ev.content,
-                        tenant_id=ev.tenant_id,
-                        user_id=existing.user_id,
-                        source_type=ev.source_type,
-                        content_pointer=ev.content_pointer,
-                        modality=ev.modality,
-                        sensitivity=int(existing.sensitivity),
-                        document_segment_id=existing.document_segment_id,
-                    )
-                    if replay_cid == existing.cid or unscoped_cid == existing.cid:
+                    replay_cids = {
+                        evidence_cid(
+                            content,
+                            tenant_id=ev.tenant_id,
+                            user_id=existing.user_id,
+                            source_type=ev.source_type,
+                            content_pointer=ev.content_pointer,
+                            modality=ev.modality,
+                            sensitivity=int(existing.sensitivity),
+                            document_segment_id=existing.document_segment_id,
+                        )
+                        for content in replay_contents
+                    }
+                    if existing.cid in replay_cids or existing.cid in unscoped_cids:
                         cid = existing.cid
                         break
             key = self._evidence_key(ev.tenant_id, branch, cid)

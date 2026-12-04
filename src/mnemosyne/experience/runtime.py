@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from mnemosyne.evidence_redaction import redact_secret_tree
 from mnemosyne.ids import new_id
 
-from mnemosyne.models import Evidence
+from mnemosyne.models import Evidence, strip_nul
 from mnemosyne.learning import Trajectory
 from mnemosyne.retrieval import is_neural_rerank_metadata
 from .guards import require
@@ -1332,9 +1332,10 @@ class LearningRuntime:
         observation_id: str | None = None,
     ) -> dict:
         # Redact before any other logic so episode state, evidence and source checks agree.
-        user_text = redact_secret_tree(user_text)
-        assistant_text = redact_secret_tree(assistant_text)
-        tool_events = redact_secret_tree(tool_events)
+        # NUL becomes U+FFFD here, as in every new Evidence, so source checks and episode text match the stored rows.
+        user_text = strip_nul(redact_secret_tree(user_text))
+        assistant_text = strip_nul(redact_secret_tree(assistant_text))
+        tool_events = strip_nul(redact_secret_tree(tool_events))
         state = self.writer.read(tenant_id)
         observation_key = None
         if observation_id is not None:

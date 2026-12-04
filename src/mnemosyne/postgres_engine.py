@@ -1442,7 +1442,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             column="lexeme",
             ddl=(
                 "ALTER TABLE evidence ADD COLUMN IF NOT EXISTS lexeme TSVECTOR"
-                " GENERATED ALWAYS AS (to_tsvector('english', coalesce(content, ''))) STORED"
+                " GENERATED ALWAYS AS (to_tsvector('english', left(coalesce(content, ''), 300000))) STORED"
             ),
         )
         if not cls._index_exists(cur, "evidence_lexeme_gin"):
@@ -3136,13 +3136,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         user_id: str | None = None,
         document_segment_id: str | None = None,
     ) -> str | None:
-        unscoped_cid = evidence_unscoped_cid(
-            content,
-            tenant_id=external_tenant_id,
-            source_type=source_type,
-            content_pointer=content_pointer,
-            modality=modality,
-        )
+        # A tombstone written before NUL normalisation addresses the raw NUL bytes.
+        replay_contents = {content, content.replace("\ufffd", "\x00")}
+        unscoped_cids = {
+            evidence_unscoped_cid(
+                text,
+                tenant_id=external_tenant_id,
+                source_type=source_type,
+                content_pointer=content_pointer,
+                modality=modality,
+            )
+            for text in replay_contents
+        }
         cur.execute(
             """
             SELECT cid, sensitivity, metadata, document_segment_id
@@ -3167,21 +3172,24 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 row_segment_id != document_segment_id or row_user_id != user_id
             ):
                 continue
-            if row_segment_id is None and unscoped_cid == row_cid:
+            if row_segment_id is None and row_cid in unscoped_cids:
                 return row_cid
             if not isinstance(row_user_id, str) or not row_user_id:
                 continue
-            scoped_cid = evidence_cid(
-                content,
-                tenant_id=external_tenant_id,
-                user_id=row_user_id,
-                source_type=source_type,
-                content_pointer=content_pointer,
-                modality=modality,
-                sensitivity=int(row[1]),
-                document_segment_id=row_segment_id,
-            )
-            if scoped_cid == row_cid:
+            scoped_cids = {
+                evidence_cid(
+                    text,
+                    tenant_id=external_tenant_id,
+                    user_id=row_user_id,
+                    source_type=source_type,
+                    content_pointer=content_pointer,
+                    modality=modality,
+                    sensitivity=int(row[1]),
+                    document_segment_id=row_segment_id,
+                )
+                for text in replay_contents
+            }
+            if row_cid in scoped_cids:
                 return row_cid
         return None
 
@@ -5735,7 +5743,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                       e.actor, e.source_type, e.document_segment_id, e.retired_at, e.created_at,
                       e.metadata->>'_external_user_id' AS user_id,
                       ts_rank_cd(
-                        coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, '')))
+                        coalesce(e.lexeme, to_tsvector('english', left(coalesce(e.content, ''), 300000)))
                         || coalesce(e.temporal_lexeme, ''::tsvector),
                         q.query
                       )::float8 AS score
@@ -5752,7 +5760,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                       )
                       AND (
-                        coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, ''))) @@ q.query
+                        coalesce(e.lexeme, to_tsvector('english', left(coalesce(e.content, ''), 300000))) @@ q.query
                         OR (e.temporal_lexeme IS NOT NULL AND e.temporal_lexeme @@ q.query)
                       )
                     ORDER BY score DESC, e.cid DESC
@@ -5765,7 +5773,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         e.actor, e.source_type, e.document_segment_id, e.retired_at, e.created_at,
                         e.metadata->>'_external_user_id' AS user_id,
                         ts_rank_cd(
-                          coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, '')))
+                          coalesce(e.lexeme, to_tsvector('english', left(coalesce(e.content, ''), 300000)))
                           || coalesce(e.temporal_lexeme, ''::tsvector),
                           q.query
                         )::float8 AS score
@@ -5782,7 +5790,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           )
                         )
                         AND (
-                          coalesce(e.lexeme, to_tsvector('english', coalesce(e.content, ''))) @@ q.query
+                          coalesce(e.lexeme, to_tsvector('english', left(coalesce(e.content, ''), 300000))) @@ q.query
                           OR (e.temporal_lexeme IS NOT NULL AND e.temporal_lexeme @@ q.query)
                         )
                     )
@@ -6148,6 +6156,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 trust_tier=row["trust_tier"],
                                 sensitivity=row["sensitivity"],
                                 metadata={
+                                    "status": str(row["status"]),
                                     "confidence": float(row["confidence"]),
                                     "reality_class": reality_monitoring["reality_class"],
                                     "reality_monitoring": reality_monitoring,
@@ -6310,6 +6319,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             trust_tier=row["trust_tier"],
                             sensitivity=row["sensitivity"],
                             metadata={
+                                "status": str(row["status"]),
                                 "confidence": float(row["confidence"]),
                                 "reality_class": reality_monitoring["reality_class"],
                                 "reality_monitoring": reality_monitoring,
@@ -9836,6 +9846,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 trust_tier=row["trust_tier"],
                                 sensitivity=row["sensitivity"],
                                 metadata={
+                                    "status": str(row["status"]),
                                     "confidence": float(row["confidence"]),
                                     "reality_class": reality_monitoring[
                                         "reality_class"
