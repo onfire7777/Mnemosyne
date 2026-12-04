@@ -1713,6 +1713,71 @@ def _rerank_seating_bridges(
     return [replace(hit, score=hit_score) for hit, hit_score in zip(order, (item.score for item in scored))]
 
 
+def _collapse_restated_facts(hits: list[Hit]) -> tuple[list[Hit], int]:
+    """One fact, one hit.
+
+    A captured fact is written as an assertion plus relations on the same pair
+    ("user has_family X", "user has_sister X"), all citing the same sources.
+    Relations on one pair with identical sources, trust and sensitivity fold
+    into one hit: into an active assertion that restates one of them and cites
+    at least those sources, else into the highest-ranked relation. The
+    survivor keeps its id, score and provenance, names what it absorbed in
+    ``restated_relations`` and appends any predicate its text lacks. Redacted
+    hits never merge (their placeholders look alike).
+    """
+
+    def plain(hit: Hit) -> bool:
+        privacy = hit.metadata.get("privacy")
+        return not (isinstance(privacy, Mapping) and privacy.get("redacted_record"))
+
+    groups: dict[tuple[Any, ...], list[int]] = {}
+    for index, hit in enumerate(hits):
+        if hit.kind == "relation" and hit.provenance and plain(hit):
+            key = (
+                hit.branch, str(hit.metadata.get("source", "")).casefold(),
+                str(hit.metadata.get("target", "")).casefold(), frozenset(hit.provenance),
+                hit.trust_tier, hit.sensitivity,
+            )
+            groups.setdefault(key, []).append(index)
+    survivors: dict[int, list[int]] = {}
+    for (branch, _, _, provenance, trust, sensitivity), members in groups.items():
+        texts = {hits[index].text.casefold() for index in members}
+        twin = next((
+            index for index, hit in enumerate(hits)
+            if hit.kind == "assertion" and plain(hit) and hit.metadata.get("status") == "active"
+            and hit.text.casefold() in texts and provenance <= set(hit.provenance)
+            and (hit.branch, hit.trust_tier, hit.sensitivity) == (branch, trust, sensitivity)
+        ), None)
+        if twin is not None:
+            survivors.setdefault(twin, []).extend(members)
+        elif len(members) > 1:
+            survivors[members[0]] = members[1:]
+    if not survivors:
+        return hits, 0
+    dropped = {index for members in survivors.values() for index in members}
+    result: list[Hit] = []
+    for index, hit in enumerate(hits):
+        if index in dropped:
+            continue
+        absorbed = [hits[member] for member in survivors.get(index, ())]
+        if absorbed:
+            hit = _clone_hit(hit)
+            hit.channel = "+".join(sorted({
+                *hit.channel.split("+"), *(part for item in absorbed for part in item.channel.split("+"))
+            } - {""}))
+            hit.metadata["restated_relations"] = [
+                {"id": item.id, "predicate": item.metadata.get("predicate")} for item in absorbed
+            ]
+            extra = [
+                str(item.metadata.get("predicate")) for item in absorbed
+                if item.text.casefold() != hit.text.casefold() and item.metadata.get("predicate")
+            ]
+            if extra:
+                hit.text = f"{hit.text} (also: {', '.join(dict.fromkeys(extra))})"
+        result.append(hit)
+    return result, len(dropped)
+
+
 def _collapse_session_duplicates(hits: list[Hit]) -> tuple[list[Hit], int]:
     """One turn, one hit.
 
@@ -3217,6 +3282,9 @@ def run_retrieval_pipeline(
             _relevant_memory_hits(fused, include_operational), source_scope)
     if working:
         fused, collapsed_turns = _collapse_session_duplicates(fused)
+    fused, restated_facts = _collapse_restated_facts(fused)
+    if restated_facts:
+        ops._mark_retrieved_text_as_data([hit for hit in fused if "restated_relations" in hit.metadata])
     bridge_after: dict[tuple[str, str], list[Hit]] = {}
     # Bounded 2-hop entity bridge for provider-backed / mixed-memory retrieval
     # (previously gated exclusively behind _source_only_local_routes).
@@ -4033,6 +4101,8 @@ def run_retrieval_pipeline(
         explain["bridge_expansion"] = bridge_report
     if rerank_skipped is not None:
         explain["rerank"] = {"skipped": rerank_skipped}
+    if restated_facts:
+        explain["fact_restatements_collapsed"] = restated_facts
     if relevance_order:
         explain["activation"] = {"applied": False, "reason": "passage_relevance_order"}
         explain["candidate_width"] = width

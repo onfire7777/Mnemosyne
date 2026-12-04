@@ -231,3 +231,31 @@ def test_bridge_seeds_from_passages_when_facts_fill_the_top(engine8):
     ids = [item.id for item in result.hits[:8]]
     assert source in ids and hop2 in ids
     assert result.explain["bridge_expansion"]["applied"]
+
+
+def test_restated_fact_relations_fold_into_their_assertion(engine):
+    from mnemosyne.models import Relation
+    from mnemosyne.pipeline import _collapse_restated_facts
+
+    source = append(engine, "My sister Ilromisa reports to Bemimivul at the firm.")
+    fact = assertion(engine, "user", "has_family", "Ilromisa", source)
+    for predicate in ("has_family", "has_sister"):
+        engine.add_relation(Relation(tenant_id="t", source="user", predicate=predicate, target="Ilromisa",
+                                     source_evidence_cids=[source], access_policy={"tenant": "t"}))
+    for number in range(20):
+        append(engine, f"Groceries {number}: eggs and rice.")
+    result = retrieve(engine, "Who is Ilromisa?")
+    facts = [item for item in result.hits if item.kind in {"assertion", "relation"}]
+    assert [item.id for item in facts] == [fact]
+    assert [item["predicate"] for item in facts[0].metadata["restated_relations"]] == ["has_family", "has_sister"]
+    assert "has_sister" in facts[0].text
+    assert source in {item.id for item in result.hits}
+    assert result.explain["fact_restatements_collapsed"] == 2
+
+    def relation(hit_id, provenance, trust=0):
+        return Hit(id=hit_id, kind="relation", tenant_id="t", branch="main", text=f"user {hit_id} X", score=1.0,
+                   channel="graph_ppr", provenance=provenance, trust_tier=trust,
+                   metadata={"source": "user", "predicate": hit_id, "target": "X"})
+
+    apart = [relation("a", ["c1"]), relation("b", ["c2"]), relation("c", ["c1"], trust=1)]
+    assert _collapse_restated_facts(apart) == (apart, 0)
