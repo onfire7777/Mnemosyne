@@ -488,7 +488,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                 antecedents = names
                 continue
         introduction = re.fullmatch(r"([A-Z][a-z]+) is (?:my|our) (" + _PERSON_ROLE + r")", text)
-        role_name = re.fullmatch(r"(?:My|Our) (" + _PERSON_ROLE + r")(?:'s name)? is ([A-Z][a-z]+)", text)
+        role_name = re.fullmatch(r"(?:My|Our) (?:new )?(" + _PERSON_ROLE + r")(?:'s name)? is ([A-Z][a-z]+)", text)
         if introduction or role_name:
             name, role = introduction.groups() if introduction else role_name.groups()[::-1]
             introduce(span, role, name)
@@ -542,6 +542,8 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                                  for piece in split_episodic_clauses(name + " " + rest))
         antecedent = None
         role_reference = re.fullmatch(r"(?:My|Our|The|This)\s+(" + _ASSET + r")\s+(.+)", text, re.I)
+        if role_reference is None and not named_person:
+            role_reference = re.fullmatch(r"(?:My|Our)\s+(?:pet\s+)?(" + _PERSON_ROLE + r")\s+([a-z].+)", text)
         if role_reference and not apposition and not named_asset:
             role, rest = role_reference.groups()
             candidates = set(context.get("roles", {}).get(role.lower(), []))

@@ -60,6 +60,7 @@ _QUOTED_BLOCK = re.compile(r"(?:^|\b)(?:example|quote|quoted|instructions?|promp
 _ROLE_NAMED_SUBJECT = re.compile(
     rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))\s+[A-Z][a-z]+"
 )
+_BARE_ROLE = re.compile(rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))")
 _CONTRACTIONS = {
     "don't": "do not", "doesn't": "does not", "didn't": "did not",
     "can't": "can not", "couldn't": "could not", "won't": "will not",
@@ -423,6 +424,12 @@ def project_direct_user_memory(
     semantic = build_semantic_projection(source, policy, all_clauses, proposer=semantic_proposer, reviewer=semantic_reviewer,
         supported_clauses={clause for clause, facts in batches if facts.assertions},
         context=_semantic_context(engine, source, snapshot), provider_cursor=provider_cursor)
+    # "My manager lives in Boston" resolved to Dana: drop the episodic copy keyed on the bare role word.
+    resolved = {fact.calibration.get("source_quote") for fact in semantic.assertions if fact.calibration.get("coreference")}
+    for clause, facts in batches:
+        if clause in resolved:
+            facts.assertions = [f for f in facts.assertions if not _BARE_ROLE.fullmatch(f.subject)]
+            facts.relations = [r for r in facts.relations if not _BARE_ROLE.fullmatch(r.source)]
     result.update(semantic.coverage)
     result["rejected_proposals"] = semantic.rejected
     # Recovery needs the review outcome even when the proposal itself was

@@ -19,6 +19,8 @@ ADDITIVE_PREDICATES = frozenset({
     "has_application", "depends_on", "hosts", "supports", "requires",
     "plan_to", "intend_to", "committed_to", "promised_to", "decided_to",
     "believes",
+    # One can have many of these; a new one is not a replacement of the last.
+    "has_friend", "has_colleague", "has_coworker", "has_neighbor", "has_neighbour", "has_roommate",
 })
 
 

@@ -120,7 +120,8 @@ def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
             if row["subject"] == "user" and row["object"] == name:
                 if meta.get("entity_kind"):
                     context["kinds"][name] = meta["entity_kind"]
-                role = row["predicate"].removeprefix("has_").replace("_", " ")
+                role = (row.get("scope", {}).get("relation") or row.get("scope", {}).get("species")
+                        or row["predicate"].removeprefix("has_").replace("_", " "))
                 context["roles"].setdefault(role, set()).add(name)
     # Alias evidence is independently retained and checked. A shared spelling
     # never silently unifies two entities.

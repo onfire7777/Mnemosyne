@@ -52,3 +52,35 @@ def test_a_person_and_a_server_with_one_name_are_never_merged(engine):
     assert result["count"] == 0
     assert "ambiguous_entity_reference" in {item["reason"] for item in result["rejected_proposals"]}
     assert ("Atlas", "lives_in", "Paris") in {(row["subject"], row["predicate"], row["object"]) for row in active(engine)}
+
+
+@pytest.mark.parametrize(("intro", "reference", "name"), [
+    ("My manager is Dana.", "My manager lives in Boston.", "Dana"),
+    ("Dana is my manager.", "My manager works at Google.", "Dana"),
+    ("My sister is Maya.", "My sister lives in Boston.", "Maya"),
+    ("My coworker is Priya.", "My coworker lives in Boston.", "Priya"),
+    ("My friend is Sam.", "My friend works at Google.", "Sam"),
+])
+def test_role_reference_resolves_to_the_introduced_person(engine, intro, reference, name):
+    capture(engine, intro)
+    _, result = capture(engine, reference, hour=1)
+    subjects = {row["subject"] for row in active(engine) if row["id"] in result["assertion_ids"]}
+    assert subjects == {name}  # no duplicate keyed on the bare role word
+
+
+def test_new_role_holder_does_not_supersede_the_previous_holders_facts(engine):
+    capture(engine, "My manager is Dana.")
+    capture(engine, "My manager lives in Boston.", hour=1)
+    capture(engine, "My new manager is Sam.", hour=2)
+    capture(engine, "My manager lives in Denver.", hour=3)
+    lives = {(row["subject"], row["object"]) for row in active(engine) if row["predicate"] == "lives_in"}
+    assert lives == {("Dana", "Boston"), ("Sam", "Denver")}
+
+
+def test_two_friends_make_the_role_reference_ambiguous(engine):
+    capture(engine, "My friend is Sam.")
+    capture(engine, "My friend is Bob.", hour=1)
+    assert {row["object"] for row in active(engine) if row["predicate"] == "has_friend"} == {"Sam", "Bob"}
+    _, result = capture(engine, "My friend works at Google.", hour=2)
+    assert "ambiguous_entity_reference" in {item["reason"] for item in result["rejected_proposals"]}
+    assert not [row for row in active(engine) if row["subject"] in {"Sam", "Bob"} and row["predicate"] == "works_at"]
