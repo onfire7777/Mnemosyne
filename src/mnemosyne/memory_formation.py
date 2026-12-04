@@ -75,6 +75,8 @@ _PREVERBAL_STATE_ADVERB = re.compile(
 _FINAL_STATE_ADVERB = re.compile(
     r"\s+(?:right now|for now|now|currently|presently|anymore|any more|any longer|these days|nowadays|at the moment)([.!]?)$"
 )
+# A concessive "even if ..." passes the hedge veto but is not part of the value.
+_CONCESSIVE_TAIL = re.compile(r",?\s+even\s+if\b.*$", re.I | re.S)
 
 
 def _eligible_user_source(source) -> bool:
@@ -376,7 +378,7 @@ def project_direct_user_memory(
         parser_text = _CONTRACTION_PATTERN.sub(
             lambda match: _CONTRACTIONS[match.group().lower()], parser_text,
         )
-        parser_text = _FINAL_STATE_ADVERB.sub(r"\1", _PREVERBAL_STATE_ADVERB.sub(r"\1 ", parser_text))
+        parser_text = _FINAL_STATE_ADVERB.sub(r"\1", _PREVERBAL_STATE_ADVERB.sub(r"\1 ", _CONCESSIVE_TAIL.sub("", parser_text)))
         facts = extract_episodic_facts(
             parser_text, tenant_id=tenant_id, user_id=source.user_id, branch=branch,
             source_evidence_cids=[cid], created_at=source.created_at,
