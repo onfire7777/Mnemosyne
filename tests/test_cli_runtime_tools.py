@@ -14107,8 +14107,12 @@ def test_cli_session_token_binds_learning_tenant_and_passes_prepare_context_flag
     session = ("--session-secret", SESSION_SECRET, "--session-token", make_session_token())
 
     mismatch = run_raw_cli(store, *session, "learning-status", "--tenant-id", "other-tenant")
+    # A prompt with nothing recalled injects nothing, so store one memory to carry the envelope.
+    run_cli(store, *session, "observe-turn", "--tenant-id", TENANT, "--user-id", USER, "--session-id", "s0",
+            "--user-text", "The alpha workspace builds with make.", "--assistant-text", "Noted.")
     prepared = run_cli(
-        store, *session, "prepare-context", "--tenant-id", TENANT, "--user-id", USER, "--session-id", "s1", "--query", "hi",
+        store, *session, "prepare-context", "--tenant-id", TENANT, "--user-id", USER, "--session-id", "s1",
+        "--query", "how does the alpha workspace build", "--query-timezone", "UTC",
         "--workspace", "/repos/alpha", "--delivery-envelope", '{"capabilities_status": "host-marker"}',
     )
 

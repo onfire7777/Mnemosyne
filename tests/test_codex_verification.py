@@ -181,8 +181,8 @@ def test_corrected_prompt_gets_a_current_receipt(tmp_path):
     host = LocalHost(tmp_path)
     first = host.event("UserPromptSubmit", turn_id="turn", prompt="Original")
     second = host.event("UserPromptSubmit", turn_id="turn", prompt="Corrected")
-    receipts = [json.loads(item["hookSpecificOutput"]["additionalContext"].split("\n", 1)[1])["receipt_id"]
-                for item in (first, second)]
+    # Nothing is recalled for these prompts, so the receipt is read from the delivery record.
+    receipts = [item["_mnemosyne_delivery"]["receipt_id"] for item in (first, second)]
     assert receipts[0] != receipts[1]
     host.event("Stop", last_assistant_message="done")
     assert host.episodes()[0]["receipt_ids"] == receipts[1:]

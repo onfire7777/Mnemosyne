@@ -36,7 +36,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 
 try:
@@ -1135,6 +1135,52 @@ def _bracket_safe_truncate(
     return cand
 
 
+def _fit_snippet(text: str, query_words: set[str], max_chars: int) -> str:
+    """Whole text when it fits, else whole sentences that share query words, in source order.
+
+    Segments close only at bracket depth 0, so ``[ref:...]`` handles are never split; gaps are
+    marked with an ellipsis. Falls back to the head cut when no single segment fits.
+    """
+    if len(text) <= max_chars:
+        return text
+    from mnemosyne.context_composer import _words
+
+    segments: list[str] = []
+    start = depth = 0
+    for idx, ch in enumerate(text):
+        depth += (ch == "[") - (ch == "]" and depth > 0)
+        boundary = idx + 1 == len(text) or text[idx + 1] == " "
+        # Unpunctuated runs (code, lists) are hard-split at whitespace.
+        if depth == 0 and boundary and (ch in ".!?" or idx + 1 - start >= 200):
+            segments.append(text[start:idx + 1].strip())
+            start = idx + 1
+    if start < len(text) and text[start:].strip():
+        segments.append(text[start:].strip())
+    last = len(segments) - 1
+
+    def render(chosen: set[int]) -> str:
+        out = ""
+        for i in sorted(chosen):
+            out += (" " if out and i - 1 in chosen else " … " if out else "") + segments[i]
+        return out + (" …" if last not in chosen else "")
+
+    scores = {i: len(_words(seg) & query_words) for i, seg in enumerate(segments)}
+    matched = sorted((i for i in scores if scores[i]), key=lambda i: (-scores[i], i))
+    order = [0, *matched] if matched else [0, last]
+    chosen: set[int] = set()
+    for i in order:
+        if i not in chosen and len(render(chosen | {i})) <= max_chars:
+            chosen.add(i)
+    # Qualifiers often sit in the sentence next to the one that matched.
+    for i in sorted(chosen, key=lambda i: (-scores[i], i)):
+        for j in (i + 1, i - 1):
+            if 0 <= j <= last and j not in chosen and len(render(chosen | {j})) <= max_chars:
+                chosen.add(j)
+    if not chosen:
+        return _bracket_safe_truncate(text, max_chars=max_chars)
+    return render(chosen)
+
+
 def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: str) -> str:
     status = str(meta.get("status") or row.get("status") or "").strip().lower()
     if meta.get("superseded_by") or status == "superseded":
@@ -1172,16 +1218,29 @@ def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: st
     return "EVIDENCE"
 
 
+def _wall_clock(dt: datetime, tz: tzinfo | None) -> datetime:
+    """Naive wall-clock time in ``tz`` (None: host-local). A date-only value, stored as
+    midnight UTC, keeps its civil date instead of moving a day west of UTC."""
+    if (dt.hour, dt.minute, dt.second, dt.microsecond) == (0, 0, 0, 0):
+        return dt.replace(tzinfo=None)
+    return dt.astimezone(tz).replace(tzinfo=None)
+
+
 def annotate_hit_temporal_epistemic(
     item: Any,
     *,
     evaluated_at: datetime | None = None,
     kind_hint: str | None = None,
     resolve_inline_dates: bool = True,
+    tz: tzinfo | None = UTC,
 ) -> dict[str, Any]:
-    """Compute compact temporal, epistemic, and supersession annotations for one memory item."""
+    """Compute compact temporal, epistemic, and supersession annotations for one memory item.
+
+    Calendar dates and day deltas use the wall clock of ``tz`` (default UTC; None is host-local).
+    """
     eval_utc = _coerce_utc_datetime(evaluated_at) or datetime.now(UTC)
-    query_d = eval_utc.date()
+    eval_wall = eval_utc.astimezone(tz).replace(tzinfo=None)
+    query_d = eval_wall.date()
     row = _item_as_mapping(item)
     meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
     kind = str(kind_hint or row.get("kind") or meta.get("memory_type") or "evidence").strip().lower()
@@ -1230,9 +1289,10 @@ def annotate_hit_temporal_epistemic(
     elapsed_label: str | None = None
     inline_dates: list[dict[str, Any]] = []
     if created_dt is not None:
-        anchor_d = created_dt.date()
+        created_wall = _wall_clock(created_dt, tz)
+        anchor_d = created_wall.date()
         created_date = _format_date_with_wd(anchor_d)
-        cal_delta = compute_calendar_delta(eval_utc, created_dt)
+        cal_delta = compute_calendar_delta(eval_wall, created_wall)
         delta_days = cal_delta.delta_days
         delta_months = cal_delta.delta_months
         elapsed_label = _format_days_to_current(anchor_d, query_d)
@@ -1445,6 +1505,8 @@ def compile_host_sections(context: Mapping[str, Any], citations: Mapping[str, st
         return compact
 
     sections = {}
+    if context.get("uncertainty_note"):
+        sections["uncertainty_note"] = context["uncertainty_note"]
     if context.get("memory_use_reporting") and context.get("receipt_id"):
         sections.update(receipt_id=context["receipt_id"], memory_use_reporting=context["memory_use_reporting"])
     profile = context.get("user_model")
@@ -1473,6 +1535,8 @@ def compile_retrieved_context(
     reporting_references: Mapping[str, tuple[str, str]] | None = None,
     max_items: int = 16,
     max_bytes: int | None = None,
+    tz: tzinfo | None = UTC,
+    enumeration: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compile retrieved memory records into a lightweight temporal-epistemic digest.
 
@@ -1483,7 +1547,7 @@ def compile_retrieved_context(
     active conflicts.
     """
     eval_utc = _coerce_utc_datetime(evaluated_at) or datetime.now(UTC)
-    query_d = eval_utc.date()
+    query_d = eval_utc.astimezone(tz).date()
     limit = max(1, int(max_items))
     byte_budget = max(0, int(max_bytes)) if max_bytes is not None else None
 
@@ -1507,6 +1571,7 @@ def compile_retrieved_context(
                 evaluated_at=eval_utc,
                 kind_hint=hint,
                 resolve_inline_dates=True,
+                tz=tz,
             )
             key = (ann["kind"], ann["id"] or ann["text"][:64])
             if key in seen or not ann["text"]:
@@ -1531,8 +1596,11 @@ def compile_retrieved_context(
     inline_anchors: list[dict[str, Any]] = []
 
     header_bytes = len(header.encode("utf-8"))
+    from mnemosyne.context_composer import _words
+
+    query_words = _words(query or "")
     if byte_budget is None or header_bytes <= byte_budget:
-        for entry in entries:
+        for position, entry in enumerate(entries):
             cand_c2h = dict(cid_to_handle)
             cand_h2c = dict(handle_to_cid)
             handles = list(
@@ -1570,7 +1638,6 @@ def compile_retrieved_context(
             sanitized = _HEX64_RE.sub(
                 lambda m: _register_citation(cand_c2h, cand_h2c, m.group(0)), sanitized
             )
-            snippet = _bracket_safe_truncate(sanitized, max_chars=480)
             cid_suffix = (
                 f" (sources: {', '.join(handles)})" if handles else ""
             )
@@ -1585,6 +1652,14 @@ def compile_retrieved_context(
                 ]
                 inline_suffix = " [dates: " + "; ".join(resolved_bits) + "]"
 
+            # Unbudgeted digests keep 480 characters per entry. A budgeted digest shares what is
+            # left of the budget among the remaining entries (480 floor), so unused share rolls on.
+            cap = 480
+            if byte_budget is not None:
+                overhead = len(f"\n- {entry['header_tag']} {inline_suffix}{cid_suffix}".encode("utf-8"))
+                used = len("\n".join(lines).encode("utf-8"))
+                cap = max(480, (byte_budget - used) // (len(entries) - position) - overhead)
+            snippet = _fit_snippet(sanitized, query_words, cap)
             line = f"- {entry['header_tag']} {snippet}{inline_suffix}{cid_suffix}"
             if byte_budget is not None:
                 candidate_bytes = len(("\n".join([*lines, line])).encode("utf-8"))
@@ -1601,7 +1676,7 @@ def compile_retrieved_context(
                         avail = byte_budget - overhead
                         if avail >= 12:
                             short_snip = _bracket_safe_truncate(
-                                sanitized, max_chars=480, max_bytes=avail
+                                _fit_snippet(sanitized, query_words, min(cap, avail)), max_bytes=avail
                             )
                             if short_snip:
                                 line = f"{prefix_str}{short_snip}{suffix_str}"
@@ -1622,8 +1697,43 @@ def compile_retrieved_context(
                 inline_anchors.append({"item_id": entry["id"], **d})
             lines.append(line)
 
+    # Enumeration questions: further matching records after the prose, oldest first, each cited,
+    # inside the same byte budget. The agent counts; nothing here asserts a total.
+    enum_rows: list[tuple[str, Mapping[str, Any]]] = []
+    seen_rows: set[Any] = set()
+    for row in sorted((enumeration or {}).get("rows") or (), key=lambda r: str(r.get("event_start") or r.get("created_at") or "")):
+        day = str(row.get("event_start") or row.get("created_at") or "")[:10]
+        snippet = " ".join(str(row.get("snippet") or "").split())
+        if snippet.count("[") > snippet.count("]"):
+            snippet = snippet[: snippet.rfind("[")].rstrip()
+        keys = {(snippet.casefold(), day), tuple(row.get("source_cids") or ())}
+        if not snippet or keys & seen_rows:
+            continue
+        seen_rows |= keys
+        enum_rows.append((day, {**row, "snippet": snippet}))
+    enum_lines: list[str] = []
+    matched = max(int((enumeration or {}).get("matched") or 0), len(enum_rows))
+
+    def enum_title(count: int) -> str:
+        return f"Further matching records ({count} of {matched} matched; may be incomplete):"
+
+    if enum_rows and admitted_entries:
+        for day, row in enum_rows:
+            cand_c2h, cand_h2c = dict(cid_to_handle), dict(handle_to_cid)
+            handles = list(dict.fromkeys(_register_citation(cand_c2h, cand_h2c, cid) for cid in row["source_cids"] if cid))
+            line = f"{len(enum_lines) + 1}. [{day or 'undated'}] {row['snippet']}" + (
+                f" (sources: {', '.join(handles)})" if handles else "")
+            trial = [*lines, enum_title(len(enum_lines) + 1), *enum_lines, line]
+            if byte_budget is not None and len("\n".join(trial).encode("utf-8")) > byte_budget:
+                break
+            cid_to_handle, handle_to_cid = cand_c2h, cand_h2c
+            enum_lines.append(line)
+        if enum_lines:
+            lines.extend([enum_title(len(enum_lines)), *enum_lines])
+
     return {
         "reference_date": _format_date_with_wd(query_d),
+        "reference_timezone": str(tz) if tz else "local",
         "evaluated_at": eval_utc.isoformat(),
         "temporal_ordered": temporal_query,
         "item_count": len(admitted_entries),

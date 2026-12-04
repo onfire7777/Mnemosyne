@@ -20,6 +20,11 @@ from mnemosyne.hosts.locking import bounded_lock
 from mnemosyne.local_paths import normalize_workspace
 
 
+# shortcut: assumes the host still holds its last 8 turns; a compaction inside that window
+# hides them until the user asks a history question. Upgrade with PreCompact handling.
+_RECENT_TURNS_IN_HOST_CONTEXT = 8
+
+
 def _redact_tree(value, key=""):
     # Redact leaves: re-parsing redacted JSON text breaks on a secret before an escaped quote.
     return redact_secret_tree(value, key, redact)
@@ -1017,7 +1022,8 @@ class CodexAdapter:
             facade, "prepare_context",
             {"query": state["prompt"], "session_id": session,
              "available_tools": state.get("available_tools", []),
-             "workspace": state.get("workspace"), "delivery_envelope": reporting}, session,
+             "workspace": state.get("workspace"), "delivery_envelope": reporting,
+             "exclude_recent_session_turns": _RECENT_TURNS_IN_HOST_CONTEXT}, session,
         )
         state["receipt_id"] = context["receipt_id"]
         state.setdefault("prepared_turns", {})[state["turn_id"]] = context["receipt_id"]
@@ -1632,6 +1638,7 @@ class CodexAdapter:
                         "available_tools": prep_snapshot["available_tools"],
                         "workspace": prep_snapshot["workspace"],
                         "delivery_envelope": reporting,
+                        "exclude_recent_session_turns": _RECENT_TURNS_IN_HOST_CONTEXT,
                     },
                     session,
                 )
@@ -1650,7 +1657,7 @@ class CodexAdapter:
                 else:
                     self._save(path, state)
                     return {}  # Superseded preparation was never delivered.
-            return {
+            output = {
                 "_mnemosyne_delivery": {
                     "correlation_id": prep_snapshot["correlation_id"],
                     "session_id": session,
@@ -1659,11 +1666,11 @@ class CodexAdapter:
                     "status": "prepared",
                     "degraded": os.environ.get("MNEMOSYNE_LOCAL_RECALL") == "1",
                 },
-                "hookSpecificOutput": {
-                    "hookEventName": event,
-                    "additionalContext": self._context_text(context),
-                },
             }
+            text = self._context_text(context)
+            if text:  # nothing recalled: inject nothing, the receipt stays in the delivery record
+                output["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": text}
+            return output
 
         # Session state cannot serialize unrelated hooks or background provider work.
         self._stage("open_facade", session, payload.get("turn_id"))

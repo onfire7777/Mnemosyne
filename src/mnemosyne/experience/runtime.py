@@ -396,6 +396,7 @@ class LearningRuntime:
         read_scope: dict | None = None,
         supplemental_context: dict | None = None,
         delivery_envelope: dict | None = None,
+        exclude_recent_session_turns: int = 0,
     ) -> dict:
         tools = available_tools or []
         task = classify(query, tools, task_type)
@@ -492,6 +493,7 @@ class LearningRuntime:
             active_variant["id"] if active_variant else None
         )
         artifacts = []
+        capability_gated = False
         for item in state["artifacts"].values():
             # Source readability does not transfer ownership of learned behavior.
             # Match the owner scope used by framework and revalidation serving.
@@ -521,6 +523,12 @@ class LearningRuntime:
             if not {name.casefold() for name in required_tools}.issubset(
                 {name.casefold() for name in tools}
             ):
+                from .candidates import applies_to
+
+                # An applicable artifact is hidden only by the tool manifest: keep the
+                # receipt envelope injected so the agent can report its tools.
+                if applies_to(item, task, task_scope_query):
+                    capability_gated = True
                 continue
             if high_risk:
                 from mnemosyne.skills import effects_of
@@ -601,6 +609,15 @@ class LearningRuntime:
                 query, tenant_id=tenant_id, filt=retrieval_filter, record_access=True
             )
             hits = [hit.to_dict() for hit in retrieval.hits]
+            # Coverage abstention fires on most task prompts and is ignored here; low grounding
+            # (self-generated, gist-only support) is annotated, never dropped.
+            explain = retrieval.explain or {}
+            enumeration = explain.get("enumeration")
+            grounding_note = retrieval.uncertainty_note if (
+                ((explain.get("standing") or {}).get("abstention_gate") or {}).get("active")
+                or (explain.get("answer_grounding_floor") or {}).get("active")
+                or (explain.get("gist_support") or {}).get("applied")
+            ) else None
             unhydrated = [
                 hit for hit in hits
                 if hit.get("kind") == "evidence"
@@ -634,6 +651,33 @@ class LearningRuntime:
                             hit_meta = {}
                             hit["metadata"] = hit_meta
                         hit_meta["memory_role"] = role
+            if exclude_recent_session_turns > 0:
+                from mnemosyne.context_composer import _history_request
+
+                # Host opt-in: its own last turns are already in the model's context.
+                recent = [] if _history_request(query) else sorted(
+                    (row for row in state["episodes"].values()
+                     if row["session_id"] == session_id and row["user_id"] == user_id),
+                    key=lambda row: row["turn_index"],
+                )[-exclude_recent_session_turns:]
+                # Episode sources also carry cross-session task_match cids; keep those.
+                own = {
+                    cid for cid in {cid for row in recent for cid in row.get("source_cids", [])}
+                    if (source := self.engine.get_evidence(tenant_id, cid)) is not None
+                    and source.session_id == session_id
+                }
+                hits = [hit for hit in hits if not (
+                    hit["id"] in own if hit.get("kind") == "evidence"
+                    else hit.get("kind") == "working"
+                    and (hit.get("metadata") or {}).get("working_kind") == "conversation_turn"
+                    and bool(hit.get("provenance")) and set(hit["provenance"]) <= own
+                )]
+                if enumeration:
+                    # The enumeration list must not re-inject the turns the hits just dropped.
+                    kept = [row for row in enumeration["rows"]
+                            if not (row["kind"] == "evidence" and row["id"] in own)]
+                    enumeration = {**enumeration, "rows": kept,
+                                   "matched": enumeration["matched"] - (len(enumeration["rows"]) - len(kept))}
             eligible_hits = list(hits)
             # Scoring occurs only after the engine's access, trust and tenant filters.
             if self._enabled(state, "items"):
@@ -647,7 +691,7 @@ class LearningRuntime:
                     reverse=True,
                 )
         else:
-            hits, eligible_hits = [], []
+            hits, eligible_hits, grounding_note, enumeration = [], [], None, None
         selection_probabilities = {hit["id"]: 1.0 for hit in hits}
         configured_rate = max(
             getattr(self.engine.policy, "learning_exploration_floor", 0.02),
@@ -1031,6 +1075,13 @@ class LearningRuntime:
                 return projection_sources_readable(self.engine, cids, tenant_id=tenant_id,
                     branch=row.get("branch", "main"), filt=retrieval_filter, policy=self.engine.policy)
             current_hits = [row for row in hits if current_sources(row)]
+            live_enumeration = None
+            if enumeration:
+                # Enumeration rows pass the same post-retrieval liveness filter as hits.
+                live_rows = [row for row in enumeration["rows"] if current_sources(row)]
+                matched = enumeration["matched"] - (len(enumeration["rows"]) - len(live_rows))
+                live_enumeration = {**enumeration, "rows": live_rows, "matched": matched,
+                                    "shown": len(live_rows), "truncated": len(live_rows) < matched}
             chosen = [row for row in chosen if self._sources_live(tenant_id, row.get("source_cids", []), user_id)]
             extra = supplemental_context or {}
             profiles = {key: [row for row in extra.get("user_model", {}).get(key, []) if current_sources(row)]
@@ -1051,7 +1102,10 @@ class LearningRuntime:
                 "receipt_id": receipt["id"], "task_class": task,
                 "prediction": prediction, "mode": mode,
                 "goal_checked": mode == "fast", "exploration": chosen_exploration,
+                "capability_gated": capability_gated,
             }
+            if grounding_note:
+                packet["uncertainty_note"] = grounding_note
             if comparison_sample:
                 packet["verification_requests"] = requests + [{"kind": "goal_comparison",
                     "receipt_id": receipt["id"], "query": query,
@@ -1118,11 +1172,14 @@ class LearningRuntime:
                 "delivery_byte_budget": delivery_budget,
                 "used_tokens_upper_bound": composed["used_tokens_upper_bound"],
                 "omitted": composed["omitted"], "required_overflow": composed["required_overflow"],
+                "pruned_low_support": composed["pruned_low_support"],
                 "content_hash": digest(composed["text"]),
             }
             receipt["source_cids"] = sorted(set((task_match or {}).get("source_cids", [])) |
                 {cid for item in chosen if item["id"] in delivered for cid in item["source_cids"]} |
                 {cid for cids in receipt["item_sources"].values() for cid in cids} |
+                # Enumeration rows reach the host digest, so erasure must find this receipt by them.
+                {cid for row in (live_enumeration or {}).get("rows", ()) for cid in row["source_cids"]} |
                 {cid for section in ("user_model", "verification_requests") for row in rendered.get(section, ())
                  for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())})
             current["receipts"][receipt["id"]] = receipt
@@ -1148,6 +1205,10 @@ class LearningRuntime:
                 "inferred": [row for row in profiles if row.get("kind") == "inferred_preference"],
                 "support_strategies": [row for row in profiles if row.get("kind") == "support_strategy"],
             }
+            if live_enumeration and live_enumeration["rows"]:
+                result["enumeration"] = live_enumeration
+            if rendered.get("uncertainty_note"):
+                result["uncertainty_note"] = rendered["uncertainty_note"]
             if rendered.get("memory_use_reporting"):
                 result["memory_use_reporting"] = rendered["memory_use_reporting"]
                 result["reporting_references"] = reporting_references(receipt["items"])
