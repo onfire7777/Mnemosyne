@@ -169,3 +169,51 @@ def test_stale_observation_yields_to_successor_evidence_at_claim_level():
     assert [h.id for h in hobby] == ["obs-hobby"] and "superseded_by" not in hobby[0].metadata
     stale_first = [lifted[1], lifted[0], lifted[2]]
     assert deduplicate_observation_preferred(stale_first)[0][-1].id == "obs-home"
+
+
+def test_knowledge_page_delivery_gates_config_leaves_by_query_demand():
+    import json
+    from datetime import timedelta
+
+    from mnemosyne.answering import AnswerReadContext
+    from mnemosyne.knowledge_maintenance import KnowledgeMaintenanceWorker, read_knowledge_context
+    from mnemosyne.models import utc_now
+    from mnemosyne.project_observations import project_observed_memory
+
+    engine = LocalMemoryEngine()
+    content = json.dumps({"name": "atlas", "cache": {"ttl": 300}, "logging": {"level": "INFO"}, "workers": 4})
+    event = {"name": "exec_command", "source": "tool", "command": "cat package.json", "cwd": "/work/Atlas",
+             "exit_code": 0, "status": "completed", "output": content}
+    cid = engine.append_evidence(Evidence("t", "alice", "tool", "learning_tool_result", content, trust_tier=3,
+                                          created_at=utc_now() - timedelta(minutes=5),
+                                          metadata={"tool_observation": event},
+                                          access_policy={"allow_principals": ["alice"]}))
+    assert project_observed_memory(engine, "t", cid)["created_count"]
+    context = AnswerReadContext("t", user_id="alice", role="agent", source_trust_tier=3)
+    assert KnowledgeMaintenanceWorker(engine, context).run_once()["created"] == 1
+
+    def delivered(query):
+        [page] = read_knowledge_context(engine, context, query)
+        assert "## Overview" not in page["text"] and "[source:" in page["text"]
+        return {claim["predicate"] for claim in page["claims"]}
+
+    every = {"configuration.name", "configuration.cache.ttl", "configuration.logging.level", "configuration.workers"}
+    assert delivered("Atlas") == every
+    assert delivered("Atlas configuration") == every
+    assert delivered("what is the atlas cache ttl") == {"configuration.cache.ttl"}
+
+
+def test_compiled_knowledge_page_is_cut_at_a_claim_boundary():
+    from mnemosyne.compiler_context import compile_retrieved_context
+
+    cid = "a" * 64
+    claims = [f"- Claim number {i} says the Atlas service keeps setting {i} stable. [source:{cid}:{i}-{i + 9}]"
+              for i in range(20)]
+    page = {"page_id": "kp-1", "title": "Atlas", "text": "# Atlas\n\n## Established facts\n" + "\n".join(claims),
+            "source_evidence_cids": [cid]}
+    text = compile_retrieved_context("atlas", knowledge_pages=[page])["text"]
+    line = next(row for row in text.splitlines() if "Claim number 0" in row)
+    kept = line[line.index("# Atlas"):]
+    assert "Claim number 1 " in kept and "Claim number 19" not in kept
+    assert "…" not in kept and "..." not in kept
+    assert kept.rstrip().split(" (sources:")[0].endswith("]")

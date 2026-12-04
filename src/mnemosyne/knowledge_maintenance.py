@@ -440,6 +440,27 @@ def _render(title: str, claims: list[dict[str, Any]], links: list[dict[str, Any]
     return "\n".join(lines)
 
 
+def _render_delivery(title: str, claims: list[dict[str, Any]]) -> str:
+    """Delivered view: one line per claim, no Overview, subject resolved on the line itself."""
+    lines = [f"# {title}"]
+    for section in _SECTIONS:
+        items = [claim for claim in claims if claim["section"] == section]
+        if not items:
+            continue
+        lines += ["", f"## {section}"]
+        for claim in items:
+            citations = " ".join(f"[source:{span['cid']}:{span['start']}-{span['end']}]" for span in claim["spans"])
+            observed = f" (observed {claim['observed_at']})" if claim.get("epistemic_class") in {"observed_tool", "consolidated_evidence"} and claim.get("observed_at") else ""
+            subject = str(claim.get("subject") or "")
+            lead = ""
+            if subject and subject.casefold() not in claim["text"].casefold():
+                file = (claim.get("scope") or {}).get("file")
+                lead = (f"{subject} — {claim['predicate'].replace('_', ' ')}: {claim['object']}"
+                        + (f" (file: {file})" if file else "") + " | ")
+            lines.append(f"- {lead}{claim['text']}{observed} {citations}")
+    return "\n".join(lines)
+
+
 def _cached_knowledge_pages(engine: Any, tenant_id: str, branch: str) -> list[tuple[Any, set[str], set[str]]]:
     """Return ``(page, content_and_title_terms, title_terms)`` with a SQLite watermark cache."""
     watermark = None
@@ -585,15 +606,21 @@ def read_knowledge_context(engine: Any, context: AnswerReadContext, query: str, 
             if current is None or current.version != page.version or not automatic_page_current(engine, current, context):
                 continue
         claims = []
+        # Title terms match every claim's subject; only the rest of the query can select a leaf.
+        demand = terms - _terms(page.title)
         for claim in _ordered_claims(page.maintenance.get("claims", []), terms):
+            if demand and claim["section"] in {"Observed configuration", "Observed command outcomes"} and not demand & _terms(
+                    " ".join([str(claim.get(key, "")) for key in ("predicate", "object", "text")]
+                             + [str((claim.get("scope") or {}).get("file", ""))])):
+                continue
             candidate = claims + [copy.deepcopy(claim)]
-            if len(_render(page.title, candidate, []).encode("utf-8")) <= remaining:
+            if len(_render_delivery(page.title, candidate).encode("utf-8")) <= remaining:
                 claims = candidate
         if not claims:
             continue
-        remaining -= len(_render(page.title, claims, []).encode("utf-8"))
+        remaining -= len(_render_delivery(page.title, claims).encode("utf-8"))
         output.append({"page_id": page.page_id, "version": page.version, "title": page.title,
-                       "path": page.path, "text": _render(page.title, claims, []), "claims": claims,
+                       "path": page.path, "text": _render_delivery(page.title, claims), "claims": claims,
                        "source_evidence_cids": sorted({cid for claim in claims for cid in claim["source_evidence_cids"]})})
         if len(output) >= max_pages:
             break

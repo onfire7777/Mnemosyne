@@ -122,7 +122,9 @@ def test_wiki_answers_inverse_questions_with_resolved_grounded_overview(engine):
     assert KnowledgeMaintenanceWorker(engine, context).run_once()["created"] == 1
     for query in ("Which server runs Debian?", "Where is our deployment service?", "Where is the service hosted?"):
         [page] = read_knowledge_context(engine, context, query)
-        assert "## Overview" in page["text"]
+        # Delivered claim lines resolve "It" to Atlas on the line itself, without an Overview copy.
+        claim_lines = [line for line in page["text"].splitlines() if "Debian" in line or "deployment" in line]
+        assert claim_lines and all("Atlas" in line for line in claim_lines)
         assert "Atlas" in page["text"] and "[source:" in page["text"]
     assert read_knowledge_context(engine, context, "Give me a lemon tart recipe") == []
 

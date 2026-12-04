@@ -1183,12 +1183,12 @@ def compose_context(query, packet, budget, *, envelope=None):
             # A page is a collection of independently cited claims. Fit whole
             # claims against the final JSON envelope and the 40% page cap;
             # a text-only budget misses provenance/escaping overhead.
-            from mnemosyne.knowledge_maintenance import _render
+            from mnemosyne.knowledge_maintenance import _render_delivery
             selected = []
             fitted = None
             for item in original["claims"]:
                 claims = selected + [item]
-                compact = {**row, "text": _render(original["title"], claims, []),
+                compact = {**row, "text": _render_delivery(original["title"], claims),
                            "omitted_claims": len(original["claims"]) - len(claims),
                            "source_evidence_cids": sorted({cid for fact in claims for cid in fact["source_evidence_cids"]})}
                 candidate = {**result, section: result.get(section, []) + [compact],
