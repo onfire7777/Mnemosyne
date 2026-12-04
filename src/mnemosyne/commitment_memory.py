@@ -28,8 +28,13 @@ _DAY_WORD = (r"(?:the day after tomorrow|tomorrow|today|yesterday|in " + _NUMBER
              r"(?:next|this|on|coming) (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|"
              r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{4}-\d{2}-\d{2}|"
              + _MONTH + r"\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+" + _MONTH + r"(?:\s+\d{4})?)")
-_TEMPORAL = re.compile(r"(?:\b(?:by|until|to|on)\s+)?\b" + _DAY_WORD + r"\b(?:\s+at\s+(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?", re.I)
+_TEMPORAL = re.compile(r"(?:\b(?:by|until|to|on)\s+)?\b" + _DAY_WORD + r"\b(?:\s+at\s+(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?"
+                       # A clock time alone ("at 5pm") needs a meridiem or minutes to be a time at all.
+                       r"|\bat\s+(?:noon|midnight|\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))\b", re.I)
 _UNCERTAIN = re.compile(r"\b(?:if|maybe|perhaps|might|could|would|may|probably|think|guess|suppose|imagine)\b", re.I)
+_CONTRACTIONS = {"m": "am", "ll": "will", "ve": "have", "re": "are"}
+# "I need to ..." / "We must ...": an obligation, never a past "-ed" verb. "must have left" is a past guess.
+_OBLIGATION = re.compile(r"(?:I|We)\s+(?:(?:need|have|got)\s+to|must)\s+(?!(?:have|been|be)\b)(.+)", re.I)
 _UTC_ZONES = {"UTC", "Etc/UTC", "Etc/Universal", "Universal", "Etc/Zulu", "Zulu", "GMT", "Etc/GMT"}
 
 
@@ -102,6 +107,8 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
             day = today
         elif "yesterday" in wording:
             day = today - timedelta(days=1)
+        elif wording.startswith("at "):
+            day = today  # a clock time alone means its next occurrence, moved below if passed
         elif offset := re.search(r"in (" + _NUMBER + r") (minute|hour|day|week|month|year)s?", wording):
             amount = int(offset[1]) if offset[1].isdigit() else sum(_NUMBER_WORDS[word] for word in re.split(r"[- ]", offset[1]))
             if amount > 36525:
@@ -162,6 +169,10 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
         if clock[3]:
             hour = hour % 12 + (12 if clock[3] == "pm" else 0)
         start = datetime.combine(day, time(hour, minute), zone)
+        if wording.startswith("at ") and start < observed_at:
+            day += timedelta(days=1)
+            start = datetime.combine(day, time(hour, minute), zone)
+            result["date"] = day.isoformat()
         if start.replace(fold=0).utcoffset() != start.replace(fold=1).utcoffset() or start.astimezone(UTC).astimezone(zone).replace(tzinfo=None) != start.replace(tzinfo=None):
             result.update(status="ambiguous", reason="daylight_saving_transition")
             return result
@@ -215,15 +226,19 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
     changes = []
     for span in source_spans(source, clauses):
         text = span.quote.strip().rstrip(".! ")
-        text = re.sub(r"\b(I|We)['’]ve\b", r"\1 have", text, flags=re.I)
+        text = re.sub(r"\b(I|We)['’](m|ll|ve|re)\b", lambda m: m[1] + " " + _CONTRACTIONS[m[2].lower()], text, flags=re.I)
         if _UNCERTAIN.search(_TEMPORAL.sub("", text)):  # the month "May" is not the modal "may"
             continue
         kind, action = "pending", None
-        if m := re.fullmatch(r"(?:I|We)\s+(?:cancel(?:led|ed)?|called off|no longer plan to)\s+(.+)", text, re.I):
+        if m := _OBLIGATION.fullmatch(text):
+            if not _TEMPORAL.search(m[1]):
+                continue  # an undated need ("I need to stop eating sugar") is not a reminder
+            action = m[1]
+        elif m := re.fullmatch(r"(?:I|We)\s+(?:cancel(?:led|ed)?|called off|no longer plan to)\s+(.+)", text, re.I):
             kind, action = "cancelled", m[1]
         elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(?:completed|finished)\s+(.+)", text, re.I):
             kind, action = "completed", m[1]
-        elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(" + "|".join(_PAST_VERBS) + r"|[a-z]+ed)\s+(.+)", text, re.I):
+        elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(" + "|".join(_PAST_VERBS) + r"|(?!(?:need|feed|proceed|exceed|succeed)\b)[a-z]+ed)\s+(.+)", text, re.I):
             # Rescheduling/cancellation is handled as a transition below.
             if (m[1].lower() in {"rescheduled", "postponed", "moved", "cancelled", "canceled", "decided", "promised", "committed"}
                     or m[1].lower() in {"read", "set", "put"} and not re.search(r"\b(?:have|had|already|just|yesterday)\b", text, re.I)):
@@ -244,6 +259,9 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
             action = m[1]
         elif m := re.fullmatch(r"(?:Remind me to)\s+(.+)", text, re.I):
             action = m[1]
+        elif m := (re.fullmatch(r"Remind me\s+(" + _TEMPORAL.pattern + r")\s*,?\s+to\s+(.+)", text, re.I)
+                   or re.fullmatch(r"(" + _TEMPORAL.pattern + r")\s*,?\s*remind me to\s+(.+)", text, re.I)):
+            action = m[2] + " " + m[1]  # the date is resolved and stripped from the action below
         elif m := re.fullmatch(r"(?:(?:I|We)\s+)?((?:meet|call|visit|pay|submit|finish|launch)\s+.+)", text, re.I):
             if _TEMPORAL.search(m[1]):
                 action = m[1]
@@ -263,6 +281,8 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
         temporal = resolve_commitment_time(temporal_text, source.created_at, timezone)
         if kind != "rescheduled" and len(temporal_matches) > 1:
             temporal.update(status="ambiguous", reason="multiple_event_dates")
+        if kind == "pending" and temporal["status"] == "resolved" and parse_dt(temporal["end"]) < source.created_at:
+            continue  # "I have to say it went well yesterday" is not a reminder
         action = _TEMPORAL.sub("", action).strip(" ,.;")
         action = re.sub(r"\s+from\s*$", "", action).strip()
         # A statement of an undated decision is retained by the semantic fact

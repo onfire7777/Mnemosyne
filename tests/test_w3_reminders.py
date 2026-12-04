@@ -221,3 +221,51 @@ def test_generic_mcp_capture_resolves_in_the_configured_zone_and_source_zone_win
         due = {item.action["text"]: item.due_at for item in server.engine.list_intentions("t")}
     assert due["send the report"] == datetime(2030, 7, 10, 9, tzinfo=ZoneInfo("Europe/London"))
     assert due["pay rent"] == datetime(2030, 7, 11, 9, tzinfo=ZoneInfo("Asia/Tokyo"))
+
+
+def _commit(text):
+    """Capture one user statement at 2026-11-10 17:00 in Los Angeles; return (intentions, commitment states)."""
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    cid = engine.append_evidence(Evidence(
+        tenant_id="t", user_id="u", actor="user", source_type="chat", content=text, trust_tier=1,
+        created_at=datetime(2026, 11, 11, 1, tzinfo=ZoneInfo("UTC")), metadata={"timezone": "America/Los_Angeles"},
+        access_policy={"tenant": "t", "allow_principals": ["u"]}))
+    project_direct_user_memory(engine, "t", cid)
+    states = [row["calibration"]["commitment_state"] for row in engine.export_tenant("t")["assertions"]
+              if row["predicate"] == "commitment_state"]
+    return engine.list_intentions("t"), states
+
+
+@pytest.mark.parametrize("text, action, due", [
+    ("I'll call mom tomorrow.", "call mom", "2026-11-11T08:00:00+00:00"),
+    ("I’m going to call mom tomorrow.", "call mom", "2026-11-11T08:00:00+00:00"),
+    ("I need to call mom tomorrow.", "call mom", "2026-11-11T08:00:00+00:00"),
+    ("I have to renew my passport on 2026-12-01.", "renew my passport", "2026-12-01T08:00:00+00:00"),
+    ("We must submit the grant tomorrow.", "submit the grant", "2026-11-11T08:00:00+00:00"),
+    ("Remind me in 2 hours to check the oven.", "check the oven", "2026-11-11T03:00:00+00:00"),
+    ("Remind me tomorrow to water the plants.", "water the plants", "2026-11-11T08:00:00+00:00"),
+    ("Tomorrow, remind me to water the plants.", "water the plants", "2026-11-11T08:00:00+00:00"),
+    ("Remind me to call the bank at 9pm.", "call the bank", "2026-11-11T05:00:00+00:00"),
+    ("Remind me to call the bank at 9am.", "call the bank", "2026-11-11T17:00:00+00:00"),  # passed today
+])
+def test_everyday_reminder_phrasings_schedule_one_intention(text, action, due):
+    intentions, states = _commit(text)
+    assert [(item.action["text"], item.due_at.isoformat()) for item in intentions] == [(action, due)]
+    assert states == ["pending"]
+
+
+@pytest.mark.parametrize("text", [
+    "I needed to call mom yesterday.",
+    "I must have left my keys yesterday.",
+    "I have to say the meeting went well yesterday.",
+    "If I have to call the bank tomorrow, I will.",
+    "I need to stop eating sugar.",
+    "Do I need to call mom tomorrow?",
+])
+def test_past_hypothetical_and_undated_obligations_form_no_reminder(text):
+    intentions, states = _commit(text)
+    assert intentions == [] and "pending" not in states
