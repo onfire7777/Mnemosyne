@@ -197,7 +197,11 @@ def ratification(text: str) -> bool:
     Gratitude alone, questions, contrast and corrections never ratify; neither does
     a reply that adds its own content, since that content is the user's, not the proposal's.
     """
-    feedback = _feedback_text(text.strip().lower().replace("’", "'"))
+    normalized = text.strip().lower().replace("’", "'")
+    feedback = _feedback_text(normalized)
+    # Quoted or fenced text is content the user added ('Yes: "use MySQL"', '> option B\nyes').
+    if feedback.split() != normalized.split():
+        return False
     if not feedback or "?" in feedback or len(feedback.split()) > 12:
         return False
     if any(re.match(pattern, feedback) for pattern in CORRECTIONS) or any(

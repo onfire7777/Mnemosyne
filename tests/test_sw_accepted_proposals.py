@@ -40,7 +40,8 @@ def test_ratification_is_a_closed_adoption_grammar():
         assert ratification(text), text
     for text in ("Thanks!", "Perfect.", "No, use MySQL instead.", "Great, but use MySQL",
                  "Thanks. Now what about the cache layer?", "yes, but not on Hetzner", '"yes"',
-                 "Okay, use Redis.", "yesterday", "yes " * 13):
+                 "Okay, use Redis.", "yesterday", "yes " * 13, 'Yes: "use MySQL instead"',
+                 "> Option B: MySQL\nyes", "yes\n```\nDROP TABLE x\n```"):
         assert not ratification(text), text
     # The reward signal is untouched.
     assert user_signals("Yes, let's go with that.") == []
