@@ -147,8 +147,10 @@ out rather than failing the request. Too many queries still fail closed.
 Provider commands have per-command timeouts; these limits do not impose one
 overall wall-clock deadline for the complete request.
 The same immutable authorization context applies to every retrieval. Evidence
-is reauthorized and replayed before and after the reader; content or access
-policy drift causes abstention. Retrieval does not record access reinforcement,
+is assembled once before the reader and assembled again after it, and the two
+assemblies must match hop by hop, so each query costs two retrievals; content or
+access policy drift causes abstention. A direct assembly without a reader
+replays every hop itself. Retrieval does not record access reinforcement,
 and generated answers are never written to the memory ledger. Existing provider
 caches and service housekeeping retain their normal behavior.
 

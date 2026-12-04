@@ -7,6 +7,7 @@ import json
 import math
 import re
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Mapping, Protocol, Sequence
@@ -716,6 +717,13 @@ class _EvidenceReplayError(RuntimeError):
     """The evidence replay could not complete."""
 
 
+# Set only while answer() runs: it re-assembles after the reader and compares
+# both assemblies hop by hop, which subsumes _assemble's own per-hop replay.
+_ANSWER_REPLAYS_ASSEMBLY: ContextVar[bool] = ContextVar(
+    "_ANSWER_REPLAYS_ASSEMBLY", default=False
+)
+
+
 @dataclass(frozen=True, slots=True)
 class GroundedAnswer:
     answer: str
@@ -961,7 +969,7 @@ class GroundedAnswerOrchestrator:
                         ),
                         abstained=False,
                     )
-        assembled = self.assemble(request)
+        assembled = self._answer_assembly(request)
         if assembled.abstained:
             return assembled
         use_adaptive_intent = bool(
@@ -993,7 +1001,7 @@ class GroundedAnswerOrchestrator:
                 request.question, assembled.evidence, disposition=disp
             )
             proposal = _adaptive_quote_proposal(synth)
-        replayed = self.assemble(request)
+        replayed = self._answer_assembly(request)
         if replayed.failure_kind is not None:
             return self._abstain(
                 "replay_drift"
@@ -1049,6 +1057,13 @@ class GroundedAnswerOrchestrator:
             )
         except Exception:
             return self._reader_abstain(replayed, "invalid_reader_proposal")
+
+    def _answer_assembly(self, request: AnswerRequest) -> GroundedAnswer:
+        token = _ANSWER_REPLAYS_ASSEMBLY.set(True)
+        try:
+            return self.assemble(request)
+        finally:
+            _ANSWER_REPLAYS_ASSEMBLY.reset(token)
 
     @staticmethod
     def _reader_abstain(
@@ -1129,9 +1144,13 @@ class GroundedAnswerOrchestrator:
         if not authorized:
             raise _NoAuthorizedEvidence("no authorized evidence")
         fingerprint = _fingerprint(authorized)
-        replayed: dict[str, dict[str, Any]] = {}
+        # answer() re-assembles after the reader and compares every hop itself.
+        skip_replay = _ANSWER_REPLAYS_ASSEMBLY.get()
+        replayed: dict[str, dict[str, Any]] = dict(authorized) if skip_replay else {}
         try:
-            for hop, original_hop_map in zip(hops, hop_maps, strict=True):
+            for hop, original_hop_map in (
+                () if skip_replay else zip(hops, hop_maps, strict=True)
+            ):
                 replayed_hop_map, _ = self._admit_hop(
                     hop.queries, request.context, replayed, hop.index
                 )
