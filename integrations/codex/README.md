@@ -78,7 +78,10 @@ Completed authenticated turns mirror their existing direct-user sources into ses
 `worker.py` recovers completed turns, advances source-grounded learning reviews,
 updates automatic topic pages, and refreshes maintained answers. Its nonblocking
 singleton lock prevents overlapping maintenance without blocking foreground
-hooks. The knowledge checkpoint retains identifiers and hashes, not source prose.
+hooks. The knowledge checkpoint retains identifiers and hashes, not source prose. `install.py
+--install-launchagents` writes `com.<label>.mnemosyne-maintenance.plist` (label from
+`--launchd-label`, default `jake`), which runs it every 60 seconds; an existing agent keeps
+its interpreter and environment.
 
 Backfill is explicit and previewable:
 

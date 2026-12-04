@@ -113,10 +113,11 @@ def render_embedding_plist(
     model: str,
     dims: int,
     socket_path: Path | None = None,
+    label: str = "jake",
 ) -> bytes:
     """Render LaunchAgent plist for the offline local MPS/CoreML embedding daemon."""
     payload = {
-        "Label": "com.jake.mnemosyne-embedding",
+        "Label": f"com.{label}.mnemosyne-embedding",
         "ProgramArguments": [
             str(providers_python),
             str(destination / "embedding_service.py"),
@@ -142,6 +143,24 @@ def render_embedding_plist(
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
+def render_maintenance_plist(destination: Path, *, state_dir: Path, python: Path | str, label: str = "jake",
+                             environment: dict | None = None) -> bytes:
+    """Render the LaunchAgent that runs the bounded maintenance worker every minute."""
+    payload = {
+        "Label": f"com.{label}.mnemosyne-maintenance",
+        "ProgramArguments": [str(python), str(destination / "worker.py")],
+        # The worker's runtime resolves its store and state from these, as the hooks do.
+        "EnvironmentVariables": {**(environment or {}), "MNEMOSYNE_HOST_ROOT": str(destination.parent),
+                                 "MNEMOSYNE_HOST_STATE": str(state_dir)},
+        "StartInterval": 60,
+        "RunAtLoad": True,
+        "WorkingDirectory": str(destination.parent),
+        "StandardOutPath": str(state_dir / "maintenance.log"),
+        "StandardErrorPath": str(state_dir / "maintenance-error.log"),
+    }
+    return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
 def install_launchagents(
     destination: Path,
     backup: Path,
@@ -152,8 +171,9 @@ def install_launchagents(
     model: str = "BAAI/bge-small-en-v1.5",
     dims: int = 384,
     socket_path: Path | None = None,
+    label: str = "jake",
 ) -> dict[str, str]:
-    """Install/update Mnemosyne LaunchAgent plists for local Unix-socket embeddings."""
+    """Install/update Mnemosyne LaunchAgent plists for local Unix-socket embeddings and maintenance."""
     target_launchd = Path(launchd_dir or Path.home() / "Library/LaunchAgents")
     target_state = Path(state_dir or os.environ.get("MNEMOSYNE_HOST_STATE", Path.home() / ".local/state/mnemosyne"))
     target_python = Path(providers_python or (destination.parent / "providers/venv/bin/python"))
@@ -162,7 +182,7 @@ def install_launchagents(
     backup_launchd.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     results: dict[str, str] = {}
-    emb_plist = target_launchd / "com.jake.mnemosyne-embedding.plist"
+    emb_plist = target_launchd / f"com.{label}.mnemosyne-embedding.plist"
     if emb_plist.exists():
         shutil.copy2(emb_plist, backup_launchd / emb_plist.name)
     emb_bytes = render_embedding_plist(
@@ -172,12 +192,28 @@ def install_launchagents(
         providers_python=target_python,
         model=model,
         dims=dims,
+        label=label,
     )
-    results["com.jake.mnemosyne-embedding.plist"] = _atomic_write_bytes(
+    results[emb_plist.name] = _atomic_write_bytes(
         target_launchd, emb_plist, emb_bytes, mode=0o600
     )
 
-    recall_plist = target_launchd / "com.jake.mnemosyne-recall.plist"
+    maintenance_plist = target_launchd / f"com.{label}.mnemosyne-maintenance.plist"
+    existing = {}
+    if maintenance_plist.is_file():
+        shutil.copy2(maintenance_plist, backup_launchd / maintenance_plist.name)
+        existing = plistlib.loads(maintenance_plist.read_bytes())
+    # An operator-made agent keeps its interpreter and environment.
+    maintenance_bytes = render_maintenance_plist(
+        destination, state_dir=target_state, label=label,
+        python=(existing.get("ProgramArguments") or [sys.executable])[0],
+        environment=existing.get("EnvironmentVariables"),
+    )
+    results[maintenance_plist.name] = _atomic_write_bytes(
+        target_launchd, maintenance_plist, maintenance_bytes, mode=0o600
+    )
+
+    recall_plist = target_launchd / f"com.{label}.mnemosyne-recall.plist"
     if recall_plist.is_file():
         shutil.copy2(recall_plist, backup_launchd / recall_plist.name)
         data = plistlib.loads(recall_plist.read_bytes())
@@ -192,7 +228,7 @@ def install_launchagents(
         env.pop("MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER", None)
         data["EnvironmentVariables"] = env
         recall_bytes = plistlib.dumps(data, fmt=plistlib.FMT_XML, sort_keys=False)
-        results["com.jake.mnemosyne-recall.plist"] = _atomic_write_bytes(
+        results[recall_plist.name] = _atomic_write_bytes(
             target_launchd, recall_plist, recall_bytes
         )
     return results
@@ -414,6 +450,7 @@ def install(
     confirm_vector_space_switch=False,
     install_launchagents_flag=False,
     launchd_dir=None,
+    launchd_label="jake",
     state_dir=None,
     providers_python=None,
     update_host_configs_flag=False,
@@ -594,6 +631,7 @@ def install(
             providers_python=providers_python,
             model=local_preset["model"],
             dims=local_preset["dims"],
+            label=launchd_label,
         )
 
     if update_host_configs_flag:
@@ -639,6 +677,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--install-launchagents", action="store_true", help="write/update Mnemosyne LaunchAgent plists")
     parser.add_argument("--launchd-dir", type=Path, default=Path.home() / "Library/LaunchAgents")
+    parser.add_argument("--launchd-label", default="jake",
+                        help="LaunchAgent label infix (com.<label>.mnemosyne-*); existing agents are keyed on it")
     parser.add_argument("--state-dir", type=Path, default=None)
     parser.add_argument("--providers-python", type=Path, default=None)
     parser.add_argument("--update-host-configs", action="store_true", help="update Codex/Claude/Antigravity MCP configs")
@@ -667,6 +707,7 @@ if __name__ == "__main__":
                 confirm_vector_space_switch=args.confirm_vector_space_switch,
                 install_launchagents_flag=args.install_launchagents,
                 launchd_dir=args.launchd_dir,
+                launchd_label=args.launchd_label,
                 state_dir=args.state_dir,
                 providers_python=args.providers_python,
                 update_host_configs_flag=args.update_host_configs,
