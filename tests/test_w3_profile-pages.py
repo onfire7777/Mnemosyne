@@ -78,6 +78,8 @@ def test_preference_reaches_profile_and_profile_closes_its_twin(engine):
     tools = MemoryTools(engine)
     result = tools.preference("t", "u", "format", "Prefers tables for comparisons.", explicit=True)
     assert result["id"] and result["profile_id"]
+    replay = tools.preference("t", "u", "format", "Prefers tables for comparisons.", explicit=True)
+    assert (replay["id"], replay["profile_id"]) == (result["id"], result["profile_id"])
     relevant = tools.profile_get_relevant("t", "u")
     assert "Prefers tables for comparisons." in str(relevant)
 

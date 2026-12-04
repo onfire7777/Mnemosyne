@@ -1710,6 +1710,12 @@ class MemoryTools:
             )
         )
         # The profile is the source of truth for standing preferences; the row is its searchable twin.
+        self._refresh_user_model()
+        linked = next((e.id for e in self.user_model.entries.values()
+                       if e.tenant_id == tenant_id and e.user_id == user_id and e.status == "active"
+                       and e.scope.get("_preference_id") == preference_id), None)
+        if linked is not None:  # a replayed write reuses its row, so it reuses its entry too
+            return {"id": preference_id, "profile_id": linked, "security": decision}
         profile = self.profile_add(
             tenant_id,
             user_id,
