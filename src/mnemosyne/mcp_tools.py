@@ -5157,8 +5157,7 @@ class MemoryTools:
         return bool(cids)
 
     def lesson_search(self, signature: str, tenant_id: str | None = None, status: str | None = None,
-                      user_id: str | None = None, role: WriteRole = "reader") -> dict[str, Any]:
-        query = signature.lower()
+                      user_id: str | None = None, role: WriteRole = "reader", limit: int = 10) -> dict[str, Any]:
         lessons = []
         for lesson in self.learning.lessons.values():
             if tenant_id and lesson.tenant_id != tenant_id:
@@ -5167,14 +5166,11 @@ class MemoryTools:
                 continue
             if not self._learning_record_readable(lesson, self._read_context(lesson.tenant_id, user_id=user_id, role=role)):
                 continue
-            haystack = f"{lesson.failure_signature} {lesson.content}".lower()
-            if query in haystack:
-                lessons.append(lesson.to_dict())
-        return {"lessons": lessons}
+            lessons.append(lesson)
+        return {"lessons": self._rank_learning(signature, lessons, lambda r: f"{r.failure_signature} {r.content}", limit)}
 
     def procedure_search(self, query: str, tenant_id: str | None = None, status: str | None = None,
-                         user_id: str | None = None, role: WriteRole = "reader") -> dict[str, Any]:
-        needle = query.lower()
+                         user_id: str | None = None, role: WriteRole = "reader", limit: int = 10) -> dict[str, Any]:
         procedures = []
         for procedure in self.learning.procedures.values():
             if tenant_id and procedure.tenant_id != tenant_id:
@@ -5183,10 +5179,26 @@ class MemoryTools:
                 continue
             if not self._learning_record_readable(procedure, self._read_context(procedure.tenant_id, user_id=user_id, role=role)):
                 continue
-            haystack = f"{procedure.name} {procedure.body} {procedure.signature}".lower()
-            if needle in haystack:
-                procedures.append(procedure.to_dict())
-        return {"procedures": procedures}
+            procedures.append(procedure)
+        return {"procedures": self._rank_learning(query, procedures, lambda r: f"{r.name} {r.body} {r.signature}", limit)}
+
+    @staticmethod
+    def _rank_learning(query: str, records: list[Any], text: Any, limit: int) -> list[dict[str, Any]]:
+        """Readable records ranked by words, so a reworded query still finds them; an exact phrase ranks first."""
+        import re
+
+        from mnemosyne.passages import PassageIndex
+        from mnemosyne.skills import STOPWORDS
+
+        q = query.lower().strip()
+        if not q:  # an empty query lists every readable record, as before
+            return [record.to_dict() for record in records]
+        docs = tuple(text(record).lower() for record in records)
+        words = " ".join(w for w in re.findall(r"\w+", q) if w not in STOPWORDS)
+        bm25 = PassageIndex(docs).scores(words) if words and docs else {}
+        scored = [(1e6 * (q in doc) + bm25.get(i, 0.0), i) for i, doc in enumerate(docs)]
+        ranked = [records[i].to_dict() for score, i in sorted(scored, key=lambda p: (-p[0], p[1])) if score > 0]
+        return ranked[: max(1, min(int(limit), 50))]
 
     def procedure_rollback(self, procedure_id: str, role: WriteRole, source_trust_tier: int) -> dict[str, Any]:
         decision = self._authorize(

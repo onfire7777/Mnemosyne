@@ -157,3 +157,30 @@ def test_reimported_skill_forgets_superseded_text_but_keeps_shared_and_library(t
         tools.skill_forget(other["skill_id"])
         assert _live_texts(tools, "t", "flyway") == []
         assert store._skill(first["skill_id"], 1)["name"] == "deploy-checklist"  # history is kept
+
+
+class _Procedure:
+    def __init__(self, name, body):
+        self.name, self.body, self.signature = name, body, ""
+
+    def to_dict(self):
+        return {"name": self.name}
+
+
+def test_procedure_search_ranks_reworded_queries():
+    from mnemosyne.mcp_tools import MemoryTools
+
+    records = [_Procedure("Procedure for date math in deploy", "Use UTC offsets."),
+               _Procedure("Procedure for pytest import error in billing service", "Fix sys.path in conftest."),
+               _Procedure("Procedure for alias drift", "Re-resolve entity aliases.")]
+
+    def rank(query, limit=10):
+        found = MemoryTools._rank_learning(query, records, lambda r: f"{r.name} {r.body} {r.signature}", limit)
+        return [r["name"] for r in found]
+
+    billing = "Procedure for pytest import error in billing service"
+    assert rank("import error pytest")[0] == billing
+    assert rank("pytest fails with ImportError in billing")[0] == billing
+    assert rank("alias drift") == ["Procedure for alias drift"]
+    assert rank("quantum chromodynamics") == []
+    assert len(rank("")) == 3 and len(rank("procedure", limit=1)) == 1
