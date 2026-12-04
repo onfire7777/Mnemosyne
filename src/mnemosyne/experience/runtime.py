@@ -527,7 +527,11 @@ class LearningRuntime:
         supplemental_context: dict | None = None,
         delivery_envelope: dict | None = None,
         exclude_recent_session_turns: int = 0,
+        defer_writes: bool | None = None,
     ) -> dict:
+        """``defer_writes`` (default: the engine's ``defer_receipt_writes``
+        learning configuration, set only by the warm recall server) returns
+        before the receipt is written; see :meth:`flush_pending_writes`."""
         tools = available_tools or []
         task = classify(query, tools, task_type)
         if risk_level not in {None, "low", "normal", "high"}:
@@ -1428,7 +1432,25 @@ class LearningRuntime:
             result["context_delivery"] = receipt["context_delivery"]
             return result
 
+        if defer_writes is None:
+            defer_writes = bool(getattr(self.engine, "_learning_configuration", {}).get("defer_receipt_writes"))
+        if defer_writes and not probation:
+            # The receipt insert is capture's only write, and no trial allocation
+            # depends on the transaction: reply now, write on the background writer.
+            current = self.writer.read(tenant_id)
+            result = capture(current)
+            receipt = copy.deepcopy(dict.get(current["receipts"], result["receipt_id"]))
+            self.writer.apply_deferred(
+                tenant_id, "capture",
+                lambda cur: cur["receipts"].__setitem__(receipt["id"], receipt))
+            return copy.deepcopy(result)
         return self.writer.apply(tenant_id, "capture", capture)
+
+    def flush_pending_writes(self, timeout: float = 5.0) -> None:
+        """Block until receipts deferred by ``prepare_context`` are written."""
+        from .writer import flush_deferred_writes
+
+        flush_deferred_writes(self.engine, timeout)
 
     def _is_superseded_source(self, tenant_id: str, cid: str, branch: str = "main") -> bool:
         """Return True if any superseded assertion (with valid_to) cites ``cid``."""

@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import copy
+import queue
+import sqlite3
+import sys
+import threading
+import time
 from datetime import UTC, datetime
 from mnemosyne.ids import new_id
 
@@ -44,6 +49,69 @@ def _slim_immutable_audit_value(collection: str, value):
     return {**value, "tool_events": slim_events}
 
 
+class _DeferredWrites:
+    """One daemon thread per engine that applies deferred learning writes in order."""
+
+    RETRY_SECONDS = 30.0
+
+    def __init__(self):
+        self.queue: queue.Queue = queue.Queue()
+        self.lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+
+    def submit(self, writer, tenant, operation, mutation) -> None:
+        with self.lock:
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(
+                    target=self._run, name="mnemosyne-learning-writer", daemon=True
+                )
+                self.thread.start()
+            self.queue.put((writer, tenant, operation, mutation))
+
+    def flush(self, timeout: float = 5.0) -> None:
+        with self.lock:
+            alive = self.thread is not None and self.thread.is_alive()
+        if not alive:
+            return
+        fence = threading.Event()
+        self.queue.put(fence)
+        fence.wait(timeout=timeout)
+
+    def _run(self) -> None:
+        while True:
+            item = self.queue.get()
+            if isinstance(item, threading.Event):
+                item.set()
+                continue
+            writer, tenant, operation, mutation = item
+            deadline = time.monotonic() + self.RETRY_SECONDS
+            delay = 0.05
+            while True:
+                try:
+                    writer.apply(tenant, operation, mutation, nowait=True)
+                    break
+                except sqlite3.OperationalError as exc:
+                    busy = (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    if not busy or time.monotonic() >= deadline:
+                        print(f"deferred learning {operation} dropped ({type(exc).__name__})",
+                              file=sys.stderr, flush=True)
+                        break
+                except Exception as exc:  # the type only: messages can carry private text
+                    print(f"deferred learning {operation} failed ({type(exc).__name__})",
+                          file=sys.stderr, flush=True)
+                    break
+                time.sleep(delay)  # outside every lock, so readers never queue behind it
+                delay = min(delay * 2, 1.0)
+
+
+def flush_deferred_writes(engine, timeout: float = 5.0) -> None:
+    """Block until learning writes queued by ``apply_deferred`` have been applied."""
+    deferred = engine.__dict__.get("_learning_deferred_writes")
+    if deferred is not None:
+        deferred.flush(timeout)
+
+
 class LearningWriter:
     def __init__(self, engine):
         self.store = LearningStore(engine)
@@ -67,12 +135,13 @@ class LearningWriter:
         *,
         expected_revision: int | None = None,
         erasure_terms: list[str] | None = None,
+        nowait: bool = False,
     ):
         # The pre-read only triggers legacy migration; once per writer and tenant is enough.
         if operation != "legacy_migration" and tenant not in self._migrated:
             self.read(tenant)
         error = None
-        with self.store.transaction(tenant) as (state, handle):
+        with self.store.transaction(tenant, nowait=nowait) as (state, handle):
             is_cow = all(isinstance(col, _CowDict) for col in state.values())
             before = (
                 {col: state[col]._origin for col in state}
@@ -180,6 +249,15 @@ class LearningWriter:
         if error:
             raise error
         return copy.deepcopy(result)
+
+    def apply_deferred(self, tenant: str, operation: str, mutation) -> None:
+        """Queue ``mutation`` for the engine's single background learning writer.
+
+        Guards still validate at write time. The writer never waits on another
+        process's write lock while holding the engine lock: it retries outside it."""
+        engine = self.store.engine
+        deferred = engine.__dict__.setdefault("_learning_deferred_writes", _DeferredWrites())
+        deferred.submit(self, tenant, operation, mutation)
 
     def rollback(self, tenant: str, audit_id: str) -> dict:
         event = next(
