@@ -15,11 +15,14 @@ import sqlite3
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne._engine_custody import erased_metadata, observation_lost_custody
+from mnemosyne.assertion_semantics import assertion_predicate_key, assertions_conflict, assertions_same_value
+from mnemosyne.episodic_facts import _STATE_ADVERB_TAIL
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observations import compute_independent_source_count
@@ -27,6 +30,7 @@ from mnemosyne.passages import passage_sidecar_files, purge_passage_sidecars
 from mnemosyne.pipeline import is_low_information_turn
 from mnemosyne.project_observations import _named_subject
 from mnemosyne.retrieval import is_retired_summary_metadata
+from mnemosyne.security import revision_rank
 from mnemosyne.sqlite_schema import configure_connection, json_text
 
 CATEGORIES = (
@@ -34,6 +38,8 @@ CATEGORIES = (
     "phatic_turns",  # "ok thanks" turns with no memory_role: tagged phatic so consolidation skips them
     # active assertions, relations, observations, preferences and profile entries resting only on such turns
     "derived_from_ineligible",
+    # active pairs the current write would not leave both current ("use Vim" beside "not_use Vim anymore"): superseded
+    "stale_active_facts",
     "observation_source_counts",  # active observations whose stored independent_source_count the current rule changes
     "erased_rows",  # tombstoned evidence that still holds text, a vector or free-text metadata: run through forget() again
     "unscrubbed_erasures",  # beliefs, edges, preferences a past forget retracted but left their text in
@@ -160,11 +166,13 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
             if {**(row.get("metadata") or {}), **(patch or {})}.get("memory_role") in _INELIGIBLE_ROLES:
                 ineligible.add(row["cid"])
         tenant_ineligible |= ineligible
+        rows = list(_scan(engine, tenant_id, branch, "assertions"))
         assertions = [
-            Assertion.from_dict(row) for row in _scan(engine, tenant_id, branch, "assertions")
+            Assertion.from_dict(row) for row in rows
             if row["status"] in {"active", "contested"} and row["source_evidence_cids"]
             and set(row["source_evidence_cids"]) <= ineligible
         ]
+        stale = _stale_facts(rows, {item.id for item in assertions})
         # Retracting an assertion leaves the edge it shares a triple with, so the edge is withdrawn on its own.
         now = utc_now()
         relations = [
@@ -192,6 +200,7 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
             "phatic_turns": [cid for cid, patch in patches.items() if patch is _PHATIC_PATCH],
             "derived_from_ineligible": [item.id for item in assertions] + [item.id for item in relations]
             + [obs.observation_id for obs in withdrawn],
+            "stale_active_facts": list(stale),
             "observation_source_counts": [obs.observation_id for obs in recount],
         }
         for category, ids in found.items():
@@ -208,6 +217,15 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
                 tenant_id, "consolidation", "withdraw_assertion", item.id,
                 {"branch": branch, "reason": "ineligible_sources", "source_evidence_cids": item.source_evidence_cids},
                 source=REQUESTED_BY, trust_tier=item.trust_tier)
+        for loser, winner in stale.values():  # as the write would have: superseded, its triple's edges closed
+            loser_from, winner_from = parse_dt(loser["valid_from"]), parse_dt(winner["valid_from"])
+            valid_to = max(winner_from, loser_from + timedelta(microseconds=1))
+            engine.upsert_assertion(Assertion.from_dict({**loser, "status": "superseded", "valid_to": valid_to.isoformat(),
+                                                         "superseded_by": winner["id"]}), branch=branch)
+            engine.record_audit_event(
+                tenant_id, "consolidation", "supersede_stale_assertion", loser["id"],
+                {"branch": branch, "reason": "stale_active_fact", "superseded_by": winner["id"]},
+                source=REQUESTED_BY, trust_tier=loser["trust_tier"])
         for edge in relations:  # a serving expiry, as reprojection retires an edge: never a world-time end
             edge.access_policy = {**edge.access_policy, "expires_at": now.isoformat()}
             engine.add_relation(edge, branch=branch)
@@ -220,6 +238,33 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
         for obs in recount:  # observation_upsert recomputes the count and standing from the stored sources
             engine.observation_upsert(tenant_id, obs, branch)
     return tenant_ineligible
+
+
+def _stale_facts(rows: list[dict[str, Any]], skip: set[str]) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+    """Active rows upsert_assertion_transition would have superseded: loser id -> (loser, winner).
+
+    Peers as the write path groups them (user, subject, scope, predicate key). Objects are compared with the
+    state-adverb tail the current extractor strips, so "VS Code anymore" meets "VS Code". The winner is the
+    more trusted row, or the later one at equal trust; a tie on both is a contest the write keeps, so it is left.
+    """
+    groups: dict[tuple[Any, ...], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for row in rows:
+        if row["status"] == "active" and row["id"] not in skip:
+            key = (row.get("user_id"), row["subject"], json.dumps(row.get("scope") or {}, sort_keys=True),
+                   assertion_predicate_key(row["predicate"])[0])
+            groups.setdefault(key, []).append((row, {**row, "object": _STATE_ADVERB_TAIL.sub("", row["object"]) or row["object"]}))
+    def rank(row: dict[str, Any]) -> tuple[int, float]:
+        return revision_rank(row["trust_tier"]), -parse_dt(row["valid_from"]).timestamp()
+
+    stale: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    for group in groups.values():
+        for (left, left_key), (right, right_key) in combinations(group, 2):
+            if assertions_same_value(left_key, right_key) or not assertions_conflict(left_key, right_key):
+                continue
+            winner, loser = sorted((left, right), key=rank)
+            if rank(winner) != rank(loser) and (loser["id"] not in stale or rank(winner) < rank(stale[loser["id"]][1])):
+                stale[loser["id"]] = (loser, winner)
+    return stale
 
 
 def _withdraw_standing(

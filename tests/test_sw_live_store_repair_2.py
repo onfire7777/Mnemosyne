@@ -77,3 +77,42 @@ def test_profile_entry_and_preference_resting_only_on_a_host_turn_are_retracted(
     assert prefs[junk]["status"] == "retracted" and prefs[junk]["source_evidence_cids"] == [host]
     assert prefs[kept]["status"] == "active"
     assert residue_cleanup(engine, state, apply=True, skip_compaction=True)["counts"]["derived_from_ineligible"] == 0
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_stale_fact_left_active_beside_its_update_is_superseded(tmp_path: Path, backend, monkeypatch):
+    import mnemosyne._engine_common as common
+    from datetime import timedelta
+
+    from mnemosyne.models import Assertion, utc_now
+
+    engine = _engine(backend, tmp_path)
+    old = engine.append_evidence(_turn("I use VS Code."))
+    new = engine.append_evidence(_turn("I don't use VS Code anymore."))
+    other = engine.append_evidence(_turn("I use Neovim too."))
+    start = utc_now() - timedelta(days=2)
+
+    def fact(predicate: str, obj: str, cid: str, days: int) -> Assertion:
+        return Assertion("t", "user", predicate, obj, user_id="u", status="active", trust_tier=1,
+                         valid_from=start + timedelta(days=days), source_evidence_cids=[cid], access_policy=POLICY)
+
+    with monkeypatch.context() as patch:  # what the old extractor (adverb kept) and conflict rule left behind
+        patch.setattr(common, "assertions_conflict", lambda left, right: False)
+        stale = engine.upsert_assertion(fact("use", "VS Code", old, 0))
+        engine.add_relation(Relation("t", "user", "use", "VS Code", valid_from=start, source_evidence_cids=[old],
+                                     access_policy=POLICY, id="rel-vscode"))
+        update = engine.upsert_assertion(fact("not_use", "VS Code anymore", new, 1))
+        additive = engine.upsert_assertion(fact("use", "Neovim too", other, 1))
+    assert {row["status"] for row in engine.knowledge_source_batch("t")} == {"active"}
+
+    dry = residue_cleanup(engine)
+    assert dry["counts"]["stale_active_facts"] == 1 and dry["samples"]["stale_active_facts"] == [stale]
+    applied = residue_cleanup(engine, apply=True, skip_compaction=True)
+    assert applied["ok"] and applied["after"]["stale_active_facts"] == 0
+    rows = {row["id"]: row for row in engine.knowledge_source_batch("t")}
+    assert rows[stale]["status"] == "superseded" and rows[stale]["superseded_by"] == update
+    assert rows[stale]["valid_to"] == rows[update]["valid_from"] and rows[stale]["source_evidence_cids"] == [old]
+    assert rows[update]["status"] == rows[additive]["status"] == "active"
+    edge = next(row for row in engine.knowledge_source_batch("t", collection="relations") if row["id"] == "rel-vscode")
+    assert edge["valid_to"] is not None  # the superseded triple's edge closes with it
+    assert residue_cleanup(engine, apply=True, skip_compaction=True)["counts"]["stale_active_facts"] == 0
