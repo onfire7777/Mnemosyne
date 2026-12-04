@@ -23,6 +23,7 @@ def test_bridge_entities_keep_identifiers_and_drop_dates_versions_and_lead_words
     assert "Ilromisa" in found
     assert not any(e.startswith("Yesterday") or e in {"2024-05-01", "e.g", "v1.2.3"} for e in found)
     assert list(_bridge_entities("user has_family Rilosmo", identifiers=False)) == ["Rilosmo"]
+    assert list(_bridge_entities("Bob moved the cache to AWS.")) == ["Bob", "AWS"]
 
 
 def test_two_hop_bridge_follows_a_lowercase_identifier():
@@ -85,6 +86,11 @@ def test_a_question_inside_a_task_prompt_is_ranked_on_its_own(tools):
     assert {_rank(both, "beagle"), _rank(both, "Priya")} == {1, 2}
     assert _rank(tools.search("t", "I moved for the new job. Where do I live now?", user_id="u"), "Lisbon") <= 3
     assert tools.search("t", WRAPPED.format(q="What is my blood type?"), user_id="u")["abstained"]
+    from mnemosyne.pipeline import _question_focus_queries
+
+    assert _question_focus_queries("Busy day. Is the standup at 9:30?") == ["Is the standup at 9:30?"]
+    # A question with no topic of its own is not split out, so it cannot abstain the prompt.
+    assert _question_focus_queries("The beagle Miso is a rescue dog. Why?") == []
 
 
 def test_a_record_naming_another_date_still_counts_for_the_day_it_was_made():

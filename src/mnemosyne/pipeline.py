@@ -860,8 +860,8 @@ def _bridge_entities(text: str, identifiers: bool = True):
         while len(words) > 1 and words[0].casefold() in _BRIDGE_LEAD_NOISE:
             words.pop(0)
         entity = " ".join(words)
-        # Dates, numbers, versions and dotted abbreviations (e.g, i.e) are not entities.
-        if len(entity) < 4 or re.fullmatch(r"v?[\d./:-]+", entity):
+        # Dates, numbers, versions and dotted abbreviations (e.g, i.e) are not entities; short names (Bob, AWS) are.
+        if (len(entity) < 4 and not entity[:1].isupper()) or re.fullmatch(r"v?[\d./:-]+", entity):
             continue
         yield entity
 
@@ -876,8 +876,12 @@ def _question_focus_queries(query: str) -> list[str]:
     questions = []
     for sentence in sentences:
         if sentence.rstrip().endswith("?"):
-            sentence = re.sub(r"^[^:?]{1,40}:\s*", "", sentence)
-            questions.append(re.sub(r"^(?:and|also|but|so)\s+", "", sentence, flags=re.I))
+            # A lead-in colon is followed by a space; "at 9:30?" and "https://" are not lead-ins.
+            sentence = re.sub(r"^[^:?]{1,40}:\s+", "", sentence)
+            sentence = re.sub(r"^(?:and|also|but|so)\s+", "", sentence, flags=re.I)
+            # "It failed again. Why?" has no topic of its own to rank on or to abstain the prompt for.
+            if query_support(sentence, [])["query_terms"]:
+                questions.append(sentence)
     return questions[:3]
 
 
