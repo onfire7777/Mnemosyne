@@ -96,3 +96,24 @@ def test_oversized_distinct_token_text_is_storable(engine):
     cid = engine.append_evidence(Evidence(tenant_id=tenant, user_id="owner", actor="user",
                                           source_type="chat", content=text, access_policy={"tenant": tenant}))
     assert engine.get_evidence(tenant, cid) is not None
+
+
+def test_assertion_hits_carry_status_on_every_engine(engine):
+    from mnemosyne.models import Assertion
+
+    tenant = f"status-{uuid4().hex[:10]}"
+    cid = engine.append_evidence(Evidence(tenant_id=tenant, user_id="owner", actor="user", source_type="chat",
+                                          content="The garnet lantern is in the attic; the garnet kettle is too.",
+                                          access_policy={"tenant": tenant}))
+    for subject, status in (("garnet lantern", "active"), ("garnet kettle", "contested")):
+        engine.upsert_assertion(Assertion(tenant_id=tenant, user_id="owner", subject=subject,
+                                          predicate="located_in", object="attic", status=status, confidence=0.9,
+                                          source_evidence_cids=[cid], access_policy={"tenant": tenant}))
+    filt = {"tenant_id": tenant, "branch": "main", "max_trust_tier": 3, "max_sensitivity": 2}
+    for search in (engine.lexical_search, engine.vector_search):
+        hits = [hit for hit in search("garnet lantern kettle attic", 10, filt) if hit.kind == "assertion"]
+        statuses = {hit.text.split(" located_in")[0]: hit.metadata.get("status") for hit in hits}
+        assert statuses == {"garnet lantern": "active", "garnet kettle": "contested"}
+        for hit in hits:
+            signals = engine._standing_signals_for_hit(hit, hit.metadata.get("reality_class", "unknown"))
+            assert signals["contradiction_pressure"] == (1.0 if hit.metadata["status"] == "contested" else 0.0)

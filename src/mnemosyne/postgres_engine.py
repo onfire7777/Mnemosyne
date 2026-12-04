@@ -6099,6 +6099,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 trust_tier=row["trust_tier"],
                                 sensitivity=row["sensitivity"],
                                 metadata={
+                                    "status": str(row["status"]),
                                     "confidence": float(row["confidence"]),
                                     "reality_class": reality_monitoring["reality_class"],
                                     "reality_monitoring": reality_monitoring,
@@ -6249,6 +6250,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             trust_tier=row["trust_tier"],
                             sensitivity=row["sensitivity"],
                             metadata={
+                                "status": str(row["status"]),
                                 "confidence": float(row["confidence"]),
                                 "reality_class": reality_monitoring["reality_class"],
                                 "reality_monitoring": reality_monitoring,
@@ -9775,6 +9777,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 trust_tier=row["trust_tier"],
                                 sensitivity=row["sensitivity"],
                                 metadata={
+                                    "status": str(row["status"]),
                                     "confidence": float(row["confidence"]),
                                     "reality_class": reality_monitoring[
                                         "reality_class"
