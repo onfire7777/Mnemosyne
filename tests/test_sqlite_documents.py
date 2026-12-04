@@ -358,6 +358,8 @@ def test_old_database_additive_migration_and_legacy_decoder(tmp_path):
     with sqlite3.connect(database) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("DROP TABLE documents")
+        # Legacy stores predate the column-filtered source update trigger too.
+        conn.execute("DROP TRIGGER IF EXISTS memory_source_evidence_update")
         conn.execute("ALTER TABLE evidence DROP COLUMN retired_at")
         assert _evidence_from_row(conn.execute("SELECT * FROM evidence").fetchone()).retired_at is None
     with closing(SqliteEngine(path)) as reopened:
