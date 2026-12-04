@@ -46996,6 +46996,43 @@ def _compute_query_support(
         missing_arguments.clear()
         missing_focal.clear()
 
+    # 6d. Split-entity support: a query compound ("staging database") must not be pooled
+    # from two hits, nor an instance's attribute ("auth service" port) taken from a
+    # sibling instance ("billing service"). Graph bridges, aggregates and conjunctions pool legitimately.
+    if (not extra_texts and not semantically_verified and not is_multi_entity_or_agg
+            and not re.search(r"\b(?:and|both|either)\b", q_lower)):
+        _se_toks = [
+            _hit_toks_with_variants(text) + (list(hit_anchor_norms[idx]) if idx < len(hit_anchor_norms) else [])
+            for idx, text in enumerate(term_texts)
+        ]
+        _se_terms = [normalise_query_term(re.sub(r"['’]s$", "", w).lower()) for w in words]
+        _se_attrs = {
+            t for t in matched_terms
+            if t not in _CONVERSATIONAL_FRAMING_TERMS and t not in _GENERIC_DESCRIPTORS
+            and t not in date_spec_norms_pre and not t.isdigit()
+        }
+        _se_content = _se_attrs - _LOW_WEIGHT_PREDICATES
+        for _se_i in range(len(words) - 1):
+            _se_mod, _se_head = _se_terms[_se_i], _se_terms[_se_i + 1]
+            if (_se_mod == _se_head or _se_mod not in _se_content or _se_head not in _se_content
+                    or norm_query_apos[word_matches[_se_i].end():word_matches[_se_i + 1].start()].strip()):
+                continue
+            _se_own = [j for j, toks in enumerate(_se_toks)
+                       if _term_matches_cands(_se_mod, toks) and _term_matches_cands(_se_head, toks)]
+            _se_sibling = False
+            for _se_t in _se_attrs - {_se_mod, _se_head} if _se_own else ():
+                if any(_term_matches_cands(_se_t, _se_toks[j]) for j in _se_own):
+                    continue
+                _se_sup = [j for j, toks in enumerate(_se_toks) if _term_matches_cands(_se_t, toks)]
+                _se_sibling = bool(_se_sup) and all(
+                    _term_matches_cands(_se_head, _se_toks[j]) and not _term_matches_cands(_se_mod, _se_toks[j])
+                    for j in _se_sup
+                )
+                if _se_sibling:
+                    break
+            if (not _se_own or _se_sibling) and "split_entity_support" not in missing_arguments:
+                missing_arguments.append("split_entity_support")
+
     # 7. Enforce Anchor Grounding Gating Rule
     anchor_satisfied = not (
         missing_proper

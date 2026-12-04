@@ -1,0 +1,66 @@
+"""Regression tests for wave-3 retrieval-support-2 (query support grounding)."""
+
+from __future__ import annotations
+
+import pytest
+
+from mnemosyne.models import Hit
+from mnemosyne.retrieval import QUERY_SUPPORT_THRESHOLD, query_support
+
+_MEMORIES = [
+    "The auth service is written in Go and owned by the platform team.",
+    "The billing service listens on port 8080.",
+    "The staging server was down all morning on Monday.",
+    "The production database password rotates every month.",
+    "Sam is oncall this week for the payments team.",
+    "The standup meeting is at 3 pm every weekday.",
+    "The quarterly report is due on March 3.",
+    "We pinned Python 3.12 for the backend.",
+    "Our team uses Postgres for the backend data store.",
+]
+
+
+def _hits(*texts: str) -> list[Hit]:
+    return [
+        Hit(id=f"h{i}", kind="evidence", tenant_id="t", branch="main", text=text,
+            score=0.8, channel="lexical", trust_tier=0)
+        for i, text in enumerate(texts)
+    ]
+
+
+def _pick(*needles: str) -> list[Hit]:
+    return _hits(*[m for n in needles for m in _MEMORIES if n in m])
+
+
+@pytest.mark.parametrize(
+    ("query", "needles"),
+    [
+        # Attribute borrowed from a sibling instance of the same head noun.
+        ("Which port does the auth service use?", ("billing service", "auth service")),
+        ("What language is the billing service written in?", ("billing service", "auth service")),
+        # Compound assembled from two different hits.
+        ("What is the staging database password?", ("production database", "staging server")),
+        ("When is the backend report due?", ("quarterly report", "pinned Python")),
+        ("When is the payments team standup?", ("payments team", "standup meeting")),
+    ],
+)
+def test_split_entity_support_rejects_pooled_wrong_instance(query: str, needles: tuple[str, ...]) -> None:
+    report = query_support(query, _pick(*needles))
+    assert "split_entity_support" in report["anchor_grounding"]["missing_arguments"]
+    assert report["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "needles"),
+    [
+        ("Which port does the billing service use?", ("billing service", "auth service")),
+        ("Which team owns the auth service?", ("auth service", "payments team")),
+        ("What database does the backend use?", ("production database", "Postgres", "pinned Python")),
+        ("When is the quarterly report due?", ("quarterly report", "pinned Python")),
+        ("Who is oncall this week?", ("Sam is oncall",)),
+    ],
+)
+def test_split_entity_support_keeps_answerable(query: str, needles: tuple[str, ...]) -> None:
+    report = query_support(query, _pick(*needles))
+    assert "split_entity_support" not in report["anchor_grounding"]["missing_arguments"]
+    assert report["score"] >= QUERY_SUPPORT_THRESHOLD
