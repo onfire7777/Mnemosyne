@@ -15,6 +15,7 @@ from typing import Any, Iterable
 
 from mnemosyne._engine_custody import erased_metadata
 from mnemosyne.models import Preference
+from mnemosyne.passages import passage_sidecar_files, purge_passage_sidecars
 from mnemosyne.retrieval import is_retired_summary_metadata
 from mnemosyne.sqlite_schema import configure_connection, json_text
 
@@ -27,6 +28,8 @@ CATEGORIES = (
     "cadence_killed_jobs",  # consolidation jobs the old 5-step cadence rail drove to 'dead': queued again
     "sqlite_free_pages",  # may still hold erased text; apply also rebuilds FTS, VACUUMs and truncates the WAL
     "erased_objects",  # externalized payloads only tombstones reference (older forgets kept them): shredded
+    # Still written, as a cache: an older forget left erased text in it. Deleted; rebuilt on the next query.
+    "passage_sidecars",
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -62,6 +65,7 @@ def _run(
         _runtime_queue(runtime_state, counts, apply)
     if object_store is not None:
         _erased_objects(engine, object_store, counts, apply)
+    counts["passage_sidecars"] = purge_passage_sidecars(engine) if apply else len(passage_sidecar_files(engine))
     return counts, files
 
 

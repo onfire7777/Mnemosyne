@@ -198,3 +198,25 @@ def test_sqlite_forget_empties_the_durable_http_embedding_cache(tmp_path, monkey
     assert provider.cache_report()["durable_entries"] == 0
     with retrieval._HTTP_EMBEDDING_CACHE_LOCK:
         assert not [key for key in retrieval._HTTP_EMBEDDING_CACHE if key[0] == "w4-erasure-purge"]
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "local"])
+def test_forget_and_residue_remove_passage_bm25_sidecars(kind, tmp_path) -> None:
+    from mnemosyne.passages import passage_sidecar_files
+
+    tools = _tools(kind, tmp_path)
+    result = tools.ingest("t", "u", "user", "chat", content=f"door pin {CANARY}", trust_tier=0)
+    base = Path(tools.engine.root_dir) if kind == "sqlite" else tmp_path
+    # What a passages search (or a crashed write) leaves next to the store.
+    sidecars = [base / ".passage_bm25_0123456789abcdef.mnpb", base / ".passage_bm25_0123456789abcdef.mnpb.1.2.tmp"]
+    for path in sidecars:
+        path.write_bytes(CANARY.encode())
+    assert passage_sidecar_files(tools.engine) == sorted(sidecars)
+
+    tools.forget("t", result.get("cid") or result["evidence"]["cid"])
+
+    assert not any(path.exists() for path in sidecars)
+    sidecars[0].write_bytes(CANARY.encode())  # an older forget left one behind
+    assert residue_cleanup(tools.engine)["counts"]["passage_sidecars"] == 1
+    assert residue_cleanup(tools.engine, apply=True)["after"]["passage_sidecars"] == 0
+    assert not sidecars[0].exists()
