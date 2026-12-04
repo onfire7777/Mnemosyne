@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import json
+import math
 from typing import Any
 from urllib.error import HTTPError, URLError
 
@@ -64,6 +65,32 @@ def _embed_text_for_partition(provider: Any, text: str, partition: str, *, force
         return list(_hashing_embedding_pure(text, provider.dims))
     embed_sensitive = getattr(provider, "embed_sensitive", None)
     return list(embed_sensitive(text)) if callable(embed_sensitive) else None
+
+
+def _embedding_input_chars(provider: Any) -> int | None:
+    # Neural encoders truncate at ~512 tokens (~2000 chars); hashing reads the whole text.
+    if type(provider) is HashingEmbeddingProvider:
+        return None
+    return getattr(provider, "max_input_chars", 2000)
+
+
+def _embedding_windows(text: str, max_chars: int | None) -> list[str]:
+    """Query-independent fixed-width windows with ~15% overlap; the last one reaches the end."""
+    if not max_chars or len(text) <= max_chars:
+        return [text]
+    step = max(1, max_chars * 85 // 100)
+    return [text[start:start + max_chars] for start in range(0, len(text) - max_chars + step, step)]
+
+
+def _pool_windows(vectors: list[list[float]]) -> list[float]:
+    """L2-normalised mean of window vectors; a single vector is returned unchanged."""
+    if len(vectors) == 1:
+        return list(vectors[0])
+    total = [math.fsum(column) for column in zip(*vectors, strict=True)]
+    norm = math.sqrt(math.fsum(value * value for value in total))
+    if norm == 0.0:
+        raise ValueError("window embeddings sum to a zero vector")
+    return [value / norm for value in total]
 
 
 def _evidence_candidates(engine, tenant_id: str, user_id: str, targets: dict[str, list[dict[str, Any]]] | None, branch: str) -> list[str]:
@@ -382,6 +409,7 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
     # every tick. Unattempted records get a turn before retried failures.
     pending.sort(key=lambda source: (_retry(source)[0], -source.created_at.timestamp(), source.cid))
     provider = engine.adapters.embedding
+    max_chars = _embedding_input_chars(provider)
     provider_down = False
 
     def persist_evidence(source, vector: list[float]) -> None:
@@ -410,11 +438,14 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
     embed_many = getattr(provider, "embed_many", None)
     if len(public_batch) > 1 and callable(embed_many):
         try:
-            vectors = list(embed_many([source.content for source in public_batch]))
-            if len(vectors) != len(public_batch):
+            windows = [_embedding_windows(source.content, max_chars) for source in public_batch]
+            vectors = list(embed_many([window for parts in windows for window in parts]))
+            if len(vectors) != sum(len(parts) for parts in windows):
                 raise ValueError("embed_many returned mismatched vector count")
-            for source, vector in zip(public_batch, vectors):
-                persist_evidence(source, list(vector))
+            start = 0
+            for source, parts in zip(public_batch, windows):
+                persist_evidence(source, _pool_windows([list(v) for v in vectors[start:start + len(parts)]]))
+                start += len(parts)
             public_batch = []
         except Exception as error:
             if _provider_unavailable(error):
@@ -432,8 +463,8 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
                 embed = provider.embed if partition == VECTOR_PARTITION_PUBLIC else getattr(provider, "embed_sensitive", None)
                 if embed is None:
                     continue
-                vector = embed(source.content)
-                persist_evidence(source, list(vector))
+                vector = _pool_windows([list(embed(window)) for window in _embedding_windows(source.content, max_chars)])
+                persist_evidence(source, vector)
             except Exception as error:
                 report["errors"].append({"cid": source.cid, "error": type(error).__name__})
                 _record_evidence_retry(engine, tenant_id, source, clock, error)
