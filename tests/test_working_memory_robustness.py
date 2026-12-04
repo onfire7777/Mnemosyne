@@ -530,7 +530,8 @@ def test_working_consolidate_distillation_taxonomy(engine_bundle: tuple[Any, str
     identity = _identity(tenant, user)
 
     # Seed 4 items:
-    # 1. active_constraint -> should become Preference(category="constraint")
+    # 1. active_constraint -> task-scoped Assertion(predicate="constraint"); only a
+    #    durable-marked constraint becomes a standing Preference
     # 2. intermediate_conclusion -> should become Assertion(predicate="conclusion")
     # 3. active_goal -> should become Assertion(predicate="active_goal")
     # 4. conversation_turn -> ineligible, should NOT become assertion/preference
@@ -575,14 +576,16 @@ def test_working_consolidate_distillation_taxonomy(engine_bundle: tuple[Any, str
     )
 
     assert res["consolidated_count"] == 3
-    assert len(res["preferences"]) == 1
-    assert len(res["assertions"]) == 2
+    assert len(res["preferences"]) == 0
+    assert len(res["assertions"]) == 3
 
-    # Check distilled Preference
-    pref = res["preferences"][0]
-    assert pref["category"] == "constraint"
-    assert pref["statement"] == "Never log raw session tokens"
-    assert cid in pref["source_evidence_cids"]
+    # Check the task-bound constraint
+    constraint = next(a for a in res["assertions"] if a["predicate"] == "constraint")
+    assert constraint["subject"] == "task-distill"
+    assert constraint["object"] == "Never log raw session tokens"
+    assert constraint["scope"] == {"task_id": "task-distill", "session_id": SESSION}
+    assert constraint["valid_to"] is not None
+    assert cid in constraint["source_evidence_cids"]
 
     # Check distilled Assertions
     predicates = {a["predicate"]: a["object"] for a in res["assertions"]}

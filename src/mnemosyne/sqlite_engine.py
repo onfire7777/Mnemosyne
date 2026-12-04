@@ -117,6 +117,8 @@ from mnemosyne._engine_common import (
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
     independent_corroboration_report_from_evidence,
     register_entity_transition,
+    reinstate_after_erasure,
+    relation_closed_with,
     stored_embedding_from_record,
     upsert_assertion_transition,
 )
@@ -8673,6 +8675,28 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             ),
                         )
                         propagated["expired_relations"].append(row["id"])
+                propagated["reinstated_assertions"] = []
+                retracted_ids = set(propagated["retracted_assertions"])
+                # Only an erased update can leave a predecessor to reopen.
+                branch_assertions = [_assertion_from_row(row) for row in conn.execute(
+                    "SELECT * FROM assertions WHERE tenant_id = ? AND branch = ? ORDER BY rowid", (tenant_id, branch),
+                ).fetchall()] if retracted_ids else []
+                for assertion in reinstate_after_erasure(retracted_ids, branch_assertions):
+                    closed_at = assertion.valid_to
+                    assertion.status, assertion.valid_to, assertion.superseded_by = "active", None, None
+                    self._update_assertion_row(conn, assertion)
+                    for row in conn.execute(
+                        "SELECT * FROM relations WHERE tenant_id = ? AND branch = ? AND valid_to IS NOT NULL ORDER BY rowid",
+                        (tenant_id, branch),
+                    ).fetchall():
+                        relation = _relation_from_row(row)
+                        if relation_closed_with(assertion, closed_at, relation):
+                            relation.valid_to = None
+                            conn.execute(_RELATION_UPSERT, _relation_insert_values(relation))
+                    propagated["reinstated_assertions"].append(assertion.id)
+                    self._audit_row(conn, tenant_id, "engine", "upsert_assertion.reinstated_after_erasure", assertion.id,
+                                    {"source_evidence_cids": list(assertion.source_evidence_cids)},
+                                    source="assertion", trust_tier=assertion.trust_tier)
                 # Entities (tenant-scoped, plain dict record).
                 for row in conn.execute(
                     "SELECT canonical, record FROM entities WHERE tenant_id = ? ORDER BY rowid",

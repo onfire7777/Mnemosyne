@@ -154,6 +154,8 @@ from mnemosyne._engine_common import (
     apply_retrieval_access_marks,
     assertion_epistemic_metadata,
     register_entity_transition,
+    reinstate_after_erasure,
+    relation_closed_with,
     route as route,
     upsert_assertion_transition,
 )
@@ -7437,6 +7439,19 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 else:
                     relation.source_evidence_cids = surviving_sources
                     propagated["trimmed_relations"].append(relation.id)
+            propagated["reinstated_assertions"] = []
+            branch_assertions = [item for item in self.assertions.in_branch(tenant_id, branch).values()
+                                 if item.tenant_id == tenant_id and item.branch == branch]
+            for assertion in reinstate_after_erasure(set(propagated["retracted_assertions"]), branch_assertions):
+                closed_at = assertion.valid_to
+                assertion.status, assertion.valid_to, assertion.superseded_by = "active", None, None
+                for relation in self.relations.in_branch(tenant_id, branch).values():
+                    if relation.tenant_id == tenant_id and relation_closed_with(assertion, closed_at, relation):
+                        relation.valid_to = None
+                propagated["reinstated_assertions"].append(assertion.id)
+                self._audit(tenant_id, "engine", "upsert_assertion.reinstated_after_erasure", assertion.id,
+                            {"source_evidence_cids": list(assertion.source_evidence_cids)},
+                            source="assertion", trust_tier=assertion.trust_tier)
             for key, entity in list(self.entities.items()):
                 if entity.get("tenant_id") != tenant_id:
                     continue

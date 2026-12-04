@@ -1145,71 +1145,12 @@ class MemoryTools:
         consolidated_ids: list[str] = []
 
         for item in target_items:
-            if item.kind in {"active_constraint", "constraint"}:
-                pref = Preference(
-                    tenant_id=item.tenant_id,
-                    user_id=item.user_id,
-                    category="constraint",
-                    statement=item.content,
-                    source_evidence_cids=list(item.evidence_ids),
-                    access_policy=dict(item.access_policy),
-                    valid_from=clock,
-                )
-                pref.id = self.engine.add_preference(pref)
-                preferences.append(pref)
+            produced = self._distill_working_item(item, clock=clock, branch=branch, closing=False)
+            assertions.extend(produced[0])
+            preferences.extend(produced[1])
+            relations.extend(produced[2])
+            if any(produced) and item.item_id not in consolidated_ids:
                 consolidated_ids.append(item.item_id)
-            elif item.kind == "intermediate_conclusion":
-                assertion = Assertion(
-                    tenant_id=item.tenant_id,
-                    user_id=item.user_id,
-                    subject=item.task_id,
-                    predicate="conclusion",
-                    object=item.content,
-                    source_evidence_cids=list(item.evidence_ids),
-                    trust_tier=item.trust_tier,
-                    access_policy=dict(item.access_policy),
-                    valid_from=clock,
-                    branch=branch,
-                )
-                self.engine.upsert_assertion(assertion, branch=branch)
-                assertions.append(assertion)
-                consolidated_ids.append(item.item_id)
-            elif item.kind in {"active_goal", "current_plan"}:
-                assertion = Assertion(
-                    tenant_id=item.tenant_id,
-                    user_id=item.user_id,
-                    subject=item.task_id,
-                    predicate=item.kind,
-                    object=item.content,
-                    source_evidence_cids=list(item.evidence_ids),
-                    trust_tier=item.trust_tier,
-                    access_policy=dict(item.access_policy),
-                    valid_from=clock,
-                    branch=branch,
-                )
-                self.engine.upsert_assertion(assertion, branch=branch)
-                assertions.append(assertion)
-                consolidated_ids.append(item.item_id)
-            else:
-                if item.content:
-                    extracted = extract_episodic_facts(
-                        item.content,
-                        tenant_id=item.tenant_id,
-                        user_id=item.user_id,
-                        branch=branch,
-                        evidence_ids=item.evidence_ids,
-                        trust_tier=item.trust_tier,
-                        access_policy=dict(item.access_policy),
-                        created_at=getattr(item, "created_at", None) or clock,
-                    )
-                    for a in extracted.assertions:
-                        self.engine.upsert_assertion(a, branch=branch)
-                        assertions.append(a)
-                    for r in extracted.relations:
-                        self.engine.add_relation(r, branch=branch)
-                        relations.append(r)
-                    if (extracted.assertions or extracted.relations) and item.item_id not in consolidated_ids:
-                        consolidated_ids.append(item.item_id)
 
         return {
             "consolidated_count": len(assertions) + len(preferences) + len(relations),
@@ -1219,6 +1160,64 @@ class MemoryTools:
             "item_ids": consolidated_ids,
             "security": security,
         }
+
+    def _distill_working_item(
+        self, item: Any, *, clock: datetime, branch: str, closing: bool,
+    ) -> tuple[list[Assertion], list[Preference], list[Relation]]:
+        """Durable memory for one working item: (assertions, preferences, relations).
+
+        A constraint, goal or plan belongs to its task: it is stored against the task id,
+        scoped to the task and session, and ends with the item (or when the task closes).
+        Only a constraint marked ``metadata.durable`` becomes a standing preference.
+        """
+        constraint = item.kind in {"active_constraint", "constraint"}
+        if constraint and item.metadata.get("durable") is True:
+            pref = Preference(
+                tenant_id=item.tenant_id,
+                user_id=item.user_id,
+                category="constraint",
+                statement=item.content,
+                source_evidence_cids=list(item.evidence_ids),
+                access_policy=dict(item.access_policy),
+                valid_from=clock,
+            )
+            pref.id = self.engine.add_preference(pref)
+            return [], [pref], []
+        if constraint or item.kind in {"intermediate_conclusion", "active_goal", "current_plan"}:
+            task_bound = item.kind != "intermediate_conclusion"
+            assertion = Assertion(
+                tenant_id=item.tenant_id,
+                user_id=item.user_id,
+                subject=item.task_id,
+                predicate="constraint" if constraint else "conclusion" if not task_bound else item.kind,
+                object=item.content,
+                scope={"task_id": item.task_id, "session_id": item.session_id} if task_bound else {},
+                source_evidence_cids=list(item.evidence_ids),
+                trust_tier=item.trust_tier,
+                access_policy=dict(item.access_policy),
+                valid_from=item.created_at if task_bound else clock,
+                valid_to=(clock if closing else item.expires_at) if task_bound else None,
+                branch=branch,
+            )
+            self.engine.upsert_assertion(assertion, branch=branch)
+            return [assertion], [], []
+        if not item.content:
+            return [], [], []
+        extracted = extract_episodic_facts(
+            item.content,
+            tenant_id=item.tenant_id,
+            user_id=item.user_id,
+            branch=branch,
+            evidence_ids=item.evidence_ids,
+            trust_tier=item.trust_tier,
+            access_policy=dict(item.access_policy),
+            created_at=getattr(item, "created_at", None) or clock,
+        )
+        for a in extracted.assertions:
+            self.engine.upsert_assertion(a, branch=branch)
+        for r in extracted.relations:
+            self.engine.add_relation(r, branch=branch)
+        return list(extracted.assertions), [], list(extracted.relations)
 
     def working_expire(
         self, tenant_id: str, session_id: str, user_id: str, agent_id: str,
@@ -1256,66 +1255,10 @@ class MemoryTools:
             preferences: list[Preference] = []
             relations: list[Relation] = []
             for item in expired:
-                if item.kind in {"active_constraint", "constraint"}:
-                    pref = Preference(
-                        tenant_id=item.tenant_id,
-                        user_id=item.user_id,
-                        category="constraint",
-                        statement=item.content,
-                        source_evidence_cids=list(item.evidence_ids),
-                        access_policy=dict(item.access_policy),
-                        valid_from=clock,
-                    )
-                    pref.id = self.engine.add_preference(pref)
-                    preferences.append(pref)
-                elif item.kind == "intermediate_conclusion":
-                    assertion = Assertion(
-                        tenant_id=item.tenant_id,
-                        user_id=item.user_id,
-                        subject=item.task_id,
-                        predicate="conclusion",
-                        object=item.content,
-                        source_evidence_cids=list(item.evidence_ids),
-                        trust_tier=item.trust_tier,
-                        access_policy=dict(item.access_policy),
-                        valid_from=clock,
-                        branch=branch,
-                    )
-                    self.engine.upsert_assertion(assertion, branch=branch)
-                    assertions.append(assertion)
-                elif item.kind in {"active_goal", "current_plan"}:
-                    assertion = Assertion(
-                        tenant_id=item.tenant_id,
-                        user_id=item.user_id,
-                        subject=item.task_id,
-                        predicate=item.kind,
-                        object=item.content,
-                        source_evidence_cids=list(item.evidence_ids),
-                        trust_tier=item.trust_tier,
-                        access_policy=dict(item.access_policy),
-                        valid_from=clock,
-                        branch=branch,
-                    )
-                    self.engine.upsert_assertion(assertion, branch=branch)
-                    assertions.append(assertion)
-                else:
-                    if item.content:
-                        extracted = extract_episodic_facts(
-                            item.content,
-                            tenant_id=item.tenant_id,
-                            user_id=item.user_id,
-                            branch=branch,
-                            evidence_ids=item.evidence_ids,
-                            trust_tier=item.trust_tier,
-                            access_policy=dict(item.access_policy),
-                            created_at=getattr(item, "created_at", None) or clock,
-                        )
-                        for a in extracted.assertions:
-                            self.engine.upsert_assertion(a, branch=branch)
-                            assertions.append(a)
-                        for r in extracted.relations:
-                            self.engine.add_relation(r, branch=branch)
-                            relations.append(r)
+                produced = self._distill_working_item(item, clock=clock, branch=branch, closing=True)
+                assertions.extend(produced[0])
+                preferences.extend(produced[1])
+                relations.extend(produced[2])
             res["consolidated"] = {
                 "assertions": [a.to_dict() for a in assertions],
                 "preferences": [p.to_dict() for p in preferences],
