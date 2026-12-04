@@ -3869,7 +3869,7 @@ def query_time_window(
     """The time span a question names, in the asker's local time, or None.
 
     Deterministic, no model: today, yesterday, the day before yesterday, this morning /
-    afternoon / evening, tonight, last night, (on / last) <weekday> with an optional part of
+    afternoon / evening, tonight, last night, (on / last / next) <weekday> with an optional part of
     the day, this/last week, month or year, N days ago, in <month>/<year>, and ISO days.
     Speech/record questions use source time; other retrospective questions use event time.
     ``now`` is the instant the
@@ -4106,12 +4106,17 @@ def query_time_window(
         except (ValueError, OverflowError):
             return None
     elif found := re.search(
-        r"\b(?:(last|on|this past) )?(" + "|".join(_WEEKDAYS) + r")\b", text
+        r"\b(?:(last|on|this past|next|this coming) )?(" + "|".join(_WEEKDAYS) + r")\b", text
     ):
-        offset = (today.weekday() - _WEEKDAYS.index(found.group(2))) % 7
-        if offset == 0 and found.group(1) in {"last", "this past"}:
-            offset = 7
-        day, label = today - timedelta(days=offset), found.group(2)
+        if found.group(1) in {"next", "this coming"}:
+            # Strictly future, the write-time anchor convention.
+            ahead = (_WEEKDAYS.index(found.group(2)) - today.weekday()) % 7 or 7
+            day, label = today + timedelta(days=ahead), found.group(0)
+        else:
+            offset = (today.weekday() - _WEEKDAYS.index(found.group(2))) % 7
+            if offset == 0 and found.group(1) in {"last", "this past"}:
+                offset = 7
+            day, label = today - timedelta(days=offset), found.group(2)
     elif found := re.search(month_expression, text):
         month = _MONTHS.index(found.group(1)) + 1
         explicit_year = found.group(2)

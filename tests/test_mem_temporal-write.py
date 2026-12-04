@@ -133,3 +133,30 @@ def test_clause_tense_steers_weekday_duration_and_year(text, created, expected):
 )
 def test_day_deictic_phrases_and_future_month_days(text, expected):
     assert anchors(text, created_at="2026-12-03T15:00:00Z", tz="UTC") == expected
+
+
+def test_day_first_dates_fact_parser_and_next_weekday_window():
+    from mnemosyne.episodic_facts import parse_relative_or_prose_date
+    from mnemosyne.retrieval import query_time_window
+
+    created = "2026-11-20T12:00:00Z"
+    assert anchors("We had the retro on 3 October.", created_at=created, tz="UTC") == ["2026-10-03"]
+    assert anchors("We had the retro on the 3rd of October.", created_at=created, tz="UTC") == ["2026-10-03"]
+    assert anchors("I did not fly on 3 October.", created_at=created, tz="UTC") == []
+    assert anchors("Those 5 may change.", created_at=created, tz="UTC") == []
+    assert anchors("I'm flying out on January 5.", created_at="2026-12-20T12:00:00Z", tz="UTC") == ["2027-01-05"]
+    for vague in ("last week", "next weekend", "end of March", "a few days ago", "the 14th"):
+        assert anchors(vague, created_at=created, tz="UTC") == []
+
+    ref = datetime(2026, 11, 20, 12, tzinfo=UTC)
+    start, _, precision = parse_relative_or_prose_date("the day before yesterday", ref)
+    assert (start.date(), precision) == (date(2026, 11, 18), "day")
+    for phrase in ("tomorrow", "last Tuesday", "next Friday", "in 2 weeks"):
+        start, _, precision = parse_relative_or_prose_date(phrase, ref)
+        assert [start.date().isoformat()] == anchors(phrase, created_at=ref, tz="UTC") and precision == "day"
+    assert parse_relative_or_prose_date("last month", ref)[2] == "month"
+
+    wed = datetime(2026, 11, 18, 12, tzinfo=UTC)
+    assert query_time_window("What did we plan for next Friday?", wed, query_timezone="UTC").start.date() == date(2026, 11, 20)
+    assert query_time_window("What did we plan for next Friday?", ref, query_timezone="UTC").start.date() == date(2026, 11, 27)
+    assert query_time_window("What did I do last Friday?", wed, query_timezone="UTC").start.date() == date(2026, 11, 13)

@@ -370,6 +370,18 @@ _MONTH_NAME_DATE_RE = re.compile(
     r"(?P<ab_day>\d{1,2})(?P<ab_ord>st|nd|rd|th)?(?:(?:,\s*|\s+(?!(?:19|20)\d{2}\s+(?-i:[a-z])))(?P<ab_year>(?:19|20)\d{2}))?\b)",
     re.IGNORECASE,
 )
+# Day-first twin of _MONTH_NAME_DATE_RE ("3 October", "the 3rd of October, 2026"). Same group names so
+# one loop reads both. Case-sensitive months keep "5 may" (modal) and other lowercase words out.
+_DAY_MONTH_DATE_RE = re.compile(
+    r"\b(?:[Tt]he\s+)?(?:"
+    r"(?P<f_day>\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?"
+    r"(?P<full_month>January|February|March|April|May|June|July|August|September|October|November|December)\b"
+    r"(?:,?\s+(?P<f_year>(?:19|20)\d{2})\b)?"
+    r"|(?P<ab_day>\d{1,2})(?P<ab_ord>st|nd|rd|th)?\s+(?:of\s+)?"
+    r"(?P<ab_month>Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\b\.?"
+    r"(?:,?\s+(?P<ab_year>(?:19|20)\d{2})\b)?"
+    r")"
+)
 _ISO_OR_SLASH_DATE_RE = re.compile(
     r"(?:(?<![\w/-])(?P<iso_y>\d{4})-(?P<iso_m>0[1-9]|1[0-2])-(?P<iso_d>0[1-9]|[12]\d|3[01])\b(?![/-]\d)"
     r"|\b(?P<sl_pre>on\s+|since\s+|from\s+|around\s+|by\s+)(?P<sl_m>0?[1-9]|1[0-2])/(?P<sl_d>0?[1-9]|[12]\d|3[01])(?:/(?P<sl_y>\d{4}|\d{2}))?\b(?![\d/]))",
@@ -644,7 +656,7 @@ def resolve_inline_temporal_expressions(
                 d = anchor_date - timedelta(days=days_back)
                 _add(m.group(0), d, f"preceding {wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
 
-    for m in _MONTH_NAME_DATE_RE.finditer(text):
+    for m in (*_MONTH_NAME_DATE_RE.finditer(text), *_DAY_MONTH_DATE_RE.finditer(text)):
         if m.group("full_month"):
             mon_name = m.group("full_month")
             day_num = int(m.group("f_day"))
@@ -652,7 +664,7 @@ def resolve_inline_temporal_expressions(
         else:
             # Abbreviated month requires a preposition, ordinal suffix, or explicit 4-digit year
             # so OCR chart axis ticks ("Jul 22 Aug 22 Sep 22") are never misparsed as day-of-month.
-            if not (m.group("ab_prep") or m.group("ab_ord") or m.group("ab_year")):
+            if not (m.groupdict().get("ab_prep") or m.group("ab_ord") or m.group("ab_year")):
                 continue
             mon_name = m.group("ab_month")
             day_num = int(m.group("ab_day"))
@@ -664,7 +676,7 @@ def resolve_inline_temporal_expressions(
             yr = int(yr_raw)
         else:
             yr = anchor_date.year
-            month_start = m.start("full_month" if m.group("full_month") else "ab_month")
+            month_start = m.start("ab_month") if m.groupdict().get("ab_prep") else m.start()
             clause = re.split(r"[.!?;:\n]", text[:month_start])[-1].replace("\u2019", "'")
             try:
                 try_curr = date(yr, mon, day_num)
