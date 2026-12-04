@@ -1961,9 +1961,13 @@ class LearningRuntime:
                 return {"reprocessed": 0, "episode_ids": []}
             # Credit is derived, not new evidence. Retract only affected tasks;
             # unrelated learned utility retains its original audited increments.
-            state["credit"] = {key: row for key, row in state["credit"].items()
-                               if row["task_class"] not in tasks}
+            # Pool credit carries the pool label, so match on its episode's class.
+            retracted = {key: row for key, row in state["credit"].items()
+                         if state["episodes"].get(row["episode_id"], {}).get("task_class", row["task_class"]) in tasks}
+            state["credit"] = {key: row for key, row in state["credit"].items() if key not in retracted}
             affected_stats = {stat_key("class", task, 1, task) for task in tasks}
+            affected_stats.update(stat_key(row["target_kind"], row["target_id"], row["revision"], row["task_class"])
+                                  for row in retracted.values() if row["task_class"] not in tasks)
             for receipt in state["receipts"].values():
                 if receipt["task_class"] in tasks:
                     affected_stats.update(
@@ -2035,7 +2039,7 @@ class LearningRuntime:
             )
 
     def _credit(self, state: dict, episode: dict, *, rebuild: bool = False) -> None:
-        from .utility import applied_target, pooled_randomized_counts, randomized_opportunity
+        from .utility import POOL_PREFIX, applied_target, pool_task_class, pooled_randomized_counts, randomized_opportunity
         task, outcome = episode["task_class"], episode["reward"]
         probability = (outcome + 1) / 2
         receipts = [state["receipts"][key] for key in episode["receipt_ids"]]
@@ -2220,6 +2224,7 @@ class LearningRuntime:
                         if credit["target_id"] == target
                         and credit["target_kind"] == kind
                         and credit["task_class"] != task
+                        and not credit["task_class"].startswith(POOL_PREFIX)
                     ),
                     verified_failure=verified_outcome is not None and verified_outcome < 0,
                 )
@@ -2239,7 +2244,7 @@ class LearningRuntime:
                     and prior.get("resolved_at", "")[:10] == day
                 )
                 remaining = max(0.0, 0.10 - used_budget)
-                step = max(-remaining, min(remaining, step))
+                raw_step, step = step, max(-remaining, min(remaining, step))
             if self._collects(state, "three_factor"):
                 row["utility"] = max(0.8, min(1.2, old_utility + step))
             for route in served.get("routes", []):
@@ -2270,6 +2275,28 @@ class LearningRuntime:
                 "contingency_scope": scope,
                 "propensity": opportunity["propensity"] if opportunity else None,
             }
+            if kind == "item":
+                # Also credit the user's pool, gated on cross-class randomized
+                # counts, so other wordings of the request can use this outcome.
+                pool = pool_task_class(episode.get("user_id"))
+                pooled = pooled_randomized_counts(state, kind, target, revision, opportunity["propensity"])
+                arms = ("control", "served") if direction == "harmful" else ("served", "control")
+                pool_lower = contingency_lower_bound(
+                    pooled[arms[0] + "_successes"], pooled[arms[0] + "_n"],
+                    pooled[arms[1] + "_successes"], pooled[arms[1] + "_n"], minimum=minimum)
+                if pool_lower is not None and pool_lower > 0:
+                    pool_row = state["stats"].setdefault(
+                        stat_key(kind, target, revision, pool),
+                        {**Posterior().to_dict(), "utility": 1.0, "importance": 0.0})
+                    pool_old = pool_row["utility"]
+                    pool_remaining = max(0.0, remaining - abs(row["utility"] - old_utility))
+                    if self._collects(state, "three_factor"):
+                        pool_row["utility"] = max(0.8, min(1.2, pool_old + max(-pool_remaining, min(pool_remaining, raw_step))))
+                    state["credit"][digest([episode["id"], kind, target, revision, pool])] = {
+                        **state["credit"][credit_id], **pooled, "task_class": pool,
+                        "step": pool_row["utility"] - pool_old, "contingency_lb": pool_lower,
+                        "contingency_scope": "pooled", "evidence_version": 5,
+                    }
             artifact = state["artifacts"].get(target)
             if (
                 artifact
@@ -2948,6 +2975,8 @@ class LearningRuntime:
                 if bound is None or bound <= 0:
                     del state["credit"][credit_id]
                     continue
+                # Pool rows hold utility only; rebuilt episodes never write them.
+                row = state["stats"].setdefault(key, {**Posterior().to_dict(), "utility": 1.0, "importance": 0.0})
                 row["utility"] = max(
                     0.8, min(1.2, row.get("utility", 1) + credit.get("step", 0))
                 )

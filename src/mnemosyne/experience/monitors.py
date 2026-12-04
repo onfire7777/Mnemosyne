@@ -8,6 +8,7 @@ import math
 from .guards import LearningGuardError, validate
 from .receipts import digest
 from .stats import wilson_interval
+from .utility import pool_task_class
 
 CALIBRATION_MIN_EPISODES = 100
 CALIBRATION_MAX_ERROR = 0.10
@@ -37,6 +38,9 @@ def diagnostics(state: dict, *, source_lookup=None) -> list[dict]:
     for episode in state["episodes"].values():
         if episode.get("status") == "resolved":
             by_class[episode["task_class"]].append(episode)
+            # Exact request classes rarely repeat; a per-user pass lets X5/X7 reach their minimums.
+            if episode.get("user_id"):
+                by_class[pool_task_class(episode["user_id"])].append(episode)
     for task, episodes in sorted(by_class.items()):
         predictions = []
         for episode in episodes:

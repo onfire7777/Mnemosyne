@@ -1,4 +1,4 @@
-"""Item credit pools randomized trials across task classes under the unchanged gate."""
+"""Item credit pools across request wordings without loosening its gates."""
 
 from copy import deepcopy
 
@@ -6,8 +6,9 @@ import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.experience.guards import LearningGuardError, _validate_credit, _validate_stats
+from mnemosyne.experience.monitors import diagnostics
 from mnemosyne.experience.runtime import LearningRuntime, stat_key
-from mnemosyne.experience.utility import pooled_randomized_counts
+from mnemosyne.experience.utility import pool_task_class, pooled_randomized_counts, selection_utility
 
 
 def _trial(runtime, state, index, *, effect, propensity=0.5, served=None, user="u"):
@@ -32,16 +33,22 @@ def _trial(runtime, state, index, *, effect, propensity=0.5, served=None, user="
 
 
 @pytest.mark.parametrize("effect", [1, -1])
-def test_singleton_wordings_reach_the_unchanged_gate_through_pooled_counts(effect):
+def test_singleton_wordings_pool_into_guarded_item_credit(effect):
     runtime = LearningRuntime(LocalMemoryEngine())
     state = runtime.writer.read("t")
     for index in range(36):
         _trial(runtime, state, index, effect=effect)
     assert all(state["stats"][stat_key("item", "memory", 1, f"wording-{index}")]["n"] <= 1 for index in range(36))
-    assert state["credit"] and {row["contingency_scope"] for row in state["credit"].values()} == {"pooled"}
+    scopes = {(row["task_class"].startswith("pool:"), row["contingency_scope"]) for row in state["credit"].values()}
+    assert scopes == {(False, "pooled"), (True, "pooled")}
     assert all(min(row["served_n"], row["control_n"]) >= 8 for row in state["credit"].values())
+    # A wording never seen before uses the user's pooled credit, still bounded.
+    utility = selection_utility(state, "item", "memory", 1, "brand-new wording", user_id="u")
+    assert (utility - 1) * effect > 0 and 0.8 <= utility <= 1.2
+    assert selection_utility(state, "item", "memory", 1, "brand-new wording", user_id="other") == 1
     forged = deepcopy(state)
-    next(iter(forged["credit"].values()))["served_n"] += 1
+    pooled = next(key for key, row in forged["credit"].items() if row["task_class"] == pool_task_class("u"))
+    forged["credit"][pooled]["served_n"] += 1
     with pytest.raises(LearningGuardError):
         _validate_credit({"credit": {}}, forged, "resolve")
 
@@ -56,6 +63,63 @@ def test_rows_randomized_at_different_rates_are_not_pooled():
     runtime._credit(state, state["episodes"]["1"])
     assert state["stats"][stat_key("item", "memory", 1, "wording-0")]["randomized_propensity"] is None
     assert pooled_randomized_counts(state, "item", "memory", 1, 0.5)["served_n"] == 0
+
+
+def test_calibration_monitor_reaches_its_minimum_across_singleton_wordings():
+    runtime = LearningRuntime(LocalMemoryEngine())
+    contexts = [runtime.prepare_context(
+        "calibration", "alice", f"forecast-{index}", f"Calculate {index} plus 2",
+        available_tools=["calculator"],
+    ) for index in range(100)]
+    assert len({context["task_class"] for context in contexts}) == 100
+    for index, context in enumerate(contexts):
+        observed = runtime.observe_turn(
+            "calibration", "alice", f"forecast-{index}", f"Calculate {index} plus 2", "",
+            tool_events=[{"name": "calculator", "source": "tool", "status": "ok",
+                          "verdict": True, "output": str(index + 2)}],
+            receipt_ids=[context["receipt_id"]],
+        )
+        runtime.resolve("calibration", observed["episode_id"])
+    failures = diagnostics(runtime.writer.read("calibration"),
+                           source_lookup=lambda cid: runtime.engine.get_evidence("calibration", cid))
+    assert {row.get("task_class") for row in failures if row["class"] == "X5"} == {pool_task_class("alice")}
+
+
+def test_erasing_a_contributing_turn_rebuilds_pooled_credit():
+    from mnemosyne.hosts.codex import _bound_verifications, _tool_event
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    engine.policy.token_budget = 16000
+    engine.policy.learning_exploration_rate = 0.5
+    runtime = LearningRuntime(engine)
+    cid = engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="note",
+        content="The Zephyr launch code is cobalt.", access_policy={"tenant": "t"}))
+    episodes = []
+    for index in range(48):
+        session, query = f"trial-{index}", f"Zephyr launch code, ask {index}"
+        context = runtime.prepare_context("t", "u", session, query)
+        served = cid in {item["id"] for item in context["hits"]}
+        answer = "cobalt" if served else "silver"
+        event = _tool_event("reference_checker", {"verdict": answer == "cobalt", "check_id": "code",
+            "target_ids": [cid] if served else [], "receipt_id": context["receipt_id"],
+            "claims": [{"evidence_cids": [cid]}] if served else []}, tool_id=f"check-{index}")
+        events = _bound_verifications([event], [], context["receipt_id"], [], [], [cid] if served else [])
+        # No stored user text: captured questions would crowd the note out of later recalls.
+        observed = runtime.observe_turn("t", "u", session, "", answer,
+            receipt_ids=[context["receipt_id"]], tool_events=events)
+        episodes.append(runtime.resolve("t", observed["episode_id"]))
+    state = runtime.writer.read("t")
+    assert len({row["task_class"] for row in episodes}) == 48
+    pool = [row for row in state["credit"].values() if row["task_class"] == pool_task_class("u")]
+    assert pool and selection_utility(state, "item", cid, 1, "a wording never used", user_id="u") > 1
+    erased = pool[-1]["episode_id"]
+    runtime.erase("t", state["episodes"][erased]["source_cids"][0])
+    state = runtime.writer.read("t")
+    assert not state["policy"].get("frozen") and not state["defects"]
+    assert all(row["episode_id"] != erased for row in state["credit"].values())
+    assert any(row["task_class"] == pool_task_class("u") for row in state["credit"].values())
+    engine.close()
 
 
 def _first_credit(rng, served_rate, control_rate, opportunities, *, classes=1, pooled=True):

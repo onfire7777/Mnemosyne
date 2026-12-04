@@ -180,6 +180,14 @@ def applied_target(episode, kind, target):
     return False
 
 
+POOL_PREFIX = "pool:user:"
+
+
+def pool_task_class(user_id) -> str:
+    """Per-user scope where item credit also accrues across request wordings."""
+    return POOL_PREFIX + str(user_id)
+
+
 def pooled_randomized_counts(state, kind, target, revision, propensity):
     """Randomized arm counts for one target, summed over resolved task classes.
 
@@ -203,17 +211,23 @@ def selection_utility(state, kind, target, revision, task, *, user_id=None):
     only a ledger with actually applied, independently evaluated targets can
     influence selection. Old exposure-only weights therefore stop leaking in.
     """
-    key = digest([kind, target, revision, task])
-    valid = []
-    for row in state.get("credit", {}).values():
-        if (row.get("target_kind"), row.get("target_id"), row.get("revision"), row.get("task_class")) != (kind, target, revision, task):
-            continue
-        episode = state.get("episodes", {}).get(row.get("episode_id"), {})
-        if user_id is not None and episode.get("user_id") != user_id:
-            continue
-        if row.get("evidence_version", 0) >= 3 and applied_target(episode, kind, target):
-            valid.append(row)
-    if not valid:
+    # Task classes are exact request hashes, so an item falls back to its
+    # per-user pooled credit when this wording has none of its own.
+    scopes = [task] + ([pool_task_class(user_id)] if kind == "item" and user_id is not None else [])
+    for scope in scopes:
+        key = digest([kind, target, revision, scope])
+        valid = []
+        for row in state.get("credit", {}).values():
+            if (row.get("target_kind"), row.get("target_id"), row.get("revision"), row.get("task_class")) != (kind, target, revision, scope):
+                continue
+            episode = state.get("episodes", {}).get(row.get("episode_id"), {})
+            if user_id is not None and episode.get("user_id") != user_id:
+                continue
+            if row.get("evidence_version", 0) >= 3 and applied_target(episode, kind, target):
+                valid.append(row)
+        if valid:
+            break
+    else:
         return 1.0
     # Include only demonstrably grounded increments. The stats bound also
     # respects homeostasis and explicit rollback's reduction toward neutrality.
