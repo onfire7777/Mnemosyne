@@ -2028,7 +2028,11 @@ class MemoryTools:
         )
         if self._grounded_provider_factory is None and not any(
             os.environ.get(name)
-            for name in ("MNEMOSYNE_GROUNDED_READER_PROVIDER", "MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER")
+            for name in (
+                "MNEMOSYNE_GROUNDED_READER_PROVIDER", "MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER",
+                # A half-configured runtime (commands without providers) must still raise.
+                "MNEMOSYNE_GROUNDED_READER_COMMAND", "MNEMOSYNE_QUERY_DECOMPOSER_COMMAND",
+            )
         ):
             # No reader configured at all: return the evidence for the calling model
             # to read. A present but broken configuration still raises below.

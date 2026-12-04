@@ -131,7 +131,8 @@ def test_reflect_without_a_configured_reader_returns_a_dated_evidence_pack(monke
 
     from mnemosyne.mcp_tools import MemoryTools
 
-    for key in ("MNEMOSYNE_GROUNDED_READER_PROVIDER", "MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER"):
+    for key in ("MNEMOSYNE_GROUNDED_READER_PROVIDER", "MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER",
+                "MNEMOSYNE_GROUNDED_READER_COMMAND", "MNEMOSYNE_QUERY_DECOMPOSER_COMMAND"):
         monkeypatch.delenv(key, raising=False)
     engine = LocalMemoryEngine()
     visits = []
@@ -192,3 +193,16 @@ def test_reflect_flags_claims_citing_a_superseded_row(kind, tmp_path):
     assert by_cid[old]["evidence_dates"] == {old: "2026-01-01"}
     assert "superseded_by" not in by_cid[new]
     engine.close()
+
+
+def test_half_configured_reader_commands_still_raise(monkeypatch):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    for key in ("MNEMOSYNE_GROUNDED_READER_PROVIDER", "MNEMOSYNE_QUERY_DECOMPOSER_PROVIDER",
+                "MNEMOSYNE_QUERY_DECOMPOSER_COMMAND"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MNEMOSYNE_GROUNDED_READER_COMMAND", "reader")
+    engine = LocalMemoryEngine()
+    _seed(engine, "I visited the climbing gym.")
+    with pytest.raises(ValueError, match="reflect.*provider.*configur"):
+        MemoryTools(engine).reflect("t", "Did I visit the climbing gym?", user_id="u")
