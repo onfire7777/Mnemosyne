@@ -70,3 +70,23 @@ def test_recall_server_does_not_rerun_busy_errors_in_local_mode(monkeypatch):
     with pytest.raises(sqlite3.OperationalError):
         module.recall(object(), "search", {}, "s", "codex")
     assert reruns == []
+
+
+def test_source_change_log_prune_keeps_the_readable_window(tmp_path):
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path / "sqlite")
+    for index in range(20):
+        engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="note",
+            content=f"Note number {index} about the garden.", access_policy={"tenant": "t"}))
+    current = engine.mental_model_source_revision("t")
+    inside = engine.mental_model_source_changes("t", "main", current - 5)
+    assert engine.prune_source_changes("t", keep=8, batch=3) > 0
+    conn = engine._connect("t")
+    oldest = conn.execute("SELECT MIN(revision) FROM memory_source_changes WHERE tenant_id='t'").fetchone()[0]
+    assert oldest >= current - 8
+    assert engine.mental_model_source_changes("t", "main", current - 5) == inside
+    assert engine.mental_model_source_changes("t", "main", current - 12) == [("*", "*", "*")]
+    assert engine.prune_source_changes("t", keep=8) == 0
+    engine.close()

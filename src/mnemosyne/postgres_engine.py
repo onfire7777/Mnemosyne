@@ -3324,6 +3324,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     return [("*", "*", "*")]
                 return list(dict.fromkeys(tuple(row) for row in rows if row[1] in {branch, "*"}))
 
+    def prune_source_changes(self, tenant_id: str, keep: int = 4096) -> int:
+        """Drop change rows older than the newest ``keep`` revisions; no reader looks further back."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                db_tenant = _stable_uuid("tenant", tenant_id)
+                self._set_tenant(cur, db_tenant)
+                cur.execute(
+                    "DELETE FROM memory_source_changes WHERE tenant_id = %s AND revision < "
+                    "(SELECT revision - %s FROM memory_source_revisions WHERE tenant_id = %s)",
+                    (db_tenant, keep, db_tenant),
+                )
+                return int(cur.rowcount or 0)
+
     def mental_model_source_rows(self, tenant_id: str, changes: list[tuple[str, str, str]]) -> list[dict[str, Any]]:
         result = []
         with self._mental_model_connection(tenant_id) as conn:

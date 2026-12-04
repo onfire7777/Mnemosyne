@@ -2381,6 +2381,27 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return [("*", "*", "*")]
         return list(dict.fromkeys(tuple(row) for row in rows if row[1] in {branch, "*"}))
 
+    def prune_source_changes(self, tenant_id: str, keep: int = 4096, batch: int = 50_000) -> int:
+        """Drop change rows older than the newest ``keep`` revisions, in short
+        transactions. No reader looks further back: the scan oracles patch at
+        most 128 revisions and :meth:`mental_model_source_changes` 4096."""
+        pruned = 0
+        while True:
+            with self._lock:
+                conn = self._connect(tenant_id)
+                with conn:
+                    current, oldest = conn.execute(
+                        "SELECT (SELECT revision FROM memory_source_revisions WHERE tenant_id = ?), "
+                        "(SELECT MIN(revision) FROM memory_source_changes WHERE tenant_id = ?)",
+                        (tenant_id, tenant_id),
+                    ).fetchone()
+                    if current is None or oldest is None or oldest >= current - keep:
+                        return pruned
+                    pruned += conn.execute(
+                        "DELETE FROM memory_source_changes WHERE tenant_id = ? AND revision < ?",
+                        (tenant_id, min(oldest + batch, current - keep)),
+                    ).rowcount
+
     def mental_model_source_rows(self, tenant_id: str, changes: list[tuple[str, str, str]]) -> list[dict[str, Any]]:
         result = []
         parsers = {"evidence": _evidence_from_row, "assertions": _assertion_from_row,

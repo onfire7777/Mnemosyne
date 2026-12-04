@@ -36,6 +36,34 @@ def _checkpoint_wal(engine, tenant_id):
         return {"error": type(error).__name__}
 
 
+def _prune_source_changes(engine, tenant_id):
+    """Bound the source change log; no reader looks back more than 4096 revisions."""
+    if not hasattr(engine, "prune_source_changes"):
+        return {"skipped": True}
+    try:
+        return {"pruned": engine.prune_source_changes(tenant_id)}
+    except Exception as error:
+        return {"error": type(error).__name__}
+
+
+def _store_pages(engine, tenant_id):
+    """Report free pages; reclaiming them needs an exclusive VACUUM the user runs when idle."""
+    if not hasattr(engine, "_tenant_db_path"):
+        return {"skipped": True}
+    try:
+        with engine._lock:
+            conn = engine._connect(tenant_id)
+            page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+            free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        size = engine._tenant_db_path(tenant_id).stat().st_size
+        report = {"page_count": page_count, "freelist_count": free, "bytes": size}
+        if size > 1 << 30 and free * 2 > page_count:
+            report["recommendation"] = "run `mnemosyne compact-local` once while clients are idle"
+        return report
+    except Exception as error:
+        return {"error": type(error).__name__}
+
+
 def main():
     report = {"checked_at": datetime.now(timezone.utc).isoformat(), "processed": []}
     try:
@@ -138,7 +166,9 @@ def main():
         # Runs even when a stage raised, so pre-forget WAL frames never outlive a failed tick.
         try:
             with open_facade() as facade:
+                report["source_changes"] = _prune_source_changes(facade.engine, TENANT)
                 report["wal_checkpoint"] = _checkpoint_wal(facade.engine, TENANT)
+                report["store_pages"] = _store_pages(facade.engine, TENANT)
         except Exception as error:
             report["wal_checkpoint"] = {"error": type(error).__name__}
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
