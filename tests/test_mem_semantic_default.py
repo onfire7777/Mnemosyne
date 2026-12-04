@@ -245,3 +245,35 @@ def test_profile_embeddings_enable_requires_consent_before_any_model_load(tmp_pa
     assert StubTextEmbedding.loads == []
     profile_cli.run(parser.parse_args(["show", "--profile", str(tmp_path / "profile.json")]))
     assert json.loads(capsys.readouterr().out)["retrieval"].startswith("keyword + hashing only")
+
+
+def test_unpinned_store_refuses_model_vectors_beside_another_width(tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
+
+    from mnemosyne.models import Evidence
+    from mnemosyne.quantized_vectors import FastEmbedLocalProvider
+    from mnemosyne.retrieval import HashingEmbeddingProvider, embeddings_writable
+    from mnemosyne.retrieval_maintenance import maintain_retrieval_index
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    with closing(SqliteEngine(tmp_path)) as engine:
+        engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                        content="old note", embedding=HashingEmbeddingProvider(dims=1024).embed("x")))
+        late = engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                               content="new note"))
+        model = FastEmbedLocalProvider(_model=StubModel(dims=8), dims=8)
+        assert embeddings_writable(engine, HashingEmbeddingProvider(dims=256))  # default path unchanged
+        assert not embeddings_writable(engine, model)
+        engine.adapters = replace(engine.adapters, embedding=model)
+        report = maintain_retrieval_index(engine, "t", "u")
+        assert report["indexed"] == 0 and engine.get_evidence("t", late).embedding is None
+
+
+def test_fastembed_purge_cache_drops_cached_text():
+    from mnemosyne.quantized_vectors import FastEmbedLocalProvider
+
+    provider = FastEmbedLocalProvider(_model=StubModel(), dims=4)
+    provider.embed("an erased note")
+    provider.purge_cache()
+    assert "an erased note" not in provider._cache
