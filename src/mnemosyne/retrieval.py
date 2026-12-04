@@ -3008,6 +3008,17 @@ def window_support_query(window: TimeWindow) -> str:
             rest,
             flags=re.IGNORECASE,
         )
+    # Topic-free recap framing: "summarize last week", "anything from yesterday?",
+    # "what did we work on yesterday". "the auth discussion" or "about work" stays a topic.
+    rest = re.sub(
+        r"^\s*(?:(?:can|could|would|will) you |please )?(?:summari[sz]e|recap|review|show|list"
+        r"|catch)\b(?: (?:me|us))?(?: up)?(?: on)?|\b(?:summary|recap|anything|everything)\b"
+        r"|(?:^\s*|\b(?:my|our|your)\s+|'s\s+)notes?\b"
+        r"|\bwork(?:ed|ing)? on\s*(?=[?.!]|$)",
+        " ",
+        rest,
+        flags=re.IGNORECASE,
+    )
     rest = " ".join(rest.split())
     rest = re.sub(r"\s+([?.!,;:])", r"\1", rest).lstrip(",;: ")
     return rest
@@ -4093,6 +4104,14 @@ def _adverbial_weekday_match(
     return None
 
 
+# Phrases that can only name the past, so they need no past-tense cue ("summarize last week").
+_INHERENTLY_PAST = re.compile(
+    r"\b(?:yesterday|ago|last (?:night|week|weekend|month|year)|(?:last|this past) (?:"
+    + _WEEKDAYS_PATTERN
+    + r")|(?:past|last) (?:\d+|"
+    + _SMALL_NUMS_PATTERN
+    + r") (?:hours?|days?|weeks?|months?|years?)|past (?:hour|day|week|month|year))\b"
+)
 _BOUNDARY_SINCE_PREPS = frozenset({"since", "ever since", "starting", "starting from"})
 # "the day before yesterday" / "the week after Monday" name a point, not a range.
 _BOUNDARY_UNIT_BEFORE = frozenset(
@@ -4126,7 +4145,8 @@ def _point_time_window(
     text = " ".join(tok_texts)
     # Only a question about what was said or done then: "I'm tired today" or "what's the
     # weather tonight" must still search all of memory.
-    if not _has_query_past_cue(tok_texts, text):
+    has_cue = _has_query_past_cue(tok_texts, text)
+    if not has_cue and not _INHERENTLY_PAST.search(text):
         return None
     local = now.astimezone(zone)
     if zone is None:
@@ -4170,14 +4190,22 @@ def _point_time_window(
         label: str,
         rest: str,
         cased_rest: str | None = None,
-    ) -> TimeWindow:
+    ) -> TimeWindow | None:
+        if found is not None:
+            if between_m is not None and found.end() > between_m.start():
+                return None  # Spans between named events are not single-calendar-day filters.
+            if not has_cue and (
+                not _INHERENTLY_PAST.search(found.group(0))
+                or re.search(r"\b(?:since|until|till|before|after|by) $", text[: found.start()])
+            ):
+                return None
         if zone is None:
             start, end = start.astimezone(), end.astimezone()
         return TimeWindow(
             start, end, label, rest, _query_time_axis(text), cased_rest=cased_rest
         )
 
-    iso_tokens = [token for token in text.split() if re.match(r"\d{4}-", token)]
+    iso_tokens = [token for token in text.split() if re.match(r"\d{4}-\d{2}(?:-|$)", token)]
     if any(not re.fullmatch(r"\d{4}-\d{2}-\d{2}", token) for token in iso_tokens):
         return None
     if re.search(
@@ -4186,8 +4214,7 @@ def _point_time_window(
         text,
     ):
         return None  # These ask for ranges/instants, not one calendar day.
-    if re.search(r"\bbetween\b.+\band\b", text, re.IGNORECASE):
-        return None  # Spans between named events are not single-calendar-day filters.
+    between_m = re.search(r"\bbetween\b.+\band\b", text, re.IGNORECASE)
     if re.search(
         r"\bwhat\s+(?:was|is)\s+the\s+(?:date|day|time)\b", text, re.IGNORECASE
     ):
@@ -4459,6 +4486,11 @@ def _point_time_window(
         )
         cased_rest = re.sub(r"\s+([?.!,;:])", r"\1", cased_rest).lstrip(",;: ")
         label = label if part in label else f"{label} {part}"
+        if first >= 17 and local.hour < 5 and found.group(0) in {"tonight", "this evening"}:
+            # Asked just after midnight, "tonight" is the evening that is ending.
+            return make_window(
+                day - timedelta(days=1) + timedelta(hours=first), local, label, rest, cased_rest
+            )
         return make_window(
             day + timedelta(hours=first),
             day + timedelta(hours=last),

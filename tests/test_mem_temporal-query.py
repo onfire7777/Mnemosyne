@@ -8,7 +8,7 @@ from mnemosyne.answering import AnswerReadContext
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.mental_models import _question_clock
 from mnemosyne.models import Evidence
-from mnemosyne.retrieval import query_time_window
+from mnemosyne.retrieval import query_support, query_time_window, window_support_query
 
 NOW = datetime(2026, 12, 3, 15, 0, tzinfo=UTC)  # Thursday
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -189,3 +189,107 @@ def test_topical_weekdays_years_and_today_get_no_window(query: str) -> None:
 def test_adverbial_weekdays_and_event_years_keep_their_window(query: str, label: str) -> None:
     window = query_time_window(query, NOW, query_timezone="UTC")
     assert window is not None and window.label == label
+
+
+@pytest.mark.parametrize(
+    ("query", "label"),
+    [
+        ("What did I say yesterday about ticket 2024-123", "yesterday"),
+        ("What did I say yesterday about order 4417-xk", "yesterday"),
+        ("what did I say yesterday about the difference between React and Vue", "yesterday"),
+        ("summarize last week", "last week"),
+        ("anything from yesterday?", "yesterday"),
+        ("yesterday's notes", "yesterday"),
+        ("show me my notes from last month", "last month"),
+        ("anything in the past 7 days about auth?", "in the past 7 days"),
+    ],
+)
+def test_ids_between_and_cue_free_past_phrases_keep_their_window(query: str, label: str) -> None:
+    window = query_time_window(query, NOW, query_timezone="UTC")
+    assert window is not None and window.label == label
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "the build has been failing since yesterday, fix it",
+        "plan next week",
+        "What happened on 2026-10-07-extra yesterday?",
+        "the difference between React and Vue that we discussed yesterday",
+    ],
+)
+def test_ranges_plans_bad_dates_and_between_operands_get_no_window(query: str) -> None:
+    assert query_time_window(query, NOW, query_timezone="UTC") is None
+
+
+def test_tonight_just_after_midnight_is_the_evening_ending() -> None:
+    now = datetime(2026, 12, 3, 0, 30, tzinfo=UTC)
+    window = query_time_window("What did I say tonight?", now, query_timezone="UTC")
+    assert window is not None
+    assert (window.start, window.end) == (datetime(2026, 12, 2, 17, tzinfo=UTC), now)
+
+
+@pytest.mark.parametrize(
+    ("query", "topical"),
+    [
+        ("summarize last week", False),
+        ("what did we work on yesterday", False),
+        ("catch me up on last week", False),
+        ("what did I say about work yesterday", True),
+        ("summarize the auth discussion last week", True),
+        ("Did Nora walk to gather notes in February 2026 than Maya?", True),
+    ],
+)
+def test_recap_framing_is_not_a_topic(query: str, topical: bool) -> None:
+    window = query_time_window(query, NOW, query_timezone="UTC")
+    assert window is not None
+    assert bool(query_support(window_support_query(window), [])["query_terms"]) is topical
+
+
+def _engine_with(memories: dict[datetime, str]) -> LocalMemoryEngine:
+    engine = LocalMemoryEngine()
+    for created, text in memories.items():
+        engine.append_evidence(
+            Evidence(tenant_id="t", branch="main", user_id="u", actor="user",
+                     source_type="conversation", content=text, created_at=created)
+        )
+    return engine
+
+
+def test_ticket_id_does_not_disable_the_window() -> None:
+    engine = _engine_with({
+        NOW - timedelta(days=1): "Ticket 2024-123: the login fix is deployed to staging.",
+        NOW - timedelta(days=23): "Ticket 2024-123: reported the login loop on Safari.",
+    })
+    try:
+        res = engine.retrieve(
+            "What did I say yesterday about ticket 2024-123",
+            tenant_id="t",
+            record_access=False,
+            filt={"query_timezone": "UTC", "evaluated_at": NOW.isoformat()},
+        )
+        assert [hit.text for hit in res.hits] == [
+            "Ticket 2024-123: the login fix is deployed to staging."
+        ]
+    finally:
+        engine.close()
+
+
+def test_summarize_last_week_returns_the_week_without_abstaining() -> None:
+    engine = _engine_with({
+        _d(25, 11): "Shipped the billing export and fixed the CSV header bug.",
+        _d(10, 11): "Planned the offsite agenda with the design team.",
+    })
+    try:
+        res = engine.retrieve(
+            "summarize last week",
+            tenant_id="t",
+            record_access=False,
+            filt={"query_timezone": "UTC", "evaluated_at": NOW.isoformat()},
+        )
+        assert not res.abstained
+        assert [hit.text for hit in res.hits] == [
+            "Shipped the billing export and fixed the CSV header bug."
+        ]
+    finally:
+        engine.close()
