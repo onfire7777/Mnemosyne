@@ -411,18 +411,22 @@ class LearningRuntime:
         for episodes in sorted(sessions.values(), key=lambda rows: max(row["created_at"] for row in rows),
                                reverse=True):
             episodes.sort(key=lambda row: (row["turn_index"], row["created_at"]))
-            turns = []
-            for episode in episodes:
-                for cid in episode.get("source_cids", []):
+            prompts, replies = [], []
+            # Newest first, stopping once filled: a long session must not cost a read per turn.
+            for episode in reversed(episodes):
+                if len(prompts) >= max_prompts and replies:
+                    break
+                for cid in reversed(episode.get("source_cids", [])):
                     source = self.engine.get_evidence(tenant_id, cid)
                     if (source is None or source.source_type != "learning_turn"
                             or source.session_id != episode["session_id"]
-                            or (source.metadata or {}).get("memory_role") in {"host_generated", "phatic"}
-                            or not self._sources_live(tenant_id, [cid], user_id)):
+                            or (source.metadata or {}).get("memory_role") in {"host_generated", "phatic"}):
                         continue
-                    turns.append(source)
-            prompts = [row for row in turns if row.actor == "user"][-max_prompts:]
-            replies = [row for row in turns if row.actor == "assistant"][-1:]
+                    wanted = (prompts if len(prompts) < max_prompts else None) if source.actor == "user" else (
+                        replies if source.actor == "assistant" and not replies else None)
+                    if wanted is not None and self._sources_live(tenant_id, [cid], user_id):
+                        wanted.append(source)
+            prompts.reverse()
             if not prompts and not replies:
                 continue
             return {

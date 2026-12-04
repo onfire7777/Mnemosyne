@@ -1543,6 +1543,8 @@ def _last_session_window(
     group: list[datetime] = []
     group_session, only_prompt = None, True
     for moment, cid in timed:
+        if len(group) >= 200:  # the newest turns answer it; a long session must not cost a read per turn
+            break
         source = ops.get_evidence(tenant_id, cid, branch=branch)
         session = getattr(source, "session_id", None)
         # shortcut: turns without a session id are grouped by a fixed 2h gap; make it policy if hosts need it.
