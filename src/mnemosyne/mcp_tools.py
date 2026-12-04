@@ -3209,8 +3209,10 @@ class MemoryTools:
         # introduction or rename only as identity proof; it is rebuilt below.
         user_sourced = any((ev := self.engine.get_evidence(tenant_id, cid, target)) is not None and ev.actor == "user"
                            for target in targets)
-        snapshot = self.engine.export_tenant(tenant_id)["assertions"] if user_sourced else []
-        dependents = {target: antecedent_dependent_sources(snapshot, cid, target, named_only=True) for target in targets}
+        # Keyed read (w3/erasure-derived): only facts citing cid, never a whole-store export.
+        dependents = {target: antecedent_dependent_sources(
+            [{**item.to_dict(), "branch": target} for item in self.engine.assertions_citing(tenant_id, [cid], target)],
+            cid, target, named_only=True) if user_sourced else [] for target in targets}
         # The facade owns the branch-wide decision. Defer this call's native
         # profile callback so it neither retracts a still-supported entry nor
         # consumes the changed IDs before the final report is assembled.

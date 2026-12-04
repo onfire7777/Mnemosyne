@@ -66,7 +66,8 @@ def test_transient_batch_review_failure_rereviews_the_same_window(tmp_path, monk
 
     engine, runtime = _runtime(tmp_path, proposer, Reviewer())
     runtime.observe_turn('t', 'u', 's1', ' '.join(
-        f'I adore the quiet mountain trail number {i} near our cabin.' for i in range(24)), 'ok')
+        # The number is last: since w3/belief-semantics, "trail number 0 near X" vs "... 1 near X" conflict.
+        f'I adore the quiet mountain trail near our cabin, number {i}.' for i in range(24)), 'ok')
     report = _drain(runtime, tmp_path / 'pm.json', monkeypatch)
     assert report['provider_pending'] == 0 and report['provider_dead'] == 0
     assert [offset for kind, offset, _ in log].count(0) == 2
