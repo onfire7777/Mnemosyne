@@ -190,3 +190,36 @@ def test_recall_server_logs_one_line_per_request_without_query_text(tmp_path, mo
     assert all(r["seconds"] >= 0 and r["agent"] == "codex" for r in rows)
     assert secret not in log.read_text() and "s1" not in log.read_text()
     assert oct(log.stat().st_mode & 0o777) == "0o600"
+
+
+def test_recall_report_summarises_hook_and_server_telemetry(tmp_path, capsys):
+    import json
+    from datetime import UTC, datetime
+
+    from mnemosyne.cli import main
+    from mnemosyne.hosts.deadlines import summarize_recall_telemetry
+
+    at = datetime.now(UTC).replace(microsecond=0).isoformat()
+
+    def write(name, rows):
+        (tmp_path / name).write_text("".join(json.dumps(r) + "\n" for r in rows) + "not json\n")
+
+    execution = lambda s: {"attempts": [{"mode": "provider", "seconds": s}]}  # noqa: E731
+    write("deliveries.jsonl",
+          [{"returned_at": at, "degraded": False, "retrieval_execution": execution(float(i + 1))} for i in range(5)]
+          + [{"returned_at": at, "degraded": True, "retrieval_execution": execution(6.0)} for _ in range(3)])
+    write("host-attempts.jsonl",
+          [{"event": "UserPromptSubmit", "at": at, "attempts": [{"seconds": 9.0}]} for _ in range(2)]
+          + [{"event": "UserPromptSubmit", "attempts": [{"seconds": 9.0}]},  # legacy row without at
+             {"event": "SessionEnd", "at": at, "attempts": [{"seconds": 1.0}]},
+             {"event": "Stop", "at": at}])
+    write("recall-requests.jsonl", [{"at": at, "mode": "provider", "seconds": 0.5},
+                                    {"at": at, "mode": "abandoned", "seconds": 4.0}])
+    report = summarize_recall_telemetry(tmp_path, days=1)
+    hook = report["hook"]["total"]
+    assert (hook["n"], hook["full"], hook["degraded"], hook["empty"]) == (10, 0.5, 0.3, 0.2)
+    assert (hook["wait_p50_seconds"], hook["wait_p95_seconds"]) == (6.0, 9.0)
+    assert len(report["hook"]["per_day"]) == 1
+    assert report["recall_server"]["total"]["empty"] == 0.5
+    main(["recall-report", "--state-dir", str(tmp_path), "--days", "1"])
+    assert json.loads(capsys.readouterr().out)["hook"]["total"]["n"] == 10
