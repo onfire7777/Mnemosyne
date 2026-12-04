@@ -674,6 +674,8 @@ def unpack_embedding(blob: bytes | None) -> list[float] | None:
     """Inverse of :func:`pack_embedding`; supports raw f64 and tagged f32/f16 BLOBs."""
     if blob is None:
         return None
+    if isinstance(blob, memoryview):  # a row of a shared packed f64 buffer
+        return list(blob.cast("d"))
     if blob.startswith(_EMBEDDING_MAGIC_F32):
         payload = blob[len(_EMBEDDING_MAGIC_F32) :]
         unpacked_f32 = array.array("f")
@@ -699,6 +701,8 @@ def embedding_blob_to_f64_bytes(blob: bytes | None) -> bytes | None:
     """Return raw little-endian f64 bytes for ``dense_scan_packed`` without copying f64 blobs."""
     if blob is None:
         return None
+    if isinstance(blob, memoryview):  # already a row of a shared packed f64 buffer
+        return blob
     if blob.startswith(_EMBEDDING_MAGIC_F32):
         widened = array.array("d", array.array("f", blob[len(_EMBEDDING_MAGIC_F32) :]))
         if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target

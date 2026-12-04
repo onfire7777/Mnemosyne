@@ -385,3 +385,45 @@ def test_sqlite_opt_in_f32_vectors_widen_to_f64_and_keep_the_width_probe(
     assert [h.id for h in got] == [h.id for h in want] and len(got) == 3
     assert all(h.metadata["stored_embedding_used"] for h in got)
     assert all(abs(a.score - b.score) < 1e-6 for a, b in zip(got, want))
+
+
+def test_sqlite_packed_buffer_owns_the_vectors_and_results_stay_identical(tmp_path: Path) -> None:
+    import struct
+    from dataclasses import replace
+
+    from mnemosyne.retrieval import HashingEmbeddingProvider
+    from mnemosyne import text as text_kernels
+    from mnemosyne.text import hashing_embedding
+
+    if text_kernels.NATIVE is None:
+        pytest.skip("the packed buffer is the native scan's")
+    if os.environ.get("MNEMOSYNE_CANDIDATE_MEMO") == "0":
+        pytest.skip("no packed cache without the candidate memo")
+    tenant, filt = "t-sw-es-share", {"tenant_id": "t-sw-es-share", "branch": "main"}
+
+    def open_engine() -> SqliteEngine:
+        engine = SqliteEngine(tmp_path / "sqlite")
+        engine.adapters = replace(engine.adapters, embedding=HashingEmbeddingProvider(dims=32), embed_missing_on_read=False)
+        return engine
+
+    def sig(engine: SqliteEngine, f: dict[str, Any]) -> list[Any]:
+        return [(h.id, struct.pack("<d", h.score)) for h in engine.vector_search("kayak river trip", 6, f)]
+
+    engine = open_engine()
+    cids = [
+        engine.append_evidence(Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat",
+                                        content=f"Kayak river trip day {i}", access_policy={"tenant": tenant},
+                                        embedding=hashing_embedding(f"Kayak river trip day {i}", dims=32)))
+        for i in range(12)
+    ]
+    first = sig(engine, filt)
+    _oracle, raw_blobs = engine._scan_oracle(dict(filt), with_blobs=True)
+    owners = {id(blob.obj) for blob in raw_blobs.values() if isinstance(blob, memoryview)}
+    assert len(owners) == 1 and all(isinstance(blob, memoryview) for blob in raw_blobs.values())
+    session = sig(engine, {**filt, "session_id": "s1"})  # a filter variant shares that buffer
+    assert session == first
+    engine.retrieve("kayak river trip", tenant)  # writes access marks: a lifecycle patch
+    patched = engine._scan_oracle(dict(filt))
+    assert patched is not _oracle and patched._candidate_memo  # views compare equal: templates carried
+    fresh = open_engine()
+    assert sig(fresh, filt) == sig(engine, filt) == first

@@ -5745,6 +5745,40 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return (None, False) if vec is None else (array.array("d", vec).tobytes(), False)
         return array.array("d", self._embed_text(template.text)).tobytes(), False
 
+    def _share_packed_rows(
+        self,
+        oracle: LocalMemoryEngine,
+        raw_blobs: dict[str, Any],
+        cache_dict: dict[Any, Any] | None,
+        chunks: list[Any],
+        rows_bytes: bytes,
+        step: int,
+    ) -> list[memoryview]:
+        """Rows of a fresh packed buffer as views, so the buffer is the only copy.
+
+        The returned views are what the cache entry retains (never the chunk objects).
+        On the oracle's first such buffer, every raw blob that IS one of its rows
+        (raw f64, packed as is) is replaced by its view, freeing the per-row copy; a
+        view left over from a previous oracle's buffer is materialized so that buffer
+        can go. Views compare equal to the bytes they replace, so patch comparisons hold.
+        """
+        whole = memoryview(rows_bytes)
+        views = [whole[pos * step : (pos + 1) * step] for pos in range(len(chunks))]
+        with self._lock:
+            if cache_dict is None or any(
+                other[0] == "packed" and other[5] is not None for other in cache_dict.values()
+            ):
+                return views
+            owner = {id(chunk): pos for pos, chunk in enumerate(chunks)}
+            for store in (raw_blobs, getattr(oracle, "_item_raw_blobs", None) or {}):
+                for key, blob in store.items():
+                    pos = owner.get(id(blob)) if blob is not None else None
+                    if pos is not None:
+                        store[key] = views[pos]
+                    elif isinstance(blob, memoryview):
+                        store[key] = blob.tobytes()
+        return views
+
     def _packed_embedding_for_hit(
         self,
         hit: Hit,
@@ -5924,6 +5958,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     else:
                         rows_bytes = b"".join(active_chunks)
                         row_mask = b"\x01" * len(active_chunks)
+                        if all(active_stored):
+                            active_chunks = self._share_packed_rows(
+                                oracle, raw_blobs, cache_dict, active_chunks, rows_bytes, expected_bytes
+                            )
                     packed_entry = (
                         "packed",
                         active_indices,
