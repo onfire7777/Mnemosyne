@@ -812,13 +812,16 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         paragraphs = [hit.text]
 
     q_terms = set(tokenize(query)) - QUERY_SUPPORT_STOPWORDS
-    best_start = 0
-    best_score = -1.0
+    q_norms = {normalise_query_term(t) for t in q_terms}
+    para_norms = [{normalise_query_term(t) for t in tokenize(p)} & q_norms for p in paragraphs]
+    best_start = best_end = 0
+    best_score: tuple[int, float] = (-1, -1.0)
     target_tokens = max(80, max_tokens - 20)
 
     for i in range(len(paragraphs)):
         window_text = ""
-        current_score = 0.0
+        raw_overlap = 0.0
+        covered: set[str] = set()
         j = i
         while j < len(paragraphs):
             cand_p = paragraphs[j]
@@ -828,21 +831,18 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
             if approx_tokens(test_text) > target_tokens and window_text:
                 break
             window_text = test_text
-            current_score += overlap
+            raw_overlap += overlap
+            covered |= para_norms[j]
             j += 1
+        # Distinct query terms first: a window repeating one common term must not beat the answer.
+        current_score = (len(covered), raw_overlap)
         if current_score > best_score:
             best_score = current_score
             best_start = i
+            best_end = j
 
-    trimmed_parts: list[str] = []
-    accum_tokens = 0
-    for idx in range(best_start, len(paragraphs)):
-        p = paragraphs[idx]
-        p_cost = approx_tokens(p)
-        if accum_tokens + p_cost > target_tokens and trimmed_parts:
-            break
-        trimmed_parts.append(p)
-        accum_tokens += p_cost
+    # Return exactly the scored window, so the terms that won it stay in the text.
+    trimmed_parts = paragraphs[best_start:best_end]
 
     prefix = "[... truncated for budget ...]\n\n" if best_start > 0 else ""
     suffix = "\n\n[... truncated for budget ...]" if (best_start + len(trimmed_parts)) < len(paragraphs) else ""
@@ -3558,6 +3558,8 @@ def run_retrieval_pipeline(
         or h.metadata.get("memory_type") in {"observation", "knowledge_page"}
         for h in ordered
     )
+    # Support is judged on full hit text, so trimming for the budget cannot flip abstention.
+    pretrim_text = {(h.kind, h.id): h.text for h in ordered}
     if working_requested and any(_is_priority_working(hit) for hit in ordered):
         priority_candidates = [hit for hit in ordered if _is_priority_working(hit)]
         general_candidates = [hit for hit in ordered if not _is_priority_working(hit)]
@@ -3626,14 +3628,16 @@ def run_retrieval_pipeline(
     use_stripped_window_query = (
         window is not None and (window_explain or {}).get("fallback") != "soft_temporal_proximity"
     )
+    support_hits = [replace(h, text=pretrim_text.get((h.kind, h.id), h.text)) for h in budgeted]
+    support_truncated = any(s.text != h.text for s, h in zip(support_hits, budgeted))
     support_report = query_support(
-        window_support_query(window) if use_stripped_window_query else query, budgeted, linked_facts
+        window_support_query(window) if use_stripped_window_query else query, support_hits, linked_facts
     )
     if (window_explain or {}).get("span_unanswered"):
         # Said on another day: returned, but asserted only when no in-window hit
         # actually answers the query AND the fallback memory itself names the span.
-        fallback_only_hits = [hit for hit in budgeted if hit.metadata.get("temporal_fallback")]
-        in_window_hits = [hit for hit in budgeted if not hit.metadata.get("temporal_fallback")]
+        fallback_only_hits = [hit for hit in support_hits if hit.metadata.get("temporal_fallback")]
+        in_window_hits = [hit for hit in support_hits if not hit.metadata.get("temporal_fallback")]
         in_window_answered = bool(in_window_hits) and (
             query_support(window_support_query(window), in_window_hits, linked_facts)["score"]
             >= QUERY_SUPPORT_THRESHOLD
@@ -3645,6 +3649,8 @@ def run_retrieval_pipeline(
                     query_support(window.label, fallback_only_hits),
                     key=lambda report: report["score"],
                 )
+    support_report["evaluated_on"] = "untrimmed_hit_text"
+    support_report["truncated"] = support_truncated
     support_score = support_report["score"]
     neural_signal = neural_rerank_margin_signal(budgeted)
     nonfinite_rerank = bool(

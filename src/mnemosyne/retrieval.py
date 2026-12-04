@@ -1561,7 +1561,18 @@ def similar_query_terms(left: str, right: str) -> bool:
             and n_shorter[-2] in "aeiou"
         ):
             return True
-    _dl_s, _dl_l = (left, right) if len(left) <= len(right) else (right, left)
+        # One-sided derivational fold (approve/approval, recommend/recommendation). A longer
+        # base for unstripped verbs keeps apart/apartment and quest/question apart.
+        # shortcut: still folds some unrelated pairs (depart/department); upgrade to a lexicon if they bite.
+        for w_base, w_der in ((left, right), (right, left)):
+            stem = w_base[:-1] if w_base.endswith("e") else w_base
+            if (
+                len(stem) >= (5 if stem != w_base else 6)
+                and w_der.startswith(stem)
+                and w_der[len(stem) :] in {"al", "ion", "ation", "ition", "ment", "ance", "ence"}
+            ):
+                return True
+    _dl_s, _dl_l =(left, right) if len(left) <= len(right) else (right, left)
     _is_e_ie_y_deriv_pair = (
         (
             len(left) == len(right)
