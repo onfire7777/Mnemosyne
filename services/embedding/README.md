@@ -72,8 +72,8 @@ requirement is that more relevant documents receive higher scores.
 ### `GET /health`
 ```json
 { "status": "ok",
-  "embedding": { "model": "...", "dimensions": 1024, "backend": "sentence-transformers|fallback" },
-  "reranker":  { "model": "...", "backend": "cross-encoder|fallback" } }
+  "embedding": { "model": "...", "dimensions": 1024, "backend": "sentence-transformers|fallback|unavailable" },
+  "reranker":  { "model": "...", "backend": "cross-encoder|fallback|unavailable" } }
 ```
 
 ---
@@ -83,7 +83,7 @@ requirement is that more relevant documents receive higher scores.
 ### Now, offline (zero dependencies, deterministic fallback)
 
 ```bash
-python services/embedding/app.py
+EMBEDDING_SERVICE_FORCE_FALLBACK=1 python services/embedding/app.py
 # -> serves on http://127.0.0.1:8000  (stdlib http.server)
 ```
 
@@ -201,12 +201,17 @@ python services/embedding/selftest.py
 | Path                | Activated by                                  | Embedding                              | Reranker                                   |
 |---------------------|-----------------------------------------------|----------------------------------------|--------------------------------------------|
 | **Real** (preferred)| `pip install -r requirements.txt` + net access| `BAAI/bge-small-en-v1.5` / MiniLM      | `cross-encoder/ms-marco-MiniLM-L-6-v2`     |
-| **Fallback** (now)  | default; no extra deps; offline               | deterministic dense hashed bag-of-tokens| lexical + dense-overlap ordering           |
+| **Fallback** (opt-in)| `EMBEDDING_SERVICE_FORCE_FALLBACK=1`; no extra deps; offline | deterministic dense hashed bag-of-tokens| lexical + dense-overlap ordering |
 
 The fallback is **clearly marked** (`"backend": "fallback"` in `/health`) and is
 contract-correct: it returns dense non-zero 1024-dim vectors and ranks relevant
 documents above irrelevant ones, so Mnemosyne and the self-test pass immediately.
-Force it explicitly (e.g. in CI) with `EMBEDDING_SERVICE_FORCE_FALLBACK=1`.
+It is opt-in: enable it explicitly (e.g. in CI) with `EMBEDDING_SERVICE_FORCE_FALLBACK=1`.
+Without it, a model that cannot load (no torch, missing cache, bad name) is reported
+as `"backend": "unavailable"` with an `error`; `/embed` and `/rerank` return HTTP 503
+and `/health` returns 503 with `"status": "degraded"`, so hashing vectors never enter
+a store under a real model name. Responses always carry the served `model` and its
+`backend`; a request naming a different `model` gets HTTP 400.
 
 To go fully real in production you need: the packages in `requirements.txt`
 (notably a `torch` wheel for your platform/accelerator) and outbound access to

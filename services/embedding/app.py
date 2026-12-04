@@ -37,8 +37,10 @@ Two execution paths:
   - Reranker model:   ``cross-encoder/ms-marco-MiniLM-L-6-v2`` (real
     cross-encoder relevance scoring).
 
-* **Fallback path** (no torch / offline / model download blocked): a clearly
-  marked, *contract-correct* deterministic encoder. It produces dense non-zero
+* **Fallback path** (opt-in with ``EMBEDDING_SERVICE_FORCE_FALLBACK=1``): a clearly
+  marked, *contract-correct* deterministic encoder. A real model that fails to
+  load does not degrade to it: requests then get HTTP 503 and ``/health`` reports
+  ``degraded``, so hashing vectors never enter a store under a real model name. It produces dense non-zero
   1024-dim vectors and a lexical-overlap reranker that still ranks relevant
   documents above irrelevant ones — so the Mnemosyne adapter contract and this
   package's self-test pass NOW, with no network. Flip to the real path simply by
@@ -211,6 +213,12 @@ class Backend:
     _proj: Any = field(default=None, init=False, repr=False)
     _backend_kind: str = field(default="uninitialized", init=False)
     _rerank_kind: str = field(default="uninitialized", init=False)
+    _errors: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+
+    def _unavailable(self, part: str, exc: Exception) -> str:
+        self._errors[part] = f"{type(exc).__name__}: {exc}"
+        print(f"[embedding-service] {part} model unavailable: {self._errors[part]}", file=sys.stderr, flush=True)
+        return "unavailable"
 
     # -- embeddings -------------------------------------------------------- #
 
@@ -225,9 +233,9 @@ class Backend:
 
             self._embed_model = SentenceTransformer(self.embed_model_name)
             self._backend_kind = "sentence-transformers"
-        except Exception:
+        except Exception as exc:
             self._embed_model = None
-            self._backend_kind = "fallback"
+            self._backend_kind = self._unavailable("embedding", exc)
 
     def _projection_matrix(self, src_dim: int) -> list[list[float]]:
         """Deterministic seeded random projection src_dim -> self.dims (legacy lift).
@@ -265,6 +273,8 @@ class Backend:
 
     def embed_batch(self, texts: Sequence[str]) -> tuple[list[list[float]], str]:
         self._ensure_embed_model()
+        if self._backend_kind == "unavailable":
+            raise Unavailable(f"embedding model {self.embed_model_name} is unavailable")
         if self._backend_kind == "sentence-transformers":  # pragma: no cover
             raw = self._embed_model.encode(list(texts), normalize_embeddings=False)
             vectors = [self._project(list(map(float, row))) for row in raw]
@@ -284,12 +294,14 @@ class Backend:
 
             self._rerank_model = CrossEncoder(self.rerank_model_name)
             self._rerank_kind = "cross-encoder"
-        except Exception:
+        except Exception as exc:
             self._rerank_model = None
-            self._rerank_kind = "fallback"
+            self._rerank_kind = self._unavailable("reranker", exc)
 
     def rerank_scores(self, query: str, documents: Sequence[str]) -> tuple[list[float], str]:
         self._ensure_rerank_model()
+        if self._rerank_kind == "unavailable":
+            raise Unavailable(f"reranker model {self.rerank_model_name} is unavailable")
         if self._rerank_kind == "cross-encoder":  # pragma: no cover
             pairs = [[query, doc] for doc in documents]
             raw = self._rerank_model.predict(pairs)
@@ -307,10 +319,12 @@ class Backend:
                 "dimensions": self.dims,
                 "backend": self._backend_kind,
                 "lift": self.lift,
+                **({"error": self._errors["embedding"]} if "embedding" in self._errors else {}),
             },
             "reranker": {
                 "model": self.rerank_model_name,
                 "backend": self._rerank_kind,
+                **({"error": self._errors["reranker"]} if "reranker" in self._errors else {}),
             },
         }
 
@@ -327,11 +341,22 @@ class BadRequest(ValueError):
     """Raised for malformed client payloads -> HTTP 400."""
 
 
+class Unavailable(RuntimeError):
+    """Raised when the configured model failed to load -> HTTP 503."""
+
+
+def _check_model(payload: dict[str, Any], served: str) -> None:
+    requested = payload.get("model")
+    if isinstance(requested, str) and requested and requested != served:
+        raise BadRequest(f"model mismatch: service serves {served}")
+
+
 def handle_embed(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict) or "input" not in payload:
         raise BadRequest("request body must be a JSON object with an `input` field")
     raw = payload["input"]
-    model = payload.get("model") or BACKEND.embed_model_name
+    _check_model(payload, BACKEND.embed_model_name)
+    model = BACKEND.embed_model_name
     batched = isinstance(raw, list)
     texts = list(raw) if batched else [raw]
     if not texts:
@@ -340,7 +365,7 @@ def handle_embed(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(t, str):
             raise BadRequest("`input` values must be strings")
 
-    vectors, _kind = BACKEND.embed_batch(texts)
+    vectors, kind = BACKEND.embed_batch(texts)
 
     if batched:
         # OpenAI-style batch response; Mnemosyne reads data[0].embedding, but a
@@ -348,6 +373,7 @@ def handle_embed(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "object": "list",
             "model": model,
+            "backend": kind,
             "dimensions": BACKEND.dims,
             "data": [
                 {"object": "embedding", "index": i, "embedding": vec}
@@ -355,7 +381,7 @@ def handle_embed(payload: dict[str, Any]) -> dict[str, Any]:
             ],
         }
     # Compact single-vector shape consumed by HttpEmbeddingProvider.
-    return {"embedding": vectors[0], "model": model, "dimensions": BACKEND.dims}
+    return {"embedding": vectors[0], "model": model, "backend": kind, "dimensions": BACKEND.dims}
 
 
 def handle_rerank(payload: dict[str, Any]) -> dict[str, Any]:
@@ -370,10 +396,11 @@ def handle_rerank(payload: dict[str, Any]) -> dict[str, Any]:
     for d in documents:
         if not isinstance(d, str):
             raise BadRequest("`documents` values must be strings")
-    model = payload.get("model") or BACKEND.rerank_model_name
+    _check_model(payload, BACKEND.rerank_model_name)
+    model = BACKEND.rerank_model_name
     top_n = payload.get("top_n")
 
-    scores, _kind = BACKEND.rerank_scores(query, documents)
+    scores, kind = BACKEND.rerank_scores(query, documents)
     ranked = sorted(
         ({"index": i, "score": float(s)} for i, s in enumerate(scores)),
         key=lambda r: r["score"],
@@ -381,12 +408,18 @@ def handle_rerank(payload: dict[str, Any]) -> dict[str, Any]:
     )
     if isinstance(top_n, int) and not isinstance(top_n, bool) and top_n > 0:
         ranked = ranked[:top_n]
-    return {"results": ranked, "model": model}
+    return {"results": ranked, "model": model, "backend": kind}
 
 
 def handle_health() -> dict[str, Any]:
     info = BACKEND.info()
-    return {"status": "ok", **info}
+    degraded = "unavailable" in (info["embedding"]["backend"], info["reranker"]["backend"])
+    return {"status": "degraded" if degraded else "ok", **info}
+
+
+def _health_status(body: dict[str, Any]) -> int:
+    # 503 makes the container HEALTHCHECK (which only accepts 200) mark a degraded service unhealthy.
+    return 503 if body["status"] == "degraded" else 200
 
 
 # --------------------------------------------------------------------------- #
@@ -401,8 +434,9 @@ def build_fastapi_app():  # pragma: no cover - only when fastapi installed
     app = FastAPI(title="Mnemosyne Embedding + Reranker Service", version="1.0.0")
 
     @app.get("/health")
-    async def _health() -> dict[str, Any]:
-        return handle_health()
+    async def _health():
+        body = handle_health()
+        return JSONResponse(status_code=_health_status(body), content=body)
 
     # ``payload: dict = Body(...)`` makes FastAPI parse the raw JSON body into a
     # dict and hand it straight to our framework-agnostic handlers. We must NOT
@@ -414,6 +448,8 @@ def build_fastapi_app():  # pragma: no cover - only when fastapi installed
             return handle_embed(payload)
         except BadRequest as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
+        except Unavailable as exc:
+            return JSONResponse(status_code=503, content={"error": str(exc)})
 
     @app.post("/rerank")
     async def _rerank(payload: dict = Body(...)):  # noqa: B008 - FastAPI idiom
@@ -421,6 +457,8 @@ def build_fastapi_app():  # pragma: no cover - only when fastapi installed
             return handle_rerank(payload)
         except BadRequest as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
+        except Unavailable as exc:
+            return JSONResponse(status_code=503, content={"error": str(exc)})
 
     return app
 
@@ -441,7 +479,8 @@ def _make_stdlib_handler():
 
         def do_GET(self) -> None:  # noqa: N802 - stdlib naming
             if self.path.rstrip("/") in ("/health", ""):
-                self._send(200, handle_health())
+                body = handle_health()
+                self._send(_health_status(body), body)
             else:
                 self._send(404, {"error": "not found"})
 
@@ -471,6 +510,8 @@ def _make_stdlib_handler():
                     self._send(404, {"error": "not found"})
             except BadRequest as exc:
                 self._send(400, {"error": str(exc)})
+            except Unavailable as exc:
+                self._send(503, {"error": str(exc)})
 
         def log_message(self, *args: Any) -> None:  # quiet by default
             if os.environ.get("EMBEDDING_SERVICE_VERBOSE"):

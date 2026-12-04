@@ -130,3 +130,45 @@ def test_profile_doctor_reports_kernel_path_and_tier(monkeypatch, tmp_path, nati
     assert report["tier"] == ("standard" if native else "floor")
     assert ("hint" in report) is not native
     assert "--extra native" in report.get("hint", "--extra native")
+
+
+def _load_embedding_service():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "services" / "embedding" / "app.py"
+    spec = importlib.util.spec_from_file_location("_w3_embedding_service", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_embedding_service_fails_closed_and_never_echoes_requested_model(monkeypatch):
+    import sys
+
+    service = _load_embedding_service()
+    # A model that cannot load must not silently degrade to hashing vectors.
+    monkeypatch.setattr(service, "FORCE_FALLBACK", False)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    monkeypatch.setattr(service, "BACKEND", service.Backend(embed_model_name="real-embed", rerank_model_name="real-rerank", dims=8))
+    with pytest.raises(service.Unavailable):
+        service.handle_embed({"input": "hello", "model": "real-embed"})
+    with pytest.raises(service.Unavailable):
+        service.handle_rerank({"query": "q", "documents": ["d"]})
+    health = service.handle_health()
+    assert health["status"] == "degraded" and service._health_status(health) == 503
+    assert health["embedding"]["backend"] == "unavailable" and health["embedding"]["error"]
+
+    monkeypatch.setattr(service, "FORCE_FALLBACK", True)
+    monkeypatch.setattr(service, "BACKEND", service.Backend(embed_model_name="real-embed", rerank_model_name="real-rerank", dims=8))
+    with pytest.raises(service.BadRequest, match="model mismatch"):
+        service.handle_embed({"input": "hello", "model": "some-other-model"})
+    with pytest.raises(service.BadRequest, match="model mismatch"):
+        service.handle_rerank({"query": "q", "documents": ["d"], "model": "x"})
+    embedded = service.handle_embed({"input": "hello"})
+    assert (embedded["model"], embedded["backend"]) == ("real-embed", "fallback")
+    reranked = service.handle_rerank({"query": "q", "documents": ["d"], "model": "real-rerank"})
+    assert (reranked["model"], reranked["backend"]) == ("real-rerank", "fallback")
+    assert service._health_status(service.handle_health()) == 200
