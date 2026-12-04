@@ -115,3 +115,17 @@ def test_additive_statement_is_not_tagged_as_a_replacement():
     ])
     hits = tools.search("t", "What laptops do I have?", user_id="u", lean=True, evaluated_at=at)["hits"]
     assert not any("earlier_statement_of" in h["metadata"] for h in hits)
+
+
+def test_perf_bench_prompt_cells_report_ratio_and_profile():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "eval" / "latency" / "perf_e2e_bench.py"
+    spec = importlib.util.spec_from_file_location("perf_e2e_bench_under_test", path)
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    out = bench.run([40], calls=1, warmup=0, queries_n=2, prompt_chars=[60, 250])
+    assert set(out["scaling_ratio"]) == {f"{e}/40/{s}" for e in ("local", "sqlite") for s in ("search", "prepare_context")}
+    cell = out["cells"]["sqlite/40/search/250"]
+    assert cell["p50_ms"] > 0 and cell["profile_top"] and "ncalls" in cell["profile_top"][0]
