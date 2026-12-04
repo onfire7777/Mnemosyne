@@ -9,7 +9,6 @@ import re
 from math import ceil
 from datetime import UTC, datetime, timedelta
 
-from mnemosyne.skills import effects_of
 from mnemosyne.learning import Lesson, Procedure
 from .receipts import digest
 from .runtime import stat_key
@@ -110,6 +109,8 @@ def _candidate(
     kind: str = "procedure",
     parent: dict | None = None,
 ) -> dict:
+    from mnemosyne.skills import effects_of
+
     content = "\n".join(steps)
     episodes = sorted(episodes, key=lambda e: (e["created_at"], e["id"]))
     owners = {(row.get("tenant_id"), row.get("user_id")) for row in episodes}

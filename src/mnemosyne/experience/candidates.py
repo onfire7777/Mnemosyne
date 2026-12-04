@@ -13,7 +13,6 @@ from mnemosyne.local_paths import normalize_workspace
 from mnemosyne.gate import Candidate, PromotionGate, RegressionCase
 from mnemosyne.learning import LocalCritic, Procedure, Trajectory
 from mnemosyne.security import sanitize_retrieved_text
-from mnemosyne.skills import effects_of
 from .receipts import digest
 
 EXCLUDED_SOURCES = {"assistant", "self_generated", "provider_self_grade"}
@@ -608,6 +607,8 @@ def evaluate_candidate(
 
 def register_import(runtime, tenant: str, candidate: dict) -> dict:
     """Admit a source import to local probation without manufacturing an outcome."""
+    from mnemosyne.skills import effects_of
+
     origin = candidate.get("source_origin", {})
     user = origin.get("user_id")
     source_identity = [

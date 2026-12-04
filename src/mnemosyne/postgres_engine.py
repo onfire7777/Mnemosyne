@@ -106,6 +106,7 @@ from mnemosyne.erasure_ids import (
     redact_erased_cids,
 )
 from mnemosyne.ids import content_cid, evidence_cid, evidence_unscoped_cid
+from mnemosyne.ids import stable_uuid as _stable_uuid, uuid_or_none as _uuid_or_none
 from mnemosyne.document_storage import (
     DocumentConflict,
     document_key,
@@ -11752,20 +11753,6 @@ def _trim_metadata_source_cids(
     return _shared_trim_metadata_source_cids(
         metadata, affected_cids, source_type=source_type
     )
-
-
-def _uuid_or_none(value: str | None) -> str | None:
-    if not value:
-        return None
-    try:
-        return str(UUID(value))
-    except ValueError:
-        return None
-
-
-def _stable_uuid(kind: str, value: str) -> str:
-    # canonical form: PostgreSQL hands UUIDs back lowercase-hyphenated
-    return _uuid_or_none(value) or str(uuid5(NAMESPACE_URL, f"mnemosyne:{kind}:{value}"))
 
 
 def _merge_clone_assertion_id(source_assertion_id: str, into_branch: str) -> str:

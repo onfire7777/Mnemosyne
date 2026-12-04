@@ -84,3 +84,60 @@ def test_engines_take_self_generation_helpers_from_standing_without_workspace():
     )
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_stable_uuid_moved_to_ids_keeps_values_and_postgres_alias():
+    import uuid
+
+    from mnemosyne import ids, postgres_engine
+
+    assert postgres_engine._stable_uuid is ids.stable_uuid
+    assert postgres_engine._uuid_or_none is ids.uuid_or_none
+    assert ids.stable_uuid("user", "alice") == str(uuid.uuid5(uuid.NAMESPACE_URL, "mnemosyne:user:alice"))
+    raw = "6F9619FF-8B86-D011-B42D-00C04FC964FF"
+    assert ids.stable_uuid("user", raw) == raw.lower()
+    assert ids.uuid_or_none("") is None and ids.uuid_or_none("nope") is None
+
+
+def test_sqlite_tools_and_experience_modules_skip_postgres_and_skills_imports(tmp_path):
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "from mnemosyne.mcp_server import MnemosyneMcpServer\n"
+        f"MnemosyneMcpServer(store_path={str(tmp_path / 'sq')!r}, backend='sqlite')._build_tools()\n"
+        "import mnemosyne.experience.candidates, mnemosyne.experience.sleep\n"
+        "loaded = [m for m in ('mnemosyne.postgres_engine', 'mnemosyne.postgres_runtime_state',"
+        " 'mnemosyne.skills', 'mnemosyne.frameworks') if m in sys.modules]\n"
+        "assert not loaded, loaded\n"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_cli_builds_learning_subcommands_only_when_named(tmp_path):
+    import subprocess
+    import sys
+
+    from mnemosyne import cli
+
+    lean = cli.build_parser(learning_commands=False)
+    choices = next(a for a in lean._actions if a.dest == "command").choices
+    assert "prepare-context" not in choices and "queue-snapshot" in choices
+    full = next(a for a in cli.build_parser()._actions if a.dest == "command").choices
+    assert "prepare-context" in full
+
+    probe = (
+        "import sys\n"
+        "from mnemosyne.cli import main\n"
+        f"main(['--store', {str(tmp_path / 'mem.json')!r}, 'queue-snapshot'])\n"
+        "assert 'mnemosyne.mcp_tools' not in sys.modules\n"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    named = subprocess.run(
+        [sys.executable, "-m", "mnemosyne.cli", "--store", str(tmp_path / "mem.json"), "learning-status", "--help"],
+        capture_output=True, text=True,
+    )
+    assert named.returncode == 0 and "--tenant-id" in named.stdout, named.stderr

@@ -20734,7 +20734,7 @@ def _add_learning_commands(sub) -> None:
         parser.set_defaults(func=globals()['cmd_' + spec['name']])
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES
 
     def subparser_factory(*args: Any, **kwargs: Any) -> argparse.ArgumentParser:
@@ -23451,7 +23451,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Checkpoint WAL, VACUUM, and run PRAGMA quick_check after compaction",
     )
     compact_local.set_defaults(func=cmd_compact_local)
-    _add_learning_commands(sub)
+    if learning_commands:
+        _add_learning_commands(sub)
     return parser
 
 
@@ -23462,7 +23463,10 @@ def main(argv: list[str] | None = None) -> int:
     # defaults for unset knobs before any command reads them; strict no-op
     # unless the flag is set (registered in CONFIG-DRIFT-CHECKS.md).
     maybe_autotune()
-    parser = build_parser()
+    tokens = sys.argv[1:] if argv is None else argv
+    # Learning subcommands are generated from TOOL_SPEC, which imports the whole tool stack; skip it unless one may be named.
+    learning = {name.replace("_", "-") for name in LEARNING_TOOL_COMMANDS}
+    parser = build_parser(learning_commands=not tokens or any(t in learning or t in {"-h", "--help"} for t in tokens))
     args = parser.parse_args(argv)
     # An MCP-name alias runs as the command it names, so the session and
     # authorization checks keyed on the command name apply to it unchanged.
