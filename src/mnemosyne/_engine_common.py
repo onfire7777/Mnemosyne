@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from mnemosyne.access_policy import (
     filter_export_for_context,
+    may_embed_item,
     may_read_item,
     may_use_stored_embedding,
     merge_access_policies,
@@ -471,6 +472,28 @@ def stored_embedding_from_record(
     ):
         return None
     return list(embedding)
+
+
+def evidence_segments_storable(ev: Any, segments: Sequence[tuple[int, int, Sequence[float]]]) -> bool:
+    """Segment vectors belong to a live text row that holds its own vector: spans of its text,
+    each at that vector's width, so they share its model, partition and erasure."""
+    return bool(
+        ev is not None
+        and not ev.erased
+        and ev.embedding
+        and ev.modality == "text"
+        and may_embed_item(sensitivity=int(ev.sensitivity), access_policy=ev.access_policy, erased=ev.erased)
+        and segments
+        and all(
+            0 <= start < end <= len(ev.content or "") and len(vector) == len(ev.embedding)
+            for start, end, vector in segments
+        )
+    )
+
+
+def dense_segment_metadata(index: int, start: int, end: int, score: float) -> dict[str, Any]:
+    """Where in a hit's text its best segment vector sits (``_trim_hit_window`` centres on it)."""
+    return {"index": int(index), "char_start": int(start), "char_end": int(end), "score": float(score)}
 
 
 def add_preference_transition(

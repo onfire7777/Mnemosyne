@@ -331,6 +331,78 @@ def extract_session_subpassages(
     return subpassages
 
 
+# Child vectors for long rows: a row below SEGMENT_MIN_CHARS keeps its one vector; longer rows
+# also get at most SEGMENT_MAX_COUNT segment vectors of at most SEGMENT_MAX_CHARS each.
+# Neighbouring pieces merge only while the merge stays under SEGMENT_PACK_CHARS: a one-line
+# fact between two long paragraphs keeps a vector of its own instead of being averaged away.
+SEGMENT_MIN_CHARS = 1500
+SEGMENT_MAX_CHARS = 1000
+SEGMENT_PACK_CHARS = 400
+SEGMENT_MAX_COUNT = 64
+# Weaker breaks for pieces still too long: blank line, line (logs, tables), sentence end, space.
+_SEGMENT_BREAKS = tuple(re.compile(p) for p in (r"\n\s*\n", r"\n", r"(?<=[.!?])\s+", r"\s+"))
+
+
+def segment_spans(text: str, max_chars: int = SEGMENT_MAX_CHARS) -> list[tuple[int, int]]:
+    """Char spans of a long text's segments; [] when the text is short enough for one vector.
+
+    Breaks where :func:`extract_session_subpassages` does (rounds of a user turn and its reply,
+    turns, then paragraphs), then at single newlines and sentence ends inside pieces still over
+    ``max_chars``. A round's pieces are packed back up to ``max_chars``, so a question stays
+    with its answer; other neighbours merge only up to ``SEGMENT_PACK_CHARS``.
+    """
+    if len(text) < SEGMENT_MIN_CHARS:
+        return []
+    turns, rounds, offset = [0], {0}, 0
+    for line in text.splitlines(keepends=True):
+        match = _SPEAKER_PREFIX_RE.match(line)
+        if offset and match:
+            turns.append(offset)
+            if (match.group(1) or match.group(2)).lower() in ("user", "human"):
+                rounds.add(offset)
+        offset += len(line)
+
+    def split(start: int, end: int, level: int, out: list[tuple[int, int]]) -> None:
+        if end - start <= max_chars:
+            out.append((start, end))
+        elif level == len(_SEGMENT_BREAKS):
+            out.extend((at, min(at + max_chars, end)) for at in range(start, end, max_chars))
+        else:
+            cut = start
+            for match in _SEGMENT_BREAKS[level].finditer(text, start, end):
+                split(cut, match.start(), level + 1, out)
+                cut = match.start()
+            split(cut, end, level + 1, out)
+
+    def pack(parts: list[tuple[int, int]], bound: int) -> list[tuple[int, int]]:
+        packed: list[tuple[int, int]] = []
+        for start, end in parts:
+            if packed and end - packed[-1][0] <= bound:
+                packed[-1] = (packed[-1][0], end)
+            else:
+                packed.append((start, end))
+        return packed
+
+    round_pieces: list[list[tuple[int, int]]] = []
+    for start, end in zip(turns, [*turns[1:], len(text)]):
+        if start in rounds:
+            round_pieces.append([])
+        split(start, end, 0, round_pieces[-1])
+    inner, outer = (max_chars if len(turns) > 1 else SEGMENT_PACK_CHARS), SEGMENT_PACK_CHARS
+    while True:
+        spans = pack([span for parts in round_pieces for span in pack(parts, inner)], outer)
+        if len(spans) <= SEGMENT_MAX_COUNT:
+            break
+        inner, outer = inner * 2, outer * 2
+    trimmed = []
+    for start, end in spans:
+        piece = text[start:end]
+        lead = len(piece) - len(piece.lstrip())
+        if piece.strip():
+            trimmed.append((start + lead, start + len(piece.rstrip())))
+    return trimmed
+
+
 class PassageGraph:
     """Incremental O(1) amortized PassageGraph maintenance wrapper with live IDF and adaptive compaction."""
 

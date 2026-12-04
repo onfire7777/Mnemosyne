@@ -21397,7 +21397,8 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
         "--app-fk-cascade-delete-tables",
         default=os.environ.get(
             "MNEMOSYNE_POSTGRES_APP_FK_CASCADE_DELETE_TABLES",
-            "justifications,contradictions,mental_models,documents,entity_aliases,runtime_jobs",
+            "justifications,contradictions,mental_models,documents,entity_aliases,runtime_jobs,"
+            "evidence_segment_vectors",
         ),
         help=(
             "Comma-separated public tables the app role is permitted to hold DELETE on "

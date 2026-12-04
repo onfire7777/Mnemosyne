@@ -943,7 +943,7 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
     q_norms = {normalise_query_term(t) for t in q_terms}
     para_norms = [{normalise_query_term(t) for t in tokenize(p)} & q_norms for p in paragraphs]
     best_start = best_end = 0
-    best_score: tuple[float, float] = (-1.0, -1.0)
+    best_score: tuple[float, float, float] = (-1.0, -1.0, -1.0)
     target_tokens = max(80, max_tokens - 20)
 
     # A window scores the distinct query terms it covers, each weighted by its rarity across this
@@ -963,6 +963,25 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         len_sum.append(len_sum[-1] + len(p))
         trail_sum.append(trail_sum[-1] + len(p) - len(p.rstrip()))
         overlap_sum.append(overlap_sum[-1] + sum(1 for t in tokenize(p) if t in q_terms))
+
+    # A dense segment hit (metadata["dense_segment"], a char span of this text) breaks ties
+    # between windows covering the same query terms: the one holding it wins.
+    word_spans = [m.span() for m in re.finditer(r"\S+", hit.text)]
+    first_words = [0]
+    for p in paragraphs:
+        first_words.append(first_words[-1] + len(p.split()))
+    segment = hit.metadata.get("dense_segment")
+    seg_span = (
+        (segment.get("char_start"), segment.get("char_end")) if isinstance(segment, dict) else (None, None)
+    )
+    if not all(type(v) is int for v in seg_span) or not 0 <= seg_span[0] < seg_span[1] <= len(hit.text):
+        seg_span = None
+
+    def _holds_segment(i: int, e: int) -> float:
+        if seg_span is None or not 0 <= first_words[i] < first_words[e] <= len(word_spans):
+            return 0.0
+        start, end = word_spans[first_words[i]][0], word_spans[first_words[e] - 1][1]
+        return float(start < seg_span[1] and seg_span[0] < end)
 
     def _fits(i: int, e: int) -> bool:  # paragraphs[i:e], e - i >= 2
         chars = len_sum[e] - len_sum[i] + 2 * (e - i - 1)
@@ -989,6 +1008,7 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
             lo += 1
         current_score = (
             sum(term_weight[t] for t, n in covered.items() if n > 0),
+            _holds_segment(i, end),
             float(overlap_sum[end] - overlap_sum[i]),
         )
         j = end
@@ -1012,7 +1032,6 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
     # Where the window sits in the full text (get/explain still return all of it). Pieces split
     # only at whitespace, so the window's words are the same-numbered words of the text: this
     # stays exact for repeated paragraphs and re-joined word chunks.
-    word_spans = [m.span() for m in re.finditer(r"\S+", hit.text)]
     first_word = sum(len(p.split()) for p in paragraphs[:best_start])
     last_word = first_word + sum(len(p.split()) for p in trimmed_parts) - 1
     in_range = 0 <= first_word <= last_word < len(word_spans)

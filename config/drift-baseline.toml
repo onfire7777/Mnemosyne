@@ -147,6 +147,7 @@ required_tables = [
   "tenants",
   "branches",
   "evidence",
+  "evidence_segment_vectors",
   "assertions",
   "justifications",
   "entities",

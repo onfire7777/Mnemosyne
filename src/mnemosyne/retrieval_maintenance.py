@@ -13,6 +13,7 @@ from mnemosyne.access_policy import (
 )
 from mnemosyne.assertion_semantics import assertion_object_key, assertion_predicate_key
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, parse_dt
+from mnemosyne.passages import segment_spans
 from mnemosyne.retrieval import (
     HashingEmbeddingProvider, embeddings_writable, evidence_current_for_context, is_hashing_embedding_provider,
     projection_sources_readable,
@@ -80,7 +81,7 @@ def _embedding_input_chars(provider: Any) -> int | None:
 
 
 # shortcut: very long rows (documents up to 2M chars) get evenly spaced, non-overlapping
-# windows past this count instead of full coverage; upgrade with multi-vector storage (step 2).
+# windows past this count instead of full coverage; their segment vectors cover all the text.
 _MAX_EMBEDDING_WINDOWS = 32
 
 
@@ -102,6 +103,55 @@ def _pool_windows(vectors: list[list[float]]) -> list[float]:
     if norm == 0.0:
         raise ValueError("window embeddings sum to a zero vector")
     return [value / norm for value in total]
+
+
+def _embed_evidence_segments(engine, provider, tenant_id, branch, filt, sources, max_chars, clock, report) -> bool:
+    """Store per-segment vectors for long embedded rows; True when the provider is down."""
+    setter = getattr(engine, "set_evidence_segment_vectors", None)
+    if not callable(setter):
+        return False
+    for source in sources:
+        spans = segment_spans(source.content)
+        if not spans:
+            continue
+        partition = vector_partition_for_item(sensitivity=source.sensitivity, access_policy=source.access_policy)
+        embed = provider.embed if partition == VECTOR_PARTITION_PUBLIC else getattr(provider, "embed_sensitive", None)
+        if embed is None:
+            continue
+        try:
+            windows = [_embedding_windows(source.content[start:end], max_chars) for start, end in spans]
+            embed_many = getattr(provider, "embed_many", None)
+            texts = [window for parts in windows for window in parts]
+            flat = (
+                list(embed_many(texts)) if partition == VECTOR_PARTITION_PUBLIC and callable(embed_many)
+                else [embed(text) for text in texts]
+            )
+            if len(flat) != len(texts):
+                raise ValueError("embed_many returned mismatched vector count")
+            vectors, at = [], 0
+            for parts in windows:
+                vectors.append(_pool_windows([list(v) for v in flat[at:at + len(parts)]]))
+                at += len(parts)
+        except Exception as error:
+            report["errors"].append({"cid": source.cid, "error": type(error).__name__})
+            if _provider_unavailable(error):
+                return True
+            _record_evidence_retry(engine, tenant_id, source, clock, error)
+            continue
+        # Recheck after provider I/O, as for the row's own vector.
+        current = engine.get_evidence(tenant_id, source.cid, branch)
+        if current is None or current.content != source.content or not evidence_current_for_context(
+            current, filt,
+        ) or not projection_sources_readable(
+            engine, [source.cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
+        ):
+            continue
+        if setter(
+            tenant_id, source.cid, [(start, end, vector) for (start, end), vector in zip(spans, vectors)],
+            branch=branch, actor="retrieval-maintenance", source="configured-embedding-provider",
+        ):
+            report["segments_indexed"] += 1
+    return False
 
 
 def _evidence_candidates(engine, tenant_id: str, user_id: str, targets: dict[str, list[dict[str, Any]]] | None, branch: str) -> list[str]:
@@ -393,6 +443,7 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         "preferences_indexed": 0,
         "knowledge_pages_indexed": 0,
         "deduplicated_assertions": 0,
+        "segments_indexed": 0,
     }
     clock = datetime.now(UTC)
     if not embeddings_writable(engine, engine.adapters.embedding):
@@ -408,10 +459,15 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         else None
     )
 
-    pending = []
-    for cid in _evidence_candidates(engine, tenant_id, user_id, targets, branch):
+    pending, segment_pending = [], []
+    segment_cids = set(_evidence_candidates(
+        engine, tenant_id, user_id, {"evidence": (targets or {}).get("evidence_segments", [])}, branch,
+    ))
+    for cid in [*_evidence_candidates(engine, tenant_id, user_id, targets, branch), *segment_cids]:
         source = engine.get_evidence(tenant_id, cid, branch)
-        if source is None or source.user_id != user_id or source.embedding or source.modality != "text" or not source.content:
+        if source is None or source.user_id != user_id or source.modality != "text" or not source.content:
+            continue
+        if source.embedding and cid not in segment_cids:
             continue
         if source.source_type in OPERATIONAL_SOURCE_TYPES or source.metadata.get("quarantine_reason"):
             continue
@@ -426,8 +482,14 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
             engine, [source.cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
         ):
             continue
-        report["pending"] += 1
         attempts, after = _retry(source)
+        if cid in segment_cids:
+            # Embedded already (engines need not return the vector); listed for the
+            # per-segment vectors of its long text.
+            if after is None or after <= clock:
+                segment_pending.append(source)
+            continue
+        report["pending"] += 1
         if after is not None and after > clock:
             report["deferred"] += 1
             continue
@@ -452,6 +514,7 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
             actor="retrieval-maintenance", source="configured-embedding-provider", only_if_missing=True,
         ):
             report["indexed"] += 1
+            segment_pending.append(source)
 
     batch = pending[:limit]
     public_batch = [
@@ -501,6 +564,10 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
                 _record_evidence_retry(engine, tenant_id, source, clock, error)
 
     report["pending"] -= report["indexed"]
+    if not provider_down:
+        provider_down = _embed_evidence_segments(
+            engine, provider, tenant_id, branch, filt, segment_pending[:limit], max_chars, clock, report,
+        )
 
     if not provider_down and targets is not None:
         for kind, setter_name, pass_branch, force_sensitive in (

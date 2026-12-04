@@ -1175,3 +1175,61 @@ BEGIN
   END IF;
 END;
 $$;
+
+-- Derived per-segment vectors of long embedded evidence (char spans of its
+-- content). Never exported or cited on their own: the evidence row stays the
+-- hit and the unit of custody. They live exactly as long as the row's text and
+-- own vector: the FK cascades a delete, and the trigger drops them on erasure
+-- or any change to the text or vector, whichever path makes it.
+CREATE TABLE IF NOT EXISTS evidence_segment_vectors (
+  tenant_id UUID NOT NULL,
+  branch TEXT NOT NULL,
+  cid BYTEA NOT NULL,
+  segment_index INTEGER NOT NULL CHECK (segment_index >= 0),
+  char_start INTEGER NOT NULL CHECK (char_start >= 0),
+  char_end INTEGER NOT NULL CHECK (char_end > char_start),
+  embedding VECTOR(1024) NOT NULL,
+  PRIMARY KEY (tenant_id, branch, cid, segment_index),
+  FOREIGN KEY (tenant_id, branch, cid) REFERENCES evidence(tenant_id, branch, cid) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS evidence_segment_vectors_hnsw ON evidence_segment_vectors USING hnsw (embedding vector_cosine_ops);
+ALTER TABLE evidence_segment_vectors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE evidence_segment_vectors FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS evidence_segment_vectors_tenant_isolation ON evidence_segment_vectors;
+CREATE POLICY evidence_segment_vectors_tenant_isolation ON evidence_segment_vectors
+  USING (tenant_id = mnemosyne_current_tenant())
+  WITH CHECK (tenant_id = mnemosyne_current_tenant());
+
+CREATE OR REPLACE FUNCTION mnemosyne_drop_evidence_segment_vectors()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  DELETE FROM evidence_segment_vectors
+  WHERE tenant_id = OLD.tenant_id AND branch = OLD.branch AND cid = OLD.cid;
+  RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS evidence_segment_vectors_drop ON evidence;
+CREATE TRIGGER evidence_segment_vectors_drop
+  AFTER UPDATE OF embedding, content, erased ON evidence
+  FOR EACH ROW
+  WHEN (OLD.embedding IS DISTINCT FROM NEW.embedding OR OLD.content IS DISTINCT FROM NEW.content OR NEW.erased)
+  EXECUTE FUNCTION mnemosyne_drop_evidence_segment_vectors();
+
+-- Existing installations apply this after roles.sql: the erasure cascade and
+-- the trigger delete as the app group (see roles.sql's narrow DELETE grants).
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_app') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON evidence_segment_vectors TO mnemosyne_app;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_consolidator') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON evidence_segment_vectors TO mnemosyne_consolidator;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_readonly') THEN
+    GRANT SELECT ON evidence_segment_vectors TO mnemosyne_readonly;
+  END IF;
+END;
+$$;
