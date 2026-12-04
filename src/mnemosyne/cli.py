@@ -444,6 +444,8 @@ def load_retrieval_adapters(args: argparse.Namespace) -> RetrievalAdapters:
             cache_ttl_seconds=float(args.embedding_cache_ttl_seconds),
             cache_scope=args.embedding_cache_scope,
             extra_body_json=os.environ.get("MNEMOSYNE_EMBEDDING_EXTRA_BODY_JSON") or None,
+            query_prefix=os.environ.get("MNEMOSYNE_EMBEDDING_QUERY_PREFIX", "query: "),
+            document_prefix=os.environ.get("MNEMOSYNE_EMBEDDING_DOCUMENT_PREFIX", ""),
         )
     elif args.embedding_provider == "auto":
         from mnemosyne.quantized_vectors import discover_local_embedding_provider
@@ -19117,6 +19119,13 @@ def cmd_provider_check(args: argparse.Namespace) -> None:
         }
         if embedding_cache is not None:
             checks["embedding"]["cache"] = embedding_cache
+            # The normalized vector always has the configured width; only the raw response shows truncation.
+            native = len(adapters.embedding.raw_embedding("Mnemosyne provider health check"))
+            checks["embedding"]["native_dimensions"] = native
+            if native > len(vector):
+                checks["embedding"]["warning"] = (
+                    f"model returns {native} dimensions; vectors are truncated to {len(vector)}"
+                )
         if not latency_ok:
             ok = False
             checks["embedding"]["error"] = "embedding p95 latency exceeds provider-check threshold"

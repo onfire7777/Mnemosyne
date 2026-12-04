@@ -1748,8 +1748,12 @@ def test_cli_provider_check_exercises_http_and_media_contracts(tmp_path: Path) -
     assert report["checks"]["media_extractor"]["sources"] == ["probe"]
     assert report["checks"]["media_embedding"]["ok"] is True
     assert report["checks"]["media_embedding"]["dimensions"] == 3
-    assert [item["path"] for item in requests] == ["/embed", "/embed", "/embed", "/rerank", "/rerank", "/rerank"]
+    # One extra raw /embed call reports the model's native width (4 here, truncated to 3).
+    assert report["checks"]["embedding"]["native_dimensions"] == 4
+    assert "truncated" in report["checks"]["embedding"]["warning"]
+    assert [item["path"] for item in requests] == ["/embed"] * 4 + ["/rerank"] * 3
     assert [item["auth"] for item in requests] == [
+        "Bearer embed-secret",
         "Bearer embed-secret",
         "Bearer embed-secret",
         "Bearer embed-secret",
@@ -3182,8 +3186,11 @@ def test_cli_provider_check_uses_deployment_manifest(tmp_path: Path, monkeypatch
     parametric_calls = json.loads(parametric_state.read_text(encoding="utf-8"))["calls"]
     assert parametric_calls[-1]["protected_cases"] == ["provider-health-protected"]
     assert parametric_calls[-1]["protected_suite"]["protected_case_count"] == 1
-    assert [item["path"] for item in requests] == ["/embed", "/rerank"]
-    assert [item["auth"] for item in requests] == ["Bearer embed-manifest-secret", "Bearer rank-manifest-secret"]
+    # The second /embed is the raw native-width probe.
+    assert [item["path"] for item in requests] == ["/embed", "/embed", "/rerank"]
+    assert [item["auth"] for item in requests] == [
+        "Bearer embed-manifest-secret", "Bearer embed-manifest-secret", "Bearer rank-manifest-secret",
+    ]
     assert json.loads(kms_state.read_text(encoding="utf-8"))["keys"] == {}
     assert [call["action"] for call in json.loads(parametric_state.read_text(encoding="utf-8"))["calls"]] == [
         "propose",

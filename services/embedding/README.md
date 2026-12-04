@@ -114,9 +114,20 @@ The first request downloads the models from Hugging Face. Pre-warm with
 | Reranker    | `cross-encoder/ms-marco-MiniLM-L-6-v2`     | `RERANKER_SERVICE_MODEL`     |
 
 The real embedding model emits 384-dim vectors; the service lifts them to
-Mnemosyne's 1024-dim space with a **deterministic seeded random projection**
-(an information-preserving linear map), then L2-normalizes. Set
-`EMBEDDING_SERVICE_DIMS` to match any non-default `--embedding-dims`.
+Mnemosyne's 1024-dim space, then L2-normalizes. `EMBEDDING_SERVICE_LIFT` picks
+the lift (reported in `/health`):
+
+- `pad` zero-pads, which keeps every cosine exactly as the model produced it.
+- `project` (default, legacy) applies a deterministic seeded random projection.
+  It only approximately preserves cosine (about 0.02 mean error, roughly a fifth
+  of top-10 neighbours change), so it is kept only for stores built with it.
+
+Switching the lift changes the vector space. Before switching an existing store,
+set its `embedding` columns to NULL so the `embedding IS NULL` backfill
+re-embeds it, and change `MNEMOSYNE_EMBEDDING_CACHE_SCOPE` (or
+`MNEMOSYNE_EMBEDDING_MODEL_REVISION`) so the durable HTTP embedding cache stops
+serving projected vectors. Set `EMBEDDING_SERVICE_DIMS` to match any
+non-default `--embedding-dims`.
 
 ### Docker
 

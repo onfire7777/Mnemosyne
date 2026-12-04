@@ -549,6 +549,13 @@ class FastEmbedLocalProvider:
         vecs = list(self._model.embed(list(texts)))
         return [_l2_normalize_vec(v).tolist() for v in vecs]
 
+    def embed_query(self, query: str) -> list[float]:
+        # fastembed applies the model's own query prompt in query_embed.
+        vecs = list(getattr(self._model, "query_embed", self._model.embed)([query]))
+        if not vecs:
+            return [0.0] * self.dims
+        return _l2_normalize_vec(vecs[0]).tolist()
+
 
 def _is_loopback_url(url: str) -> bool:
     # Validate the original endpoint before urljoin can discard unsafe parts.
@@ -660,6 +667,9 @@ def discover_local_embedding_provider(
         )
         detected_dims = _embedding_health_dims(emb_meta) if emb_meta is not None else None
         if emb_meta is not None and detected_dims is not None:
+            from mnemosyne.hosts.query_embedding import _DEFAULT_LOCAL_QUERY_PREFIXES
+
+            reported_prefix = emb_meta.get("query_prefix")
             return HttpEmbeddingProvider(
                 url=explicit_url,
                 model=emb_meta["model"],
@@ -667,6 +677,8 @@ def discover_local_embedding_provider(
                 timeout_seconds=10.0,
                 name=f"local-http-embedding:{emb_meta['model']}",
                 loopback_only=True,
+                query_prefix=reported_prefix if isinstance(reported_prefix, str)
+                else _DEFAULT_LOCAL_QUERY_PREFIXES.get(emb_meta["model"], ""),
             )
 
     return HashingEmbeddingProvider(dims=default_dims)
