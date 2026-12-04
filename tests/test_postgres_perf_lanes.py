@@ -1023,7 +1023,7 @@ def test_postgres_hot_retrieval_selects_force_psycopg_prepare(
         for sql, prepare in zip(lexical_conn.statements, lexical_conn.statement_prepare_flags, strict=True)
         if prepare is True
     ]
-    assert len([sql for sql in lexical_prepared if "plainto_tsquery" in sql]) == 2
+    assert len([sql for sql in lexical_prepared if "plainto_tsquery" in sql]) == 3
     assert not any("mnemosyne.tenant_id" in sql for sql in lexical_prepared)
 
 

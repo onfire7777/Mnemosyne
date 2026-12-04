@@ -439,13 +439,18 @@ def _bm25_doc_stats(text: str) -> tuple[dict[str, int], int]:
     return counts, len(toks)
 
 
+def bm25_query_tokens(query: str) -> list[str]:
+    """Raw (unstemmed) query tokens with conversational stopwords stripped when content remains."""
+    raw = tokenize(query)
+    filtered = [tok for tok in raw if tok not in _BM25_STOPWORDS]
+    return filtered if filtered else raw
+
+
 def bm25_query_terms(query: str) -> list[tuple[str, int]]:
     """Ordered stemmed query terms with conversational stopwords stripped when content remains."""
-    raw = tokenize(query)
-    if not raw:
+    chosen = bm25_query_tokens(query)
+    if not chosen:
         return []
-    filtered = [tok for tok in raw if tok not in _BM25_STOPWORDS]
-    chosen = filtered if filtered else raw
     counts: dict[str, int] = {}
     for tok in chosen:
         st = _bm25_stem(tok)

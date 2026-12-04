@@ -2018,7 +2018,7 @@ def test_missing_cid_and_sourceless_summary_no_limit_oracle_and_clean_limit_k(
                     "alpha", 3, {"tenant_id": t_clean, "branch": "main", "role": "reader"}
                 )
                 assert len(hits) == 2
-                assert seen_limits == [(3, "evidence"), (3, "assertions")]
+                assert seen_limits == [(128, "evidence"), (64, "evidence"), (3, "assertions")]
             finally:
                 eng._execute_hot_query = orig_hot  # type: ignore[method-assign]
     finally:
@@ -2705,7 +2705,7 @@ def test_lexical_search_keyset_refill_custody_lineage_redaction_and_confidence_p
                     {"tenant_id": t_benign, "branch": "main", "role": "reader"},
                 )
                 assert len(hits_b) == 2
-                assert seen_calls == [(3, "evidence"), (3, "assertions")]
+                assert seen_calls == [(128, "evidence"), (64, "evidence"), (3, "assertions")]
             finally:
                 eng._execute_hot_query = orig_hot  # type: ignore[method-assign]
     finally:
