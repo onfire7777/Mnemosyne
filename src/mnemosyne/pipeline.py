@@ -866,6 +866,21 @@ def _bridge_entities(text: str):
         yield entity
 
 
+def _question_focus_queries(query: str) -> list[str]:
+    """The questions inside a multi-sentence prompt, without lead-ins like "quick question:"."""
+    from mnemosyne.context_composer import _split_request_sentences
+
+    sentences = _split_request_sentences(query)
+    if len(sentences) < 2:
+        return []
+    questions = []
+    for sentence in sentences:
+        if sentence.rstrip().endswith("?"):
+            sentence = re.sub(r"^[^:?]{1,40}:\s*", "", sentence)
+            questions.append(re.sub(r"^(?:and|also|but|so)\s+", "", sentence, flags=re.I))
+    return questions[:3]
+
+
 _SEQUENCE_ORDER_RE = re.compile(
     r"\b(order of (?:the|all)|from earliest to latest|from latest to earliest|earliest to latest|latest to earliest|earliest first|latest first|which .{1,25} first|which .{1,25} second)\b",
     re.IGNORECASE,
@@ -2965,6 +2980,41 @@ def run_retrieval_pipeline(
     include_operational = bool(effective_filter.get("include_operational", False))
     max_trust = _requested_max_trust_tier(effective_filter, policy)
     max_sensitivity = effective_max_sensitivity(effective_filter, policy.max_sensitivity)
+    # A question inside a task prompt is ranked on its own, so the task's words cannot outvote it;
+    # the whole prompt runs too (last in the merge) for questions that lean on an earlier sentence.
+    focus_questions = (
+        []
+        if "_focus_query" in effective_filter or query_mode in {"passages", GLOBAL_SENSEMAKING_MODE}
+        else _question_focus_queries(query)
+    )
+    if focus_questions:
+        runs = [
+            run_retrieval_pipeline(
+                ops, query=sub_query, tenant_id=tenant_id, branch=branch, deep=deep,
+                filt={**(filt or {}), "_focus_query": focus}, policy=policy, record_access=False,
+            )
+            for sub_query, focus in [*((q, "question") for q in focus_questions), (query, "whole")]
+        ]
+        merged: list[Hit] = []
+        seen_focus: set[tuple[str, str]] = set()
+        for rank in range(max(len(run.hits) for run in runs)):
+            for run in runs:
+                if rank < len(run.hits) and (run.hits[rank].kind, run.hits[rank].id) not in seen_focus:
+                    seen_focus.add((run.hits[rank].kind, run.hits[rank].id))
+                    merged.append(run.hits[rank])
+        merged, used = ops._fit_budget(merged[: max(len(run.hits) for run in runs)], token_budget)
+        # Abstain only when every question does; the whole-prompt run does not vote.
+        best = max(runs[:-1], key=lambda run: (not run.abstained, run.confidence))
+        return replace(
+            best, query=query, hits=merged, used_tokens=used,
+            explain={
+                **best.explain,
+                "question_focus": {"questions": focus_questions, "whole_query_included": True},
+                "read_marks": (
+                    ops._record_retrieval_access(merged) if record_access else {"assertions": 0, "evidence": 0}
+                ),
+            },
+        )
     cache_key = (
         None
         if query_mode == GLOBAL_SENSEMAKING_MODE
@@ -3809,7 +3859,9 @@ def run_retrieval_pipeline(
     reranked_neural_signal = neural_rerank_margin_signal(reranked)
     # Bounded iterative facet & residual coverage expansion when multi-facet / aggregation queries
     # miss an explicit facet or distinct session in the initial single-shot ranking.
-    query_facets = _extract_query_facets(query)
+    # Task clauses of a whole prompt whose questions ran on their own are not facets to cover.
+    whole_prompt_run = effective_filter.get("_focus_query") == "whole"
+    query_facets = [] if whole_prompt_run else _extract_query_facets(query)
     if query_facets and len(reranked) >= 1:
         existing_ids = {(h.kind, h.id) for h in reranked}
         raw_query_tokens = [tok for tok in tokenize(query) if len(tok) > 2]
@@ -3865,7 +3917,8 @@ def run_retrieval_pipeline(
                         reranked.append(eh)
                         existing_ids.add((eh.kind, eh.id))
                         break
-    reranked = _diversify_facets(query, reranked, k=max(k, 5))
+    if not whole_prompt_run:
+        reranked = _diversify_facets(query, reranked, k=max(k, 5))
     # Spread multi-session aggregation & broad temporal sequence candidates across calendar buckets
     # while pinning the top-2 relevance hits (or top-1 per covered facet) so precision is preserved.
     temporal_spread_explain: dict[str, Any] | None = None

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.pipeline import _bridge_entities
@@ -32,3 +34,53 @@ def test_two_hop_bridge_follows_a_lowercase_identifier():
     result = engine.retrieve("Which datacenter hosts the storage of the kalomi-db component?", "t", record_access=False)
     assert "ruvate-cache is deployed in the oregon datacenter." in [h.text for h in result.hits]
     assert result.explain["bridge_expansion"]["applied"]
+
+
+FACTS = [
+    "My dentist is Dr. Okafor at the Riverside clinic.",
+    "My manager is called Priya Raman.",
+    "My sister lives in Porto with her two cats.",
+    "I moved to Lisbon for the new job last spring.",
+    "Our dog is a beagle named Miso.",
+    "My favourite coffee order is a flat white with oat milk.",
+    "The car is a blue 2019 Honda Civic.",
+    "My gym membership renews every March.",
+]
+CHAT = [
+    "Please write the release notes for the payments module.",
+    "Fix the flaky tests in the payments module before the release.",
+    "Update the README and bump the version number.",
+    "Remind me to open a pull request after the tests pass.",
+]
+WRAPPED = (
+    "I'm about to write the release notes and fix a couple of flaky tests in the payments module, then update "
+    "the README and bump the version. Before that, quick question: {q} Also remind me to open a pull request afterwards."
+)
+
+
+@pytest.fixture(params=["local", "sqlite"])
+def tools(request, tmp_path):
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = LocalMemoryEngine() if request.param == "local" else SqliteEngine(str(tmp_path / "m.db"))
+    tools = MemoryTools(engine)
+    for text in FACTS + CHAT:
+        tools.capture("t", "u", "user", "conversation", text)
+    return tools
+
+
+def _rank(result, needle):
+    return next((i for i, hit in enumerate(result["hits"], 1) if needle in (hit.get("text") or "")), None)
+
+
+def test_a_question_inside_a_task_prompt_is_ranked_on_its_own(tools):
+    single = tools.search("t", "Who is my dentist?", user_id="u")
+    assert "question_focus" not in single["explain"]
+    wrapped = tools.search("t", WRAPPED.format(q="Who is my dentist?"), user_id="u")
+    assert _rank(wrapped, "Okafor") == 1 and not wrapped["abstained"]
+    assert wrapped["explain"]["question_focus"]["questions"] == ["Who is my dentist?"]
+    both = tools.search("t", "Two things: What breed is our dog? And what is my manager's name?", user_id="u")
+    assert {_rank(both, "beagle"), _rank(both, "Priya")} == {1, 2}
+    assert _rank(tools.search("t", "I moved for the new job. Where do I live now?", user_id="u"), "Lisbon") <= 3
+    assert tools.search("t", WRAPPED.format(q="What is my blood type?"), user_id="u")["abstained"]
