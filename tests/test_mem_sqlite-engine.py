@@ -69,3 +69,44 @@ def test_live_copy_probe_uses_index_and_old_stores_gain_it(tmp_path: Path) -> No
         ).fetchone()
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("async_mode", ["0", "1"])
+def test_contended_read_neither_stalls_nor_loses_access_marks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, async_mode: str
+) -> None:
+    from mnemosyne.sqlite_schema import pack_embedding
+
+    monkeypatch.setenv("MNEMOSYNE_ASYNC_ACCESS_TRACKING", async_mode)
+    engine = SqliteEngine(tmp_path)
+    try:
+        _seed(engine)
+        conn = engine._connect(TENANT)
+        blob = pack_embedding([0.25, 0.5, 0.75], dtype="f32")
+        with conn:
+            conn.execute("UPDATE evidence SET embedding = ?", (blob,))
+        db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+        holder = sqlite3.connect(db_file, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            for _ in range(2):  # the second call proves no worker parks on the engine lock
+                started = time.monotonic()
+                result = engine.retrieve("helios launch checklist", TENANT)
+                assert result.hits
+                assert time.monotonic() - started < 1.0
+        finally:
+            holder.rollback()
+            holder.close()
+        engine.flush_access_tracking()
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        counts = [
+            row[0]
+            for row in conn.execute(
+                "SELECT json_extract(metadata, '$.lifecycle.access_count') FROM evidence "
+                "WHERE json_extract(metadata, '$.lifecycle.access_count') IS NOT NULL"
+            )
+        ]
+        assert counts and set(counts) == {2}
+        assert {row[0] for row in conn.execute("SELECT embedding FROM evidence")} == {blob}
+    finally:
+        engine.close()

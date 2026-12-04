@@ -53,11 +53,12 @@ SCHEMA_VERSION = 1
 
 # Applied on every connect (spec §4.2): durable WAL writes, enforced FKs, and
 # a bounded busy wait so concurrent per-tenant access degrades loudly.
+BUSY_TIMEOUT_MS = 5000
 PRAGMA_STATEMENTS: tuple[str, ...] = (
     "PRAGMA journal_mode=WAL",
     "PRAGMA synchronous=FULL",
     "PRAGMA foreign_keys=ON",
-    "PRAGMA busy_timeout=5000",
+    f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}",
     # Zero freed cells so forgotten text does not stay readable in free pages.
     "PRAGMA secure_delete=ON",
     # Safe read/memory performance tuning (64 MiB page cache, 256 MiB mmap, RAM temps).

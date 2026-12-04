@@ -229,6 +229,7 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.security import TrustTier
 from mnemosyne.sqlite_schema import (
+    BUSY_TIMEOUT_MS,
     ENSURE_STATEMENTS,
     SCHEMA_VERSION,
     _RELATION_UPDATE_WHEN,
@@ -248,6 +249,11 @@ from mnemosyne.workspace import self_generation_budget_report, source_backed_sum
 LEXICAL_BACKEND = "sqlite-fts5"
 GRAPH_BACKEND = "sqlite-cached-ppr"
 _LOCAL_RECORD_RETRIEVAL_ACCESS = LocalMemoryEngine._record_retrieval_access
+
+
+def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 # A query token is FTS5-safe when it is a bare word under the unicode61
 # tokenizer (which we configure with ``tokenchars '_'`` so ``_`` counts too).
@@ -1330,6 +1336,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ev.branch,
                 ev.cid,
             ),
+        )
+
+    @staticmethod
+    def _write_evidence_metadata(conn: sqlite3.Connection, ev: Evidence) -> None:
+        """Access marks change metadata only: leave the embedding blob (and its
+        stored dtype) alone. Same erased guard as ``_write_evidence_mutable``."""
+        conn.execute(
+            "UPDATE evidence SET metadata = ? "
+            "WHERE tenant_id = ? AND branch = ? AND cid = ? AND erased = 0",
+            (json_text(ev.metadata), ev.tenant_id, ev.branch, ev.cid),
         )
 
     def _require_branch(
@@ -7706,7 +7722,20 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         continue
                     merged.extend(nxt)
                     q.task_done()
-                self._record_retrieval_access_sync(merged)
+                # Never wait on another process's write lock while holding the
+                # engine lock: try without waiting, sleep outside the lock.
+                deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+                delay = 0.05
+                while True:
+                    try:
+                        self._record_retrieval_access_sync(merged, wait=False)
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_busy_error(exc) or time.monotonic() >= deadline:
+                            self.metrics.increment("sqlite.access_tracking.dropped")
+                            break
+                    time.sleep(delay)
+                    delay = min(delay * 2, 1.0)
             except Exception:
                 pass
             finally:
@@ -7751,25 +7780,37 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         """
         if not hits:
             return {"assertions": 0, "evidence": 0}
-        if os.environ.get("MNEMOSYNE_ASYNC_ACCESS_TRACKING") == "1":
-            a_seen: set[tuple[str, str, str]] = set()
-            ev_seen: set[tuple[str, str, str]] = set()
-            for hit in hits:
-                if hit.kind == "working":
-                    continue
-                if hit.kind == "assertion" and hit.id and hit.tenant_id:
-                    a_seen.add((hit.tenant_id, hit.branch, hit.id))
-                elif hit.kind == "evidence" and hit.id and hit.tenant_id:
-                    ev_seen.add((hit.tenant_id, hit.branch, hit.id))
-                for cid in hit.provenance:
-                    if cid and hit.tenant_id:
-                        ev_seen.add((hit.tenant_id, hit.branch, str(cid)))
-            self._enqueue_retrieval_access(hits)
-            return {"assertions": len(a_seen), "evidence": len(ev_seen)}
-        return self._record_retrieval_access_sync(hits)
+        if os.environ.get("MNEMOSYNE_ASYNC_ACCESS_TRACKING") != "1":
+            # A read must not stall or fail behind another process's write
+            # transaction: try once without waiting, else defer the marks.
+            try:
+                return self._record_retrieval_access_sync(hits, wait=False)
+            except sqlite3.OperationalError as exc:
+                if not _is_busy_error(exc):
+                    raise
+                self.metrics.increment("sqlite.access_tracking.deferred")
+        a_seen: set[tuple[str, str, str]] = set()
+        ev_seen: set[tuple[str, str, str]] = set()
+        for hit in hits:
+            if hit.kind == "working":
+                continue
+            if hit.kind == "assertion" and hit.id and hit.tenant_id:
+                a_seen.add((hit.tenant_id, hit.branch, hit.id))
+            elif hit.kind == "evidence" and hit.id and hit.tenant_id:
+                ev_seen.add((hit.tenant_id, hit.branch, hit.id))
+            for cid in hit.provenance:
+                if cid and hit.tenant_id:
+                    ev_seen.add((hit.tenant_id, hit.branch, str(cid)))
+        self._enqueue_retrieval_access(hits)
+        return {"assertions": len(a_seen), "evidence": len(ev_seen)}
 
-    def _record_retrieval_access_sync(self, hits: list[Hit]) -> dict[str, int]:
-        """SYNCHRONOUS write-on-read via shared ``apply_retrieval_access_marks``."""
+    def _record_retrieval_access_sync(
+        self, hits: list[Hit], *, wait: bool = True
+    ) -> dict[str, int]:
+        """SYNCHRONOUS write-on-read via shared ``apply_retrieval_access_marks``.
+
+        ``wait=False`` raises the busy ``sqlite3.OperationalError`` at once
+        instead of holding the engine lock for the whole busy timeout."""
         if not hits:
             return {"assertions": 0, "evidence": 0}
         assertions_map: dict[tuple[str, str, str], Assertion] = {}
@@ -7796,11 +7837,23 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             for cid in hit.provenance:
                 _want(hit.tenant_id, hit.branch, cid)
         with self._lock, ExitStack() as txns:
-            for tenant_id in sorted({*assertion_refs, *ev_refs}):
-                conn = self._connect(tenant_id)
-                txns.enter_context(conn)
-                if not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
+            conns = [
+                self._connect(tenant_id)
+                for tenant_id in sorted({*assertion_refs, *ev_refs})
+            ]
+            # Inside a caller's transaction, keep the blocking behaviour.
+            nowait = not wait and not any(conn.in_transaction for conn in conns)
+            try:
+                for conn in conns:
+                    if nowait:
+                        conn.execute("PRAGMA busy_timeout=0")
+                    txns.enter_context(conn)
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+            finally:
+                if nowait:
+                    for conn in conns:
+                        conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
             for tenant_id, refs in assertion_refs.items():
                 conn = self._connect(tenant_id)
                 for branch, aid in refs:
@@ -7851,7 +7904,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     if item.tenant_id == tenant_id and item.to_dict() != ev_before.get(
                         key
                     ):
-                        self._write_evidence_mutable(conn, item)
+                        self._write_evidence_metadata(conn, item)
         return result
 
     @staticmethod
