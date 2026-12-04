@@ -20991,6 +20991,7 @@ def cmd_learning_pin(args: argparse.Namespace) -> None:
         pinned=args.pinned,
         role=args.role,
         source_trust_tier=args.source_trust_tier,
+        approve_effects=args.approve_effects,
     ))
 
 def cmd_learning_lock(args: argparse.Namespace) -> None:

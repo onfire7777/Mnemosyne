@@ -40,7 +40,7 @@ MCP tool names use underscores. Equivalent CLI commands use hyphens.
 | `learning_explain` | Inspect an owned episode or an artifact |
 | `learning_pause`, `learning_resume` | Pause and resume tenant learning |
 | `learning_mode` | Select `off`, `shadow` or `active` for a component |
-| `learning_pin`, `learning_lock` | Protect an artifact |
+| `learning_pin`, `learning_lock` | Protect an artifact; `learning_pin --approve-effects` approves a learned procedure's effects (listed in `learning_status` as `pending_effect_approvals`) so it may activate |
 | `learning_rollback` | Revert an auditable learning change |
 | `learning_defects`, `learning_defect_export` | Inspect defect reports |
 | `learning_reflect` | Run consolidation |

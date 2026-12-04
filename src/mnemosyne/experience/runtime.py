@@ -296,6 +296,12 @@ class LearningRuntime:
             "open_defects": sum(
                 row["status"] != "verified" for row in state["defects"].values()
             ),
+            "pending_effect_approvals": sorted(
+                row["id"] for row in state["artifacts"].values()
+                if row.get("origin") == "learned" and row.get("gate_passed")
+                and row.get("needs_approval") and not row.get("approved")
+                and row["state"] not in {"retired", "archived", "rejected"}
+            ),
         }
 
     def mode(self, tenant_id: str, component: str, mode: str) -> dict:
@@ -538,10 +544,14 @@ class LearningRuntime:
                 ):
                     continue
             component = "skills" if item["kind"] in {"skill", "chunk"} else "lessons"
+            # Verified learned procedures are data-only; serving them unapproved (with their
+            # effects listed) lets them earn outcomes. Activation still needs approval.
+            unapproved = item.get("needs_approval") and not item.get("approved")
             if (
                 not self._enabled(state, component)
-                or item.get("needs_approval")
-                and not item.get("approved")
+                or unapproved
+                and not (item.get("origin") == "learned" and item.get("gate_passed")
+                         and item["state"] != "active")
             ):
                 continue
             if not self._sources_live(tenant_id, item.get("source_cids", []), user_id):
@@ -1085,6 +1095,10 @@ class LearningRuntime:
                 live_enumeration = {**enumeration, "rows": live_rows, "matched": matched,
                                     "shown": len(live_rows), "truncated": len(live_rows) < matched}
             chosen = [row for row in chosen if self._sources_live(tenant_id, row.get("source_cids", []), user_id)]
+            for row in chosen:
+                if row.get("needs_approval") and not row.get("approved"):
+                    from mnemosyne.skills import effects_of
+                    row.update(effects=effects_of([{"content": row["content"]}], []), effects_need_approval=True)
             extra = supplemental_context or {}
             profiles = {key: [row for row in extra.get("user_model", {}).get(key, []) if current_sources(row)]
                         for key in ("authoritative", "inferred", "support_strategies")}
@@ -2835,6 +2849,19 @@ class LearningRuntime:
         result = self.writer.apply(tenant_id, "retire_artifact", retire)
         self._sync_library_revision_states(tenant_id)
         return result
+
+    def approve_artifact_effects(self, tenant_id: str, target: str) -> dict:
+        """Operator approval for a learned artifact's effects; audited like every policy change."""
+        def change(state):
+            artifact = state["artifacts"].get(target)
+            if artifact is None or artifact.get("origin") != "learned":
+                raise ValueError("learned artifact not found")
+            if artifact["state"] in {"retired", "archived", "rejected"}:
+                raise ValueError("terminal revisions cannot be approved")
+            artifact["approved"] = True
+            return artifact
+
+        return self.writer.apply(tenant_id, "approve_effects", change)
 
     def pin(self, tenant_id: str, target: str, pinned: bool = True) -> dict:
         def change(state):

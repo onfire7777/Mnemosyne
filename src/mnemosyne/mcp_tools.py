@@ -782,7 +782,7 @@ TOOL_SPEC.extend([
     {'name': 'learning_rollback', 'description': 'Rollback one auditable learning change as operator.', 'arguments': ['tenant_id', 'audit_id']},
     {'name': 'learning_pause', 'description': 'Pause tenant learning as operator.', 'arguments': ['tenant_id']},
     {'name': 'learning_resume', 'description': 'Resume tenant learning after all defects are verified.', 'arguments': ['tenant_id']},
-    {'name': 'learning_pin', 'description': 'Pin an artifact with operator authority.', 'arguments': ['tenant_id', 'target']},
+    {'name': 'learning_pin', 'description': 'Pin an artifact with operator authority; approve_effects also approves a learned artifact\'s effects so it may activate.', 'arguments': ['tenant_id', 'target']},
     {'name': 'learning_lock', 'description': 'Lock an artifact with operator authority.', 'arguments': ['tenant_id', 'target']},
     {'name': 'learning_mode', 'description': 'Change one learning component mode with operator authority.', 'arguments': ['tenant_id', 'component', 'mode']},
     {'name': 'learning_defects', 'description': 'List release-blocking learning defects as operator.', 'arguments': ['tenant_id']},
@@ -4776,8 +4776,11 @@ class MemoryTools:
         return self._learning_runtime().resume(tenant_id)
 
     def learning_pin(self, tenant_id: str, target: str, pinned: bool = True,
-                     role: WriteRole = "reader", source_trust_tier: int = 1) -> dict[str, Any]:
+                     role: WriteRole = "reader", source_trust_tier: int = 1,
+                     approve_effects: bool = False) -> dict[str, Any]:
         self._learning_access("learning_pin", role, source_trust_tier, administrative=True)
+        if approve_effects:
+            self._learning_runtime().approve_artifact_effects(tenant_id, target)
         return self._learning_runtime().pin(tenant_id, target, pinned)
 
     def learning_lock(self, tenant_id: str, target: str, locked: bool = True,
