@@ -1906,6 +1906,8 @@ class SkillStore:
                     "WHERE skill_id = ? AND revision = ?",
                     (skill_id, row["revision"]),
                 )
+            if not released:  # a first import releases nothing; skip the whole-store scan
+                return released, set()
             live = {
                 cid
                 for (memory,) in conn.execute("SELECT memory FROM skill_revisions WHERE memory IS NOT NULL")
@@ -2530,11 +2532,12 @@ class SkillStore:
         if not eligible:
             return {"skills": [], "not_eligible": not_eligible}
         key = tuple((r["skill_id"], r["revision"]) for r in eligible)
-        if key not in indexes:
+        entry = indexes.get(key)  # held locally: another thread may clear the dict meanwhile
+        if entry is None:
             if len(indexes) >= 8:
                 indexes.clear()
-            indexes[key] = [[self._doc(r) for r in eligible], None]
-        docs = indexes[key][0]
+            entry = indexes[key] = [[self._doc(r) for r in eligible], None]
+        docs = entry[0]
         scores: list[float] = []
         semantic = (
             embedder is not None and getattr(embedder, "name", "") != "local-hashing"
@@ -2561,9 +2564,9 @@ class SkillStore:
             from mnemosyne.passages import PassageIndex
 
             words = " ".join(w for w in re.findall(r"\w+", q) if w not in STOPWORDS)
-            if words and indexes[key][1] is None:
-                indexes[key][1] = PassageIndex(tuple(docs))
-            bm25 = indexes[key][1].scores(words) if words else {}
+            if words and entry[1] is None:
+                entry[1] = PassageIndex(tuple(docs))
+            bm25 = entry[1].scores(words) if words else {}
             scores = [bm25.get(i, 0.0) for i in range(len(docs))]
         if named:  # a name in the query is a boost scaled by how much of the query it is, not a filter
             bonus = max([*scores, floor if semantic else 0.0]) or 1.0
