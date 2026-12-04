@@ -215,3 +215,15 @@ def test_latin_extended_and_identifier_evidence_is_supported(query: str, evidenc
 )
 def test_latin_extended_and_identifier_near_misses_stay_unsupported(query: str, evidence: str) -> None:
     assert query_support(query, [_hit(evidence)])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "evidence"),
+    [
+        ("What is my favorite artist?", "My favorite song is Yesterday."),
+        ("Who is my favorite artist?", "My favorite album is Abbey Road."),
+        ("Remind me who my favorite artist is.", "My favorite song is Yesterday."),
+    ],
+)
+def test_a_song_or_album_is_not_an_artist(query: str, evidence: str) -> None:
+    assert query_support(query, [_hit(evidence)])["score"] < QUERY_SUPPORT_THRESHOLD

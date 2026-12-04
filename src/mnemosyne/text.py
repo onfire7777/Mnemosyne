@@ -585,7 +585,7 @@ TAXONOMIC_EXPANSIONS: dict[str, tuple[str, ...]] = {
     "parent": ("mother", "father", "mom", "dad"),
     "parents": ("mother", "father", "mom", "dad"),
     # General creative/performer role hypernyms -> hyponyms
-    "artist": ("musician", "singer", "band", "songwriter", "composer", "rapper", "vocalist", "album", "song"),
+    "artist": ("musician", "singer", "band", "songwriter", "composer", "rapper", "vocalist"),
     "artists": ("musicians", "singers", "bands", "songwriters", "composers", "rappers", "vocalists"),
     # Common lexical synonyms & category hypernyms
     "bike": ("bicycle", "cycling", "biking"),
