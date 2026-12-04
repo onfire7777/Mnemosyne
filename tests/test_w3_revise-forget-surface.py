@@ -150,3 +150,32 @@ def test_forget_matching_previews_then_erases_every_restatement(tmp_path, engine
         assert all(engine.get_evidence("t", cid) is None for cid in planted)
         assert engine.get_evidence("t", unrelated) is not None
         assert tools.forget_matching("t", "Lincoln Elementary")["count"] == 0
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+@pytest.mark.parametrize("subject, predicate", [
+    ("user", "residence"), ("User", "Residence"), ("me", "residence"), ("alice", "residence"), ("user", "lives_in"),
+])
+def test_correct_canonicalises_owner_subject_and_reports_replacement(tmp_path, engine_kind, subject, predicate):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine() if engine_kind == "local" else SqliteEngine(tmp_path / "s")
+    with closing(engine):
+        tools = MemoryTools(engine)
+        paris = engine.correct(tenant_id="t", user_id="alice", subject="user", predicate="residence",
+                               object_value="Paris", correction_text="I live in Paris.")
+        result = tools.correct("t", "alice", subject, predicate, "Berlin", "I moved to Berlin.", source_trust_tier=0)
+        assert result["replaced"] is True and result["superseded_ids"] == [paris]
+        active = [row["object"] for row in engine.export_tenant("t")["assertions"] if row["status"] == "active"]
+        assert active == ["Berlin"]
+
+
+def test_correct_tells_the_caller_when_nothing_was_replaced():
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    engine.correct(tenant_id="t", user_id="alice", subject="user", predicate="residence",
+                   object_value="Paris", correction_text="I live in Paris.")
+    result = tools.correct("t", "alice", "user", "location", "Berlin", "I moved to Berlin.", source_trust_tier=0)
+    assert result["replaced"] is False and "supersede" in result["hint"]

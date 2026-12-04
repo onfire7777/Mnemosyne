@@ -3238,6 +3238,21 @@ class MemoryTools:
             target_sink="belief_correction",
         )
         confidence = _require_unit_interval(confidence, field="confidence")
+        from mnemosyne.assertion_semantics import assertion_predicate_key
+
+        # Peers match on exact subject, so spell the owner and existing subjects the way extraction stored them.
+        if subject.strip().casefold() in {"user", "me", "i", "myself", "my", user_id.casefold()}:
+            subject = "user"
+        key = assertion_predicate_key(predicate)[0]
+        peers = [
+            row for row in self.engine.export_tenant(tenant_id).get("assertions", [])
+            if row.get("user_id") == user_id and row.get("branch", "main") == branch
+            and row.get("status") in {"active", "contested"}
+            and str(row.get("subject", "")).casefold() == subject.strip().casefold()
+            and assertion_predicate_key(str(row.get("predicate", "")))[0] == key
+        ]
+        if peers:
+            subject = str(peers[0]["subject"])
         assertion_id = self.engine.correct(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -3248,7 +3263,26 @@ class MemoryTools:
             branch=branch,
             confidence=confidence,
         )
-        return {"id": assertion_id, "branch": branch, "security": decision}
+        peer_ids = {str(row["id"]) for row in peers}
+        superseded_ids = sorted(
+            str(row["id"])
+            for row in (self.engine.export_tenant(tenant_id, peer_ids).get("assertions", []) if peer_ids else [])
+            if row.get("id") in peer_ids and row.get("branch", "main") == branch and row.get("status") == "superseded"
+        )
+        result = {
+            "id": assertion_id,
+            "branch": branch,
+            "security": decision,
+            "subject": subject,
+            "superseded_ids": superseded_ids,
+            "replaced": bool(superseded_ids),
+        }
+        if not superseded_ids:
+            result["hint"] = (
+                "no active value for this subject/predicate was replaced; "
+                "if an older value is still active, call supersede with its id"
+            )
+        return result
 
     def _branches_holding_evidence(self, tenant_id: str, cid: str, first: str) -> list[str]:
         """Every branch of ``tenant_id`` that still holds a live copy of ``cid``.
