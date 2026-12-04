@@ -205,3 +205,29 @@ def test_lowercase_possessive_bridges_and_contractions_do_not():
     forced = tools.search("t", "What's the agency Xorvani works for?", user_id="u", evaluated_at=AT,
                           multi_hop=True)
     assert forced["explain"]["bridge_expansion"]["applied"]
+
+
+@pytest.fixture(params=["local", "sqlite"])
+def engine8(request, tmp_path):
+    policy = OperatingPolicy(top_k=8)
+    value = (SqliteEngine(tmp_path / "db", policy=policy) if request.param == "sqlite"
+             else LocalMemoryEngine(policy=policy))
+    yield value
+    if request.param == "sqlite":
+        value.close()
+
+
+def test_bridge_seeds_from_passages_when_facts_fill_the_top(engine8):
+    engine = engine8
+    source = append(engine, "My sister Rilosmo reports to Minekril at the firm.")
+    for predicate in ("has_family", "has_sister"):
+        assertion(engine, "user", predicate, "Rilosmo", source)
+    hop2 = append(engine, "Minekril moved to Tarsenko last spring.")
+    fillers = ("The manager asked about invoice {n}.", "Plants {n} live longer with sunlight.",
+               "I bought apples at stall {n}.", "Our printer jammed on page {n}.")
+    for number in range(60):
+        append(engine, fillers[number % len(fillers)].format(n=number))
+    result = retrieve(engine, "Where does Rilosmo's manager live now?")
+    ids = [item.id for item in result.hits[:8]]
+    assert source in ids and hop2 in ids
+    assert result.explain["bridge_expansion"]["applied"]

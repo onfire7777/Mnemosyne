@@ -1694,19 +1694,22 @@ def _rerank_seating_bridges(
         return reranker.rerank(query, fused, k=width)
     scored = reranker.rerank(query, fused, k=len(fused))
     by_key = {(hit.kind, hit.id): hit for hit in scored}
-    bridged = {(hit.kind, hit.id) for hits in bridge_after.values() for hit in hits}
     order: list[Hit] = []
+    placed: set[tuple[str, str]] = set()
+
+    def seat(hit: Hit, follower: bool) -> None:
+        key = (hit.kind, hit.id)
+        if key in placed:
+            return
+        placed.add(key)
+        order.append(replace(hit, metadata={**hit.metadata, "rerank_order": "after_bridge_seed"}) if follower else hit)
+        for item in bridge_after.get(key, ()):
+            if (item.kind, item.id) in by_key:
+                seat(by_key[(item.kind, item.id)], True)
+
+    # A bridge hit the reranker already ranks above its seed keeps its place.
     for hit in scored[:width]:
-        if (hit.kind, hit.id) in bridged:
-            continue
-        order.append(hit)
-        order.extend(
-            replace(by_key[key], metadata={**by_key[key].metadata, "rerank_order": "after_bridge_seed"})
-            for key in ((item.kind, item.id) for item in bridge_after.get((hit.kind, hit.id), ()))
-            if key in by_key
-        )
-    placed = {(hit.kind, hit.id) for hit in order}
-    order.extend(hit for hit in scored[:width] if (hit.kind, hit.id) not in placed)
+        seat(hit, False)
     return [replace(hit, score=hit_score) for hit, hit_score in zip(order, (item.score for item in scored))]
 
 
@@ -3242,22 +3245,40 @@ def run_retrieval_pipeline(
 
             query_tokens_p = set(tokenize(query))
             bridges_p: dict[str, tuple[str, Hit]] = {}
-            for seed in fused[:2]:
-                for match in _SALIENT_ENTITY.finditer(seed.text):
-                    entity = _entity_span(match.group())
-                    entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
-                    if entity_tokens and not entity_tokens.issubset(query_tokens_p):
-                        bridges_p.setdefault(entity.casefold(), (entity, seed))
-                    if len(bridges_p) >= 2:
-                        break
-                if len(bridges_p) >= 2:
-                    break
             bridge_filt = (
                 effective_filter
                 if include_operational
                 else {**effective_filter, "_exclude_operational_evidence": True}
             )
-            existing_bridge_ids = {(h.kind, h.id) for h in fused}
+
+            def admissible(hit: Hit) -> bool:
+                return (
+                    hit.tenant_id == tenant_id
+                    and hit.branch == branch
+                    and hit.trust_tier <= max_trust
+                    and hit.sensitivity <= max_sensitivity
+                    and (include_quarantined or not hit.metadata.get("quarantine_reason"))
+                )
+
+            def collect_bridges(seeds: list[Hit]) -> None:
+                for seed in seeds:
+                    for match in _SALIENT_ENTITY.finditer(seed.text):
+                        entity = _entity_span(match.group())
+                        entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
+                        if entity_tokens and not entity_tokens.issubset(query_tokens_p):
+                            bridges_p.setdefault(entity.casefold(), (entity, seed))
+                        if len(bridges_p) >= 2:
+                            return
+
+            collect_bridges(fused[:2])
+            if not bridges_p:
+                # Facts restating the query's own entity can fill the top two: then
+                # seed from the passages that match the question instead.
+                collect_bridges([
+                    hit for hit in ops.lexical_search(query, max(k, 8), {**bridge_filt, "query_mode": "passages"})
+                    if admissible(hit)
+                ][:2])
+            fused_keys = {(h.kind, h.id) for h in fused}
             bridge_added: list[Hit] = []
             use_dense_bridge = not is_hashing_embedding_provider(ops.adapters.embedding)
             for entity, seed in bridges_p.values():
@@ -3275,30 +3296,33 @@ def run_retrieval_pipeline(
                     cand_hits = _relevant_memory_hits(cand_hits, False)
                 filtered_bridge = [
                     hit for hit in cand_hits
-                    if hit.tenant_id == tenant_id
-                    and hit.branch == branch
+                    if admissible(hit)
                     and hit.id != seed.id
-                    and (hit.kind, hit.id) not in existing_bridge_ids
-                    and hit.trust_tier <= max_trust
-                    and hit.sensitivity <= max_sensitivity
-                    and (include_quarantined or not hit.metadata.get("quarantine_reason"))
+                    and (hit.kind, hit.id) not in bridge_after.get((seed.kind, seed.id), ())
                     and (terms.issubset(set(tokenize(hit.text))) or use_dense_bridge)
                 ]
                 if uncovered_for_seed and len(filtered_bridge) > 1:
                     filtered_bridge.sort(
                         key=lambda h: (-len(uncovered_for_seed & set(tokenize(h.text))), -float(h.score or 0.0))
                     )
-                for bh in filtered_bridge[: max(2, k // 2)]:
-                    key_bh = (bh.kind, bh.id)
-                    if key_bh not in existing_bridge_ids:
-                        existing_bridge_ids.add(key_bh)
+                picked = filtered_bridge[: max(2, k // 2)]
+                if picked and (seed.kind, seed.id) not in fused_keys:
+                    # A passage seed the fused list lacks rides in after the top hit.
+                    fused_keys.add((seed.kind, seed.id))
+                    bridge_added.append(seed)
+                    bridge_after.setdefault((fused[0].kind, fused[0].id), []).append(seed)
+                for bh in picked:
+                    # One already fused is seated after its seed too, or the reranker evicts it.
+                    bridge_after.setdefault((seed.kind, seed.id), []).append(bh)
+                    if (bh.kind, bh.id) not in fused_keys:
+                        fused_keys.add((bh.kind, bh.id))
                         bridge_added.append(bh)
-                        bridge_after.setdefault((seed.kind, seed.id), []).append(bh)
             if bridges_p:
+                seated = sum(len(hits) for hits in bridge_after.values())
                 bridge_report = {
-                    "applied": bool(bridge_added),
+                    "applied": bool(seated),
                     "entity_count": len(bridges_p),
-                    "candidate_count": len(bridge_added),
+                    "candidate_count": seated,
                 }
                 if bridge_added:
                     fused = fused + bridge_added
