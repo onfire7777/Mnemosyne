@@ -163,3 +163,24 @@ def test_failing_media_embedder_keeps_the_write_without_a_media_vector(tmp_path)
     assert stored.metadata["media_embedding_status"] == "unavailable"
     assert "raw-media-embedding-indexed" not in stored.capability_tags
     assert engine.retrieve("receipt bike", TENANT)
+
+
+def test_embedded_text_keeps_xmp_description_and_drops_tool_noise_and_reads_srt() -> None:
+    from mnemosyne.media_embedded_text import extract_embedded_text
+
+    xmp = (
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+        'xmp:CreatorTool="Adobe Photoshop"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">'
+        "quarterly roadmap whiteboard</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+    itxt = b"XML:com.adobe.xmp\x00\x00\x00\x00\x00" + xmp.encode()
+    png = _png((b"tEXt", b"Software\x00Adobe ImageReady"), (b"iTXt", itxt))
+    assert extract_embedded_text(png) == ("quarterly roadmap whiteboard", ["xmp"])
+    assert extract_embedded_text(_png((b"tEXt", b"Software\x00Adobe ImageReady"))) == ("", [])
+    doctype = '<!DOCTYPE x [<!ENTITY e "boom">]>' + xmp
+    assert extract_embedded_text(_png((b"iTXt", b"XML:com.adobe.xmp\x00\x00\x00\x00\x00" + doctype.encode()))) == ("", [])
+
+    srt = b"1\n00:00:01,000 --> 00:00:02,500\ndeploy freeze on the fourteenth\n\n2\n00:00:03,000 --> 00:00:04,000\nrollback window\n"
+    assert extract_embedded_text(srt) == ("deploy freeze on the fourteenth\nrollback window", ["subtitle"])
+    assert extract_embedded_text(b"\xef\xbb\xbfWEBVTT\n\n00:00.000 --> 00:01.000\nhello vtt\n")[0] == "hello vtt"
