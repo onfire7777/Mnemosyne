@@ -129,7 +129,11 @@ What differs from the graph:
 
 - **Scores are cosines**, one scale for every question (`explain.passage_graph.score_scale`),
   and the cosine order is final: the other channels only add what they alone found. A caller
-  that filters by score can tell a strong match from the best of a bad lot.
+  that filters by score can tell a strong match from the best of a bad lot. One opt-in
+  exception: a search with `multi_hop: true` runs the lexical entity bridge from the top two
+  passages and seats up to half of k bridged passages right after their seed, labelled
+  `channel: "entity_bridge"` and `metadata.bridged_from`. Each keeps its own cosine (0.0 if it
+  has none), so those few sit out of cosine order. No extra embedding call is made.
 - **A match by meaning is support.** When the best cosine reaches `support_floor` (0.55), search
   does not abstain for want of shared words (`explain.confidence.query_support.semantic`).
 - **A model that does not answer** makes search run as if no index were configured

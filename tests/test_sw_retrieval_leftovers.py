@@ -177,3 +177,56 @@ def test_deep_search_on_a_source_only_store_reaches_hop_two_through_the_bm25_rou
         assert any("Lisbon" in hit.text for hit in result.hits[:5])
     finally:
         engine.close()
+
+
+def test_an_embeddings_only_index_bridges_only_when_multi_hop_is_asked(tmp_path) -> None:
+    pytest.importorskip("numpy")
+    import hashlib
+    import math
+    import re
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.models import Evidence
+    from mnemosyne.passages import PassageGraphIndex, PassageIndexStore
+    from mnemosyne.retrieval import RetrievalAdapters
+
+    class BagEmbedder:  # deterministic bag of words, no network
+        name, model, dims = "test-bag", "bag", 64
+
+        def embed(self, text: str) -> list[float]:
+            vector = [0.0] * self.dims
+            for word in re.findall(r"\w+", text.split("Query:")[-1].lower()):
+                vector[int(hashlib.sha256(word.encode()).hexdigest(), 16) % self.dims] += 1.0
+            norm = math.sqrt(sum(value * value for value in vector)) or 1.0
+            return [value / norm for value in vector]
+
+        def embed_many(self, texts: list[str]) -> list[list[float]]:
+            return [self.embed(text) for text in texts]
+
+    TENANT = "t"
+    index = PassageGraphIndex(store=PassageIndexStore(tmp_path / "dense.sqlite"), extractor="", embedder=BagEmbedder())
+    engine = LocalMemoryEngine(adapters=RetrievalAdapters(passage_graph=index))
+    texts = ["Ilromisa's manager is Vantorel.", "Vantorel moved to Lisbon last spring.",
+             *(f"The cafe on Elm street will live stream jazz night {i}." for i in range(20))]
+    for text in texts:
+        engine.append_evidence(Evidence(tenant_id=TENANT, user_id="u", actor="user", source_type="document",
+                                        content=text, access_policy={"tenant": TENANT}))
+    MemoryTools(engine).index_passages(TENANT)
+    query = "Where does Ilromisa's manager live?"
+
+    plain = engine.retrieve(query, tenant_id=TENANT, filt={"role": "reader"}, record_access=False)
+    scores = [hit.score for hit in plain.hits]
+    assert plain.explain["passage_graph"]["score_scale"] == "cosine" and "bridge_expansion" not in plain.explain
+    assert scores == sorted(scores, reverse=True)
+    assert not any("Lisbon" in hit.text for hit in plain.hits)
+
+    bridged = engine.retrieve(query, tenant_id=TENANT, filt={"role": "reader", "multi_hop": True}, record_access=False)
+    assert bridged.explain["bridge_expansion"]["applied"]
+    hop2 = next(hit for hit in bridged.hits if "Lisbon" in hit.text)
+    # Seated right after its seed, inside k, labelled, with its own (low) cosine; the others keep cosine order.
+    seed_at = next(i for i, hit in enumerate(bridged.hits) if hit.id == hop2.metadata["bridged_from"])
+    assert bridged.hits[seed_at + 1] is hop2 and hop2.channel == "entity_bridge"
+    assert 0.0 <= hop2.score < bridged.hits[seed_at].score
+    rest = [hit.score for hit in bridged.hits if hit is not hop2]
+    assert rest == sorted(rest, reverse=True)

@@ -4041,6 +4041,51 @@ def run_retrieval_pipeline(
                 }
                 if bridge_added:
                     fused = fused + bridge_added
+    if cosine_ranked and window is None and k > 1 and fused and effective_filter.get("multi_hop") is True:
+        # Opt-in only: the embeddings-only cosine order stays final. The lexical entity bridge
+        # (no extra embedding call) seats a few hits right after their seed, labelled
+        # entity_bridge; one found only by the bridge scores 0.0, as it has no cosine.
+        query_tokens_e = set(tokenize(query))
+        bridges_e: dict[str, tuple[str, Hit]] = {}
+        for seed in fused[:2]:
+            for entity in _bridge_entities(seed.text):
+                entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
+                if entity_tokens and not entity_tokens.issubset(query_tokens_e):
+                    bridges_e.setdefault(entity.casefold(), (entity, seed))
+        bridge_filt_e = effective_filter if include_operational else {**effective_filter, "_exclude_operational_evidence": True}
+        taken = {(h.kind, h.id) for h in fused[:2]}
+        in_fused = {(h.kind, h.id): h for h in fused}
+        for entity, seed in list(bridges_e.values())[:2]:
+            terms = set(tokenize(entity))
+            found = _relevant_memory_hits(
+                ops.lexical_search(entity, max(k, 8), {**bridge_filt_e, "query_mode": "passages"}), include_operational
+            )
+            for bh in [
+                hit for hit in found
+                if hit.tenant_id == tenant_id and hit.branch == branch
+                and hit.trust_tier <= max_trust and hit.sensitivity <= max_sensitivity
+                and (include_quarantined or not hit.metadata.get("quarantine_reason"))
+                and (hit.kind, hit.id) not in taken and terms.issubset(set(tokenize(hit.text)))
+            ][: max(1, k // 4)]:
+                if sum(map(len, bridge_after.values())) >= max(1, k // 2):
+                    break
+                taken.add((bh.kind, bh.id))
+                # One the cosine ranking already holds keeps its cosine; it only moves up.
+                known = in_fused.get((bh.kind, bh.id))
+                bridge_after.setdefault((seed.kind, seed.id), []).append(replace(
+                    known or bh, score=known.score if known else 0.0, channel="entity_bridge",
+                    metadata={**(known or bh).metadata, "bridged_from": seed.id},
+                ))
+        seated_e = [bh for hits in bridge_after.values() for bh in hits]
+        if bridges_e:
+            bridge_report = {"applied": bool(seated_e), "entity_count": len(bridges_e), "candidate_count": len(seated_e)}
+        if seated_e:
+            seated_keys = {(bh.kind, bh.id) for bh in seated_e}
+            fused = [
+                item
+                for hit in fused if (hit.kind, hit.id) not in seated_keys
+                for item in (hit, *bridge_after.get((hit.kind, hit.id), ()))
+            ]
     # Passage and graph-ranked search keep their relevance order: the local hashing
     # reranker and MMR would re-sort it by surface tokens.
     relevance_order = passage_mode or semantic or window is not None or source_ranked is not None
