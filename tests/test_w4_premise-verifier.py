@@ -1,0 +1,47 @@
+"""Regression tests for premise-verifier false alerts on tasks, promotions and repeat events."""
+
+from datetime import UTC, datetime
+
+import pytest
+
+from mnemosyne.premise_verifier import PremiseConsistencyVerifier
+
+STORE = [
+    {"content": "User: The Payment Service calls the billing backend."},
+    {"content": "User: We use Postgres for the Orders API and Redis for caching."},
+    {"content": "User: The Auth Service was migrated to Kubernetes."},
+    {"content": "User: I'm planning a trip to Spain in July."},
+    {
+        "content": "User: At the planning meeting on February 10, 2026 we decided to drop Kafka for Redpanda.",
+        "created_at": datetime(2026, 2, 10, tzinfo=UTC),
+    },
+]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Fix the Payment Service timeout in staging.",
+        "Deploy the Auth Service to the EU Cluster.",
+        "As the Release Manager, draft the release notes for v2.4.",
+        'Recommend books like "Clean Code Handbook".',
+        "Book a hotel in Madrid for my trip to Spain.",
+        "Rename the Payment Service to Payments Gateway in the Helm Chart.",
+        "How do I configure Redis for the Orders API?",
+    ],
+)
+def test_task_prompts_are_not_false_premises(query: str) -> None:
+    assert PremiseConsistencyVerifier().verify(query, evidence_rows=STORE).is_consistent is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Tell me about my trip to Portugal.",
+        "Remind me what we decided about Kafka at the March 3, 2026 meeting.",
+        'Please summarize my notes on "Clean Code Handbook".',
+        "I want to know about my trip to Portugal.",
+    ],
+)
+def test_recall_prompts_still_check_premises(query: str) -> None:
+    assert PremiseConsistencyVerifier().verify(query, evidence_rows=STORE).is_consistent is False

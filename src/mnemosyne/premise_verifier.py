@@ -106,6 +106,21 @@ _UNQUOTED_LEAD_VERB_SKIP = frozenset(
         "list", "recall", "remember", "summarize", "tell", "verify",
     }
 )
+_RECALL_LEAD_VERBS = _UNQUOTED_LEAD_VERB_SKIP | {
+    "remind", "show", "find", "give", "name", "identify", "count", "confirm", "say",
+}
+_SEGMENT_SPLIT = frozenset({"and", "or", "for", "to"})
+
+
+def _is_instruction(query: str) -> bool:
+    # Presupposition checks apply to questions and recall requests, not to tasks that introduce new artifacts.
+    if "?" in query:
+        return False
+    words = [w.lower() for w in re.findall(r"[A-Za-z']+", query)]
+    if words[:1] == ["please"]:
+        words = words[1:]
+    return bool(words) and words[0] not in (_SENTENCE_LEAD_CAP_SKIP | _RECALL_LEAD_VERBS | {"am"})
+
 _TEMPORAL_MODIFIER_PREFIXES = frozenset(
     {"last", "next", "this", "every", "each", "past", "previous", "following", "coming"}
 )
@@ -626,6 +641,13 @@ class PremiseConsistencyVerifier:
         evaluated_at: datetime | None = None,
     ) -> PremiseVerificationResult:
         """Deconstruct and verify query premises, returning structured mismatches and clean abstention."""
+        if _is_instruction(query):
+            return PremiseVerificationResult(
+                is_consistent=True,
+                abstention_recommended=False,
+                mismatches=(),
+                clean_abstention_text=None,
+            )
         mismatches: list[PremiseMismatch] = []
         at = _utc(evaluated_at)
         if at is not None:
@@ -1353,10 +1375,10 @@ class PremiseConsistencyVerifier:
             # Coordinated proper entities ("Sarah and David", "Bank of America and Chase",
             # "Alice and the Queen of Hearts") must not be treated as a single contiguous
             # title when each coordinated segment has capitalized content grounded separately.
-            if any(t.lower() in {"and", "or"} for t in tokens):
+            if any(t.lower() in _SEGMENT_SPLIT for t in tokens):
                 segments: list[list[str]] = [[]]
                 for tok in tokens:
-                    if tok.lower() in {"and", "or"}:
+                    if tok.lower() in _SEGMENT_SPLIT:
                         if segments[-1]:
                             segments.append([])
                     else:
