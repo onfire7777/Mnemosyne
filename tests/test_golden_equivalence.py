@@ -127,6 +127,13 @@ single-value rows ("Later N") now revise the earlier multi-value rows, and three
 stated in one row at one moment are contested instead of resolved by processing order. Hit order
 and query-support scores moved with those facts; no abstention changed.
 
+On mem/integration (sweep merge) growth and conflicts were re-dumped once more (thin/full and a
+repeated run identical) for the union of both refreshes above plus sw/session-digests, whose
+extractive summarizer keeps up to three verbatim sentences, so gist text and the gist evidence
+ids that the summary-derived-gist links point at move, and sw/perf-leftovers, which indexes the
+parts of snake_case predicates. Active facts, statuses and every non-gist open relation equal the
+sw/reader-providers dumps; no abstention and no query's top hit text changed.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
