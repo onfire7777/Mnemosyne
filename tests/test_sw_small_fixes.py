@@ -78,3 +78,37 @@ def test_history_query_returns_memory_echo_while_ordinary_queries_skip_it(tmp_pa
     assert restatement not in ordinary
     history, _ = _ask(runtime, "s3", "Noted.", query="What did you tell me about my dentist appointment?")
     assert restatement in history
+
+
+@pytest.mark.parametrize(("text", "effect"), [
+    ("docker compose up -d postgres", None), ("npm test", None), ("npm run build", None),
+    ("git push origin main", "posts"), ("curl -X POST https://example.test/hook", "posts"),
+    ("rm -rf dist", "deletes"), ("npm install left-pad", "installs"), ("pip install requests", "installs"),
+    ("send the report", "sends"), ("drop the table", "deletes"),
+])
+def test_effect_words_skip_everyday_dev_commands_but_flag_real_effects(text, effect):
+    from mnemosyne.skills import effects_of
+
+    assert effects_of([{"content": text}], []) == ([effect] if effect else [])
+
+
+def test_reimported_skill_keeps_approval_when_an_effect_stops_matching(tmp_path, monkeypatch):
+    from mnemosyne import skills as sk
+
+    store = sk.SkillStore(str(tmp_path / "skills.sqlite"))
+    page = tmp_path / "release.md"
+    page.write_bytes(b"---\nname: release\n---\nPush the tag, then npm test against postgres.\n")
+    # Stored under the old, looser keywords: 'npm ' counted as installing.
+    monkeypatch.setitem(sk.EFFECT_WORDS, "installs", r"\b(install|uninstall|pip |npm |winget|choco)\w*")
+    first = store.import_skill(str(page), "m")
+    monkeypatch.undo()
+    assert first["effects"] == ["posts", "installs"]
+    store.approve_effects(first["skill_id"], first["revision"])
+    page.write_bytes(page.read_bytes() + b"Tag the release.\n")
+    again = store.import_skill(str(page), "m")
+    status = store.status(again["skill_id"], again["revision"])
+    assert again["effects"] == ["posts"] and status["approved"] is True and status["needs_approval"] is False
+    page.write_bytes(page.read_bytes() + b"Then drop the old database.\n")
+    grown = store.import_skill(str(page), "m")
+    status = store.status(grown["skill_id"], grown["revision"])
+    assert "deletes" in grown["effects"] and status["approved"] is False and status["needs_approval"] is True
