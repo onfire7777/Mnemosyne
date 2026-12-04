@@ -1136,8 +1136,8 @@ def test_stored_hit_vectors_gate_redacted_private_hits_to_hashing_space(
     private_no_privacy_meta.metadata = {}
 
     def row(hit: Hit, literal: str, partition: str) -> tuple[Any, ...]:
-        # (cid, embedding::text, sensitivity, access_policy, embedding_partition)
-        return (bytes.fromhex(hit.id), literal, 2, {}, partition)
+        # (cid, embedding::text, sensitivity, access_policy, embedding_partition, embedding_space stamp)
+        return (bytes.fromhex(hit.id), literal, 2, {}, partition, None)
 
     conn = _StoredVectorFakeConnection(
         "stored-vec",

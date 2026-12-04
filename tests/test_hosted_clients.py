@@ -148,7 +148,7 @@ def test_hosted_clients_share_only_their_linked_owner(tmp_path, installation):
                     "memory:read",
                     "memory:write",
                 ]
-                assert set(capture.input_schema["properties"]) == {"actor", "content"}
+                assert set(capture.input_schema["properties"]) == {"actor", "content", "mentioned_at"}  # sw/event-time
                 stored = await writer.call_tool(
                     "capture",
                     {

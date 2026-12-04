@@ -140,7 +140,8 @@ def test_this_project_memory_citing_missing_file_is_flagged(kind, tmp_path):
     stale = next(t for t in texts if "session.py" in t)
     fresh = next(t for t in texts if "tokens.py" in t)
     assert flags[stale] == ["src/auth/session.py"] and flags[fresh] is None
-    assert texts.index(fresh) < texts.index(stale)
+    # No order assertion: a missing path only flags the row (and mildly demotes it in the composer),
+    # and since snake_case identifiers index their parts "refresh_session" also matches "session".
     assert not flags[next(t for t in texts if "cleanup.py" in t)]  # another project's paths are never checked
     assert "not found in workspace: src/auth/session.py" in result["compiled_context"]["text"]
     for where in (None, "/hosted/client/repo"):

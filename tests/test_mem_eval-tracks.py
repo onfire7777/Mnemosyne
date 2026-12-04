@@ -98,8 +98,9 @@ def test_plain_language_restatement_is_served_above_and_labels_the_earlier(backe
     ids = [h["id"] for h in hits]
     assert ids.index(new) < ids.index(old)
     stale = hits[ids.index(old)]
-    assert stale["metadata"]["earlier_statement_of"] == [new]
-    assert hits[ids.index(new)]["metadata"]["later_statement_of"] == [old]
+    # The fact formed from the restatement can rank too (snake_case predicates index their parts).
+    assert new in stale["metadata"]["earlier_statement_of"]
+    assert old in hits[ids.index(new)]["metadata"]["later_statement_of"]
     assert "earlier_statement_of=" in annotate_hit_temporal_epistemic(stale)["supersession_note"]
     # A history question keeps the stored order and adds no tags.
     past = tools.search("t", "Who was my manager before?", user_id="u", lean=True, evaluated_at=at)["hits"]

@@ -211,7 +211,9 @@ def test_custom_provider_routes_are_not_replaced(engine, monkeypatch, provider):
     assert "source_only_local_fallback" not in retrieve(engine).explain
 
 
-@pytest.mark.parametrize("kwargs", [{"deep": True}, {"filt": {"as_of": datetime.fromisoformat(AT)}}])
+# Deep reads on a source-only store now take the scoped BM25 route by design
+# (docs/retrieval-reliability.md; tests/test_sw_retrieval_leftovers.py); as-of reads keep theirs.
+@pytest.mark.parametrize("kwargs", [{"filt": {"as_of": datetime.fromisoformat(AT)}}])
 def test_deep_and_historical_search_keep_existing_routes(engine, monkeypatch, kwargs):
     append(engine, "Quasar observatory notes")
     forbid_passage_scan(monkeypatch, engine)

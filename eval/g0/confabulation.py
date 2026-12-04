@@ -71,7 +71,9 @@ def run_confabulation_eval() -> dict[str, Any]:
                     actor="system",
                     source_type="chat",
                     source_identity=f"g0:raw:{case['id']}",
-                    content=f"Raw backing source for {case['id']}.",
+                    # Not the snake_case case id: its parts are query words, which would make
+                    # this unrelated backing row lexical support for the question.
+                    content=f"Raw backing source for case {index}.",
                     trust_tier=2,
                     access_policy={"tenant": tenant},
                 )

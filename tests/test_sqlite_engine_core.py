@@ -164,7 +164,8 @@ def test_ensure_statements_are_idempotent_strings():
     assert isinstance(ENSURE_STATEMENTS, list)
     assert all(isinstance(stmt, str) for stmt in ENSURE_STATEMENTS)
     for stmt in ENSURE_STATEMENTS:
-        assert "IF NOT EXISTS" in stmt, stmt
+        # A replaced index is dropped first, idempotently (DROP ... IF EXISTS).
+        assert "IF NOT EXISTS" in stmt or (stmt.startswith("DROP ") and " IF EXISTS " in stmt), stmt
 
 
 def test_schema_creates_all_collections_and_is_idempotent(tmp_path: Path):

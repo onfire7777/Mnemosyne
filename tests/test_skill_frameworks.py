@@ -446,9 +446,9 @@ def test_burnskill_nodes_are_recalled_and_forgotten(tmp_path, monkeypatch):
                 break
             time.sleep(0.05)
         tools.skill_search("")  # the next skill call puts the finished BurnSkill into memory
-        assert "done column" in json.dumps(tools.search("t", "read the done column")["hits"])
+        assert "done column" in json.dumps(tools.search("t", "read the done column", user_id="u")["hits"])
         tools.skill_forget(skill_id)
-        assert "done column" not in json.dumps(tools.search("t", "read the done column")["hits"])
+        assert "done column" not in json.dumps(tools.search("t", "read the done column", user_id="u")["hits"])
 
 
 def test_burnskill_round_trip(store, tmp_path):
@@ -672,9 +672,9 @@ def test_a_book_is_in_memory_before_its_framework(tmp_path, monkeypatch):
         tools = server.tools
         book = tools.framework_import(str(_epub(tmp_path / "Weekly Book.epub")), tenant_id="t", user_id="u")
         assert book["status"] == "converting"
-        assert "done column" in json.dumps(tools.search("t", "read the done column")["hits"])  # recalled already
+        assert "done column" in json.dumps(tools.search("t", "read the done column", user_id="u")["hits"])  # recalled already
         tools.skill_forget(book["skill_id"])
-        assert "done column" not in json.dumps(tools.search("t", "read the done column")["hits"])
+        assert "done column" not in json.dumps(tools.search("t", "read the done column", user_id="u")["hits"])
 
 
 def test_the_map_chapters_cover_every_unit_once():

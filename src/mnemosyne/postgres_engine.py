@@ -311,7 +311,7 @@ def _check_schema_version(conn: Any) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass('mnemosyne_meta') IS NOT NULL")
             stored = None
-            if cur.fetchone()[0]:
+            if (cur.fetchone() or (False,))[0]:
                 cur.execute("SELECT value FROM mnemosyne_meta WHERE key = 'schema_version'")
                 row = cur.fetchone()
                 stored = None if row is None else str(row[0])
