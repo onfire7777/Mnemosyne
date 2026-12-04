@@ -149,3 +149,31 @@ def test_the_window_is_centred_on_the_multi_granularity_best_round() -> None:
     # Without the receipt the term-overlap window stays as before.
     plain = _trim_hit_window(replace(hit, metadata={}), query, max_tokens=300)
     assert "Priya" not in plain.text
+
+
+# --- graph-multihop:3: deep_search on a source-only store takes the scoped BM25 route and its bridge.
+
+
+def _source_only_chain_store():
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    when = datetime(2026, 1, 1, tzinfo=UTC)
+    for text in ["Ilromisa reports to Vantorel.", "Vantorel moved to Lisbon last spring.",
+                 *(f"The {w} note number {i} mentions the river and the lamp." for i, w in
+                   enumerate(["apple", "stone", "cloud", "paper", "train", "garden"] * 20))]:
+        engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="doc",
+                                        content=text, created_at=when))
+    return engine
+
+
+def test_deep_search_on_a_source_only_store_reaches_hop_two_through_the_bm25_route() -> None:
+    engine = _source_only_chain_store()
+    try:
+        result = engine.retrieve("Where does Ilromisa's manager live now?", "t", deep=True, record_access=False)
+        assert result.explain["source_only_local_fallback"]
+        assert result.explain["bridge_expansion"]["applied"]
+        assert any("Lisbon" in hit.text for hit in result.hits[:5])
+    finally:
+        engine.close()

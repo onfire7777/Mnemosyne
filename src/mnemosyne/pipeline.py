@@ -3305,8 +3305,9 @@ def run_retrieval_pipeline(
     # "What did I ask you yesterday?": a question that names a time span is answered from the
     # authorized passages made inside it. Ordinary default search can use the
     # local lexical passage route without a graph/provider. Explicit deep/as_of
-    # reads retain their historical semantics; existing passage/graph routes
-    # continue to support their time-window questions.
+    # reads name no time window (deep still takes the source-only BM25 route and
+    # its entity bridge below); existing passage/graph routes continue to support
+    # their time-window questions.
     window = (
         query_time_window(query, retrieval_instant, query_timezone=effective_filter.get("query_timezone"))
         if (passage_graph is not None or passage_mode or (query_mode is None and not deep))
@@ -3731,7 +3732,7 @@ def run_retrieval_pipeline(
             )
         )
     if (
-        window is None and query_mode is None and not deep and not effective_filter.get("as_of")
+        window is None and query_mode is None and not effective_filter.get("as_of")
         and passage_graph is None
         and (_source_only_local_routes(ops.adapters, ranked_routes) or empty_local_passage_probe)
     ):
