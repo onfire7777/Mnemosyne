@@ -9574,6 +9574,16 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     "DELETE FROM mental_models WHERE tenant_id = %s AND branch = %s",
                     (db_tenant_id, branch),
                 )
+                self._ensure_observations_schema(cur)
+                self._ensure_knowledge_pages_schema(cur)
+                cur.execute(
+                    "DELETE FROM observations WHERE tenant_id = %s AND branch = %s",
+                    (db_tenant_id, branch),
+                )
+                cur.execute(
+                    "DELETE FROM knowledge_pages WHERE tenant_id = %s AND branch = %s",
+                    (db_tenant_id, branch),
+                )
                 cur.execute(
                     "DELETE FROM assertions WHERE tenant_id = %s AND branch = %s",
                     (db_tenant_id, branch),

@@ -7688,8 +7688,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
     def discard(self, branch: str, tenant_id: str | None = None) -> None:
         """Delete a branch and its rows, tenant-scoped.
 
-        Guards ``main`` (``ValueError``). Deletes relations → assertions →
-        evidence (child rows before the registry row, since foreign_keys=ON),
+        Guards ``main`` (``ValueError``). Deletes relations → mental models,
+        observations, knowledge pages, documents → assertions → evidence (child rows before the registry row, since foreign_keys=ON),
         then prunes justifications whose ``assertion_id``/``dependency_ids`` and
         contradictions whose ``a``/``b`` reference assertion ids orphaned by the
         discard (present on no surviving branch), mirroring Local's discard body,
@@ -7719,6 +7719,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 conn.execute(
                     "DELETE FROM mental_models WHERE tenant_id = ? AND branch = ?",
+                    (tenant_id, branch),
+                )
+                conn.execute(
+                    "DELETE FROM observations WHERE tenant_id = ? AND branch = ?",
+                    (tenant_id, branch),
+                )
+                conn.execute(
+                    "DELETE FROM knowledge_pages WHERE tenant_id = ? AND branch = ?",
                     (tenant_id, branch),
                 )
                 conn.execute(

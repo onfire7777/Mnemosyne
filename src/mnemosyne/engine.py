@@ -7935,6 +7935,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if key[2] == branch and (tenant_id is None or key[1] == tenant_id):
                 del self._item_embeddings[key]
 
+    def _discard_branch_derived(self, branch: str, tenant_id: str | None) -> None:
+        # Observation and knowledge-page keys are (tenant_id, id, branch).
+        for name in ("observations", "knowledge_pages"):
+            setattr(self, name, {
+                key: row
+                for key, row in getattr(self, name).items()
+                if key[2] != branch or (tenant_id is not None and key[0] != tenant_id)
+            })
+
     def discard(self, branch: str, tenant_id: str | None = None) -> None:
         if branch == "main":
             raise ValueError("main branch cannot be discarded")
@@ -7954,6 +7963,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     if key[1] != branch
                     or (tenant_id is not None and key[0] != tenant_id)
                 }
+                self._discard_branch_derived(branch, tenant_id)
                 self._persist()
             return None
         with self._lock:
@@ -7975,6 +7985,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 for key, row in self.document_records.items()
                 if key[1] != branch or (tenant_id is not None and key[0] != tenant_id)
             }
+            self._discard_branch_derived(branch, tenant_id)
             # Removing the branch's keys leaves every other item in its place - the same
             # contents and order as rebuilding the dicts without them.
             for store in (self.evidence, self.assertions, self.relations):

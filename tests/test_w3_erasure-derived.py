@@ -147,3 +147,19 @@ def test_mcp_forget_reads_only_the_erased_cid_across_branches(engine, monkeypatc
     result = tools.forget(tenant_id=TENANT, cid=cid, role="operator", source_trust_tier=0)
     assert result["erased"] is True and set(result["branches_erased"]) == {"main", "side"}
     assert calls and all(ids == {cid} for ids in calls)
+
+
+def test_discard_removes_branch_observations_and_pages(engine):
+    engine.branch("exp", tenant_id=TENANT)
+    cid = engine.append_evidence(Evidence(TENANT, "alice", "user", "chat", "Scratch note.", trust_tier=1), branch="exp")
+    engine.observation_upsert(Observation(
+        tenant_id=TENANT, user_id="alice", subject="s", topic="t", content="Scratch.",
+        source_evidence_cids=[cid], branch="exp",
+    ), branch="exp")
+    engine.knowledge_page_create(KnowledgePage(
+        tenant_id=TENANT, user_id="alice", path="scratch/page", title="Scratch",
+        content_markdown="Scratch.", source_evidence_cids=[cid], branch="exp",
+    ), branch="exp")
+    engine.discard("exp", tenant_id=TENANT)
+    assert engine.observation_list(TENANT, branch="exp", status="all") == []
+    assert engine.knowledge_page_list(TENANT, branch="exp", status="all") == []
