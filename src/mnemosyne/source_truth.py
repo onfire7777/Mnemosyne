@@ -5,16 +5,18 @@ from __future__ import annotations
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from mnemosyne.models import Assertion, Evidence, parse_dt
+from mnemosyne.privacy import ErasureMode
 from mnemosyne.security import TrustTier
 
 SOURCE_TRUTH_FENCE = "mnemosyne-assertion"
 SOURCE_TRUTH_SOURCE_TYPE = "markdown_git"
 SOURCE_TRUTH_CAPABILITY_TAG = "human-source-truth"
+_LIVE_STATUSES = {"active", "contested"}
 
 
 @dataclass(slots=True)
@@ -54,6 +56,9 @@ class SourceSyncResult:
     evidence_cids: list[str] = field(default_factory=list)
     assertion_ids: list[str] = field(default_factory=list)
     blocks: list[dict[str, Any]] = field(default_factory=list)
+    retired_assertion_ids: list[str] = field(default_factory=list)
+    superseded_assertion_ids: list[str] = field(default_factory=list)
+    would_retire: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +72,9 @@ class SourceSyncResult:
             "evidence_cids": self.evidence_cids,
             "assertion_ids": self.assertion_ids,
             "blocks": self.blocks,
+            "retired_assertion_ids": self.retired_assertion_ids,
+            "superseded_assertion_ids": self.superseded_assertion_ids,
+            "would_retire": self.would_retire,
         }
 
 
@@ -111,7 +119,11 @@ def apply_markdown_git_source(
         discovered=len(blocks),
         applied=0,
     )
+    prior = _prior_source_blocks(engine, tenant_id=tenant_id, user_id=user_id, branch=branch, root=str(source_root))
+    changed: set[tuple[str, str]] = set()
+    current_cids: set[str] = set()
     for block in blocks:
+        key = (block.relative_path, block.block_id)
         source_identity = block.source_identity(git_sha)
         row = {
             "id": block.block_id,
@@ -126,6 +138,7 @@ def apply_markdown_git_source(
         if not apply:
             result.blocks.append(row)
             continue
+        changed.add(key)
         content = _evidence_content(source_identity, block)
         cid = engine.append_evidence(
             Evidence(
@@ -144,6 +157,7 @@ def apply_markdown_git_source(
                         "end_line": block.end_line,
                         "git_sha": git_sha,
                         "git_branch": git_branch,
+                        "root": str(source_root),
                     },
                 },
                 trust_tier=source_trust_tier,
@@ -169,12 +183,87 @@ def apply_markdown_git_source(
         )
         if block.valid_from is not None:
             assertion.valid_from = block.valid_from
+        previous = prior.get(key, {}).get("assertions", [])
+        if (
+            len(previous) == 1
+            and (previous[0]["subject"], previous[0]["predicate"]) == (block.subject, block.predicate)
+            and previous[0]["object"] != block.object_value
+            and set(previous[0].get("source_evidence_cids") or []) <= prior[key]["cids"]
+        ):
+            # An in-place edit of a block supersedes its old value (bitemporal), even for
+            # multi-valued predicates, the same way MCP supersede does.
+            assertion.calibration = {"replaces_assertion_id": previous[0]["id"]}
+            previous_at = parse_dt(previous[0].get("valid_from"))
+            if previous_at is not None and assertion.valid_from <= previous_at:
+                assertion.valid_from = previous_at + timedelta(microseconds=1)
+            result.superseded_assertion_ids.append(previous[0]["id"])
         assertion_id = engine.upsert_assertion(assertion, branch=branch)
+        current_cids.add(cid)
         result.applied += 1
         result.evidence_cids.append(cid)
         result.assertion_ids.append(assertion_id)
         result.blocks.append({**row, "cid": cid, "assertion_id": assertion_id})
+    seen = {(block.relative_path, block.block_id) for block in blocks}
+    if not apply:
+        result.would_retire = [
+            {"path": path, "id": block_id, "assertion_ids": [item["id"] for item in entry["assertions"]]}
+            for (path, block_id), entry in sorted(prior.items())
+            if (path, block_id) not in seen and entry["assertions"]
+        ]
+        return result
+    # Upsert first, retire second: a fact also backed by other evidence (chat, or the same
+    # block under a shifted auto id) keeps that support through tombstone recompute.
+    candidates = {item["id"] for key, entry in prior.items() if key in changed or key not in seen for item in entry["assertions"]}
+    live_cids = {
+        cid for item in _branch_assertions(engine, tenant_id, candidates, branch)
+        if item.get("status") in _LIVE_STATUSES for cid in item.get("source_evidence_cids") or []
+    }
+    for key, entry in sorted(prior.items()):
+        if key in seen and key not in changed:
+            continue
+        for cid in sorted((entry["cids"] & live_cids) - current_cids):
+            engine.forget(tenant_id, cid, branch=branch, erasure_mode=ErasureMode.TOMBSTONE_RECOMPUTE)
+    result.retired_assertion_ids = sorted(
+        item["id"] for item in _branch_assertions(engine, tenant_id, candidates, branch)
+        if item.get("status") not in _LIVE_STATUSES and item["id"] not in result.superseded_assertion_ids
+    )
     return result
+
+
+def _branch_assertions(engine: Any, tenant_id: str, ids: set[str], branch: str) -> list[dict[str, Any]]:
+    if not ids:
+        return []
+    rows = engine.export_tenant(tenant_id, ids).get("assertions", [])
+    return [row for row in rows if row.get("branch", "main") == branch]
+
+
+def _prior_source_blocks(
+    engine: Any, *, tenant_id: str, user_id: str, branch: str, root: str
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Evidence cids and live assertions from blocks this root synced before, keyed by (path, block id)."""
+    exported = engine.export_tenant(tenant_id)
+    cids_by_key: dict[tuple[str, str], set[str]] = {}
+    for row in exported.get("evidence", []):
+        meta = (row.get("metadata") or {}).get("source_truth")
+        if (
+            row.get("source_type") != SOURCE_TRUTH_SOURCE_TYPE
+            or row.get("erased")
+            or row.get("branch", "main") != branch
+            or row.get("user_id") != user_id
+            or not isinstance(meta, dict)
+            # Legacy rows without a root can't be told apart from another root's, so they are never retired.
+            or meta.get("root") != root
+        ):
+            continue
+        cids_by_key.setdefault((str(meta.get("path")), str(meta.get("block_id"))), set()).add(row["cid"])
+    live = [
+        row for row in exported.get("assertions", [])
+        if row.get("branch", "main") == branch and row.get("status") in _LIVE_STATUSES
+    ]
+    return {
+        key: {"cids": cids, "assertions": [row for row in live if cids & set(row.get("source_evidence_cids") or [])]}
+        for key, cids in cids_by_key.items()
+    }
 
 
 def _parse_file(root: Path, path: Path) -> list[SourceTruthBlock]:
