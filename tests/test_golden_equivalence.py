@@ -90,6 +90,10 @@ records its prediction as ``lifecycle.utility`` (it used to overwrite salience, 
 per pass). Only those two fields and the audit ids that hash them moved; thin/full and repeated
 runs agreed, and no hit, standing multiplier, abstention or active fact changed.
 
+On mem/integration both were re-dumped once more (thin/full and repeated runs identical) for the
+union of the merged batches: the three refreshes above plus calibrated abstained confidence,
+query support on untrimmed hit text, echo exclusion and identical-projection collapse.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
