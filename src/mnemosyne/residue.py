@@ -15,11 +15,14 @@ import sqlite3
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne._engine_custody import erased_metadata, observation_lost_custody
+from mnemosyne.assertion_semantics import assertion_predicate_key, assertions_conflict, assertions_same_value
+from mnemosyne.episodic_facts import _STATE_ADVERB_TAIL
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observations import compute_independent_source_count
@@ -27,12 +30,16 @@ from mnemosyne.passages import passage_sidecar_files, purge_passage_sidecars
 from mnemosyne.pipeline import is_low_information_turn
 from mnemosyne.project_observations import _named_subject
 from mnemosyne.retrieval import is_retired_summary_metadata
+from mnemosyne.security import revision_rank
 from mnemosyne.sqlite_schema import configure_connection, json_text
 
 CATEGORIES = (
     "host_generated_turns",  # wholly marked-up user turns stored as the user's words: tagged as observe_turn tags them
     "phatic_turns",  # "ok thanks" turns with no memory_role: tagged phatic so consolidation skips them
-    "derived_from_ineligible",  # active assertions / observations resting only on host-generated or phatic turns
+    # active assertions, relations, observations, preferences and profile entries resting only on such turns
+    "derived_from_ineligible",
+    # active pairs the current write would not leave both current ("use Vim" beside "not_use Vim anymore"): superseded
+    "stale_active_facts",
     "observation_source_counts",  # active observations whose stored independent_source_count the current rule changes
     "erased_rows",  # tombstoned evidence that still holds text, a vector or free-text metadata: run through forget() again
     "unscrubbed_erasures",  # beliefs, edges, preferences a past forget retracted but left their text in
@@ -76,8 +83,14 @@ def _run(
     files: dict[str, int] = {}
     samples: dict[str, list[str]] = {}
     kind = type(engine).__name__
+    # Standing profile entries live in runtime state, not the engine; withdrawn ones are saved once.
+    model = runtime_state.load_user_model() if runtime_state is not None else None
+    profile_changed = False
     for tenant_id in _tenants(engine, kind):  # first: the erasure categories and compaction run after it
-        _repair(engine, tenant_id, counts, samples, apply)
+        ineligible = _repair(engine, tenant_id, counts, samples, apply)
+        profile_changed |= _withdraw_standing(engine, tenant_id, ineligible, model, counts, samples, apply)
+    if profile_changed:
+        runtime_state.save_user_model(model)
     if kind == "SqliteEngine":
         _sqlite(engine, counts, files, apply, skip_compaction)
     elif kind == "PostgresEngine":
@@ -125,8 +138,23 @@ def _scan(engine: Any, tenant_id: str, branch: str, collection: str) -> Iterable
         yield from (row for row in batch if row.get("branch", "main") == branch)
 
 
-def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[str, list[str]], apply: bool) -> None:
-    """Classify turns, withdraw what rests only on them, recount observations; engine APIs only, so every engine agrees."""
+def _live_relation(row: dict[str, Any], now: datetime) -> bool:
+    ends = (row.get("valid_to"), (row.get("access_policy") or {}).get("expires_at"))
+    return all(parse_dt(end) is None or parse_dt(end) > now for end in ends)
+
+
+def _sample(category: str, ids: list[str], counts: dict[str, int], samples: dict[str, list[str]]) -> None:
+    counts[category] += len(ids)
+    if ids:  # ids only, never text: the owner inspects a sample before --apply
+        samples.setdefault(category, []).extend(ids[:5 - len(samples.get(category, []))])
+
+
+def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[str, list[str]], apply: bool) -> set[str]:
+    """Classify turns, withdraw what rests only on them, recount observations; engine APIs only, so every engine agrees.
+
+    Returns the tenant's ineligible turn cids, every branch, for the tenant-wide preferences and profile.
+    """
+    tenant_ineligible: set[str] = set()
     for branch in sorted({"main", *engine.list_branches(tenant_id)}):
         patches: dict[str, dict[str, str]] = {}
         ineligible: set[str] = set()
@@ -137,10 +165,19 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
                 patches[row["cid"]] = patch
             if {**(row.get("metadata") or {}), **(patch or {})}.get("memory_role") in _INELIGIBLE_ROLES:
                 ineligible.add(row["cid"])
+        tenant_ineligible |= ineligible
+        rows = list(_scan(engine, tenant_id, branch, "assertions"))
         assertions = [
-            Assertion.from_dict(row) for row in _scan(engine, tenant_id, branch, "assertions")
+            Assertion.from_dict(row) for row in rows
             if row["status"] in {"active", "contested"} and row["source_evidence_cids"]
             and set(row["source_evidence_cids"]) <= ineligible
+        ]
+        stale = _stale_facts(rows, {item.id for item in assertions})
+        # Retracting an assertion leaves the edge it shares a triple with, so the edge is withdrawn on its own.
+        now = utc_now()
+        relations = [
+            Relation.from_dict(row) for row in _scan(engine, tenant_id, branch, "relations")
+            if _live_relation(row, now) and row["source_evidence_cids"] and set(row["source_evidence_cids"]) <= ineligible
         ]
         observations = engine.observation_list(tenant_id, branch, limit=2**62)
         withdrawn = [obs for obs in observations if obs.source_evidence_cids and set(obs.source_evidence_cids) <= ineligible]
@@ -161,13 +198,13 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
         found = {
             "host_generated_turns": [cid for cid, patch in patches.items() if patch is _HOST_PATCH],
             "phatic_turns": [cid for cid, patch in patches.items() if patch is _PHATIC_PATCH],
-            "derived_from_ineligible": [item.id for item in assertions] + [obs.observation_id for obs in withdrawn],
+            "derived_from_ineligible": [item.id for item in assertions] + [item.id for item in relations]
+            + [obs.observation_id for obs in withdrawn],
+            "stale_active_facts": list(stale),
             "observation_source_counts": [obs.observation_id for obs in recount],
         }
         for category, ids in found.items():
-            counts[category] += len(ids)
-            if ids:  # ids only, never text: the owner inspects a sample before --apply
-                samples.setdefault(category, []).extend(ids[:5 - len(samples.get(category, []))])
+            _sample(category, ids, counts, samples)
         if not apply:
             continue
         for cid, patch in patches.items():
@@ -180,10 +217,89 @@ def _repair(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[s
                 tenant_id, "consolidation", "withdraw_assertion", item.id,
                 {"branch": branch, "reason": "ineligible_sources", "source_evidence_cids": item.source_evidence_cids},
                 source=REQUESTED_BY, trust_tier=item.trust_tier)
+        for loser, winner in stale.values():  # as the write would have: superseded, its triple's edges closed
+            loser_from, winner_from = parse_dt(loser["valid_from"]), parse_dt(winner["valid_from"])
+            valid_to = max(winner_from, loser_from + timedelta(microseconds=1))
+            engine.upsert_assertion(Assertion.from_dict({**loser, "status": "superseded", "valid_to": valid_to.isoformat(),
+                                                         "superseded_by": winner["id"]}), branch=branch)
+            engine.record_audit_event(
+                tenant_id, "consolidation", "supersede_stale_assertion", loser["id"],
+                {"branch": branch, "reason": "stale_active_fact", "superseded_by": winner["id"]},
+                source=REQUESTED_BY, trust_tier=loser["trust_tier"])
+        for edge in relations:  # a serving expiry, as reprojection retires an edge: never a world-time end
+            edge.access_policy = {**edge.access_policy, "expires_at": now.isoformat()}
+            engine.add_relation(edge, branch=branch)
+            engine.record_audit_event(
+                tenant_id, "consolidation", "withdraw_relation", edge.id,
+                {"branch": branch, "reason": "ineligible_sources", "source_evidence_cids": edge.source_evidence_cids},
+                source=REQUESTED_BY)
         for obs in withdrawn:
             engine.observation_retract(tenant_id, obs.observation_id, branch, reason="ineligible_sources", actor=REQUESTED_BY)
         for obs in recount:  # observation_upsert recomputes the count and standing from the stored sources
             engine.observation_upsert(tenant_id, obs, branch)
+    return tenant_ineligible
+
+
+def _stale_facts(rows: list[dict[str, Any]], skip: set[str]) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+    """Active rows upsert_assertion_transition would have superseded: loser id -> (loser, winner).
+
+    Peers as the write path groups them (user, subject, scope, predicate key). Objects are compared with the
+    state-adverb tail the current extractor strips, so "VS Code anymore" meets "VS Code". The winner is the
+    more trusted row, or the later one at equal trust; a tie on both is a contest the write keeps, so it is left.
+    """
+    groups: dict[tuple[Any, ...], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for row in rows:
+        if row["status"] == "active" and row["id"] not in skip:
+            key = (row.get("user_id"), row["subject"], json.dumps(row.get("scope") or {}, sort_keys=True),
+                   assertion_predicate_key(row["predicate"])[0])
+            groups.setdefault(key, []).append((row, {**row, "object": _STATE_ADVERB_TAIL.sub("", row["object"]) or row["object"]}))
+    def rank(row: dict[str, Any]) -> tuple[int, float]:
+        return revision_rank(row["trust_tier"]), -parse_dt(row["valid_from"]).timestamp()
+
+    stale: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    for group in groups.values():
+        for (left, left_key), (right, right_key) in combinations(group, 2):
+            if assertions_same_value(left_key, right_key) or not assertions_conflict(left_key, right_key):
+                continue
+            winner, loser = sorted((left, right), key=rank)
+            if rank(winner) != rank(loser) and (loser["id"] not in stale or rank(winner) < rank(stale[loser["id"]][1])):
+                stale[loser["id"]] = (loser, winner)
+    return stale
+
+
+def _withdraw_standing(
+    engine: Any, tenant_id: str, ineligible: set[str], model: Any, counts: dict[str, int],
+    samples: dict[str, list[str]], apply: bool,
+) -> bool:
+    """Retract profile entries and preferences resting only on ineligible turns, as profile_retire does; kept, audited."""
+    entries = [] if model is None else [
+        entry for entry in model.entries.values()
+        if entry.tenant_id == tenant_id and entry.status == "active"
+        and (cids := model.originating_evidence_cids(entry)) and set(cids) <= ineligible
+    ]
+    twins = {entry.scope.get("_preference_id") for entry in entries}  # closed with its entry, whatever it cites
+    preferences = [
+        Preference.from_dict(row) for row in _scan(engine, tenant_id, "main", "preferences")
+        if row["status"] == "active" and (row["id"] in twins or (
+            row["source_evidence_cids"] and set(row["source_evidence_cids"]) <= ineligible))
+    ]
+    _sample("derived_from_ineligible", [entry.id for entry in entries] + [pref.id for pref in preferences],
+            counts, samples)
+    if not apply:
+        return False
+    now = utc_now()
+    for entry in entries:
+        model.close_entry(entry.id, tenant_id=tenant_id, user_id=entry.user_id, status="retracted", at=now)
+        engine.record_audit_event(tenant_id, "consolidation", "withdraw_profile_entry", entry.id,
+                                  {"reason": "ineligible_sources", "source_evidence_cids": entry.source_evidence_cids},
+                                  source=REQUESTED_BY)
+    for pref in preferences:
+        pref.status, pref.valid_to = "retracted", now
+        engine.add_preference(pref)
+        engine.record_audit_event(tenant_id, "consolidation", "withdraw_preference", pref.id,
+                                  {"reason": "ineligible_sources", "source_evidence_cids": pref.source_evidence_cids},
+                                  source=REQUESTED_BY)
+    return bool(entries)
 
 
 def _erased_pointers(engine: Any) -> set[str]:
