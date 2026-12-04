@@ -71,6 +71,7 @@ from mnemosyne.security import TrustTier, sanitize_retrieved_text, trust_weight
 from mnemosyne.text import (
     _BM25_IRREGULAR_STEMS,
     TAXONOMIC_EXPANSIONS,
+    bm25_lexical_scan,
     cosine,
     damerau_levenshtein_at_most_one,
     hashing_embedding,
@@ -47382,6 +47383,12 @@ def schema_fast_path_rerank(
     }
 
 
+# Whole words only: "know", "snowflake" and "unknown" are not "now".
+_CURRENCY_CUE_RE = re.compile(
+    r"\b(?:current|currently|now|latest|today|presently|at present|so far)\b", re.IGNORECASE
+)
+
+
 def _schema_fast_path_reasons(query: str, hits: Sequence[Hit]) -> dict[str, str]:
     query_text = query.strip()
     query_lower = query_text.lower()
@@ -47423,24 +47430,12 @@ def _schema_fast_path_reasons(query: str, hits: Sequence[Hit]) -> dict[str, str]
                     if manager.lower() in text:
                         reasons[hit.id] = "second-hop project-lead support"
 
-    if "current" in query_lower:
+    if re.search(r"\bcurrent\b", query_lower):
         selected_policy = _current_policy_hit_id(query_text, hits)
         if selected_policy:
             reasons[selected_policy] = "current policy schema support"
 
-    if any(
-        term in query_lower
-        for term in (
-            "current",
-            "currently",
-            "now",
-            "latest",
-            "today",
-            "presently",
-            "at present",
-            "so far",
-        )
-    ):
+    if _CURRENCY_CUE_RE.search(query_lower):
         selected_curr = _current_currency_hit_id(query_text, hits)
         if selected_curr and selected_curr not in reasons:
             reasons[selected_curr] = "current currency schema support"
@@ -47515,7 +47510,15 @@ def _current_currency_hit_id(query: str, hits: Sequence[Hit]) -> str | None:
     top_score = max(h.score for h in hits)
     if top_score <= 0.0:
         return None
-    candidates = [h for h in hits if h.id in dts and h.score >= top_score * 0.85]
+    # The newest near-tie is the current value only among rows about the query's subject.
+    terms = {
+        term for term in tokenize(_CURRENCY_CUE_RE.sub(" ", query)) if term not in QUERY_SUPPORT_STOPWORDS
+    }
+    needed = min(2, len(terms))
+    candidates = [
+        h for h in hits
+        if h.id in dts and h.score >= top_score * 0.85 and len(terms & set(tokenize(h.text))) >= needed
+    ]
     if len(candidates) < 2:
         return None
     latest = max(candidates, key=lambda h: dts[h.id])
@@ -47807,10 +47810,14 @@ class LocalSimilarityReranker:
         query_vec = embed_query(self.embedding_provider, query)
         semantic_dense = not is_hashing_embedding_provider(self.embedding_provider)
         scored: list[Hit] = []
-        for hit in hits:
-            index_text = lexical_index_text_for_hit(hit)
+        texts = [lexical_index_text_for_hit(hit) for hit in hits]
+        # Candidate-pool BM25 scaled by the query's own score: a rare answer
+        # term must outweigh notes that only echo the query's common words.
+        bm25 = bm25_lexical_scan(query, [*texts, query])
+        bm25_query = bm25[-1] or 1.0
+        for hit, index_text, bm25_hit in zip(hits, texts, bm25):
             dense = cosine(query_vec, self.embedding_provider.embed(index_text))
-            lexical = lexical_score(query, index_text)
+            lexical = min(1.0, bm25_hit / bm25_query)
             meta = {
                 **hit.metadata,
                 "reranker": self.name,
@@ -48697,6 +48704,20 @@ _RERANK_MAX_WINDOWS_PER_HIT = 2
 _RERANK_MAX_QUERY_CHARS = 2000
 
 
+def _rerank_payload_query(query: str, limit: int) -> str:
+    """The query sent to the model: unchanged up to ``limit`` chars, else its head and
+    tail cut at whitespace (agent prompts often put the ask last)."""
+    if len(query) <= limit:
+        return query
+    half = max(1, (limit - 5) // 2)
+    head, tail = query[:half], query[-half:]
+    if not query[half].isspace():
+        head = head.rsplit(None, 1)[0] if " " in head.strip() else head
+    if not query[-half - 1].isspace():
+        tail = tail.split(None, 1)[-1] if " " in tail.strip() else tail
+    return f"{head.strip()} ... {tail.strip()}"
+
+
 def _rerank_windows(
     query: str,
     text: str,
@@ -48827,6 +48848,7 @@ class HttpReranker:
     loopback_only: bool = False
     max_window_chars: int = _RERANK_MAX_WINDOW_CHARS
     max_windows_per_hit: int = _RERANK_MAX_WINDOWS_PER_HIT
+    max_query_chars: int = _RERANK_MAX_QUERY_CHARS
 
     def rerank(self, query: str, hits: Sequence[Hit], k: int) -> list[Hit]:
         if k <= 0 or not hits:
@@ -48852,7 +48874,11 @@ class HttpReranker:
                 window_parents.append(parent_idx)
         has_split = len(window_docs) > len(hits)
         payload: dict[str, object] = {
-            "query": _with_query_prefix(effective_query, self.query_prefix),
+            "query": _with_query_prefix(
+                _rerank_payload_query(query, max(1, int(self.max_query_chars)))
+                if self.max_query_chars < _RERANK_MAX_QUERY_CHARS else effective_query,
+                self.query_prefix,
+            ),
             "documents": window_docs,
             "top_n": len(window_docs) if has_split else k,
         }
@@ -50382,7 +50408,9 @@ def apply_activation_scores(
         demand_count = _bounded_int(hit.metadata.get("demand_count", 0))
         outcome_count = _bounded_int(hit.metadata.get("demand_outcome_count", 0))
         demand_count = min(demand_count, outcome_count)
-        demand_time = hit.metadata.get("demand_last_at") if demand_count else hit.metadata.get("created_at")
+        # Ledger time first (evidence carries only that here), as every other reader does.
+        created = hit.metadata.get("_candidate_created_at") or hit.metadata.get("created_at") or None
+        demand_time = hit.metadata.get("demand_last_at") if demand_count else created
         temporal_precision = str(
             hit.metadata.get("temporal_precision")
             or (hit.metadata.get("qualifiers") or {}).get("temporal_precision")
@@ -50398,8 +50426,9 @@ def apply_activation_scores(
                 halflife_days=max(1.0, 30.0 / max(policy.decay, 0.05)),
             )
         else:
+            # Without demand, age is measured on the same 60-day scale as the branch above.
             recency = _recency_score(
-                demand_time, moment, policy.decay
+                demand_time, moment, policy.decay if demand_count else policy.decay / 30.0
             )
         actr_d = max(float(getattr(policy, "actr_decay", 0.0)), 0.0)
         if actr_d > 0.0 and demand_count > 0:

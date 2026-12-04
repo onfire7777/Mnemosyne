@@ -14,11 +14,11 @@
       "lexical": 1,
       "working_memory": 0
     },
-    "confidence": "0x1.1fdf921431075p-1",
+    "confidence": "0x1.1b171e81f01eap-1",
     "confidence_block": {
-      "answer_score": "0x1.1fdf921431075p-1",
+      "answer_score": "0x1.1b171e81f01eap-1",
       "prediction_set_size": 2,
-      "score": "0x1.1fdf921431075p-1",
+      "score": "0x1.1b171e81f01eap-1",
       "source": "evidence_quality",
       "threshold": "0x1.ccccccccccccdp-2"
     },
@@ -47,19 +47,19 @@
       [
         "relation",
         "33333333-3333-3333-3333-333333333333",
-        "0x1.78ca217f1295ap+0",
+        "0x1.171486c4ed51bp+0",
         "graph_ppr+rerank"
       ],
       [
         "evidence",
         "8806ebd91f0559ba3999176a896381179a4db78201c9ed7e6c203793bd7d41f3",
-        "0x1.3dbb2a977e2bdp-1",
+        "0x1.2658b92a26ad8p-1",
         "dense_hash+graph_ppr+lexical+rerank"
       ],
       [
         "evidence",
         "0ee9d316a95986bbef080abeb9a4b8c71996ba1572de71e9d372e54d07fc5965",
-        "0x1.a0769c254e5fcp-5",
+        "0x1.09ba194d07b84p-4",
         "dense_hash+rerank"
       ]
     ],
@@ -213,11 +213,11 @@
       "lexical": 2,
       "working_memory": 0
     },
-    "confidence": "0x1.178b5c0b78dfap-1",
+    "confidence": "0x1.15114a52904e9p-1",
     "confidence_block": {
-      "answer_score": "0x1.178b5c0b78dfap-1",
+      "answer_score": "0x1.15114a52904e9p-1",
       "prediction_set_size": 2,
-      "score": "0x1.178b5c0b78dfap-1",
+      "score": "0x1.15114a52904e9p-1",
       "source": "evidence_quality",
       "threshold": "0x1.ccccccccccccdp-2"
     },
@@ -246,13 +246,13 @@
       [
         "assertion",
         "11111111-1111-1111-1111-111111111111",
-        "0x1.3556b1c573ad7p+0",
+        "0x1.d503587b5f18fp-1",
         "dense_hash+lexical+rerank"
       ],
       [
         "evidence",
         "f1d73067327c146e0158efcd6d0c624acb2bb86f3856b638fb227178f9f63409",
-        "0x1.92d0c0b60e447p-1",
+        "0x1.5e72d383f6d53p-1",
         "dense_hash+lexical+rerank"
       ]
     ],
@@ -349,13 +349,13 @@
       [
         "relation",
         "33333333-3333-3333-3333-333333333333",
-        "0x1.e0cad0b8869b2p-2",
+        "0x1.526ae5aa0a4a1p-3",
         "graph_ppr+rerank"
       ],
       [
         "evidence",
         "8806ebd91f0559ba3999176a896381179a4db78201c9ed7e6c203793bd7d41f3",
-        "0x1.96f8b60ab94b3p-3",
+        "0x1.40a49467e390ep-4",
         "dense_hash+graph_ppr+lexical+rerank"
       ]
     ],

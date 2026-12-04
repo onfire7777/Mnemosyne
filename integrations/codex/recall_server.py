@@ -169,24 +169,6 @@ class HedgedEmbedder:
         return self._hedged('embed_sensitive', text)
 
 
-class RetryingReranker:
-    """The local cross-encoder sometimes misses its 1.5 s timeout on a cold or busy batch. Its
-    failure would send the whole request to local recall (no vectors); one retry returns the
-    same scores."""
-
-    def __init__(self, inner):
-        self.inner = inner
-
-    def __getattr__(self, name):
-        return getattr(self.inner, name)
-
-    def rerank(self, query, hits, k):
-        try:
-            return self.inner.rerank(query, hits, k)
-        except OSError:  # timeouts and refused connections (a restarting service)
-            return self.inner.rerank(query, hits, k)
-
-
 def client_gone(connection):
     """True when the hook already gave up (closed its end), so its request is not worth running."""
     try:
@@ -383,8 +365,6 @@ def main():
         else:
             embed_hedge = 1.4
         embedder = scoped.provider = HedgedEmbedder(scoped.provider, embed_hedge, embed_timeout)
-        facade.engine.adapters = replace(facade.engine.adapters,
-                                         reranker=RetryingReranker(facade.engine.adapters.reranker))
         # Warm the fast retrieval, learning, and knowledge-page caches before accepting
         # requests. `search` records no learning receipt.
         try:

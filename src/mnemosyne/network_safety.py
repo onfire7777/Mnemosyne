@@ -575,7 +575,8 @@ def _pooled_urlopen(
                 conn.close()
             except OSError:
                 pass
-            if reused and attempt == 0:
+            # A stale keep-alive socket fails at once; a timeout means a slow peer.
+            if reused and attempt == 0 and not isinstance(exc, TimeoutError):
                 continue
             raise urllib.error.URLError(exc) from exc
 

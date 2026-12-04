@@ -787,6 +787,23 @@ def _event_time_interval(hit: Hit) -> tuple[datetime, datetime] | None:
     return start, end
 
 
+# A relational question for the entity bridge: a possessive of any case ("my
+# sister's manager", "Ilromisa's manager") or a linking phrase. "What's", "it's",
+# "let's" and the like are contractions of is/us, not possessives.
+_BRIDGE_CUE_RE = re.compile(r"\b(\w+)['’]s\s+\w|\b(?:of the|assigned to|reports to|led by)\b", re.IGNORECASE)
+_BRIDGE_CONTRACTION_HEADS = frozenset({
+    "what", "who", "where", "when", "how", "why", "that", "there", "here", "it", "he", "she",
+    "let", "everyone", "someone", "something", "nothing",
+})
+
+
+def _relational_bridge_cue(query: str) -> bool:
+    return any(
+        match.group(1) is None or match.group(1).casefold() not in _BRIDGE_CONTRACTION_HEADS
+        for match in _BRIDGE_CUE_RE.finditer(query)
+    )
+
+
 _SEQUENCE_ORDER_RE = re.compile(
     r"\b(order of (?:the|all)|from earliest to latest|from latest to earliest|earliest to latest|latest to earliest|earliest first|latest first|which .{1,25} first|which .{1,25} second)\b",
     re.IGNORECASE,
@@ -1917,6 +1934,111 @@ def _collapse_identical_projections(hits: list[Hit]) -> list[Hit]:
             first[key] = len(survivors)
         survivors.append(hit)
     return survivors
+
+
+def _rerank_seating_bridges(
+    reranker: Any,
+    query: str,
+    fused: list[Hit],
+    *,
+    k: int,
+    bridge_after: dict[tuple[str, str], list[Hit]],
+) -> list[Hit]:
+    """Rerank, then seat each entity-bridge hit directly after the hit that seeded it.
+
+    A hop-2 memory shares almost no words with the question, so the reranker
+    alone would evict it. Everything the reranker's top ``2k`` kept stays;
+    scores are the reranker's own descending sequence, by position, so MMR
+    and activation keep this order.
+    """
+
+    width = max(k * 2, k)
+    if not bridge_after:
+        return reranker.rerank(query, fused, k=width)
+    scored = reranker.rerank(query, fused, k=len(fused))
+    by_key = {(hit.kind, hit.id): hit for hit in scored}
+    order: list[Hit] = []
+    placed: set[tuple[str, str]] = set()
+
+    def seat(hit: Hit, follower: bool) -> None:
+        key = (hit.kind, hit.id)
+        if key in placed:
+            return
+        placed.add(key)
+        order.append(replace(hit, metadata={**hit.metadata, "rerank_order": "after_bridge_seed"}) if follower else hit)
+        for item in bridge_after.get(key, ()):
+            if (item.kind, item.id) in by_key:
+                seat(by_key[(item.kind, item.id)], True)
+
+    # A bridge hit the reranker already ranks above its seed keeps its place.
+    for hit in scored[:width]:
+        seat(hit, False)
+    return [replace(hit, score=hit_score) for hit, hit_score in zip(order, (item.score for item in scored))]
+
+
+def _collapse_restated_facts(hits: list[Hit]) -> tuple[list[Hit], int]:
+    """One fact, one hit.
+
+    A captured fact is written as an assertion plus relations on the same pair
+    ("user has_family X", "user has_sister X"), all citing the same sources.
+    Relations on one pair with identical sources, trust and sensitivity fold
+    into one hit: into an active assertion that restates one of them and cites
+    at least those sources, else into the highest-ranked relation. The
+    survivor keeps its id, score and provenance, names what it absorbed in
+    ``restated_relations`` and appends any predicate its text lacks. Redacted
+    hits never merge (their placeholders look alike).
+    """
+
+    def plain(hit: Hit) -> bool:
+        privacy = hit.metadata.get("privacy")
+        return not (isinstance(privacy, Mapping) and privacy.get("redacted_record"))
+
+    groups: dict[tuple[Any, ...], list[int]] = {}
+    for index, hit in enumerate(hits):
+        if hit.kind == "relation" and hit.provenance and plain(hit):
+            key = (
+                hit.branch, str(hit.metadata.get("source", "")).casefold(),
+                str(hit.metadata.get("target", "")).casefold(), frozenset(hit.provenance),
+                hit.trust_tier, hit.sensitivity,
+            )
+            groups.setdefault(key, []).append(index)
+    survivors: dict[int, list[int]] = {}
+    for (branch, _, _, provenance, trust, sensitivity), members in groups.items():
+        texts = {hits[index].text.casefold() for index in members}
+        twin = next((
+            index for index, hit in enumerate(hits)
+            if hit.kind == "assertion" and plain(hit) and hit.metadata.get("status") == "active"
+            and hit.text.casefold() in texts and provenance <= set(hit.provenance)
+            and (hit.branch, hit.trust_tier, hit.sensitivity) == (branch, trust, sensitivity)
+        ), None)
+        if twin is not None:
+            survivors.setdefault(twin, []).extend(members)
+        elif len(members) > 1:
+            survivors[members[0]] = members[1:]
+    if not survivors:
+        return hits, 0
+    dropped = {index for members in survivors.values() for index in members}
+    result: list[Hit] = []
+    for index, hit in enumerate(hits):
+        if index in dropped:
+            continue
+        absorbed = [hits[member] for member in survivors.get(index, ())]
+        if absorbed:
+            hit = _clone_hit(hit)
+            hit.channel = "+".join(sorted({
+                *hit.channel.split("+"), *(part for item in absorbed for part in item.channel.split("+"))
+            } - {""}))
+            hit.metadata["restated_relations"] = [
+                {"id": item.id, "predicate": item.metadata.get("predicate")} for item in absorbed
+            ]
+            extra = [
+                str(item.metadata.get("predicate")) for item in absorbed
+                if item.text.casefold() != hit.text.casefold() and item.metadata.get("predicate")
+            ]
+            if extra:
+                hit.text = f"{hit.text} (also: {', '.join(dict.fromkeys(extra))})"
+        result.append(hit)
+    return result, len(dropped)
 
 
 def _collapse_session_duplicates(hits: list[Hit]) -> tuple[list[Hit], int]:
@@ -3236,9 +3358,7 @@ def run_retrieval_pipeline(
         # Expand at most two entities from already authorized, redacted sources.
         # Process flags and source labels never change retrieval semantics.
         explicit_bridge = effective_filter.get("multi_hop") is True
-        relational_query = bool(re.search(
-            r"\b([A-Z]\w*('s|’s)|of the|assigned to|reports to|led by)\b", query
-        ))
+        relational_query = _relational_bridge_cue(query)
         is_phrase_or_agg = bool(re.search(
             r"\b(total|average|how many|how much|sum of|cost of|price of|different|all the|order of|what time|on the day before)\b", query, re.I
         ))
@@ -3265,6 +3385,8 @@ def run_retrieval_pipeline(
                     break
             bridge_lists: list[list[Hit]] = []
             bridge_seeds: list[Hit] = []
+            # Best two per entity, ties by direct BM25 rank (it stems; raw token overlap does not).
+            direct_rank = {s.id: i for i, s in enumerate(sources)}
             for entity, seed in list(bridges.values()):
                 terms = set(tokenize(entity))
                 uncovered_for_seed = salient - set(tokenize(seed.text))
@@ -3276,12 +3398,11 @@ def run_retrieval_pipeline(
                     and hit.trust_tier <= max_trust and hit.sensitivity <= max_sensitivity
                     and (include_quarantined or not hit.metadata.get("quarantine_reason"))
                 ]
-                if uncovered_for_seed and len(hits) > 1:
-                    hits.sort(
-                        key=lambda h: -len(uncovered_for_seed & set(tokenize(h.text)))
-                    )
+                hits.sort(key=lambda h: (
+                    -len(uncovered_for_seed & set(tokenize(h.text))), direct_rank.get(h.id, len(direct_rank))
+                ))
                 if hits:
-                    bridge_lists.append(hits)
+                    bridge_lists.append(hits[:2])
                     bridge_seeds.append(seed)
             if len(bridges) < 2 and bridge_lists and bridge_lists[0]:
                 hop2_seed = bridge_lists[0][0]
@@ -3303,14 +3424,24 @@ def run_retrieval_pipeline(
                             and hit.trust_tier <= max_trust and hit.sensitivity <= max_sensitivity
                             and (include_quarantined or not hit.metadata.get("quarantine_reason"))
                         ]
+                        u2 = salient - set(tokenize(bridge_seeds[0].text)) - set(tokenize(hop2_seed.text))
+                        hits.sort(key=lambda h: (
+                            -len(u2 & set(tokenize(h.text))), direct_rank.get(h.id, len(direct_rank))
+                        ))
                         if hits:
-                            bridge_lists.append(hits)
+                            bridge_lists.append(hits[:2])
                             bridge_seeds.append(hop2_seed)
                         break
             bridge_report = {"applied": bool(bridge_lists), "entity_count": len(bridges),
                              "candidate_count": sum(len(hits) for hits in bridge_lists)}
             if bridge_lists:
-                bridged = interleave_fusion([bridge_seeds, *bridge_lists], k=width)
+                # Bounded: about k//4 per entity and k//2 in all, each followed by a direct match.
+                per_entity, budget = max(1, k // 4), max(1, k // 2)
+                capped_lists: list[list[Hit]] = []
+                for hits in bridge_lists:
+                    capped_lists.append(hits[:min(per_entity, budget)])
+                    budget -= len(capped_lists[-1])
+                bridged = interleave_fusion([bridge_seeds, *capped_lists], k=width)
                 seen_bridged = {h.id for h in bridged}
                 q_proper = {
                     w.lower()
@@ -3322,9 +3453,17 @@ def run_retrieval_pipeline(
                     rest_sources.sort(
                         key=lambda h: 0 if (q_proper & set(tokenize(h.text))) else 1
                     )
+                seed_ids = {h.id for h in bridge_seeds}
+                direct = iter(rest_sources)
+                placed: list[Hit] = []
+                for h in bridged:
+                    placed.append(h)
+                    following = next(direct, None) if h.id not in seed_ids else None
+                    if following is not None:
+                        placed.append(following)
                 sources = [
                     replace(h, score=1.0 / idx, channel=h.channel)
-                    for idx, h in enumerate(bridged + rest_sources, start=1)
+                    for idx, h in enumerate(placed + list(direct), start=1)
                 ][:width]
         # Explicit confidence switches the legacy conformal set to per-example
         # probabilities. Do not feed unbounded BM25 siblings into that path,
@@ -3417,22 +3556,23 @@ def run_retrieval_pipeline(
             source_scope)
     if working:
         fused, collapsed_turns = _collapse_session_duplicates(fused)
+    fused, restated_facts = _collapse_restated_facts(fused)
+    if restated_facts:
+        ops._mark_retrieved_text_as_data([hit for hit in fused if "restated_relations" in hit.metadata])
+    bridge_after: dict[tuple[str, str], list[Hit]] = {}
     # Bounded 2-hop entity bridge for provider-backed / mixed-memory retrieval
     # (previously gated exclusively behind _source_only_local_routes).
     if (
         source_ranked is None
         and window is None
         and query_mode is None
-        and not deep
         and not effective_filter.get("as_of")
         and passage_graph is None
         and k > 1
         and fused
     ):
         explicit_bridge_p = effective_filter.get("multi_hop") is True
-        relational_query_p = bool(re.search(
-            r"\b([A-Z]\w*('s|’s)|of the|assigned to|reports to|led by)\b", query
-        ))
+        relational_query_p = _relational_bridge_cue(query)
         is_phrase_or_agg_p = bool(re.search(
             r"\b(total|average|how many|how much|sum of|cost of|price of|different|all the|order of|what time|on the day before)\b",
             query,
@@ -3447,22 +3587,43 @@ def run_retrieval_pipeline(
 
             query_tokens_p = set(tokenize(query))
             bridges_p: dict[str, tuple[str, Hit]] = {}
-            for seed in fused[:2]:
-                for match in _SALIENT_ENTITY.finditer(seed.text):
-                    entity = _entity_span(match.group())
-                    entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
-                    if entity_tokens and not entity_tokens.issubset(query_tokens_p):
-                        bridges_p.setdefault(entity.casefold(), (entity, seed))
-                    if len(bridges_p) >= 2:
-                        break
-                if len(bridges_p) >= 2:
-                    break
             bridge_filt = (
                 effective_filter
                 if include_operational
                 else {**effective_filter, "_exclude_operational_evidence": True}
             )
-            existing_bridge_ids = {(h.kind, h.id) for h in fused}
+
+            def admissible(hit: Hit) -> bool:
+                return (
+                    hit.tenant_id == tenant_id
+                    and hit.branch == branch
+                    and hit.trust_tier <= max_trust
+                    and hit.sensitivity <= max_sensitivity
+                    and (include_quarantined or not hit.metadata.get("quarantine_reason"))
+                )
+
+            def collect_bridges(seeds: list[Hit]) -> None:
+                for seed in seeds:
+                    for match in _SALIENT_ENTITY.finditer(seed.text):
+                        entity = _entity_span(match.group())
+                        entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
+                        if entity_tokens and not entity_tokens.issubset(query_tokens_p):
+                            bridges_p.setdefault(entity.casefold(), (entity, seed))
+                        if len(bridges_p) >= 2:
+                            return
+
+            collect_bridges(fused[:2])
+            if not bridges_p:
+                # Facts restating the query's own entity can fill the top two: then
+                # seed from the passages that match the question instead.
+                collect_bridges([
+                    hit for hit in _relevant_memory_hits(
+                        ops.lexical_search(query, max(k, 8), {**bridge_filt, "query_mode": "passages"}),
+                        include_operational,
+                    )
+                    if admissible(hit)
+                ][:2])
+            fused_keys = {(h.kind, h.id) for h in fused}
             bridge_added: list[Hit] = []
             use_dense_bridge = not is_hashing_embedding_provider(ops.adapters.embedding)
             for entity, seed in bridges_p.values():
@@ -3478,31 +3639,36 @@ def run_retrieval_pipeline(
                         pass
                 if not include_operational:
                     cand_hits = _relevant_memory_hits(cand_hits, False)
+                already_seated = {(h.kind, h.id) for h in bridge_after.get((seed.kind, seed.id), ())}
                 filtered_bridge = [
                     hit for hit in cand_hits
-                    if hit.tenant_id == tenant_id
-                    and hit.branch == branch
+                    if admissible(hit)
                     and hit.id != seed.id
-                    and (hit.kind, hit.id) not in existing_bridge_ids
-                    and hit.trust_tier <= max_trust
-                    and hit.sensitivity <= max_sensitivity
-                    and (include_quarantined or not hit.metadata.get("quarantine_reason"))
+                    and (hit.kind, hit.id) not in already_seated
                     and (terms.issubset(set(tokenize(hit.text))) or use_dense_bridge)
                 ]
                 if uncovered_for_seed and len(filtered_bridge) > 1:
                     filtered_bridge.sort(
                         key=lambda h: (-len(uncovered_for_seed & set(tokenize(h.text))), -float(h.score or 0.0))
                     )
-                for bh in filtered_bridge[: max(2, k // 2)]:
-                    key_bh = (bh.kind, bh.id)
-                    if key_bh not in existing_bridge_ids:
-                        existing_bridge_ids.add(key_bh)
+                picked = filtered_bridge[: max(2, k // 2)]
+                if picked and (seed.kind, seed.id) not in fused_keys:
+                    # A passage seed the fused list lacks rides in after the top hit.
+                    fused_keys.add((seed.kind, seed.id))
+                    bridge_added.append(seed)
+                    bridge_after.setdefault((fused[0].kind, fused[0].id), []).append(seed)
+                for bh in picked:
+                    # One already fused is seated after its seed too, or the reranker evicts it.
+                    bridge_after.setdefault((seed.kind, seed.id), []).append(bh)
+                    if (bh.kind, bh.id) not in fused_keys:
+                        fused_keys.add((bh.kind, bh.id))
                         bridge_added.append(bh)
             if bridges_p:
+                seated = sum(len(hits) for hits in bridge_after.values())
                 bridge_report = {
-                    "applied": bool(bridge_added),
+                    "applied": bool(seated),
                     "entity_count": len(bridges_p),
-                    "candidate_count": len(bridge_added),
+                    "candidate_count": seated,
                 }
                 if bridge_added:
                     fused = fused + bridge_added
@@ -3524,13 +3690,23 @@ def run_retrieval_pipeline(
         if window is not None and len(fused) > max(k * 2, policy.rerank_width)
         else fused
     )
-    reranked = (
-        fused
-        if chronological_window
+    reranked = fused
+    rerank_skipped: str | None = None
+    if not (
+        chronological_window
         or ops.adapters.reranker is None
         or (relevance_order and ops.adapters.reranker.name == "local-similarity")
-        else ops.adapters.reranker.rerank(rerank_query, rerank_input, k=max(k * 2, k))
-    )
+    ):
+        try:
+            reranked = _rerank_seating_bridges(
+                ops.adapters.reranker, rerank_query, rerank_input, k=k, bridge_after=bridge_after,
+            )
+        except PermissionError:
+            raise
+        except (ValueError, OSError) as exc:
+            # An optional refinement stage: a stalled or refused reranker keeps the
+            # fused order instead of failing the read. The type only, never the message.
+            rerank_skipped = type(exc).__name__
     reranked_neural_signal = neural_rerank_margin_signal(reranked)
     # Bounded iterative facet & residual coverage expansion when multi-facet / aggregation queries
     # miss an explicit facet or distinct session in the initial single-shot ranking.
@@ -4232,6 +4408,10 @@ def run_retrieval_pipeline(
         }
     if bridge_report is not None:
         explain["bridge_expansion"] = bridge_report
+    if rerank_skipped is not None:
+        explain["rerank"] = {"skipped": rerank_skipped}
+    if restated_facts:
+        explain["fact_restatements_collapsed"] = restated_facts
     if relevance_order:
         explain["activation"] = {"applied": False, "reason": "passage_relevance_order"}
         explain["candidate_width"] = width
@@ -4266,7 +4446,7 @@ def run_retrieval_pipeline(
             graph_k=graph_k,
             policy=policy,
         )
-        stored = current_cache_key == cache_key
+        stored = current_cache_key == cache_key and rerank_skipped is None
         result.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=False, stored=stored)
         if stored:
             _result_cache_put(cache_key, result)

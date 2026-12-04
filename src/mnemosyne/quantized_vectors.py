@@ -708,6 +708,7 @@ def discover_local_reranker(
                 query_prefix="",
                 score_kind="logit",
                 loopback_only=True,
+                max_query_chars=640,
             )
 
     emb = fallback_embedding or HashingEmbeddingProvider()

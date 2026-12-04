@@ -21,8 +21,8 @@ WRITE_SCOPE = "memory:write"
 
 _FIELDS = {
     "capture": ("content", "actor"),
-    "search": ("query", "token_budget", "lean", "query_timezone"),
-    "deep_search": ("query", "token_budget", "lean"),
+    "search": ("query", "token_budget", "lean", "query_timezone", "multi_hop"),
+    "deep_search": ("query", "token_budget", "lean", "multi_hop"),
     "get": ("id",),
     "reflect": ("question",),
 }
