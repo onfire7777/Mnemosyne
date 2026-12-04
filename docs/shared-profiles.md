@@ -29,7 +29,7 @@ mneme profile show
 
 Initializing reserves the selected tenant for that owner. Setup checks existing owner-bearing records and rejects a conflicting owner. Legacy writers to that tenant must use the same owner. Give each person and each separate data space a dedicated tenant or store. For another profile, pass `--profile "/absolute/path/work.json"` to init and to its subsequent commands.
 
-Shared-profile retrieval computes its text similarities locally so clients can search a store populated by an earlier embedding model. Existing vectors stay on disk for the hosts that created them.
+Shared-profile retrieval computes its text similarities locally so clients can search a store populated by an earlier embedding model. Existing vectors stay on disk for the hosts that created them. A host running provider-backed consolidation on a claimed tenant should use this version of Mnemosyne so its new system-generated records carry the tenant owner's ID. Existing proposals with verifiable owner sources keep their original IDs and authorship.
 
 ### Semantic recall
 
@@ -41,7 +41,7 @@ mneme profile embeddings enable --model NAME --yes
 mneme profile embeddings disable
 ```
 
-Without `--yes` the command only describes what it would do. With it, the model downloads once, the store is pinned to that model's vector space (`embedding-space.json` beside the tenant databases), the owner's old text vectors are cleared and every memory the owner can read is re-embedded. Sensitive memories stay out of the stored index and are embedded in-process when an authorized read needs them. After that, every profile client loads the model from the local cache with no network access. If the model cannot load, clients fall back to keyword + hashing. Processes whose embedding model differs from the pin never score or write stored vectors, including a different model of the same width. `disable` removes the model vectors and the pin. Run `enable` again to index memories saved since the last run. A host running provider-backed consolidation on a claimed tenant should use this version of Mnemosyne so its new system-generated records carry the tenant owner's ID. Existing proposals with verifiable owner sources keep their original IDs and authorship.
+Without `--yes` the command only describes what it would do. With it, the model downloads once, the store is pinned to that model's vector space (`embedding-space.json` beside the tenant databases), the owner's old text vectors are cleared and every memory the owner can read is re-embedded. Sensitive memories stay out of the stored index and are embedded in-process when an authorized read needs them. After that, every profile client loads the model from the local cache with no network access. If the model cannot load, clients fall back to keyword + hashing. Processes whose embedding model differs from the pin never score or write stored vectors, including a different model of the same width. `disable` removes the model vectors and the pin. Run `enable` again to index memories saved since the last run. Restart connected clients after `enable` or `disable`: a running client keeps the retrieval mode it started with.
 
 | OS | Default profile file |
 | --- | --- |
