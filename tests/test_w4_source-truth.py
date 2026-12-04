@@ -106,6 +106,21 @@ def test_multi_valued_edit_supersedes_and_keeps_history(tools: MemoryTools, tmp_
     assert [row["object"] for row in before["assertions"]] == ["coffee"]
 
 
+def test_predicate_edit_retires_old_fact_and_dry_run_shows_it(tools: MemoryTools, tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    git = _repo(root)
+    _commit(git, root, {"prefs.md": _block("likes", "coffee", "d")})
+    _sync(tools, root)
+    _commit(git, root, {"prefs.md": _block("loves", "coffee", "d")})
+
+    dry = _sync(tools, root, apply=False)
+    synced = _sync(tools, root)
+
+    assert [row["id"] for row in dry["would_retire"]] == ["d"]
+    assert dry["would_retire"][0]["assertion_ids"] == synced["retired_assertion_ids"]
+    assert _active(tools) == {("loves", "coffee")}
+
+
 def test_block_removal_keeps_fact_also_stated_in_chat(tools: MemoryTools, tmp_path: Path) -> None:
     root = tmp_path / "repo"
     git = _repo(root)

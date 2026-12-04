@@ -248,10 +248,17 @@ def apply_markdown_git_source(
         result.blocks.append({**row, "cid": cid, "assertion_id": assertion_id, "status": "applied"})
     seen = {(block.relative_path, block.block_id) for block in blocks}
     if not apply:
+        # A kept block whose subject or predicate changed retires its old assertion too.
+        slots = {(block.relative_path, block.block_id): (block.subject, block.predicate) for block in blocks}
         result.would_retire = [
-            {"path": path, "id": block_id, "assertion_ids": [item["id"] for item in entry["assertions"]]}
+            {"path": path, "id": block_id, "assertion_ids": ids}
             for (path, block_id), entry in sorted(prior.items())
-            if (path, block_id) not in seen and entry["assertions"]
+            if (
+                ids := [
+                    item["id"] for item in entry["assertions"]
+                    if slots.get((path, block_id)) != (item["subject"], item["predicate"])
+                ]
+            )
         ]
         return result
     # Upsert first, retire second: a fact also backed by other evidence (chat, or the same
@@ -268,7 +275,7 @@ def apply_markdown_git_source(
             engine.forget(tenant_id, cid, branch=branch, erasure_mode=ErasureMode.TOMBSTONE_RECOMPUTE)
     result.retired_assertion_ids = sorted(
         item["id"] for item in _branch_assertions(engine, tenant_id, candidates, branch)
-        if item.get("status") not in _LIVE_STATUSES and item["id"] not in result.superseded_assertion_ids
+        if item.get("status") == "retracted"  # not slot-superseded rows: only what tombstone recompute retracted
     )
     return result
 
@@ -303,9 +310,13 @@ def _prior_source_blocks(
         row for row in exported.get("assertions", [])
         if row.get("branch", "main") == branch and row.get("status") in _LIVE_STATUSES
     ]
+    by_cid: dict[str, list[dict[str, Any]]] = {}
+    for row in live:
+        for cid in set(row.get("source_evidence_cids") or []):
+            by_cid.setdefault(cid, []).append(row)
     prior: dict[tuple[str, str], dict[str, Any]] = {}
     for key, cids in cids_by_key.items():
-        assertions = [row for row in live if cids & set(row.get("source_evidence_cids") or [])]
+        assertions = list({id(row): row for cid in cids for row in by_cid.get(cid, [])}.values())
         live_cids = {cid for row in assertions for cid in row.get("source_evidence_cids") or [] if cid in cids}
         prior[key] = {"cids": cids, "assertions": assertions, "live_cids": live_cids}
     return prior
