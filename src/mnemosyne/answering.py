@@ -926,45 +926,6 @@ class GroundedAnswerOrchestrator:
                     )
         assembled = self.assemble(request)
         if assembled.abstained:
-            verifier = PremiseConsistencyVerifier()
-            try:
-                # Check the premise against the question's own retrieval candidates,
-                # bounded by deep_top_k rather than tenant size.
-                retrieved = self.engine.retrieve(
-                    request.question,
-                    tenant_id=request.context.tenant_id,
-                    branch=request.context.branch,
-                    deep=True,
-                    filt=request.context.to_filter(),
-                    record_access=False,
-                )
-                candidates = {
-                    str(cid)
-                    for hit in retrieved.hits
-                    for cid in ((hit.id,) if hit.kind == "evidence" else hit.provenance)
-                }
-                evidence_pool = list(
-                    self._authorized_rows(request.context, candidates).values()
-                )
-            except Exception:
-                evidence_pool = []
-            if evidence_pool:
-                premise_check = verifier.verify(
-                    request.question, evidence_rows=evidence_pool
-                )
-                if (
-                    premise_check.abstention_recommended
-                    and premise_check.clean_abstention_text
-                ):
-                    return GroundedAnswer(
-                        answer=premise_check.clean_abstention_text,
-                        claims=(),
-                        evidence=(),
-                        episodes=(),
-                        trace=assembled.trace,
-                        abstained=True,
-                        public_reason="premise_mismatch",
-                    )
             return assembled
         use_adaptive_intent = bool(
             adaptive_synthesis
@@ -1023,19 +984,6 @@ class GroundedAnswerOrchestrator:
             if disp is not None and claims:
                 claims = _apply_disposition_to_claims(claims, disp, replayed.evidence)
             if not claims:
-                # The premise check only words an abstention the reader already made.
-                premise_check = PremiseConsistencyVerifier().verify(
-                    request.question, evidence_rows=replayed.evidence
-                )
-                if (
-                    premise_check.abstention_recommended
-                    and premise_check.clean_abstention_text
-                ):
-                    return replace(
-                        self._reader_abstain(replayed),
-                        answer=premise_check.clean_abstention_text,
-                        public_reason="premise_mismatch",
-                    )
                 return self._reader_abstain(replayed)
             offsets = {row.cid: row.content_start for row in replayed.evidence}
             claims = tuple(
