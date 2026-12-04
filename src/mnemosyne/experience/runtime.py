@@ -1374,7 +1374,8 @@ class LearningRuntime:
             if existing is not None:
                 cids.append(existing.cid)
                 continue
-            trust_tier = 1 if actor == "user" else 5
+            # The agent's own reply is low-trust self-generated text, not untrusted external content.
+            trust_tier = 1 if actor == "user" else 4
             has_direct_clauses = bool(
                 actor == "user" and direct_user_clauses(text, include_directives=True)
             )
@@ -1422,6 +1423,16 @@ class LearningRuntime:
             # Clause guard keeps chatter such as "continue" from paying for a tenant export.
             if has_direct_clauses:
                 evidence.document_segment_id = restated_segment_id(self.engine, evidence)
+            # Pair link so a hit on either turn can bring its partner at read time.
+            if actor == "user" and assistant_text:
+                from mnemosyne.ids import evidence_cid
+                evidence.metadata["reply_cid"] = evidence_cid(
+                    assistant_text, tenant_id=tenant_id, user_id=user_id,
+                    source_type="learning_turn", content_pointer=None, modality="text", sensitivity=0,
+                    document_segment_id=source_segment_id(tenant_id, user_id, session_id, "assistant"),
+                )
+            elif actor == "assistant" and user_text and cids:
+                evidence.metadata["reply_to_cid"] = cids[0]
             cids.append(self.engine.append_evidence(evidence))
         correction_source_cid = cids[0] if user_text else None
         compact_tool_events = []

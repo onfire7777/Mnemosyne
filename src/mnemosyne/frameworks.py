@@ -2481,6 +2481,8 @@ class AutoMemorySession:
             document_segment_id=assistant_segment,
             content=assistant_text,
             sensitivity=3 if detect_pii_tags(assistant_text) else 0,
+            trust_tier=4,
+            metadata={"reality_class": "self_generated"},
             branch=self.branch,
             cid=cid_asst,
             created_at=now,

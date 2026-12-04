@@ -901,6 +901,70 @@ def _fit_budget_packed(
     return ops._fit_budget(packed, budget)
 
 
+#: Token cap for the partner turn attached to a conversation-turn hit.
+PAIRED_TURN_MAX_TOKENS = 200
+
+
+def _attach_paired_turns(
+    ops: RetrievalPipelineOps,
+    hits: list[Hit],
+    *,
+    tenant_id: str,
+    branch: str,
+    filt: Mapping[str, Any],
+    policy: OperatingPolicy,
+    budget: int,
+    used: int,
+    query: str = "",
+) -> int:
+    """Attach a turn hit's linked question or reply as data; it never ranks or supports.
+
+    The partner passes the same read gate as a cited source (trust ceiling,
+    sensitivity, access policy, erasure, quarantine) and counts against the budget.
+    """
+    from mnemosyne.retrieval import _item_field, projection_sources_readable
+
+    present = {hit.id for hit in hits if hit.kind == "evidence"}
+    for hit in hits:
+        if hit.kind != "evidence" or hit.metadata.get("source_type") != "learning_turn":
+            continue
+        row = ops.get_evidence(tenant_id, hit.id, branch)
+        meta = (_item_field(row, "metadata") or {}) if row is not None else {}
+        partner_cid = meta.get("reply_cid") or meta.get("reply_to_cid")
+        if not isinstance(partner_cid, str) or partner_cid in present:
+            continue
+        if not projection_sources_readable(
+            ops, [partner_cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=policy
+        ):
+            continue
+        partner = ops.get_evidence(tenant_id, partner_cid, branch)
+        if partner is None:
+            continue
+        trust_tier = int(_item_field(partner, "trust_tier") or 0)
+        text = _trim_hit_window(
+            Hit(id=partner_cid, kind="evidence", tenant_id=tenant_id, branch=branch,
+                text=str(_item_field(partner, "content") or ""), score=0.0, channel="paired_turn",
+                trust_tier=trust_tier),
+            query,
+            max_tokens=PAIRED_TURN_MAX_TOKENS,
+        ).text
+        cost = approx_tokens(text)
+        if not text or used + cost > budget:
+            continue
+        used += cost
+        hit.metadata = {
+            **hit.metadata,
+            "paired_turn": {
+                "cid": partner_cid,
+                "actor": _item_field(partner, "actor"),
+                "reality_class": (_item_field(partner, "metadata") or {}).get("reality_class"),
+                "trust_tier": trust_tier,
+                "text": text,
+            },
+        }
+    return used
+
+
 def _extract_query_facets(query: str) -> list[set[str]]:
     """Extract distinct non-overlapping noun-phrase facet term sets for conjunction / aggregation queries."""
     if not re.search(r"\b(and|or|both|as well as|between)\b", query, re.I):
@@ -3613,6 +3677,10 @@ def run_retrieval_pipeline(
             and not chronological_order and not (window_explain or {}).get("order")
             and workspace_retrieval_advisory.get("status") != "applied"):
         _rank_quantified_self_reports(window_support_query(window) if window else query, budgeted)
+    used = _attach_paired_turns(
+        ops, budgeted, tenant_id=tenant_id, branch=branch, filt=effective_filter,
+        policy=policy, budget=token_budget, used=used, query=query,
+    )
     budgeted = ops._mark_retrieved_text_as_data(budgeted)
     _stamp_hit_origin(ops, budgeted, tenant_id=tenant_id, branch=branch)
     if working_requested:

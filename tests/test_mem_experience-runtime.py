@@ -91,3 +91,46 @@ def test_withhold_flag_is_a_validated_policy_field():
     assert OperatingPolicy.from_dict(OperatingPolicy().to_dict()).learning_withhold_enabled is False
     with pytest.raises(ValueError):
         OperatingPolicy.from_dict({"learning_withhold_enabled": "yes"})
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_assistant_reply_is_recallable_and_paired_with_its_question(tmp_path, backend):
+    engine = _engine(tmp_path, backend)
+    runtime = LearningRuntime(engine)
+    question = "Why does the nightly backup job keep failing every night?"
+    reply = "Root cause: the rsync cron entry points at /mnt/vault which was renamed to /mnt/archive."
+    runtime.observe_turn("t", "u", "s1", question, reply)
+    for i in range(8):
+        runtime.observe_turn("t", "u", f"other-{i}", f"Unrelated chat number {i} about lunch plans.", "")
+    filt = {"user_id": "u", "principal": "u"}
+
+    found = engine.retrieve("rsync cron /mnt/vault renamed", tenant_id="t", record_access=False, filt=filt)
+    reply_hit = next(hit for hit in found.hits if hit.text == reply)
+    assert reply_hit.trust_tier == 4 and reply_hit.metadata["reality_class"] == "self_generated"
+
+    asked = engine.retrieve("Why does the nightly backup job keep failing?", tenant_id="t",
+                            record_access=False, filt=filt)
+    question_hit = next(hit for hit in asked.hits if hit.text == question)
+    assert reply not in {hit.text for hit in asked.hits}
+    assert question_hit.metadata["paired_turn"]["text"] == reply
+    assert question_hit.metadata["paired_turn"]["actor"] == "assistant"
+
+    # The trust ceiling also bounds attached partners.
+    strict = engine.retrieve("Why does the nightly backup job keep failing?", tenant_id="t",
+                             record_access=False, filt={**filt, "max_trust_tier": 3})
+    assert all(hit.trust_tier <= 3 and "rsync" not in str(hit.metadata.get("paired_turn")) for hit in strict.hits)
+
+    engine.forget("t", reply_hit.id)
+    after = engine.retrieve("What was the root cause of the nightly backup job failing?", tenant_id="t",
+                            record_access=False, filt=filt)
+    assert all("rsync" not in hit.text and "rsync" not in str(hit.metadata) for hit in after.hits)
+
+
+def test_sdk_turn_capture_stores_the_reply_as_low_trust_self_generated():
+    from mnemosyne.frameworks import AutoMemorySession
+
+    engine = LocalMemoryEngine()
+    AutoMemorySession(engine, "t", "u", session_id="s").post_turn_capture(
+        "Which port does the API use?", "The API listens on port 8443.")
+    reply = next(ev for ev in engine.evidence.in_branch("t", "main").values() if ev.actor == "assistant")
+    assert reply.trust_tier == 4 and reply.metadata["reality_class"] == "self_generated"
