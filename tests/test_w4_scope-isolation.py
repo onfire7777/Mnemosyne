@@ -84,3 +84,30 @@ def test_consolidation_gives_a_second_user_their_own_observation(tools) -> None:
         })
     assert [o.content for o in engine.observation_list(TENANT, user_id="alice")] == ["Apollo uses PostgreSQL"]
     assert [o.content for o in engine.observation_list(TENANT, user_id="bob")] == ["Apollo uses SQLite"]
+
+
+def test_consolidation_keeps_reconciling_an_alias_owned_observation() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.consolidation import ConsolidationWorker, _pg_stable_uuid
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    engine, start = LocalMemoryEngine(), datetime.now(UTC) - timedelta(minutes=5)
+    worker = ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0)
+
+    def consolidate(offset: int, text: str) -> None:
+        cid = engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id="alice", actor="user", source_type="learning_turn", session_id="s-alice",
+            content=text, trust_tier=1, created_at=start + timedelta(seconds=offset),
+        ))
+        worker.run_queue_payload({
+            "tenant_id": TENANT, "user_id": "alice", "branch": "main", "source_evidence_cids": [cid],
+            "passes": ["extractor", "resolver", "observation_synthesizer"],
+        })
+
+    consolidate(0, "Apollo uses PostgreSQL.")
+    [row] = [r for r in engine.observations.values() if r.get("status") == "active"]
+    row["user_id"] = _pg_stable_uuid("user", "alice")  # a legacy row stored under the owner's alias
+    consolidate(1, "Apollo uses SQLite.")
+    assert [r["content"] for r in engine.observations.values() if r.get("status") == "active"] == ["Apollo uses SQLite"]

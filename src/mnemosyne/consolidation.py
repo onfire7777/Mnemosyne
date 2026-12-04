@@ -3024,6 +3024,9 @@ class ConsolidationWorker:
                     sensitivity=max(int(ev.sensitivity) for ev in valid_evs),
                     access_policy=merged_policy,
                 )
+                if existing_obs is not None:
+                    # Engines key reconcile on the exact user_id; keep a legacy alias-owned row's chain.
+                    incoming.user_id = existing_obs.user_id
 
                 try:
                     if existing_obs is None:
