@@ -412,6 +412,8 @@ def environment_proposals(runtime, tenant, episodes, limit=2, misses=None):
                                 reason = "environment_timeout"
                             elif not _reproduces(environment, baseline):
                                 reason = baseline.get("reason") or "original_failure_not_reproduced"
+                            elif baseline.get("process_denied"):
+                                reason = "process_spawn_unsupported"  # no repair could be judged here
                     if reason:
                         # The environment is immutable, so only a timeout is worth retrying.
                         count = miss.get("n", 0) + 1 if reason == "environment_timeout" else MAX_MISSES

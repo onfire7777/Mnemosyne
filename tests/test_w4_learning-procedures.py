@@ -294,6 +294,20 @@ def test_sandbox_denied_process_spawn_is_inconclusive_not_a_rejection():
     assert comparison({**baseline, "process_denied": False}, {**candidate, "process_denied": False})["status"] == "not_improved"
 
 
+def test_sandbox_denied_baseline_is_never_sent_to_the_proposer(monkeypatch):
+    from mnemosyne.experience import environment_experiments
+
+    failed = ["test_calc.Tests.test_sum"]
+    monkeypatch.setattr(environment_experiments, "_python_variant", lambda environment, replacement: {
+        "passed": 0, "failed": 1, "total": 1, "failed_tests": failed, "process_denied": True})
+    files = {"calc.py": "def add(a, b): return a - b\n",
+             "test_calc.py": "import unittest\nfrom calc import add\n"
+                             "class Tests(unittest.TestCase):\n def test_sum(self): self.assertEqual(add(3, 2), 5)\n"}
+    runtime, calls = _environment_runtime(files, failed)
+    runtime.consolidate("t")
+    assert not calls and _single_miss(runtime)["reason"] == "process_spawn_unsupported"
+
+
 def test_environment_hypothesis_binds_its_environment_by_digest():
     from mnemosyne.experience.receipts import digest
 
