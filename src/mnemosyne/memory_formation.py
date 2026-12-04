@@ -296,12 +296,25 @@ _POSSESSIVE_COPULAR = re.compile(r"^(?:my|our)\s+[a-z][a-z' -]{0,40}?\s+(?:is|ar
 _VALUE_CLAUSE = re.compile(r"\b(?:that|to|keeps?|was|were|been|being|has|have|had|will|would|can|could|should)\b", re.I)
 _VALUE_STATE_ADVERB = re.compile(r"^(?:(?:now|currently|still)\s+)+|(?:\s+(?:now|currently|these days|anymore))+$", re.I)
 _NOT_IDENTIFIER = frozenset({"I", "No", "Yes", "Not", "None", "Okay", "OK"})
+# "is at 5 PM" / "is in the shop until Friday" are transient states, not identifiers.
+_VALUE_PREPOSITION = re.compile(
+    r"^(?:at|in|on|until|till|from|by|with|for|near|under|over|off|out|into|onto|about|around|after|before|since|during)\b",
+    re.I,
+)
+# Credentials and government/financial identifiers never become structured durable facts.
+_SENSITIVE_HEAD = re.compile(
+    r"pass(?:word|code|phrase)|\bpin\b|\bssn\b|social.?security|credit.?card|card.?number|account.?number"
+    r"|routing|\bcvv\b|\biban\b|passport|licen[cs]e.?number|secret|token|api.?key|private.?key",
+    re.I,
+)
 
 
 def _possessive_identifier_fact(fact, clause: str) -> bool:
     match = _POSSESSIVE_COPULAR.match(clause.strip())
     value = str(fact.object).strip()
     if match is None or fact.subject != "user" or not value or value.casefold() not in match["value"].casefold():
+        return False
+    if _VALUE_PREPOSITION.match(match["value"].strip()) or _SENSITIVE_HEAD.search(str(fact.predicate).replace("_", " ")):
         return False
     tokens = [token.strip(".,'\"()") for token in _VALUE_STATE_ADVERB.sub("", value).split()]
     if not tokens or len(tokens) > 6 or _VALUE_CLAUSE.search(value):
