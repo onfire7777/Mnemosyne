@@ -112,3 +112,20 @@ def test_reimported_skill_keeps_approval_when_an_effect_stops_matching(tmp_path,
     grown = store.import_skill(str(page), "m")
     status = store.status(grown["skill_id"], grown["revision"])
     assert "deletes" in grown["effects"] and status["approved"] is False and status["needs_approval"] is True
+
+
+def test_learned_revision_of_approved_effectful_skill_still_needs_approval(tmp_path):
+    from mnemosyne.skills import SkillStore
+
+    store = SkillStore(str(tmp_path / "skills.sqlite"))
+    page = tmp_path / "notify.md"
+    page.write_text("---\nname: notify\n---\nSend the report.")
+    first = store.import_skill(str(page), "", memory={"tenant": "t", "user": "u", "source_cids": ["original"]})
+    store.approve_effects(first["skill_id"], first["revision"])
+    artifact = {"id": "native", "state": "active", "gate_passed": True, "source_episode_ids": ["e"],
+                "source_cids": ["derived"], "content": "Send the report to the whole team.",
+                "_library_statistics": {"verified_n": 12, "verified_successes": 12}}
+    learned = store.mirror_learned_revision(first["skill_id"], first["revision"], artifact)
+    # Machine-learned content never inherits operator approval, even with an unchanged effect set.
+    status = store.status(first["skill_id"], learned["revision"])
+    assert status["approved"] is False and status["needs_approval"] is True

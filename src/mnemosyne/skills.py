@@ -2813,7 +2813,7 @@ class SkillStore:
                          json.loads(row["needs"]), [], None, state="active",
                          applicability=row["applicability"], conversion="native", memory=memory, _connection=conn)
             conn.execute("UPDATE skill_revisions SET runs = ?, successes = ?, approved = ?, needs_approval = ? WHERE skill_id = ? AND revision = ?",
-                         (count, successes, int(bool(artifact.get("approved") or not effects or row["approved"] and not changed)), int(bool(effects)), skill_id, revision))
+                         (count, successes, int(bool(artifact.get("approved") or not effects)), int(bool(effects)), skill_id, revision))
         return {"skill_id":skill_id,"revision":revision,"duplicate":False}
 
     def retract_source(self, cid: str) -> dict[str, Any]:
