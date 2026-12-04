@@ -179,3 +179,23 @@ def test_correct_tells_the_caller_when_nothing_was_replaced():
                    object_value="Paris", correction_text="I live in Paris.")
     result = tools.correct("t", "alice", "user", "location", "Berlin", "I moved to Berlin.", source_trust_tier=0)
     assert result["replaced"] is False and "supersede" in result["hint"]
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+def test_capture_never_files_one_users_words_under_another_user(tmp_path, engine_kind):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine() if engine_kind == "local" else SqliteEngine(tmp_path / "s")
+    with closing(engine):
+        tools = MemoryTools(engine)
+
+        def capture(user, text):
+            return tools.capture("t", user, "assistant", "chat", text, trust_tier=2)
+
+        text = "Standup moved to 10am on Tuesdays."
+        alice, bob = capture("alice", text), capture("bob", text)
+        assert alice["cid"] != bob["cid"] and bob["created"]
+        assert engine.get_evidence("t", bob["cid"]).user_id == "bob"
+        assert capture("bob", text)["idempotent"] and capture("alice", text)["idempotent"]
+        tools.forget("t", alice["cid"], role="operator", source_trust_tier=0)
+        assert engine.get_evidence("t", bob["cid"]) is not None

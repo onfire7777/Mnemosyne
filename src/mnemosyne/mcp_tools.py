@@ -1385,10 +1385,13 @@ class MemoryTools:
             sensitivity=int(evidence.sensitivity),
         )
         from mnemosyne.memory_formation import direct_user_clauses, restated_segment_id
-        if actor == "user" and direct_user_clauses(content, include_directives=True):
+        previous = self.engine.get_evidence(tenant_id, expected_cid, branch)
+        # Identical words from another person get that person's own source, never a reference to the first row.
+        if (actor == "user" and direct_user_clauses(content, include_directives=True)) or (
+            previous is not None and previous.user_id != user_id
+        ):
             # Preserve a compatible legacy capture, but never deduplicate one
             # person's first-person statement into another person's source.
-            previous = self.engine.get_evidence(tenant_id, expected_cid, branch)
             if previous is None or previous.user_id != user_id or previous.actor != actor:
                 from mnemosyne.experience.receipts import digest
                 evidence.document_segment_id = "capture:" + digest([tenant_id, user_id, source_type])
