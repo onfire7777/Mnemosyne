@@ -4754,7 +4754,8 @@ class MemoryTools:
                         role: WriteRole = "agent", source_trust_tier: int = 1,
                         session_identity: SessionIdentity | None = None,
                         exclude_recent_session_turns: int = 0,
-                        query_timezone: str | None = None) -> dict[str, Any]:
+                        query_timezone: str | None = None,
+                        in_context: list[str] | None = None) -> dict[str, Any]:
         self._learning_session(tenant_id, user_id, session_id, session_identity)
         self._learning_access("prepare_context", role, source_trust_tier)
         clean_query = _require_text(query, field="query")
@@ -4804,7 +4805,8 @@ class MemoryTools:
             clean_query, available_tools, task_type, risk_level,
             workspace=workspace, read_scope=read_scope, supplemental_context=supplemental,
             delivery_envelope=delivery_envelope,
-            exclude_recent_session_turns=int(exclude_recent_session_turns or 0))
+            exclude_recent_session_turns=int(exclude_recent_session_turns or 0),
+            in_context=[str(key) for key in in_context] if in_context is not None else None)
         try:
             from mnemosyne.compiler_context import compact_host_fallback, compile_host_sections, compile_retrieved_context
 
@@ -4830,6 +4832,7 @@ class MemoryTools:
                     tz=zone,
                     enumeration=prepared.get("enumeration"),
                     reader_agent_id=session_identity.agent_id if session_identity is not None else None,
+                    in_context=prepared.get("in_context"),
                 )
 
             prepared["compiled_context"] = digest(int(delivery_budget) if delivery_budget is not None else None)

@@ -66,11 +66,19 @@ Install this checkout or its wheel into the Python environment Hermes runs in. H
 ## Codex
 
 `mnemosyne.hosts.codex.CodexAdapter` handles `SessionStart`, `UserPromptSubmit`,
-`PostToolUse`, `Stop`, and `SessionEnd`. The entry point in
+`PostToolUse`, `PreCompact`, `Stop`, and `SessionEnd`. The entry point in
 `integrations/codex/hook.py` binds it to a local authenticated `runtime` module
 that supplies `STATE`, `TENANT`, `USER`, `open_facade`, `locked`, and `invoke`.
 The existing MCP configuration and provider credentials stay in that local
 runtime configuration.
+
+The Codex adapter and the Claude Code hook pass `prepare_context` an `in_context` list: the
+keys of memories already injected in full during the last 8 turns of the session. Those memories
+are listed in one short "still current" line instead of being repeated, and stay in the receipt with
+`delivery: "reference"`. A corrected, superseded or newly contested memory gets a new key and is
+sent in full. Required rows, high-risk prompts and history questions always get full text.
+`SessionStart` and `PreCompact` clear the list, so a resumed or compacted context gets everything
+again. Callers that omit `in_context` see no change.
 
 The adapter keeps durable per-session state and validates a recovered
 transcript's session and turn identities. Completed command records preserve

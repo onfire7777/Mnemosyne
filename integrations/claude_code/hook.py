@@ -5,6 +5,7 @@ Stop: record every queued turn (prompt, Claude's reply, its tool results, the se
 recover (run by the worker): retry turns whose Stop failed or never came, and delete finished session files.
 PostToolUseFailure: inject earlier memory matching the error (read-only search, warm server only).
 SubagentStart: inject memory for the subagent's task the same read-only way.
+SessionStart / PreCompact: forget which memories this session's context already holds, so they are re-sent.
 
 Never blocks Claude: on any failure it prints nothing and exits 0; errors go to claude-hook-errors.log.
 """
@@ -75,6 +76,11 @@ def state_path(session):
     return STATE / ("session-" + hashlib.sha256(session.encode()).hexdigest() + ".json")
 
 
+def held_path(session):
+    """Digest keys this session's context already holds: {"turn": n, "keys": {key: turn delivered}}."""
+    return STATE / ("in-context-" + hashlib.sha256(session.encode()).hexdigest() + ".json")
+
+
 def load(path):
     """Queued turns for the session; a pre-queue state file holds one turn."""
     if not path.exists():
@@ -101,7 +107,7 @@ def update(path, change):
 
 
 def on_prompt(payload, session):
-    from mnemosyne.hosts.codex import CodexAdapter, redact  # same redaction and digest as Codex
+    from mnemosyne.hosts.codex import _RECENT_TURNS_IN_HOST_CONTEXT, CodexAdapter, redact  # same as Codex
     from mnemosyne.local_paths import normalize_workspace
     prompt = redact((payload.get("prompt") or "").strip())
     if not prompt or prompt.startswith("/"):
@@ -118,6 +124,14 @@ def on_prompt(payload, session):
         # Scopes the resume handoff to this project's previous session.
         "workspace": normalize_workspace(payload.get("cwd")),
     }
+    try:
+        held = json.loads(held_path(session).read_text())
+    except (OSError, ValueError):  # none yet, or unreadable: nothing is held back
+        held = {"turn": 0, "keys": {}}
+    held["turn"] += 1
+    # Re-sent after the turns the context is assumed to retain, even without a compaction signal.
+    held["keys"] = {key: at for key, at in held["keys"].items() if held["turn"] - at < _RECENT_TURNS_IN_HOST_CONTEXT}
+    arguments["in_context"] = sorted(held["keys"])
     # Warm server first (~2.5 s); the cold per-call path (~6 s) only when the server is not running.
     result = warm_read("prepare_context", arguments, timeout=10)
     if result is None:
@@ -126,6 +140,8 @@ def on_prompt(payload, session):
         update(path, lambda turns: [{**row, "receipt_id": result["receipt_id"]} if row.get("turn") == turn else row
                                     for row in turns])
     context = CodexAdapter._context_text(result)
+    held["keys"].update(dict.fromkeys(CodexAdapter._delivered_keys(result, context), held["turn"]))
+    save(held_path(session), held)
     if not context.strip():
         return None
     if not context.startswith(HEADER):
@@ -318,6 +334,9 @@ def recover():
     """Retry turns whose Stop failed or never came (interrupt, closed session); delete finished queues."""
     from mnemosyne.hosts.locking import bounded_lock
     deadline, failure = time.monotonic() + 60, None  # each call is <= 55 s; the worker allows 120 s
+    for path in STATE.glob("in-context-*.json"):
+        if time.time() - path.stat().st_mtime > 86400:  # an idle session re-sends everything anyway
+            path.unlink(missing_ok=True)
     for path in sorted(STATE.glob("session-*.json")):
         try:
             idle = time.time() - path.stat().st_mtime
@@ -360,6 +379,8 @@ def main():
         return on_tool_failure(payload, session)
     if event == "SubagentStart":
         return on_subagent_start(payload, session)
+    if event in {"SessionStart", "PreCompact"}:  # a resumed, cleared or compacted context
+        held_path(session).unlink(missing_ok=True)
     return None
 
 
