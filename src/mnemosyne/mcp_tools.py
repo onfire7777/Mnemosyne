@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import base64
 import json
+import mimetypes
+import os
 from collections import defaultdict
 from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal, assert_never
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -43,7 +46,7 @@ from mnemosyne.ids import canonical_json, evidence_cid, new_id
 from mnemosyne.ingestion import IngestRequest, IngestionPipeline
 from mnemosyne.gate import Candidate, GATING_CASE_ORIGINS, PromotionGate, RegressionCase
 from mnemosyne.learning import LearningSystem, Trajectory, counterfactual_replay_score
-from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit
+from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, ensure_file_within_limit
 from mnemosyne.models import Assertion, Evidence, Preference, Relation, parse_dt
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.parametric import ParametricTier, protected_suite_is_gating, protected_suite_report
@@ -269,6 +272,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
             "source_type",
             "content",
             "data",
+            "path",
             "media_type",
             "modality",
             "signed_provenance",
@@ -795,6 +799,9 @@ TOOL_SPEC.extend([
 ])
 
 class MemoryTools:
+    # set only by local stdio servers: lets ingest read a file by path
+    local_file_ingest: bool = False
+
     def __init__(
         self,
         engine: LocalMemoryEngine,
@@ -1481,8 +1488,20 @@ class MemoryTools:
         capability_tags: list[str] | None = None,
         sensitivity: int = 0,
         session_identity: SessionIdentity | None = None,
+        path: str | None = None,
     ) -> dict[str, Any]:
         self._deny_reader("ingest", session_identity)
+        if path is not None:
+            if data is not None or content is not None:
+                raise ValueError("ingest takes one of path, data or content")
+            resolved = self._local_ingest_path(path)
+            data = resolved.read_bytes()
+            if media_type == "text/plain" and modality == "text":
+                media_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+                major = media_type.split("/", 1)[0]
+                modality = major if major in {"image", "audio", "video"} else "binary"
+            # the file name only: the absolute path stays out of stored evidence
+            source_identity = source_identity or f"file:{resolved.name}"
         if isinstance(data, str):
             max_bytes = getattr(self.ingestion, "max_ingest_bytes", DEFAULT_MAX_INGEST_BYTES)
             try:
@@ -1527,6 +1546,28 @@ class MemoryTools:
         if result["created"]:
             self._index_later(tenant_id, branch)
         return result
+
+    def _local_ingest_path(self, path: str) -> Path:
+        if not self.local_file_ingest:
+            raise PermissionError("path ingest is only available on local stdio servers")
+        resolved = Path(path).expanduser().resolve(strict=True)  # symlinks followed before the root check
+        configured = os.environ.get("MNEMOSYNE_INGEST_ROOTS")
+        roots = (
+            [Path(item).expanduser() for item in configured.split(os.pathsep) if item]
+            if configured
+            else [Path.home() / name for name in ("Desktop", "Downloads", "Documents", "Pictures")]
+        )
+        root = next((r.resolve() for r in roots if r.exists() and resolved.is_relative_to(r.resolve())), None)
+        if root is None:
+            raise PermissionError("path is outside the allowed ingest roots (MNEMOSYNE_INGEST_ROOTS)")
+        if any(part.startswith(".") for part in resolved.relative_to(root).parts) or not resolved.is_file():
+            raise PermissionError("path must be a regular file outside hidden directories")
+        ensure_file_within_limit(
+            str(resolved),
+            limit=getattr(self.ingestion, "max_ingest_bytes", DEFAULT_MAX_INGEST_BYTES),
+            label="ingest file",
+        )
+        return resolved
 
     def residency_policy(self) -> dict[str, object]:
         return self.ingestion.residency_policy()

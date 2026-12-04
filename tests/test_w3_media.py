@@ -92,3 +92,41 @@ def test_health_check_png_is_read_from_bytes_by_default_extractor() -> None:
     extracted = extractor.extract(_PROVIDER_HEALTH_PNG, media_type="image/png", modality="image", metadata={})
     assert extracted.text == "Mnemosyne provider health check"
     assert extracted.sources == ["png_text"]
+
+
+def test_mcp_path_ingest_is_stdio_only_and_root_confined(tmp_path, monkeypatch) -> None:
+    import os
+
+    import pytest
+
+    from mnemosyne.mcp_server import MnemosyneMcpServer
+
+    root = tmp_path / "root"
+    (root / ".ssh").mkdir(parents=True)
+    image = root / "shot.png"
+    image.write_bytes(_png((b"tEXt", b"Title\x00roadmap screenshot")))
+    (root / ".ssh" / "id.png").write_bytes(_png())
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(_png())
+    (root / "escape.png").symlink_to(outside)
+    monkeypatch.setenv("MNEMOSYNE_INGEST_ROOTS", str(root))
+    base = {"tenant_id": TENANT, "user_id": USER, "actor": "user", "source_type": "file"}
+
+    with MnemosyneMcpServer(backend="sqlite", store_path=str(tmp_path / "hosted")) as hosted:
+        with pytest.raises(PermissionError):
+            hosted.call_tool("ingest", {**base, "path": str(image)})
+
+    with MnemosyneMcpServer(backend="sqlite", store_path=str(tmp_path / "store"), local_file_ingest=True) as server:
+        result = server.call_tool("ingest", {**base, "path": str(image)})
+        assert result["created"] is True
+        assert result["modality"] == "image"
+        assert result["content_pointer"]
+        assert str(root) not in repr(server.engine.get_evidence(TENANT, result["cid"]))
+        for bad in (outside, root / "escape.png", root / ".ssh" / "id.png"):
+            with pytest.raises(PermissionError):
+                server.call_tool("ingest", {**base, "path": str(bad)})
+        with pytest.raises(ValueError):
+            server.call_tool("ingest", {**base, "path": str(image), "content": "x"})
+        os.truncate(image, 64 * 1024 * 1024)
+        with pytest.raises(ValueError, match="byte limit"):
+            server.call_tool("ingest", {**base, "path": str(image)})
