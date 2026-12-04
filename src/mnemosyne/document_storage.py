@@ -71,7 +71,7 @@ def validate_document_record(record: dict[str, Any]) -> dict[str, Any]:
     settings = row["settings"]
     if type(settings) is not dict or set(settings) - _SETTINGS:
         raise ValueError("unsupported document settings")
-    for name, lower, upper in (("splitter_version", 1, 1), ("chunk_chars", 64, 16384),
+    for name, lower, upper in (("splitter_version", 1, 2), ("chunk_chars", 64, 16384),
                                ("trust_tier", 0, 5), ("sensitivity", 0, 3)):
         if name in settings and (type(settings[name]) is not int or not lower <= settings[name] <= upper):
             raise ValueError(f"invalid document {name}")
@@ -172,10 +172,11 @@ def prepare_document_save(
             if copied[name] != current[name]:
                 raise ValueError(f"document {name} is immutable")
         old_settings, new_settings = current["settings"], copied["settings"]
-        if ({k: v for k, v in old_settings.items() if k != "sensitivity"}
-                != {k: v for k, v in new_settings.items() if k != "sensitivity"}
-                or new_settings.get("sensitivity", 0) < old_settings.get("sensitivity", 0)):
-            raise ValueError("document settings are immutable except for increasing sensitivity")
+        rising = ("sensitivity", "splitter_version")
+        if ({k: v for k, v in old_settings.items() if k not in rising}
+                != {k: v for k, v in new_settings.items() if k not in rising}
+                or any(new_settings.get(k, 0) < old_settings.get(k, 0) for k in rising)):
+            raise ValueError("document settings are immutable except for increasing sensitivity or splitter version")
         if parse_dt(copied["updated_at"]) < parse_dt(current["updated_at"]):
             raise ValueError("document time cannot move backwards")
         old_current = {x["segment_id"]: x for x in current["segments"]}

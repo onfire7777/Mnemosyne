@@ -8307,6 +8307,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 metadata["earned_autonomy"] = dict(ev.metadata["earned_autonomy"])
             if "birth_groundedness" in ev.metadata:
                 metadata["birth_groundedness"] = ev.metadata["birth_groundedness"]
+            if "document_id" in ev.metadata:
+                metadata["document_id"] = ev.metadata["document_id"]
             hits.append(
                 Hit(
                     id=ev.cid or "",

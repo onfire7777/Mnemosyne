@@ -51,24 +51,57 @@ class DocumentView:
     segment_cids: tuple[str, ...]
 
 
-def split_document_text(content: str, *, chunk_chars: int = 2048) -> list[str]:
+_PARAGRAPH_BREAK = re.compile(r"(?:\r?\n)[\t ]*(?:\r?\n)(?:[\t ]*\r?\n)*")
+_ATX_HEADING = re.compile(r"[ ]{0,3}#{1,6}(?:[\t ]|$)")
+
+
+def split_document_text(content: str, *, chunk_chars: int = 2048, version: int = 1) -> list[str]:
     """Lossless paragraph chunks; edits do not repack subsequent paragraphs.
 
-    Blank-line separators belong to the preceding paragraph. Long paragraphs
-    split at exact character boundaries. Offsets count Unicode code points,
-    never bytes; no whitespace, newline or Unicode normalization is performed.
+    Blank-line separators belong to the preceding paragraph. Version 1 splits
+    long paragraphs at exact character boundaries. Version 2 also joins a
+    heading-only paragraph to the paragraph that follows it and cuts long
+    paragraphs after the last whitespace in the window. Offsets count Unicode
+    code points, never bytes; no whitespace, newline or Unicode normalization
+    is performed.
     """
     if type(content) is not str:
         raise ValueError("document content must be text")
     if type(chunk_chars) is not int or not 64 <= chunk_chars <= 16384:
         raise ValueError("chunk_chars must be between 64 and 16384")
+    if version not in (1, 2):
+        raise ValueError("splitter version must be 1 or 2")
     result: list[str] = []
     start = 0
-    for match in re.finditer(r"(?:\r?\n)[\t ]*(?:\r?\n)(?:[\t ]*\r?\n)*", content):
-        end = match.end()
-        result.extend(content[i:min(i + chunk_chars, end)] for i in range(start, end, chunk_chars))
+    if version == 1:
+        for match in _PARAGRAPH_BREAK.finditer(content):
+            end = match.end()
+            result.extend(content[i:min(i + chunk_chars, end)] for i in range(start, end, chunk_chars))
+            start = end
+        result.extend(content[i:i + chunk_chars] for i in range(start, len(content), chunk_chars))
+        return result
+    units: list[str] = []
+    pending = ""
+    for end in [match.end() for match in _PARAGRAPH_BREAK.finditer(content)] + [len(content)]:
+        paragraph = content[start:end]
         start = end
-    result.extend(content[i:i + chunk_chars] for i in range(start, len(content), chunk_chars))
+        lines = [line for line in paragraph.splitlines() if line.strip()]
+        if lines and all(_ATX_HEADING.match(line) for line in lines):
+            pending += paragraph  # a heading carries the topic of the text below it
+            continue
+        if paragraph or pending:
+            units.append(pending + paragraph)
+        pending = ""
+    if pending:
+        units.append(pending)
+    for unit in units:
+        i = 0
+        while len(unit) - i > chunk_chars:
+            cut = max(unit.rfind(ws, i + 1, i + chunk_chars) for ws in " \t\n") + 1
+            cut = cut or i + chunk_chars
+            result.append(unit[i:cut])
+            i = cut
+        result.append(unit[i:])
     return result
 
 
@@ -307,7 +340,7 @@ class DocumentService:
         # Principals here keep default vector storage in the private partition.
         policy["allow_principals"] = [context.user_id]
         policy = validate_access_policy(policy, tenant_id=context.tenant_id, location="document.access_policy")
-        settings = {"splitter_version": 1, "chunk_chars": chunk_chars,
+        settings = {"splitter_version": 2, "chunk_chars": chunk_chars,
                     "trust_tier": context.source_trust_tier or 0, "sensitivity": sensitivity,
                     "access_policy": policy, "capability_tags": list(context.capability_tags)}
         return self._publish(context, document_id, content, operation_id=operation_id,
@@ -393,6 +426,8 @@ class DocumentService:
                 raise ValueError("document content exceeds the configured text limit")
             pii_tags = detect_pii_tags(content)
             selected_settings["sensitivity"] = max(selected_settings["sensitivity"], 3 if pii_tags else 0)
+            if action != "create":
+                selected_settings["splitter_version"] = 2  # stored documents upgrade on their next write
             # Documents must stay fully readable by their writer. Refuse before
             # any source admission when classification raises sensitivity past
             # the caller's ceiling (for example PII written by an S2 agent).
@@ -402,7 +437,8 @@ class DocumentService:
                 raise PermissionError(
                     "document content sensitivity exceeds the writer's read ceiling"
                 ) from error
-            chunks = split_document_text(content, chunk_chars=selected_settings["chunk_chars"])
+            chunks = split_document_text(content, chunk_chars=selected_settings["chunk_chars"],
+                                         version=selected_settings.get("splitter_version", 1))
             if len(chunks) > MAX_DOCUMENT_ENTRIES:
                 raise ValueError("document exceeds the segment count limit")
             if current and len(current["receipts"]) >= MAX_DOCUMENT_ENTRIES:
@@ -443,7 +479,8 @@ class DocumentService:
                     capability_tags=sorted(set(selected_settings["capability_tags"]) | set(context.capability_tags)
                                            | {f"pii:{tag}" for tag in pii_tags}
                                            | ({"data-only", "no-write-authority"} if source_tier >= 5 else set())),
-                    metadata={"privacy": classify_privacy(text).to_dict(), "document_splitter_version": 1},
+                    metadata={"privacy": classify_privacy(text).to_dict(), "document_id": document_id,
+                              "document_splitter_version": selected_settings.get("splitter_version", 1)},
                 )
                 cid = self.engine.append_evidence(row, context.branch)
                 admitted = read_evidence_for_context(
