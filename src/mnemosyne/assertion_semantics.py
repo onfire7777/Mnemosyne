@@ -65,11 +65,15 @@ def assertions_share_interval(left: Any, right: Any) -> bool:
     return True
 
 
+def _object_key(item: Any) -> str:
+    return " ".join(str(_field(item, "object")).casefold().split())
+
+
 def assertions_same_value(left: Any, right: Any) -> bool:
     return (
         assertion_predicate_key(_field(left, "predicate"))
         == assertion_predicate_key(_field(right, "predicate"))
-        and _field(left, "object") == _field(right, "object")
+        and _object_key(left) == _object_key(right)
         and assertions_share_interval(left, right)
     )
 
@@ -80,9 +84,12 @@ def assertions_conflict(left: Any, right: Any) -> bool:
     right_key, right_negative = assertion_predicate_key(_field(right, "predicate"))
     if left_key != right_key or not assertions_share_interval(left, right):
         return False
-    same_object = _field(left, "object") == _field(right, "object")
+    left_object, right_object = _object_key(left), _object_key(right)
+    same_object = left_object == right_object
     if left_negative != right_negative:
-        return same_object
+        # Directional: "not coffee" retires "coffee with milk", never the reverse.
+        positive, negative = (right_object, left_object) if left_negative else (left_object, right_object)
+        return positive == negative or positive.startswith(negative + " ")
     return (
         not same_object and not left_negative
         and not assertion_is_additive(_field(left, "predicate"))

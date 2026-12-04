@@ -65,8 +65,37 @@ def test_reprojection_repairs_adverb_polluted_value(engine, monkeypatch):
     from mnemosyne.memory_formation import reproject_direct_user_memory
 
     monkeypatch.setattr(episodic_facts, "_STATE_ADVERB_TAIL", re.compile(r"(?!x)x"))
-    cid, _ = capture(engine, "I work at Globex now.")
-    assert run(engine)[0] == {("user", "work_at", "Globex now")}
+    cid, _ = capture(engine, "I work at Globex lately.")
+    assert run(engine)[0] == {("user", "work_at", "Globex lately")}
     monkeypatch.undo()
     reproject_direct_user_memory(engine, "t", cid)
     assert run(engine)[0] == {("user", "work_at", "Globex")}
+
+
+@pytest.mark.parametrize("texts,expected", [
+    (("I use Vim as my editor.", "I no longer use Vim."), {("user", "not_use", "Vim")}),
+    (("I use Vim as my editor.", "I don't use Vim anymore."), {("user", "do_not_use", "Vim")}),
+    (("I use Vim.", "I no longer use vim."), {("user", "not_use", "vim")}),
+    (("I work at Initech.", "I now work at Globex."), {("user", "work_at", "Globex")}),
+    (("I work at Initech.", "I currently work at Globex."), {("user", "work_at", "Globex")}),
+    (("I live in Denver.", "I now live in Lisbon."), {("user", "residence", "Lisbon")}),
+    (("My favorite editor is Vim.", "My favorite editor is now Zed."), {("user", "favorite_editor", "Zed")}),
+    (("I use Vim.", "I use Zed now."), {("user", "use", "Vim"), ("user", "use", "Zed")}),
+    (("I speak French.", "I speak Spanish now."), {("user", "speak", "French"), ("user", "speak", "Spanish")}),
+    (("I like coffee.", "I don't like coffee with milk."),
+     {("user", "like", "coffee"), ("user", "do_not_like", "coffee with milk")}),
+    (("I like coffee with milk.", "I don't like coffee."), {("user", "do_not_like", "coffee")}),
+])
+def test_change_phrasings_supersede_and_controls_stay_additive(engine, texts, expected):
+    assert run(engine, *texts)[0] == expected
+
+
+def test_object_comparison_is_case_insensitive_and_negation_directional():
+    from mnemosyne.assertion_semantics import assertions_conflict, assertions_same_value
+
+    def row(predicate, obj):
+        return {"predicate": predicate, "object": obj, "valid_from": None, "valid_to": None}
+    assert assertions_same_value(row("use", "Vim"), row("use", " vim "))
+    assert assertions_conflict(row("like", "coffee with milk"), row("do_not_like", "coffee"))
+    assert not assertions_conflict(row("like", "coffee"), row("do_not_like", "coffee with milk"))
+    assert not assertions_conflict(row("like", "coffeehouse"), row("do_not_like", "coffee"))

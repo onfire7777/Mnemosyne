@@ -54,6 +54,13 @@ _CONTRACTIONS = {
     "we've": "We have",
 }
 _CONTRACTION_PATTERN = re.compile(r"\b(?:" + "|".join(re.escape(key) for key in _CONTRACTIONS) + r")\b", re.I)
+# Present-state adverbs mark the claim as current; the extractor needs it without them.
+_PREVERBAL_STATE_ADVERB = re.compile(
+    r"^((?:I|We)(?:\s+(?:am|are|do|have))?|(?:My|Our)\b[^.!?]*?\s+(?:is|are))\s+(?:now|currently|presently)\s+"
+)
+_FINAL_STATE_ADVERB = re.compile(
+    r"\s+(?:now|currently|presently|anymore|any more|any longer|these days|nowadays|at the moment)([.!]?)$"
+)
 
 
 def _eligible_user_source(source) -> bool:
@@ -347,6 +354,7 @@ def project_direct_user_memory(
         parser_text = _CONTRACTION_PATTERN.sub(
             lambda match: _CONTRACTIONS[match.group().lower()], parser_text,
         )
+        parser_text = _FINAL_STATE_ADVERB.sub(r"\1", _PREVERBAL_STATE_ADVERB.sub(r"\1 ", parser_text))
         facts = extract_episodic_facts(
             parser_text, tenant_id=tenant_id, user_id=source.user_id, branch=branch,
             source_evidence_cids=[cid], created_at=source.created_at,
