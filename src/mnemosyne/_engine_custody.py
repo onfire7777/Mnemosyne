@@ -757,6 +757,7 @@ class _EngineCustodyMixin:
         path: str | None = None,
         include_frontmatter: bool = True,
         include_citations_ledger: bool = True,
+        user_id: str | None = None,
     ) -> str:
         page = self.knowledge_page_get(
             tenant_id,
@@ -765,6 +766,7 @@ class _EngineCustodyMixin:
             page_id=page_id,
             path=path,
             validate_custody=False,
+            user_id=user_id,
         )
         if page is None:
             ident = page_id or path or page_id_or_path_or_branch
@@ -790,6 +792,7 @@ class _EngineCustodyMixin:
         *,
         page_id: str | None = None,
         path: str | None = None,
+        user_id: str | None = None,
     ) -> KnowledgePage | None:
         return self.knowledge_page_get(
             tenant_id,
@@ -798,6 +801,7 @@ class _EngineCustodyMixin:
             page_id=page_id,
             path=path,
             validate_custody=True,
+            user_id=user_id,
         )
 
     def get_knowledge_page_record(

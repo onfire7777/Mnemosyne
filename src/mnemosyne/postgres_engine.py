@@ -11283,6 +11283,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         if cls._column_exists(cur, "knowledge_pages", "maintenance") and cls._index_exists(
             cur, "knowledge_pages_tenant_branch_page_id_unique"
         ):
+            cls._ensure_knowledge_page_owner_paths(cur)
             return
         cur.execute(
             """
@@ -11313,18 +11314,33 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
         cur.execute(
             """
-            CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_path_unique
-              ON knowledge_pages (tenant_id, branch, path) WHERE status != 'retired' AND status != 'archived'
-            """
-        )
-        cur.execute(
-            """
             CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_page_id_unique
               ON knowledge_pages (tenant_id, branch, page_id)
             """
         )
 
         cur.execute("ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS maintenance JSONB NOT NULL DEFAULT '{}'::jsonb")
+        cls._ensure_knowledge_page_owner_paths(cur)
+
+    @classmethod
+    def _ensure_knowledge_page_owner_paths(cls, cur: Any) -> None:
+        """Hand-made page paths are unique per owner, not tenant-wide.
+
+        The new key is looser, so building it cannot fail on existing rows; the
+        tenant-wide index goes only once the per-owner one exists.
+        """
+        new, old = "knowledge_pages_tenant_branch_user_path_unique", "knowledge_pages_tenant_branch_path_unique"
+        if not cls._index_exists(cur, new):
+            cls._apply_optional_ddl(
+                cur,
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {new} ON knowledge_pages (tenant_id, branch, user_id, path) "
+                "WHERE status != 'retired' AND status != 'archived'",
+                description=f"index {new} (per-owner knowledge page paths)",
+            )
+        if cls._index_exists(cur, old) and cls._index_exists(cur, new):
+            cls._apply_optional_ddl(
+                cur, f"DROP INDEX IF EXISTS {old}", description=f"drop index {old} (tenant-wide page paths)"
+            )
 
     def _observation_upsert_with_cursor(
         self,
@@ -11818,8 +11834,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     self._ensure_knowledge_pages_schema(cur)
                 cur.execute(
                     "SELECT page_id FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND path = %s "
-                    "AND status NOT IN ('retired', 'archived')",
-                    (db_tenant_id, branch, kp.path),
+                    "AND user_id = %s AND status NOT IN ('retired', 'archived')",
+                    (db_tenant_id, branch, kp.path, kp.user_id),
                 )
                 if cur.fetchone() is not None:
                     raise KnowledgePageConflict(
@@ -11915,11 +11931,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     raise KnowledgePageConflict(
                         f"Version conflict: expected {expected_version}, got {current.version}"
                     )
-                if kp.path != current.path:
+                if (kp.path, kp.user_id) != (current.path, current.user_id):
                     cur.execute(
                         "SELECT page_id FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND path = %s "
-                        "AND page_id != %s AND status NOT IN ('retired', 'archived')",
-                        (db_tenant_id, branch, kp.path, kp.page_id),
+                        "AND user_id = %s AND page_id != %s AND status NOT IN ('retired', 'archived')",
+                        (db_tenant_id, branch, kp.path, kp.user_id, kp.page_id),
                     )
                     if cur.fetchone() is not None:
                         raise KnowledgePageConflict(
@@ -11987,6 +12003,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         page_id: str | None = None,
         path: str | None = None,
         validate_custody: bool = True,
+        user_id: str | None = None,
     ) -> KnowledgePage | None:
         actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
             page_id_or_path_or_branch,
@@ -12011,10 +12028,15 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     row = cur.fetchone()
                 elif actual_path is not None:
                     norm = validate_knowledge_page_path(actual_path)
+                    # With an owner: their own page first, else the tenant-shared one.
+                    owner_sql, owner_args = (
+                        ("", ()) if user_id is None
+                        else (" AND user_id IN (%s, '') ORDER BY user_id = '' LIMIT 1", (user_id,))
+                    )
                     cur.execute(
                         "SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND path = %s "
-                        "AND status NOT IN ('retired', 'archived')",
-                        (db_tenant_id, actual_branch, norm),
+                        "AND status NOT IN ('retired', 'archived')" + owner_sql,
+                        (db_tenant_id, actual_branch, norm, *owner_args),
                     )
                     row = cur.fetchone()
                 if row is None:
@@ -12105,6 +12127,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         path: str | None = None,
         reason: str = "archived",
         actor: str = "system",
+        user_id: str | None = None,
     ) -> bool:
         page = self.knowledge_page_get(
             tenant_id,
@@ -12113,6 +12136,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             page_id=page_id,
             path=path,
             validate_custody=False,
+            user_id=user_id,
         )
         if page is None:
             return False

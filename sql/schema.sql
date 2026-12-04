@@ -943,8 +943,11 @@ CREATE TABLE IF NOT EXISTS knowledge_pages (
   FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_path_unique
-  ON knowledge_pages (tenant_id, branch, path) WHERE status != 'retired' AND status != 'archived';
+ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS maintenance JSONB NOT NULL DEFAULT '{}'::jsonb;
+-- Hand-made page paths are unique per owner, not tenant-wide.
+CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_user_path_unique
+  ON knowledge_pages (tenant_id, branch, user_id, path) WHERE status != 'retired' AND status != 'archived';
+DROP INDEX IF EXISTS knowledge_pages_tenant_branch_path_unique;
 CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_page_id_unique
   ON knowledge_pages (tenant_id, branch, page_id);
 

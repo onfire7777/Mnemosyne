@@ -142,3 +142,75 @@ def test_postgres_refuses_a_store_stamped_by_a_newer_release() -> None:
             assert stamped() == newer  # never written downward
     finally:
         stamp(str(POSTGRES_SCHEMA_VERSION))
+
+
+def test_knowledge_page_paths_are_unique_per_owner(engine_tenant: tuple[Any, str]) -> None:
+    from mnemosyne.knowledge_pages import KnowledgePage, KnowledgePageConflict
+
+    engine, tenant = engine_tenant
+    if hasattr(engine, "ensure_tenant_and_branch"):
+        engine.ensure_tenant_and_branch(tenant)
+
+    def page(user: str, text: str) -> KnowledgePage:
+        return KnowledgePage(tenant_id=tenant, user_id=user, path="people/me", title=text, content_markdown=text)
+
+    alice = engine.knowledge_page_create(page("alice", "Alice page"))
+    bob = engine.knowledge_page_create(page("bob", "Bob page"))  # no longer a tenant-wide conflict
+    with pytest.raises(KnowledgePageConflict):
+        engine.knowledge_page_create(page("alice", "Alice again"))
+    for user, pid in (("alice", alice), ("bob", bob)):
+        assert engine.knowledge_page_get(tenant, path="people/me", user_id=user).page_id == pid
+        assert engine.knowledge_page_refresh(tenant, path="people/me", user_id=user).page_id == pid
+        assert f"{user.title()} page" in engine.knowledge_page_render_markdown(tenant, path="people/me", user_id=user)
+    # A caller without a page of their own sees only the tenant-shared one.
+    assert engine.knowledge_page_get(tenant, path="people/me", user_id="carol") is None
+    shared = engine.knowledge_page_create(page("", "Shared page"))
+    assert engine.knowledge_page_get(tenant, path="people/me", user_id="carol").page_id == shared
+    assert engine.knowledge_page_get(tenant, path="people/me", user_id="bob").page_id == bob
+    assert engine.knowledge_page_archive(tenant, path="people/me", user_id="bob")
+    assert engine.knowledge_page_get(tenant, page_id=bob).status == "archived"
+    assert engine.knowledge_page_get(tenant, page_id=alice).status == "active"
+    assert engine.knowledge_page_get(tenant, path="people/me", user_id="bob").page_id == shared
+
+
+def test_sqlite_store_with_tenant_wide_page_path_index_migrates(tmp_path: Path) -> None:
+    engine = SqliteEngine(tmp_path / "sqlite")
+    tenant = "t-sw-es-kp-migrate"
+    engine.list_branches(tenant)
+    conn = engine._connect(tenant)
+    conn.execute("DROP INDEX knowledge_pages_tenant_branch_user_path_idx")
+    conn.execute(
+        "CREATE UNIQUE INDEX knowledge_pages_tenant_branch_path_idx ON knowledge_pages(tenant_id, branch, path) "
+        "WHERE status != 'retired' AND status != 'archived'"
+    )
+    conn.execute("DELETE FROM meta WHERE key = 'schema_fast_stamp'")
+    conn.commit()
+    reopened = SqliteEngine(tmp_path / "sqlite")
+    names = {row[0] for row in reopened._connect(tenant).execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert "knowledge_pages_tenant_branch_user_path_idx" in names
+    assert "knowledge_pages_tenant_branch_path_idx" not in names
+
+
+def test_postgres_store_with_tenant_wide_page_path_index_migrates() -> None:
+    import psycopg
+
+    from mnemosyne.postgres_engine import PostgresEngine
+
+    dsn = _pg_dsn()
+    with psycopg.connect(dsn) as conn:
+        conn.execute("DROP INDEX IF EXISTS knowledge_pages_tenant_branch_user_path_unique")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_path_unique "
+            # Old index name; the predicate keeps rows other tests left in this database out of it.
+            "ON knowledge_pages (tenant_id, branch, path) WHERE status != 'retired' AND path = 'never/used'"
+        )
+    PostgresEngine(dsn).knowledge_page_list(f"t-sw-es-kp-{uuid4()}")
+    with psycopg.connect(dsn) as conn:
+        found = {
+            row[0]
+            for row in conn.execute(
+                "SELECT indexname FROM pg_indexes WHERE tablename = 'knowledge_pages'"
+            ).fetchall()
+        }
+    assert "knowledge_pages_tenant_branch_user_path_unique" in found
+    assert "knowledge_pages_tenant_branch_path_unique" not in found

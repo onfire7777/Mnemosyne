@@ -1347,6 +1347,7 @@ class MemoryEngine(Protocol):
         page_id: str | None = None,
         path: str | None = None,
         validate_custody: bool = True,
+        user_id: str | None = None,
     ) -> Any | None:
         raise NotImplementedError
 
@@ -1373,6 +1374,7 @@ class MemoryEngine(Protocol):
         path: str | None = None,
         include_frontmatter: bool = True,
         include_citations_ledger: bool = True,
+        user_id: str | None = None,
     ) -> str:
         raise NotImplementedError
 
@@ -1386,6 +1388,7 @@ class MemoryEngine(Protocol):
         path: str | None = None,
         reason: str = "archived",
         actor: str = "system",
+        user_id: str | None = None,
     ) -> bool:
         raise NotImplementedError
 
@@ -1397,6 +1400,7 @@ class MemoryEngine(Protocol):
         *,
         page_id: str | None = None,
         path: str | None = None,
+        user_id: str | None = None,
     ) -> Any:
         raise NotImplementedError
 
@@ -3997,6 +4001,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     t == tenant_id
                     and b == branch
                     and existing.get("path") == norm_path
+                    and existing.get("user_id", "") == kp.user_id
                     and existing.get("status") not in ("retired", "archived")
                 ):
                     raise KnowledgePageConflict(
@@ -4072,6 +4077,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     and b == branch
                     and pid != kp.page_id
                     and existing.get("path") == norm_path
+                    and existing.get("user_id", "") == kp.user_id
                     and existing.get("status") not in ("retired", "archived")
                 ):
                     raise KnowledgePageConflict(
@@ -4129,6 +4135,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         page_id: str | None = None,
         path: str | None = None,
         validate_custody: bool = True,
+        user_id: str | None = None,
     ) -> KnowledgePage | None:
         actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
             page_id_or_path_or_branch, branch=branch, page_id=page_id, path=path
@@ -4148,9 +4155,12 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         and b == actual_branch
                         and r.get("path") == norm
                         and r.get("status") not in ("retired", "archived")
+                        and (user_id is None or r.get("user_id", "") in (user_id, ""))
                     ):
                         row = r
-                        break
+                        # With an owner: their own page first, else the tenant-shared one.
+                        if user_id is None or r.get("user_id", "") == user_id:
+                            break
             if row is None:
                 return None
             kp = KnowledgePage.from_dict(row)
@@ -4218,6 +4228,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         path: str | None = None,
         reason: str = "archived",
         actor: str = "system",
+        user_id: str | None = None,
     ) -> bool:
         kp = self.knowledge_page_get(
             tenant_id,
@@ -4226,6 +4237,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             page_id=page_id,
             path=path,
             validate_custody=False,
+            user_id=user_id,
         )
         if kp is None:
             return False

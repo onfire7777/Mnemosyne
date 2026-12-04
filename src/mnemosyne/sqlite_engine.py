@@ -521,7 +521,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261207
+_SCHEMA_FAST_STAMP = 20261208
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -9978,8 +9978,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             )
             row = conn.execute(
                 "SELECT page_id FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND path = ? "
-                "AND status NOT IN ('retired', 'archived')",
-                (tenant_id, branch, kp.path),
+                "AND user_id = ? AND status NOT IN ('retired', 'archived')",
+                (tenant_id, branch, kp.path, kp.user_id),
             ).fetchone()
             if row is not None:
                 raise KnowledgePageConflict(
@@ -10078,11 +10078,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 raise KnowledgePageConflict(
                     f"Version conflict: expected {expected_version}, got {current.version}"
                 )
-            if kp.path != current.path:
+            if (kp.path, kp.user_id) != (current.path, current.user_id):
                 conflict_row = conn.execute(
                     "SELECT page_id FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND path = ? "
-                    "AND page_id != ? AND status NOT IN ('retired', 'archived')",
-                    (tenant_id, branch, kp.path, kp.page_id),
+                    "AND user_id = ? AND page_id != ? AND status NOT IN ('retired', 'archived')",
+                    (tenant_id, branch, kp.path, kp.user_id, kp.page_id),
                 ).fetchone()
                 if conflict_row is not None:
                     raise KnowledgePageConflict(
@@ -10166,6 +10166,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         page_id: str | None = None,
         path: str | None = None,
         validate_custody: bool = True,
+        user_id: str | None = None,
     ) -> KnowledgePage | None:
         actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
             page_id_or_path_or_branch,
@@ -10184,10 +10185,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ).fetchone()
             elif actual_path is not None:
                 norm = validate_knowledge_page_path(actual_path)
+                # With an owner: their own page first, else the tenant-shared one.
+                owner_sql, owner_args = (
+                    ("", ()) if user_id is None else (" AND user_id IN (?, '') ORDER BY user_id = '' LIMIT 1", (user_id,))
+                )
                 row = conn.execute(
                     "SELECT * FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND path = ? "
-                    "AND status NOT IN ('retired', 'archived')",
-                    (tenant_id, actual_branch, norm),
+                    "AND status NOT IN ('retired', 'archived')" + owner_sql,
+                    (tenant_id, actual_branch, norm, *owner_args),
                 ).fetchone()
             if row is None:
                 return None
@@ -10269,6 +10274,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         path: str | None = None,
         reason: str = "archived",
         actor: str = "system",
+        user_id: str | None = None,
     ) -> bool:
         page = self.knowledge_page_get(
             tenant_id,
@@ -10277,6 +10283,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             page_id=page_id,
             path=path,
             validate_custody=False,
+            user_id=user_id,
         )
         if page is None:
             return False

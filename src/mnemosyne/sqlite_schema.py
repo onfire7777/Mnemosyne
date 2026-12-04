@@ -541,9 +541,11 @@ ENSURE_STATEMENTS: list[str] = [
         FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
     )
     """,
+    # Hand-made page paths are unique per owner, not tenant-wide.
+    "DROP INDEX IF EXISTS knowledge_pages_tenant_branch_path_idx",
     """
-    CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_path_idx
-        ON knowledge_pages(tenant_id, branch, path) WHERE status != 'retired' AND status != 'archived'
+    CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_user_path_idx
+        ON knowledge_pages(tenant_id, branch, user_id, path) WHERE status != 'retired' AND status != 'archived'
     """,
     # evidence_fts (Task 4) — FTS5 candidate-recall index over evidence.content.
     #
