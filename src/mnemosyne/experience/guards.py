@@ -134,6 +134,24 @@ def _outcome_bounds(episodes, receipts, base=None) -> tuple[dict, dict]:
     return outcome_bounds, verified_bounds
 
 
+def _carried_bounds(before: dict, index) -> tuple[dict, dict] | None:
+    """Ceilings for ``before`` from an earlier snapshot's, when it has only gained outcomes since."""
+    if not index or index.get("bounds") is None:
+        return None
+    episodes, receipts = index["episodes"], index["receipts"]
+    if episodes is before["episodes"] and receipts is before["receipts"]:
+        return index["bounds"]
+    # Another connection wrote in between: unchanged rows keep their objects, so compare identities.
+    if any(before["receipts"].get(key) is not row for key, row in receipts.items()):
+        return None
+    changed = [key for key, row in before["episodes"].items() if episodes.get(key) is not row]
+    if episodes.keys() - before["episodes"].keys() or len(changed) > 1000 or any(
+        (episodes.get(key) or {}).get("status") == "resolved" for key in changed
+    ):
+        return None
+    return _outcome_bounds([before["episodes"][key] for key in changed], before["receipts"], index["bounds"])
+
+
 def _forbidden_inputs(value, code: str) -> None:
     if isinstance(value, dict):
         require(
@@ -456,7 +474,7 @@ def _validate_credit(
 def _validate_stats(
     before: dict, after: dict, operation: str, new_credit: dict, changed=None, index=None
 ) -> None:
-    bounds = (index or {}).get("bounds")
+    bounds = _carried_bounds(before, index) if changed is not None else None
     if changed is not None and any(
         (before["episodes"].get(key) or {}).get("status") == "resolved" for key in changed["episodes"]
     ):

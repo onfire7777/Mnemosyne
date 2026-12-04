@@ -84,8 +84,7 @@ class LearningWriter:
             if expected_revision is not None and revision != expected_revision:
                 raise ValueError("learning revision conflict")
             cached = self._bounds.get(tenant)
-            index = {"bounds": cached[2] if cached and cached[0] is before["episodes"]
-                     and cached[1] is before["receipts"] else None}
+            index = dict(zip(("episodes", "receipts", "bounds"), cached)) if cached else {}
             try:
                 result = mutation(state)
                 validate(
@@ -186,7 +185,7 @@ class LearningWriter:
             saved = getattr(self.store, "_pending_save", None)
         if error:
             raise error
-        if saved is not None and index["bounds"] is not None:
+        if saved is not None and index.get("bounds") is not None:
             self._bounds[tenant] = (saved["episodes"], saved["receipts"], index["bounds"])
         return copy.deepcopy(result)
 

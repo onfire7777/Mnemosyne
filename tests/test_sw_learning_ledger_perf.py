@@ -166,3 +166,19 @@ def test_another_connections_learning_writes_patch_the_cached_snapshot(tmp_path,
     fresh = LearningWriter(SqliteEngine(tmp_path)).read("t")
     assert {name: dict(rows) for name, rows in here.read("t").items()} == {
         name: dict(rows) for name, rows in fresh.items()}
+
+
+def test_outcome_ceilings_carry_across_a_foreign_write_only_when_outcomes_were_added():
+    from copy import deepcopy
+
+    from tests.fault_injection.learning import baseline
+
+    old = baseline()
+    bounds = guards._outcome_bounds(old["episodes"].values(), old["receipts"])
+    index = {"episodes": old["episodes"], "receipts": old["receipts"], "bounds": bounds}
+    added = {**old, "episodes": {**old["episodes"], "more": {
+        **deepcopy(old["episodes"]["episode"]), "id": "more", "receipt_ids": [], "reward": -1.0, "rpe": -2.0}}}
+    assert guards._carried_bounds(added, index) == guards._outcome_bounds(
+        added["episodes"].values(), added["receipts"])
+    rewritten = {**old, "episodes": {"episode": deepcopy(old["episodes"]["episode"])}}
+    assert guards._carried_bounds(rewritten, index) is None  # a resolved outcome may have changed
