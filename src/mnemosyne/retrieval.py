@@ -25357,6 +25357,13 @@ def _compute_query_support(
     _WEEKDAY_DAYPART_NEXT = frozenset({"morning", "afternoon", "evening", "night"})
     skip_daypart_idx: set[int] = set()
 
+    def _english_verb_follows(k: int) -> bool:
+        """The next word is an English auxiliary or finite verb ("Omar is", "Chi moved")."""
+        if k + 1 >= len(words) or k + 1 in sentence_start_indices:
+            return False
+        nxt = words[k + 1].lower()
+        return nxt in _CLAUSE_AUXILIARIES or _is_finite_past_tok(nxt) or _is_3sg_s_verb_tok(nxt)
+
     def _lead_word_unnamed(k: int) -> bool:
         """A sentence-initial word of a clause, with no name evidence in the query or the hits."""
         wk = re.sub(r"['’](?:s|m|d|ve|ll|re)$", "", words[k])
@@ -25364,11 +25371,14 @@ def _compute_query_support(
         sent_end = min((j for j in sentence_start_indices if j > k), default=len(words))
         return (
             k in sentence_start_indices
-            # A telegraphic keyword query ("Tokyo trip dates") capitalises on purpose.
+            # The framing cue follows at once ("Shall I", "Curious what", "Quick question:
+            # what"). A keyword query ("Tokyo trip dates") or a name followed by its verb
+            # ("Omar is allergic to shellfish?") keeps the capital as a name.
             and any(
-                w.lower() in _CLAUSE_AUXILIARIES | _WH_WORDS | {"which", "whom", "whose", "i", "we", "you", "he", "she", "they"}
-                for w in words[k + 1 : sent_end]
+                w.lower() in _WH_WORDS | {"which", "whom", "whose", "i", "we", "you", "he", "she", "they"}
+                for w in words[k + 1 : min(k + 3, sent_end)]
             )
+            and not _english_verb_follows(k)
             and not any(c.isupper() or c.isdigit() for c in wk[1:])
             and not re.search(r"['’]s$", words[k], re.I)
             and wk.lower() not in _WEEKDAYS
@@ -25440,7 +25450,9 @@ def _compute_query_support(
                 current_mw = []
                 continue
             if i in sentence_start_indices and (
-                norm in _ANCHOR_SENTENCE_START or norm in _ANCHOR_SENTENCE_START_INTERROGATIVES
+                norm in _ANCHOR_SENTENCE_START
+                # "Chi", "Wen", "Dove" are also names: "Chi moved to Denver?" keeps its anchor.
+                or (norm in _ANCHOR_SENTENCE_START_INTERROGATIVES and not _english_verb_follows(i))
             ):
                 skip_sentence_start = True
                 if norm == "may":

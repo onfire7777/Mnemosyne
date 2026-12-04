@@ -155,6 +155,12 @@ def test_modal_pronoun_and_lead_wh_recasts_stay_supported(query: str) -> None:
         ("Marcus, when does he visit?", "He visits on Friday."),
         ("Peanuts. Am I allergic?", "I am allergic to shellfish."),
         ("Tokyo trip dates", "The trip dates for my Lisbon trip are May 3 to May 10."),
+        # A name followed by its verb stays a name, also when it spells a foreign interrogative.
+        ("Omar is allergic to shellfish?", "Dana is allergic to shellfish."),
+        ("Omar was born in Lisbon?", "Dana was born in Lisbon."),
+        ("Omar has a dog named Rex?", "Dana has a dog named Rex."),
+        ("Chi moved to Denver, didn't she?", "Omar moved to Denver last year."),
+        ("Dove sang at the party?", "Omar sang at the party."),
     ],
 )
 def test_first_word_pinned_negatives_stay_unsupported(query: str, evidence: str) -> None:
