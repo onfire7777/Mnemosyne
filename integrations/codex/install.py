@@ -496,7 +496,7 @@ def install(
         reranker_path = destination / "reranker_service.py"
         if reranker_path.exists():
             shutil.copy2(reranker_path, backup / "reranker_service.py")
-        reranker_bytes = rt_mod.render_reranker_service().encode("utf-8")
+        reranker_bytes = rt_mod.render_reranker_service(rt_mod.configured_reranker_model()).encode("utf-8")
         manifest["files"]["reranker_service.py"] = _atomic_write_bytes(destination, reranker_path, reranker_bytes)
 
     if reembed:
