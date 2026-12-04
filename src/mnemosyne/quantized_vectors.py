@@ -20,10 +20,12 @@ import json
 import math
 import os
 import struct
+import threading
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -536,18 +538,46 @@ class FastEmbedLocalProvider:
     _model: Any
     dims: int
     name: str = "local-fastembed"
+    cache_size: int = 4096
+    # Public-partition text only; sensitive text bypasses it like the HTTP provider's caches.
+    _cache: OrderedDict = field(default_factory=OrderedDict, compare=False, repr=False)
+    _lock: Any = field(default_factory=threading.Lock, compare=False, repr=False)
+
+    def _run(self, texts: list[str], *, query: bool = False) -> list[list[float]]:
+        run = getattr(self._model, "query_embed", None) if query else None
+        vecs = list((run if callable(run) else self._model.embed)(texts))
+        if len(vecs) != len(texts):
+            raise ValueError("fastembed returned a different number of vectors than texts")
+        return [_l2_normalize_vec(v).tolist() for v in vecs]
 
     def embed(self, text: str) -> list[float]:
-        vecs = list(self._model.embed([text]))
-        if not vecs:
-            return [0.0] * self.dims
-        return _l2_normalize_vec(vecs[0]).tolist()
+        return self.embed_many([text])[0]
 
     def embed_many(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
-        vecs = list(self._model.embed(list(texts)))
-        return [_l2_normalize_vec(v).tolist() for v in vecs]
+        with self._lock:
+            found = {text: self._cache[text] for text in texts if text in self._cache}
+            for text in found:
+                self._cache.move_to_end(text)
+        missing = [text for text in dict.fromkeys(texts) if text not in found]
+        if missing:
+            found.update(zip(missing, self._run(missing), strict=True))
+            with self._lock:
+                for text in missing:
+                    self._cache[text] = found[text]
+                while len(self._cache) > max(0, self.cache_size):
+                    self._cache.popitem(last=False)
+        return [list(found[text]) for text in texts]
+
+    def embed_sensitive(self, text: str) -> list[float]:
+        return self._run([text])[0]  # in-process and uncached: nothing leaves or lingers
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._run([text], query=True)[0]
+
+    def embed_query_sensitive(self, text: str) -> list[float]:
+        return self.embed_query(text)
 
 
 def _is_loopback_url(url: str) -> bool:
