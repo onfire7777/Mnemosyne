@@ -4501,11 +4501,14 @@ class MemoryTools:
         durable_pref_re = re.compile(
             r"(?:i (?:would )?prefer|from now on|always\b|never\b|"
             r"i (?:really )?(?:like|love|hate|dislike)\b|"
-            r"my preferred\b|default to\b|i switched to\b)",
+            r"my preferred\b|default to\b|i switched to\b|"
+            r"i(?:['’]d| would) rather\s+(?:you|use|have|see|get|keep|write|work)\b|"
+            r"(?:please\s+)?stop\s+(?:asking|adding|apologi[sz]ing|summari[sz]ing|repeating|including)\b)",
             re.IGNORECASE,
         )
         session_pref_re = re.compile(
             r"(?:please (?:use|keep|respond|avoid|format)\b|"
+            r"keep\s+(?:your|the)\s+(?:answers?|replies|responses|summaries|explanations|messages|output)\b|"
             r"(?:use|write|respond)\b.{0,100}\binstead\b|"
             r"(?:don't|do not|avoid)\s+(?:use|include|add|write|put|modify|touch)\b)",
             re.IGNORECASE,

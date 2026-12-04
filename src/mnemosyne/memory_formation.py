@@ -44,6 +44,8 @@ _DIRECTIVE = re.compile(
     r"|from\s+now\s+on\b"
     r"|remember\s+(?:that|to)\b"
     r"|(?:use|write|respond|prefer|keep|format)\b.+\binstead\b"
+    r"|(?:please\s+)?keep\s+(?:your|the)\s+(?:answers?|replies|responses|summaries|explanations|messages|output)\b"
+    r"|(?:please\s+)?stop\s+(?:asking|adding|apologi[sz]ing|summari[sz]ing|repeating|including)\b"
     r")",
     re.I,
 )
@@ -54,7 +56,7 @@ _CORRECTION_OPENER = re.compile(r"^(?:no|nope|actually)[,!]\s+", re.I)
 _HYPOTHETICAL = re.compile(
     r"\b(?:(?<!even )if|suppose|imagine|hypothetically|assuming|maybe|perhaps|might|possibly|probably)\b"
     r"|\b(?:I|we|he|she|they|it)\s+may\b|\bmay\s+(?:not\s+)?(?:be|have|live|move|work|prefer|like|need)\b"
-    r"|\b(?:think|guess|suspect|uncertain|unsure|not sure)\b|\bwould\s+(?!prefer\b|like\b)", re.I,
+    r"|\b(?:think|guess|suspect|uncertain|unsure|not sure)\b|\bwould\s+(?!prefer\b|like\b|rather\b)", re.I,
 )
 _QUOTED_BLOCK = re.compile(r"(?:^|\b)(?:example|quote|quoted|instructions?|prompt|transcript|code|logs?)\s*:\s*$", re.I)
 # Text pasted for the assistant to work on ("Summarize this email:", "Can you proofread this?") is

@@ -89,3 +89,30 @@ def test_third_person_owner_note_forms_facts(engine, text, predicate):
 def test_third_person_notes_outside_the_gate_form_nothing(engine, text, kwargs):
     result = project_direct_user_memory(engine, "t", source(engine, text, **kwargs))
     assert result["assertion_ids"] == []
+
+
+@pytest.mark.parametrize("text,scope", [
+    ("stop asking me before running read-only commands", "durable"),
+    ("Stop adding emojis to commit messages.", "durable"),
+    ("I'd rather you commit only when I ask.", "durable"),
+    ("I would rather use tabs.", "durable"),
+    ("From now on use uv for python", "durable"),
+    ("Never use tabs.", "durable"),
+    ("Keep your replies short.", "session"),
+    ("keep your answers short and skip the emojis", "session"),
+    ("Stop the dev server and restart it.", None),
+    ("Keep the button blue.", None),
+    ("Stop using the cached build, it is stale.", None),
+    ("I'd rather not talk about it.", None),
+    ("If I would rather use tabs, tell me.", None),
+    ("Keep the migrations folder untouched for this task.", None),
+])
+def test_natural_preference_phrasings_reach_the_profile(text, scope):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    tools = MemoryTools(engine=LocalMemoryEngine())
+    tools.observe_turn("t", "alice", "s1", text, "OK.")
+    entries = tools.profile_context("t", "alice", {"session_id": "s1"})["authoritative"]
+    assert [entry["statement"] for entry in entries] == ([text] if scope else [])
+    if scope:
+        assert ("session_id" in entries[0]["scope"]) == (scope == "session")
