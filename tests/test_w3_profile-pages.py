@@ -103,6 +103,18 @@ def test_preference_reaches_profile_and_profile_closes_its_twin(engine):
     assert active == [new_row]
 
 
+def test_restated_learned_preference_keeps_one_twin_without_statement_lookup(engine, monkeypatch):
+    tools = MemoryTools(engine)
+    monkeypatch.setattr(tools, "_active_preference_ids", lambda *args: [])  # as on Postgres
+    for session in ("s1", "s2"):
+        tools.observe_turn("t", "u", session, "Never use emojis.", "ok", source_trust_tier=0)
+    assert len([r for r in _preference_rows(engine, "Never use emojis.") if r["status"] == "active"]) == 1
+    tools._refresh_user_model()
+    entry = next(e for e in tools.user_model.entries.values() if e.statement == "Never use emojis.")
+    tools.profile_retire("t", "u", entry.id)
+    assert {r["status"] for r in _preference_rows(engine, "Never use emojis.")} == {"retracted"}
+
+
 def test_changed_knowledge_topic_is_rebuilt_on_the_next_tick(tmp_path):
     from mnemosyne.answering import AnswerReadContext
     from mnemosyne.knowledge_maintenance import KnowledgeMaintenanceWorker, read_knowledge_context

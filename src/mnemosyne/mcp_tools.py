@@ -4668,7 +4668,15 @@ class MemoryTools:
                             ],
                             tenant_id=tenant_id,
                         )
-                        dup_pref = self._active_preference_ids(tenant_id, user_id, clause)
+                        # The entry's own active twin comes first: Postgres has no statement lookup,
+                        # so a restated clause would otherwise add a second row retire never closes.
+                        entry = self.user_model.entries.get(profile_id) if profile_id else None
+                        linked = entry.scope.get("_preference_id") if entry else None
+                        if linked and not any(
+                                row.get("user_id") == user_id and row.get("status") == "active"
+                                for row in self.engine.export_tenant(tenant_id, {linked}).get("preferences", [])):
+                            linked = None
+                        dup_pref = [linked] if linked else self._active_preference_ids(tenant_id, user_id, clause)
                         if not dup_pref:
                             low_clause = clause.casefold()
                             if re.search(r"\b(?:bullet|concise|brief|markdown|json|yaml|summary|summaries|table|format|short|verbose|terse)\b", low_clause):
@@ -4691,8 +4699,8 @@ class MemoryTools:
                                     access_policy=pref_policy,
                                 )
                             )]
-                        if profile_id and dup_pref:
-                            self.user_model.entries[profile_id].scope.setdefault("_preference_id", dup_pref[0])
+                        if entry is not None and dup_pref and entry.scope.get("_preference_id") != dup_pref[0]:
+                            entry.scope["_preference_id"] = dup_pref[0]
                             self._save_user_model()
                     except Exception:
                         pass
