@@ -190,6 +190,7 @@ class IngestResult:
     stored: bool = False
     created: bool = False
     idempotent: bool = False
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def accepted(self) -> bool:
@@ -552,6 +553,14 @@ class IngestionPipeline:
             stored=stored,
             created=created,
             idempotent=idempotent,
+            warnings=(
+                [
+                    "no caption/ocr_text/transcript supplied; this item is text-searchable only if the "
+                    "extraction job finds embedded text (or configure --media-extractor-command)"
+                ]
+                if request.data is not None and request.modality != "text" and not derived_sources
+                else []
+            ),
         )
 
     def _apply_tier0_correction(

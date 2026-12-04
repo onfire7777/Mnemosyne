@@ -24,7 +24,7 @@ from mnemosyne.consolidation import (
 from mnemosyne.eval import run_seed_suite
 from mnemosyne.gate import RegressionCase
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, apply_rehearsal_schedule, demotion_decision
-from mnemosyne.media import MEDIA_EXTRACT_JOB, MediaTextExtractor, MetadataMediaTextExtractor
+from mnemosyne.media import MEDIA_EXTRACT_JOB, EmbeddedMediaTextExtractor, MediaTextExtractor
 from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, validate_byte_limit
 from mnemosyne.models import Evidence, Relation
 from mnemosyne.observability import MetricsRegistry
@@ -73,7 +73,7 @@ class RuntimeJobHandlers:
         self.queue = queue
         self.metrics = metrics or MetricsRegistry()
         self.object_store = object_store or LocalObjectStore(".mnemosyne/objects")
-        self.media_extractor = media_extractor or MetadataMediaTextExtractor()
+        self.media_extractor = media_extractor or EmbeddedMediaTextExtractor()
         self.max_media_bytes = validate_byte_limit(max_media_bytes, name="max_media_bytes")
         self.learning = learning
         self.gate_cases = gate_cases or []

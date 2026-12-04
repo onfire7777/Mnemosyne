@@ -61,6 +61,49 @@ class MetadataMediaTextExtractor:
         return MediaExtractionResult(text=text, sources=sources, metadata={"extractor": "metadata"})
 
 
+class EmbeddedMediaTextExtractor(MetadataMediaTextExtractor):
+    """Default extractor: caller-supplied text first, then text embedded in the media bytes."""
+
+    def extract(
+        self,
+        payload: bytes,
+        *,
+        media_type: str,
+        modality: str,
+        metadata: dict[str, Any],
+    ) -> MediaExtractionResult:
+        from mnemosyne.media_embedded_text import extract_embedded_text
+
+        result = super().extract(payload, media_type=media_type, modality=modality, metadata=metadata)
+        if result.text:
+            return result
+        text, sources = extract_embedded_text(payload, media_type=media_type)
+        if not text and media_type.split(";", 1)[0].strip().lower() == "application/pdf":
+            text = _pdf_text(payload)
+            sources = ["pdf_text"] if text else []
+        return MediaExtractionResult(text=text, sources=sources, metadata={"extractor": "embedded"})
+
+
+def _pdf_text(payload: bytes, *, max_pages: int = 50, max_chars: int = 200_000) -> str:
+    try:
+        from io import BytesIO
+
+        from pypdf import PdfReader
+    except ImportError:  # optional dependency; without it a PDF yields no text
+        return ""
+    parts: list[str] = []
+    try:
+        pages = PdfReader(BytesIO(payload)).pages
+        for index in range(min(len(pages), max_pages)):
+            try:
+                parts.append((pages[index].extract_text() or "").strip())
+            except Exception:  # noqa: BLE001 - one unreadable page must not lose the rest.
+                continue
+    except Exception:  # noqa: BLE001 - malformed PDF yields no text.
+        return ""
+    return "\n".join(part for part in parts if part)[:max_chars]
+
+
 class CommandMediaTextExtractor:
     """Run an operator-configured local media extractor without invoking a shell."""
 

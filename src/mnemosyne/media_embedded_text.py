@@ -15,6 +15,8 @@ import zlib
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _MP4_CONTAINERS = {b"moov", b"udta", b"trak", b"mdia", b"minf", b"stbl", b"ilst"}
+# descriptive keywords only: Software, Creation Time, Raw profile chunks are tool noise
+_PNG_TEXT_KEYS = {"title", "description", "comment", "caption", "subject", "keywords", "author", "artist"}
 
 
 def extract_embedded_text(data: bytes, *, media_type: str = "") -> tuple[str, list[str]]:
@@ -34,8 +36,9 @@ def extract_embedded_text(data: bytes, *, media_type: str = "") -> tuple[str, li
                 sources.append(source)
 
     if data[:8] == _PNG_MAGIC:
-        for text in _png_text_chunks(data):
-            add("png_text", text)
+        for keyword, text in _png_text_chunks(data):
+            if keyword.lower() in _PNG_TEXT_KEYS:
+                add("png_text", text)
     if data[:3] == b"\xff\xd8\xff":
         for text in _jpeg_exif_description(data):
             add("exif_image_description", text)
@@ -56,8 +59,8 @@ def extract_embedded_text(data: bytes, *, media_type: str = "") -> tuple[str, li
 
 
 # --- PNG textual chunks ------------------------------------------------------
-def _png_text_chunks(data: bytes) -> list[str]:
-    out: list[str] = []
+def _png_text_chunks(data: bytes) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
     pos = 8
     n = len(data)
     while pos + 8 <= n:
@@ -68,23 +71,24 @@ def _png_text_chunks(data: bytes) -> list[str]:
         if end > n:
             break
         chunk = data[start:end]
+        keyword = chunk[: max(chunk.find(b"\x00"), 0)].decode("latin-1", "replace")
         if ctype == b"tEXt":
             nul = chunk.find(b"\x00")
             if nul != -1:
-                out.append(chunk[nul + 1 :].decode("latin-1", "replace"))
+                out.append((keyword, chunk[nul + 1 :].decode("latin-1", "replace")))
         elif ctype == b"zTXt":
             nul = chunk.find(b"\x00")
             if nul != -1 and len(chunk) > nul + 2:
                 try:
-                    out.append(zlib.decompress(chunk[nul + 2 :]).decode("latin-1", "replace"))
+                    out.append((keyword, zlib.decompress(chunk[nul + 2 :]).decode("latin-1", "replace")))
                 except zlib.error:
                     pass
         elif ctype == b"iTXt":
-            out.append(_png_itxt(chunk))
+            out.append((keyword, _png_itxt(chunk)))
         elif ctype == b"IEND":
             break
         pos = end + 4  # skip 4-byte CRC
-    return [text for text in out if text]
+    return [(keyword, text) for keyword, text in out if text]
 
 
 def _png_itxt(chunk: bytes) -> str:
