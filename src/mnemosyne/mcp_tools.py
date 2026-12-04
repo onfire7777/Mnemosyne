@@ -4358,6 +4358,7 @@ class MemoryTools:
                     max_bytes=max_bytes,
                     tz=zone,
                     enumeration=prepared.get("enumeration"),
+                    reader_agent_id=session_identity.agent_id if session_identity is not None else None,
                 )
 
             prepared["compiled_context"] = digest(int(delivery_budget) if delivery_budget is not None else None)

@@ -72,3 +72,19 @@ def test_bad_or_pin_mismatched_jwks_is_never_installed() -> None:
         assert verifier.refresh_jwks(now=at) is False
         assert set(verifier.keys_by_id) == {"idp-key-1"}
         assert verifier.verify(token, now=at).user_id == "user-a"
+
+
+def test_compiled_context_names_another_client_as_writer() -> None:
+    from mnemosyne.compiler_context import compile_retrieved_context
+
+    def hit(cid, agent=None):
+        meta = {"actor": "user", **({"agent_id": agent} if agent else {})}
+        return {"id": cid, "kind": "evidence", "text": f"deploy note {cid}", "metadata": meta,
+                "created_at": "2026-12-01T00:00:00+00:00"}
+
+    compiled = compile_retrieved_context(
+        "deploy note", hits=[hit("a", "chatgpt"), hit("b", "codex"), hit("c")], reader_agent_id="codex")
+    text = compiled["text"]
+    assert "[USER via chatgpt | 2026-12-01 (Tue)" in text
+    assert text.count("[USER via ") == 1  # The reader's own and unattributed records stay plain.
+    assert text.count("[USER | ") == 2

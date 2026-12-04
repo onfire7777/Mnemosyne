@@ -1233,6 +1233,7 @@ def annotate_hit_temporal_epistemic(
     kind_hint: str | None = None,
     resolve_inline_dates: bool = True,
     tz: tzinfo | None = UTC,
+    reader_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Compute compact temporal, epistemic, and supersession annotations for one memory item.
 
@@ -1320,6 +1321,10 @@ def annotate_hit_temporal_epistemic(
                     break
 
     epistemic_tag = _epistemic_tag_for(row, meta, kind)
+    # Another client's USER/ASSISTANT line names its writer, so a relayed statement is not read as the user's own.
+    writer = re.sub(r"[^\w.-]", "", str(meta.get("agent_id") or ""))[:32]
+    if epistemic_tag not in {"USER", "ASSISTANT"} or writer == (reader_agent_id or ""):
+        writer = ""
     supersession_note: str | None = None
     superseded_by_raw: list[str] = []
     supersedes_raw: str | list[str] | None = None
@@ -1390,6 +1395,8 @@ def annotate_hit_temporal_epistemic(
         annotation["supersedes"] = supersedes_raw
     if conflicting_raw:
         annotation["conflicting_assertion_ids"] = conflicting_raw
+    if writer:
+        annotation["written_by"] = writer
     annotation["header_tag"] = format_compiled_hit_prefix(annotation)
     return annotation
 
@@ -1397,6 +1404,8 @@ def annotate_hit_temporal_epistemic(
 def format_compiled_hit_prefix(annotation: Mapping[str, Any]) -> str:
     """Render a compact bracketed temporal-epistemic prefix for a single memory."""
     parts: list[str] = [str(annotation.get("epistemic_tag") or "EVIDENCE")]
+    if annotation.get("written_by"):
+        parts[0] += f" via {annotation['written_by']}"
     created_date = annotation.get("created_date")
     delta_days = annotation.get("calendar_delta_days")
     if created_date:
@@ -1537,6 +1546,7 @@ def compile_retrieved_context(
     max_bytes: int | None = None,
     tz: tzinfo | None = UTC,
     enumeration: Mapping[str, Any] | None = None,
+    reader_agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Compile retrieved memory records into a lightweight temporal-epistemic digest.
 
@@ -1572,6 +1582,7 @@ def compile_retrieved_context(
                 kind_hint=hint,
                 resolve_inline_dates=True,
                 tz=tz,
+                reader_agent_id=reader_agent_id,
             )
             key = (ann["kind"], ann["id"] or ann["text"][:64])
             if key in seen or not ann["text"]:
