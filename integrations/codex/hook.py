@@ -116,6 +116,7 @@ def fast_user_prompt(payload):
         "payload": payload,
         "agent_id": "codex",
         "embed_deadline": WARM_EMBED_DEADLINE,
+        "budget_seconds": WARM_TIMEOUT,
     }
     start = time.monotonic()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -157,7 +158,7 @@ def warm_prepare(arguments, session_id):
     """The server's reply, or None when it is unavailable. A slow reply raises TimeoutError
     so supervise() moves on to its local retry instead of a cold open it cannot finish."""
     request = {"tool": "prepare_context", "arguments": arguments, "session_id": session_id,
-               "agent_id": "codex", "embed_deadline": WARM_EMBED_DEADLINE}
+               "agent_id": "codex", "embed_deadline": WARM_EMBED_DEADLINE, "budget_seconds": WARM_TIMEOUT}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(WARM_TIMEOUT)
         try:
@@ -266,7 +267,18 @@ def supervise(payload, *, local_only=False):
     payload = {**payload, "_hook_diagnostic_id": uuid4().hex}
     command = [sys.executable, str(Path(__file__).resolve()), "--child"]
     event = payload.get("hook_event_name")
-    deadline = 1.8 if event == "SessionEnd" else 8.0
+    if event == "SessionEnd":
+        # The host uses no SessionEnd reply and kills slow hooks: finish capture and
+        # end_session in a detached child; the worker's recovery retries any failure.
+        import subprocess
+        environment = dict(os.environ, MNEMOSYNE_INTERACTIVE_READ="1", MNEMOSYNE_PROVIDER_TIMEOUT="2.5")
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, env=environment, start_new_session=True)
+        payload.pop("_hook_diagnostic_id")
+        child.stdin.write(json.dumps(payload).encode())
+        child.stdin.close()
+        return {}
+    deadline = 8.0
     if local_only and event in {"UserPromptSubmit", "HostCapabilities"}:
         response, execution = _run_local_fallback(command, payload)
     else:

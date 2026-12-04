@@ -11,7 +11,7 @@ restarts it on the new code. Requests are served one at a time; clients set
 their own deadlines and fall back to the cold path when the socket is absent.
 
 Protocol: one JSON line {"tool", "arguments", "session_id", optional "agent_id" (a local host:
-codex, claude, or antigravity) and "embed_deadline" (seconds)} in, one JSON line out:
+codex, claude, or antigravity), "embed_deadline" and "budget_seconds" (the client's wait)} in, one JSON line out:
 {"result": ..., "mode": "provider"|"local"} or {"error": "<exception type>"}.
 """
 
@@ -70,6 +70,8 @@ _EXTRA_HOST_AGENTS = {
 }
 HOST_AGENTS = _DEFAULT_HOST_AGENTS | _EXTRA_HOST_AGENTS
 MAX_EMBED_DEADLINE = 8.0
+# Below this much of the client's budget, answer by the cheap local recall instead.
+LOCAL_FLOOR = float(os.environ.get('MNEMOSYNE_RECALL_LOCAL_FLOOR', '3.5'))
 WATCHED = [
     ROOT / 'codex/runtime.py',
     ROOT / 'codex/retrieval_config.py',
@@ -213,7 +215,7 @@ def _deadline_context(embedder, deadline):
     return contextlib.nullcontext()
 
 
-def _execute_recall(server, tool, arguments, session_id, agent, deadline, connection=None):
+def _execute_recall(server, tool, arguments, session_id, agent, deadline, connection=None, expires_at=None):
     """Prefetch remote query embedding outside server.lock so network waits never block local reads."""
     args = dict(arguments) if isinstance(arguments, dict) else {}
     query = args.get('query')
@@ -227,6 +229,8 @@ def _execute_recall(server, tool, arguments, session_id, agent, deadline, connec
     ):
         if connection is not None and client_gone(connection):
             raise _ClientAbandoned()
+        if expires_at is not None:
+            deadline = min(deadline, max(0.5, expires_at - time.monotonic() - LOCAL_FLOOR))
         with _deadline_context(getattr(server, 'embedder', None), deadline):
             try:
                 scoped.embed_query(query)
@@ -237,6 +241,11 @@ def _execute_recall(server, tool, arguments, session_id, agent, deadline, connec
     with server.lock:
         if connection is not None and client_gone(connection):
             raise _ClientAbandoned()
+        remaining = None if expires_at is None else expires_at - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise _ClientAbandoned()  # the client stopped waiting while this request queued
+        if remaining is not None and remaining < LOCAL_FLOOR:
+            return local_invoke(server.facade, tool, args, session_id, agent), 'local'
         if prefetch_error is not None:
             print(
                 f'provider recall failed ({type(prefetch_error).__name__}); answering by local recall',
@@ -248,7 +257,7 @@ def _execute_recall(server, tool, arguments, session_id, agent, deadline, connec
             return recall(server.facade, tool, args, session_id, agent)
 
 
-def _handle_codex_user_prompt(server, payload, deadline, connection=None):
+def _handle_codex_user_prompt(server, payload, deadline, connection=None, expires_at=None):
     """Run CodexAdapter UserPromptSubmit bookkeeping in-process against the warm facade."""
     if not isinstance(payload, dict) or payload.get('hook_event_name') != 'UserPromptSubmit':
         raise PermissionError('codex_user_prompt serves UserPromptSubmit only')
@@ -261,6 +270,7 @@ def _handle_codex_user_prompt(server, payload, deadline, connection=None):
             raise PermissionError('codex_user_prompt invokes prepare_context only')
         result, mode = _execute_recall(
             server, name, arguments, session_id, 'codex', deadline, connection=connection,
+            expires_at=expires_at,
         )
         mode_box[0] = mode
         return result
@@ -288,6 +298,7 @@ def _handle_codex_user_prompt(server, payload, deadline, connection=None):
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         server = self.server
+        start = time.monotonic()
         try:
             frame = self.rfile.readline(MAX_REQUEST + 1)
             if len(frame) > MAX_REQUEST:
@@ -307,16 +318,20 @@ class Handler(socketserver.StreamRequestHandler):
                 raise PermissionError('unknown host agent')
             default_deadline = getattr(server, 'default_embed_timeout', EMBED_TIMEOUT)
             deadline = min(max(float(request.get('embed_deadline') or default_deadline), 0.5), MAX_EMBED_DEADLINE)
+            budget = float(request.get('budget_seconds') or 0)  # 0: an older client, no budget
+            expires_at = start + budget - 0.3 if budget > 0 else None
             if tool == CODEX_PROMPT_TOOL:
                 if agent != 'codex':
                     raise PermissionError('codex_user_prompt requires codex host agent')
                 result, mode = _handle_codex_user_prompt(
                     server, request.get('payload'), deadline, connection=self.connection,
+                    expires_at=expires_at,
                 )
             elif tool in READ_TOOLS:
                 result, mode = _execute_recall(
                     server, tool, request.get('arguments') or {},
                     request.get('session_id'), agent, deadline, connection=self.connection,
+                    expires_at=expires_at,
                 )
             else:
                 raise PermissionError('recall server serves read tools only')
