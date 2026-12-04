@@ -86,6 +86,22 @@ def test_v1_document_upgrades_to_v2_on_replace(docs):
         assert engine.get_evidence(ctx.tenant_id, cid).retired_at is not None
 
 
+def test_reconcile_keeps_the_target_splitter_version(docs):
+    from dataclasses import replace
+
+    engine, service, ctx = docs
+    ctx = replace(ctx, role="operator")
+    settings = {"splitter_version": 1, "chunk_chars": 2048, "trust_tier": 0, "sensitivity": 0,
+                "access_policy": {"allow_principals": [ctx.user_id]}, "capability_tags": []}
+    engine.branch("staging", tenant_id=ctx.tenant_id)
+    service._publish(ctx, "doc", "# A\n\nbody one\n", operation_id="c", action="create",
+                     expected_revision=None, settings=settings)
+    service.create(replace(ctx, branch="staging"), "doc", "# A\n\nbody two\n", operation_id="c2")
+    assert service.reconcile_branch_manifests(ctx, "main", "staging")["reconciled_count"] == 1
+    record = engine.get_document_record(ctx.tenant_id, ctx.user_id, "doc", "staging")
+    assert record["settings"]["splitter_version"] == 2
+
+
 def _skill(store, root, name, description, body="Steps."):
     folder = root / name
     folder.mkdir()

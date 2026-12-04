@@ -752,6 +752,10 @@ class DocumentService:
                         merged_settings.get("sensitivity", 0),
                         tgt_rec["settings"].get("sensitivity", 0),
                     )
+                    if "splitter_version" in tgt_rec["settings"]:  # like sensitivity, it may never fall
+                        merged_settings["splitter_version"] = max(
+                            merged_settings.get("splitter_version", 1), tgt_rec["settings"]["splitter_version"],
+                        )
                 new_record = {
                     "schema_version": 1,
                     "tenant_id": tenant_id,
