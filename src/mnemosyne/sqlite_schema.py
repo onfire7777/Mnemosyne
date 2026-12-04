@@ -129,6 +129,7 @@ ENSURE_STATEMENTS: list[str] = [
         erased INTEGER NOT NULL DEFAULT 0,
         retired_at TEXT,
         temporal_anchors TEXT NOT NULL DEFAULT '',
+        anchor_version INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (tenant_id, branch, cid),
         FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
     )
@@ -748,10 +749,11 @@ def _ddl_columns(table: str) -> list[str]:
 # Access marks (read bookkeeping) are not source changes: they must not bump the
 # revision, grow the change log, or invalidate other processes' caches. Fail
 # closed: any other column, or metadata beyond the two counters, still fires.
+# temporal_anchors/anchor_version are derived; their backfill logs one wildcard change per batch.
 _ACCESS_PATHS = "'$.lifecycle.access_count', '$.lifecycle.last_accessed'"
 _EVIDENCE_UPDATE_WHEN = (
     "WHEN "
-    + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _ddl_columns("evidence") if c != "metadata")
+    + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _ddl_columns("evidence") if c not in {"metadata", "temporal_anchors", "anchor_version"})
     + " OR CASE WHEN json_valid(OLD.metadata) AND json_valid(NEW.metadata) "
     f"THEN json_remove(OLD.metadata, {_ACCESS_PATHS}) IS NOT json_remove(NEW.metadata, {_ACCESS_PATHS}) "
     "ELSE OLD.metadata IS NOT NEW.metadata END "

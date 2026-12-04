@@ -71,24 +71,24 @@ def test_sqlite_recomputes_stale_anchor_text_once(tmp_path):
     def stored(eng: SqliteEngine, c: str) -> str:
         return eng._connect("t").execute("SELECT temporal_anchors FROM evidence WHERE cid = ?", (c,)).fetchone()[0]
 
-    def reopen(eng: SqliteEngine, anchor_text: str, *, drop_marker: bool) -> SqliteEngine:
+    def reopen(eng: SqliteEngine, anchor_text: str, *, stale: bool) -> SqliteEngine:
         with eng._connect("t") as conn:
             conn.execute("UPDATE evidence SET temporal_anchors = ? WHERE cid = ?", (anchor_text, cid))
             conn.execute("DELETE FROM meta WHERE key = 'schema_fast_stamp'")
-            if drop_marker:
-                conn.execute("DELETE FROM meta WHERE key = 'temporal_anchor_version'")
+            if stale:
+                conn.execute("UPDATE evidence SET anchor_version = 0")
         eng.close()
         return SqliteEngine(tmp_path / "sq")
 
     assert stored(engine, cid).startswith("2026-12-02")
-    # What the old resolver wrote, in a store that predates the marker.
-    engine = reopen(engine, "2026-12-03 2026 12 03 December 2026", drop_marker=True)
+    # What the old resolver wrote, in rows that predate the current anchor version.
+    engine = reopen(engine, "2026-12-03 2026 12 03 December 2026", stale=True)
     assert stored(engine, cid).startswith("2026-12-02") and stored(engine, gone) == ""
-    marker = engine._connect("t").execute("SELECT value FROM meta WHERE key = 'temporal_anchor_version'").fetchone()
-    assert marker[0] == str(TEMPORAL_ANCHOR_VERSION)
+    versions = engine._connect("t").execute("SELECT DISTINCT anchor_version FROM evidence").fetchall()
+    assert [v[0] for v in versions] == [TEMPORAL_ANCHOR_VERSION]
     assert any(h.id == cid for h in engine.lexical_search("2026-12-02", 5, {"tenant_id": "t", "branch": "main"}))
-    # Marker present: a later open leaves rows alone.
-    engine = reopen(engine, "kept", drop_marker=False)
+    # Rows at the current version: a later open leaves them alone.
+    engine = reopen(engine, "kept", stale=False)
     assert stored(engine, cid) == "kept"
     engine.close()
 
