@@ -153,7 +153,11 @@ def prospective_memory_hits(
     for intention in ops.list_intentions(tenant_id):
         if _plane_value(intention, "user_id") != user_id:
             continue
-        if _plane_value(intention, "agent_id") != agent_id:
+        # A commitment the user stated is theirs, whichever client heard it; an
+        # agent's own scheduled follow-up stays with that agent.
+        if _plane_value(intention, "agent_id") != agent_id and (
+            _plane_value(intention, "action", {}) or {}
+        ).get("type") != "memory_commitment":
             continue
         due_at = _plane_value(intention, "due_at")
         if not isinstance(due_at, datetime) or due_at.tzinfo is None:

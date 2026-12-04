@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -72,3 +72,45 @@ def test_owner_capture_schedules_a_dated_reminder_in_the_profile_zone(tmp_path):
         assert start == datetime(2030, 12, 23, tzinfo=ZoneInfo("Asia/Tokyo"))
     finally:
         server.mnemosyne_mcp_facade.close()
+
+
+TENANT, USER, AGENT = "tenant-w3", "user-w3", "codex"
+NOW = datetime(2030, 7, 18, 12, 0, tzinfo=ZoneInfo("UTC"))
+
+
+def _intention(engine, intention_id, action, *, trigger_type="exact_time", trigger=None, due_at=None, **extra):
+    from mnemosyne.engine import Intention
+    from mnemosyne.models import Evidence
+
+    cid = engine.append_evidence(Evidence(tenant_id=TENANT, user_id=USER, actor="user", source_type="test",
+                                          content=f"Source for {intention_id}.", access_policy={"tenant": TENANT}))
+    due_at = due_at or NOW - timedelta(minutes=1)
+    engine.schedule_intention(Intention(
+        intention_id=intention_id, tenant_id=TENANT, user_id=USER, agent_id=AGENT,
+        trigger_type=trigger_type, trigger_expression=trigger or {"at": due_at.isoformat()},
+        action=action, due_at=due_at, evidence_ids=[cid], **extra))
+
+
+def _due(engine, agent, user=USER):
+    from mnemosyne.retrieval import prospective_memory_hits
+
+    filt = {"tenant_id": TENANT, "branch": "main", "as_of": NOW, "user_id": user, "agent_id": agent,
+            "role": "agent", "prospective_owner": {"user_id": user, "agent_id": agent}}
+    return sorted(hit.id.split(":")[-1] for hit in prospective_memory_hits(engine, "anything", 8, filt, as_of=NOW))
+
+
+def test_user_commitments_reach_every_agent_of_the_owner_but_agent_followups_do_not():
+    from mnemosyne.engine import LocalMemoryEngine
+
+    engine = LocalMemoryEngine()
+    _intention(engine, "said", {"type": "memory_commitment", "text": "call the bank"})
+    _intention(engine, "own", {"summary": "agent follow-up"})
+    assert _due(engine, AGENT) == ["own", "said"]
+    assert _due(engine, "claude-code") == ["said"]
+    assert _due(engine, "claude-code", user="attacker") == []
+    moved = engine.update_intention(TENANT, "said", user_id=USER, agent_id="claude-code", session_id="s-1",
+                                    due_at=NOW + timedelta(days=1))
+    assert moved.due_at == NOW + timedelta(days=1)
+    with pytest.raises(PermissionError):
+        engine.update_intention(TENANT, "own", user_id=USER, agent_id="claude-code", session_id="s-1",
+                                due_at=NOW + timedelta(days=1))
