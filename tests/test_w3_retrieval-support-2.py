@@ -126,6 +126,7 @@ def test_compound_spellings_ground_each_other(query: str, hit_text: str) -> None
         ("What is my work email?", "My mail for work is jb@example.com."),
         ("Who is my therapist?", "He was the rapist."),
         ("Who is on-call this week?", "Sam will call this week."),
+        ("Did I do my homework?", "I worked from home. Work was busy."),
     ],
 )
 def test_compound_join_needs_exact_parts(query: str, hit_text: str) -> None:

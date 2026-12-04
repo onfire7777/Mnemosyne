@@ -25235,13 +25235,16 @@ def _compute_query_support(
                 variants = variants_by_token[t] = _normalise_token_variants(t)
             out.extend(variants)
         # Joined compounds ground either spelling: "e-mail"/"email", "data base"/"database".
-        for idx_t, t in enumerate(toks):
+        for t in toks:
             if "-" in t and all(part.isalpha() for part in t.split("-")):
                 out.extend(_normalise_token_variants(t.replace("-", "")))
-            elif (idx_t + 1 < len(toks) and t.isalpha() and toks[idx_t + 1].isalpha()
-                    and len(t) >= 3 and len(toks[idx_t + 1]) >= 3
-                    and t not in QUERY_SUPPORT_STOPWORDS and toks[idx_t + 1] not in QUERY_SUPPORT_STOPWORDS):
-                out.extend(_normalise_token_variants(t + toks[idx_t + 1]))
+        # Only words separated by spaces join: "home. Work" must not ground "homework".
+        for phrase in re.split(r"[^A-Za-zÀ-ÖØ-öø-ɏ \t]+", canon):
+            pw = phrase.lower().split()
+            for a, b in zip(pw, pw[1:]):
+                if (len(a) >= 3 and len(b) >= 3
+                        and a not in QUERY_SUPPORT_STOPWORDS and b not in QUERY_SUPPORT_STOPWORDS):
+                    out.extend(_normalise_token_variants(a + b))
         for run in CJK_RUN_RE.findall(text):
             out.extend(run)
             out.extend(run[i:i + 2] for i in range(len(run) - 1))
