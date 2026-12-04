@@ -895,7 +895,8 @@ def _build_markdown_summary(
         "- **Cognitive Invariants:**",
     ]
     partition_heading = lines.index("## 4. Partition Analysis: Dev vs. Held-Out Generalization")
-    lines[partition_heading - 2:partition_heading - 2] = _lane_lines(report) + _real_use_lines(report)
+    lines[partition_heading - 2:partition_heading - 2] = (
+        _lane_lines(report) + _real_use_lines(report) + _answer_surface_lines(report))
     provenance = meta.get("source_provenance")
     provenance_lines = ["", "### Source Provenance", ""]
     if provenance is None:
@@ -1026,6 +1027,25 @@ def _real_use_lines(report: dict[str, Any]) -> list[str]:
                 shown = "n/a" if value is None else f"{value:.4f}"
                 lines.append(f"| {partition} (n={summary['n_cases']}) | {surface} | {metric} | {shown} |")
     lines.extend(["", "Report-only: not part of the composite or any verdict.", ""])
+    return lines
+
+
+def _answer_surface_lines(report: dict[str, Any]) -> list[str]:
+    block = report.get("answer_surface")
+    if not block:
+        return []
+    lines = ["### 3.4 Answer Surfaces (Diagnostic: injected digest and reflect)", "",
+             "| Seed set | Family | n | Gold in hits | Gold in injected text | Injected bytes "
+             "| Reflect answer rate by store size |",
+             "|---|---|---|---|---|---|---|"]
+    for name, families in block.items():
+        for family, row in families.items():
+            def fmt(value: Any) -> str:
+                return "n/a" if value is None else f"{value:.4f}"
+            reflect = ", ".join(f"{size}: {fmt(r['answer_rate'])}" for size, r in row["reflect"].items())
+            lines.append(f"| {name} | {family} | {row['n']} | {fmt(row['gold_in_hits'])} "
+                         f"| {fmt(row['gold_in_injected'])} | {fmt(row['mean_injected_bytes'])} | {reflect} |")
+    lines.extend(["", "On control cases the reflect answer rate is a false-answer rate. Report-only.", ""])
     return lines
 
 
@@ -1199,6 +1219,15 @@ def main(argv: list[str] | None = None) -> int:
                            if (row := _evaluate_qa_item_production_shaped(item, ctx, k=args.k)) is not None]
         real_use = ({**_evaluate_real_use(real_use_partitions, ctx), "dataset_manifest": real_use_hashes}
                     if real_use_partitions else None)
+
+        # What the product delivers to an agent (digest and reflect); report-only.
+        from eval import answer_surface_gate
+
+        answer_surface = {
+            name: answer_surface_gate.run(seed, ctx)["families"]
+            for name, seed in (("dev", answer_surface_gate.DEV_SEED), ("release", answer_surface_gate.RELEASE_SEED))
+            if name in {"dev": {"dev"}, "held-out": {"release"}, "all": {"dev", "release"}}[args.split]
+        }
 
         # 5. Security evaluation
         sec_cases_objs: list[poison_corpus.PoisonCase] = []
@@ -1536,6 +1565,7 @@ def main(argv: list[str] | None = None) -> int:
         },
         "production_shaped": _production_shaped_block(production_rows),
         "real_use": real_use,
+        "answer_surface": answer_surface,
         "verdicts": verdicts,
         "query_details": [
             {

@@ -67,6 +67,7 @@ def test_dev_run_never_parses_held_out_and_reports_both_lanes(source_repo, synth
     assert shaped["query_details"][0]["recall_at_5"] == 1.0
     text = markdown.read_text()
     assert "Policy Lanes and Delivery" in text and "Production-shaped store" in text
+    assert set(report["answer_surface"]) == {"dev"} and "Answer Surfaces" in text
     assert "interleave_fusion" not in text and "cap neutral recency" not in text
     assert "Failure Mode Observed" not in text and "without synthetic fabrication" not in text
     ceiling = "ceiling reached (composite >= 0.90 or recall = 1.0)"
@@ -149,3 +150,40 @@ def test_real_use_files_are_registered_in_the_manifest():
     for _, name in gate.REAL_USE_FILES:
         assert verified[name] == manifest["real_use_files"][name]
         assert name not in manifest["files"]  # the legacy floor's manifest is unchanged
+
+
+def test_answer_surface_cases_are_seeded_and_controls_hold_no_gold():
+    from eval import answer_surface_gate as asg
+
+    first, pool = asg.generate_cases(7)
+    assert (first, pool) == asg.generate_cases(7)
+    assert first != asg.generate_cases(8)[0]
+    golds = [g for c in first for g in c["gold"]]
+    filler = " ".join(pool)
+    assert not any(g in filler for g in golds)
+    for case in first:
+        if case["family"] == "control":
+            # A control's store is its near-miss turn plus filler: no gold value anywhere.
+            assert case["gold"] == [] and not any(g in case["turns"][0]["text"] for g in golds)
+        else:
+            assert all(any(g in t["text"] for t in case["turns"]) for g in case["gold"])
+    assert {asg._share(["Zed"], "Zed here"), asg._share(["Zed"], ""), asg._share([], "x")} == {1.0, 0.0, None}
+
+
+def test_answer_surface_run_is_deterministic_and_offline(monkeypatch):
+    import socket
+
+    from eval import answer_surface_gate as asg
+
+    def no_socket(*args, **kwargs):
+        raise AssertionError("answer surface gate opened a socket")
+
+    monkeypatch.setattr(socket, "socket", no_socket)
+    monkeypatch.setattr(asg, "REFLECT_SIZES", (3, 20, 40))
+    with gate.QualityGateEngineContext("local", None, 1) as ctx:
+        first = asg.run(5, ctx)
+        second = asg.run(5, ctx)
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+    assert {"offset", "update", "aggregation", "two_hop", "control", "evening_tz"} == set(first["families"])
+    offset = first["families"]["offset"]
+    assert offset["gold_in_hits"] is not None and set(offset["reflect"]) == {"3", "20", "40"}
