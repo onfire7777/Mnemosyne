@@ -1,7 +1,7 @@
 //! Rayon-parallel Rust `PassageIndex` (multi-granularity BM25 + binary sidecar).
 //!
 //! Matches `mnemosyne.passages.PassageIndex` scoring, stemming, subpassage
-//! extraction (speaker rounds/turns, paragraphs, 3-sentence sliding windows),
+//! extraction (speaker rounds/turns, paragraphs, 3-sentence sliding windows, line blocks),
 //! and incremental `add_text` semantics while running cold builds in parallel
 //! across cores and persisting a compact binary sidecar (`MNPB`, see `SIDECAR_VERSION`) verified by
 //! per-document `(session_id, blake2b-128)` digests on reload.
@@ -21,7 +21,9 @@ use crate::tokenize::{for_each_sub_term, for_each_term};
 type Blake2b128 = Blake2b<U16>;
 
 const SIDECAR_MAGIC: &[u8; 4] = b"MNPB";
-const SIDECAR_VERSION: u32 = 3;
+const SIDECAR_VERSION: u32 = 4;
+/// Mirrors `passages._LINE_BLOCK_MAX_CHARS`; Python only uses a native build that exports it.
+const LINE_BLOCK_MAX_CHARS: usize = 2000;
 
 // ---------------------------------------------------------------------------
 // Digest & Unicode-aware tokenizer (parity with mnemosyne.text._tokenize_pure)
@@ -289,6 +291,33 @@ fn split_sentences(text: &str) -> Vec<&str> {
     out
 }
 
+/// Pack the stripped non-blank lines of `text` (split on `\n`) into blocks of at most
+/// `LINE_BLOCK_MAX_CHARS` chars, counted from a block's first char to its last line's end.
+fn split_line_blocks(text: &str) -> Vec<&str> {
+    // (byte_start, byte_end, char_start)
+    let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+    let mut offset = 0usize;
+    let mut char_offset = 0usize;
+    for line in text.split('\n') {
+        let rest = line.trim_start();
+        let trimmed = rest.trim_end();
+        if !trimmed.is_empty() {
+            let lead = line.len() - rest.len();
+            let start = offset + lead;
+            let end = start + trimmed.len();
+            let char_start = char_offset + line[..lead].chars().count();
+            let char_end = char_start + trimmed.chars().count();
+            match blocks.last_mut() {
+                Some(block) if char_end - block.2 <= LINE_BLOCK_MAX_CHARS => block.1 = end,
+                _ => blocks.push((start, end, char_start)),
+            }
+        }
+        offset += line.len() + 1;
+        char_offset += line.chars().count() + 1;
+    }
+    blocks.into_iter().map(|(s, e, _)| &text[s..e]).collect()
+}
+
 struct ExtractedSubpassages {
     rounds: Vec<String>,
     turns: Vec<String>,
@@ -375,6 +404,15 @@ fn extract_rounds_and_turns(text: &str) -> ExtractedSubpassages {
         return ExtractedSubpassages {
             rounds: windows.clone(),
             turns: windows,
+        };
+    }
+
+    let blocks = split_line_blocks(text);
+    if blocks.len() > 1 {
+        let owned: Vec<String> = blocks.into_iter().map(|s| s.to_owned()).collect();
+        return ExtractedSubpassages {
+            rounds: owned.clone(),
+            turns: owned,
         };
     }
 
@@ -891,6 +929,9 @@ impl NativePassageIndex {
 
 #[pymethods]
 impl NativePassageIndex {
+    #[classattr]
+    const LINE_BLOCK_MAX_CHARS: usize = LINE_BLOCK_MAX_CHARS;
+
     #[new]
     #[pyo3(signature = (raw_texts, norm_texts, session_ids, stem_fn))]
     pub fn new(
@@ -1434,5 +1475,21 @@ mod tests {
         assert_eq!(match_speaker_prefix("**Assistant**: Reply"), Some((false, "Reply")));
         assert_eq!(match_speaker_prefix("[Human]: Hi"), Some((true, "Hi")));
         assert_eq!(match_speaker_prefix("Plain prose line"), None);
+    }
+
+    #[test]
+    fn line_blocks_pack_unpunctuated_logs() {
+        let log: String = (0..120)
+            .map(|i| format!("  worker[{i}] GET /api/items/{i} status=200 latency={}ms", i * 3))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let blocks = split_line_blocks(&log);
+        assert!(blocks.len() > 1);
+        assert!(blocks.iter().all(|b| b.chars().count() <= LINE_BLOCK_MAX_CHARS));
+        let lines: Vec<&str> = log.lines().map(str::trim).collect();
+        let rejoined: Vec<&str> = blocks.iter().flat_map(|b| b.lines().map(str::trim)).collect();
+        assert_eq!(rejoined, lines);
+        assert_eq!(extract_rounds_and_turns(&log).rounds.len(), blocks.len());
+        assert_eq!(split_line_blocks("short\nlog"), vec!["short\nlog"]);
     }
 }

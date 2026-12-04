@@ -13,3 +13,7 @@ license = { text = "Apache-2.0" }
 
 [tool.maturin]
 module-name = "mnemosyne_native"
+
+[tool.uv]
+# Rebuild on Rust source changes too: a stale build no longer matches Python and is skipped.
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "src/**/*.rs" }]
