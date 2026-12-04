@@ -21,6 +21,7 @@ import urllib.request
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from threading import RLock
 from typing import Any, Callable, Mapping, Protocol, Sequence
 from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezones
@@ -1316,6 +1317,8 @@ _SINGULAR_AS_OS_WORDS = frozenset(
 )
 
 
+# Pure over its argument and module constants; support scoring repeats it per hit token.
+@lru_cache(maxsize=65_536)
 def normalise_query_term(token: str) -> str:
     token = token.lower()
     if token in _IRREGULAR_PAST_TO_BASE:
@@ -1473,6 +1476,8 @@ _SYNONYM_SETS = (
 )
 
 
+# Pure over (left, right) and module constants; support scoring repeats most pairs.
+@lru_cache(maxsize=131_072)
 def similar_query_terms(left: str, right: str) -> bool:
     if left == right:
         return True

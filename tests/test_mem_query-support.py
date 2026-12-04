@@ -60,3 +60,22 @@ def test_content_words_off_the_stoplist_count_as_missing(query: str, evidence: s
     res = query_support(query, [_hit(evidence)])
     assert res["score"] < 1.0
     assert res["missing_terms"]
+
+
+def test_cached_term_matchers_equal_uncached_and_keep_support_reports_identical() -> None:
+    from mnemosyne import retrieval
+
+    vocab = ["running", "ran", "runs", "told", "tell", "v1.2", "api_port", "co2", "carbon", "owned", "own",
+             "colour", "color", "re-run", "10:30", "studied", "study", "cats", "cat", "Denver"]
+    for a in vocab:
+        assert retrieval.normalise_query_term(a) == retrieval.normalise_query_term.__wrapped__(a)
+        for b in vocab:
+            assert retrieval.similar_query_terms(a, b) == retrieval.similar_query_terms.__wrapped__(a, b)
+
+    hits = [_hit("I ran the staging api on port 8443 and told Dana about it on Friday.", "c1"),
+            _hit("My cats studied the colour of the carbon filter.", "c2")]
+    queries = ["What port did I run the staging api on?", "Who did I tell about the api?", "What color is the filter?"]
+    warm = [retrieval._compute_query_support(q, hits) for q in queries]
+    retrieval.similar_query_terms.cache_clear()
+    retrieval.normalise_query_term.cache_clear()
+    assert [retrieval._compute_query_support(q, hits) for q in queries] == warm
