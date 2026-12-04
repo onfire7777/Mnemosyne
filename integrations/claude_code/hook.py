@@ -13,7 +13,6 @@ Never blocks Claude: on any failure it prints nothing and exits 0; errors go to 
 import hashlib
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -149,16 +148,6 @@ def on_prompt(payload, session):
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
 
 
-def failure_signature(text):
-    """The first error line without paths, hex ids or numbers, so a recurring failure asks the same query."""
-    match = re.search(r"[^\n]*(?:error\b|exception|failed)[^\n]*", text, re.IGNORECASE)
-    if not match:
-        return None
-    line = re.sub(r"(?<![\w.])(?:~|\.{1,2})?(?:/[\w.@+-]+)+", " ", match.group())
-    line = re.sub(r"\b(?:0x)?[0-9a-f]{7,}\b|\d+", " ", line, flags=re.IGNORECASE)
-    return " ".join(line.split())[:200] or None
-
-
 def search_context(event, session, query, heading, *, limit, timeout):
     """Read-only search on the warm server only (no receipt, no capture), so it never stalls Claude."""
     from mnemosyne.hosts.codex import redact
@@ -177,15 +166,38 @@ def search_context(event, session, query, heading, *, limit, timeout):
 
 def on_tool_failure(payload, session):
     """Earlier memory about the same error."""
-    from mnemosyne.hosts.codex import redact
+    from mnemosyne.hosts.codex import failure_signature, redact
     if "mnemosyne" in str(payload.get("tool_name")):
         return None
     signature = failure_signature(redact(str(payload.get("error") or "")))
-    if not signature:
+    if not signature or not first_failure_recall(session, signature):
         return None
-    # shortcut: no per-turn debounce, so a repeated failure recalls again; add one if it proves noisy.
     return search_context("PostToolUseFailure", session, signature, "Earlier memory matching this failure:",
                           limit=2, timeout=0.5)
+
+
+def first_failure_recall(session, signature):
+    """Whether this signature is new in the session's current turn; it is marked as recalled there.
+
+    No queued turn (no state file, or an empty queue after Stop) means nothing to key on, so it recalls.
+    A busy session lock means no recall."""
+    from mnemosyne.hosts.locking import bounded_lock
+    path = state_path(session)
+    if not path.exists():
+        return True
+    digest = hashlib.sha256(signature.encode()).hexdigest()[:16]
+    try:
+        with bounded_lock(path.with_suffix(".lock"), timeout=0.1):
+            turns = load(path)
+            if not turns:
+                return True
+            if digest in turns[-1].get("failure_recalls", []):
+                return False
+            turns[-1]["failure_recalls"] = [*turns[-1].get("failure_recalls", []), digest]
+            save(path, turns)
+            return True
+    except TimeoutError:
+        return False
 
 
 def on_subagent_start(payload, session):

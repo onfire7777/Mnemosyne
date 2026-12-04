@@ -114,7 +114,7 @@ def _unix_rpc(sock_path: Path, payload: dict[str, Any] | str | bytes, *, timeout
 def _isolate_mnemosyne_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
         if key.startswith(("MNEMOSYNE_", "HF_")):
-            if key in {"MNEMOSYNE_POSTGRES_DSN", "MNEMOSYNE_E2E_LIVE_PG", "MNEMOSYNE_E2E_LIVE_SOCKET"}:
+            if key in {"MNEMOSYNE_POSTGRES_DSN", "MNEMOSYNE_E2E_LIVE_PG", "MNEMOSYNE_E2E_LIVE_SOCKET", "MNEMOSYNE_USER"}:
                 continue
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("MNEMOSYNE_USER", "jake")  # the legacy host has no default owner

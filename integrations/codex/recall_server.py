@@ -34,7 +34,8 @@ import runtime as _runtime  # noqa: E402
 from runtime import AGENT, ROOT, STATE, configure_retrieval, invoke, open_facade  # noqa: E402
 
 TENANT = getattr(_runtime, 'TENANT', os.environ.get('MNEMOSYNE_TENANT', 'personal'))
-USER = getattr(_runtime, 'USER', os.environ.get('MNEMOSYNE_USER'))
+# The runtime resolves the owner (MNEMOSYNE_USER, then owner.json) and refuses to start without one.
+USER = getattr(_runtime, 'USER', None) or os.environ.get('MNEMOSYNE_USER')
 
 def _is_unix_socket_provider(provider):
     if provider is None:
@@ -287,6 +288,8 @@ def _handle_codex_user_prompt(server, payload, deadline, connection=None, expire
     state_dir = getattr(server, 'state_dir', STATE)
     tenant_id = getattr(server, 'tenant_id', TENANT)
     user_id = getattr(server, 'user_id', USER)
+    if not user_id:
+        raise RuntimeError('no memory owner configured; run install.py --user <id>')
     codex_adapter = CodexAdapter(
         state_dir=state_dir,
         tenant_id=tenant_id,
