@@ -216,3 +216,31 @@ def test_due_intention_reaches_a_prompt_sharing_no_word_with_it(tmp_path, engine
     erased = tools.prepare_context("t", "u", "session", "Good morning! What should I focus on?",
                                    session_identity=identity)
     assert "due" not in erased and "passport" not in erased["_context_text"]
+
+
+def test_claude_tool_failure_recalls_matching_memory_read_only(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "claude_hook_w3", Path(__file__).resolve().parents[1] / "integrations/claude_code/hook.py")
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    monkeypatch.setattr(hook, "STATE", tmp_path / "claude")
+    calls = []
+    replies = [{"abstained": False, "hits": [{"text": "db_conn fixture needs DATABASE_URL exported first."}]},
+               {"abstained": True, "hits": [{"text": "unrelated"}]}]
+    monkeypatch.setattr(hook, "warm_read", lambda tool, arguments, timeout: calls.append((tool, arguments)) or replies.pop(0))
+    monkeypatch.setattr(hook, "runtime", lambda *args: pytest.fail("no cold path, no capture"))
+    error = ("collected 3 items\nERROR tests/test_db.py::test_x - fixture 'db_conn' not found "
+             "(/home/me/repo/tests/conftest.py:12, id 0x7f3a9b2c11, token=sk-" + "a1b2c3d4e5f6g7h8i9j0)")
+    payload = {"hook_event_name": "PostToolUseFailure", "session_id": "s", "tool_name": "Bash", "error": error}
+    output = hook.on_tool_failure(payload, "claude-s")
+    assert "DATABASE_URL" in output["hookSpecificOutput"]["additionalContext"]
+    assert calls[0][0] == "search"
+    query = calls[0][1]["query"]
+    assert "test_db.py::test_x - fixture 'db_conn' not found" in query
+    assert "/home" not in query and "7f3a" not in query and "12" not in query and "a1b2c3" not in query
+    assert hook.on_tool_failure(payload, "claude-s") is None  # abstained: nothing injected
+    assert hook.on_tool_failure({**payload, "error": "all good"}, "claude-s") is None
+    assert not (tmp_path / "claude").exists()

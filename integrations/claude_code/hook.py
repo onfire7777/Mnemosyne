@@ -2,6 +2,7 @@
 
 UserPromptSubmit: inject the compiled prepare_context digest and queue the prompt for this session.
 Stop: record every queued turn (prompt, Claude's reply, its tool results, the served receipt) with observe_turn.
+PostToolUseFailure: inject earlier memory matching the error (read-only search, warm server only).
 
 Never blocks Claude: on any failure it prints nothing and exits 0; errors go to claude-hook-errors.log.
 """
@@ -9,6 +10,7 @@ Never blocks Claude: on any failure it prints nothing and exits 0; errors go to 
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -126,6 +128,38 @@ def on_prompt(payload, session):
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
 
 
+def failure_signature(text):
+    """The first error line without paths, hex ids or numbers, so a recurring failure asks the same query."""
+    match = re.search(r"[^\n]*(?:error\b|exception|failed)[^\n]*", text, re.IGNORECASE)
+    if not match:
+        return None
+    line = re.sub(r"(?<![\w.])(?:~|\.{1,2})?(?:/[\w.@+-]+)+", " ", match.group())
+    line = re.sub(r"\b(?:0x)?[0-9a-f]{7,}\b|\d+", " ", line, flags=re.IGNORECASE)
+    return " ".join(line.split())[:200] or None
+
+
+def on_tool_failure(payload, session):
+    """Read-only recall of earlier memory about the same error; warm server only, so it never stalls Claude."""
+    from mnemosyne.hosts.codex import redact
+    if "mnemosyne" in str(payload.get("tool_name")):
+        return None
+    signature = failure_signature(redact(str(payload.get("error") or "")))
+    if not signature:
+        return None
+    # shortcut: no per-turn debounce, so a repeated failure recalls again; add one if it proves noisy.
+    try:
+        result = warm_read("search", {"session_id": session, "query": signature}, timeout=0.5)
+    except TimeoutError:
+        return None
+    if not result or result.get("abstained"):
+        return None
+    lines = ["- " + redact(str(hit["text"]))[:300] for hit in result.get("hits", [])[:2] if hit.get("text")]
+    if not lines:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUseFailure", "additionalContext":
+            HEADER + "\nEarlier memory matching this failure:\n" + "\n".join(lines)}}
+
+
 def transcript_rows(path):
     """Main-thread transcript rows with their UTC timestamps; malformed lines (e.g. a partly written last line) are skipped."""
     from mnemosyne.hosts.codex import _instant
@@ -235,6 +269,8 @@ def main():
         return on_prompt(payload, session)
     if event == "Stop":
         return on_stop(payload, session)
+    if event == "PostToolUseFailure":
+        return on_tool_failure(payload, session)
     return None
 
 
