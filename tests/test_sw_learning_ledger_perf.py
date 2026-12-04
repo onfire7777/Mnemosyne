@@ -1,0 +1,109 @@
+"""Learning ledger writes cost what they change, not how much history exists."""
+
+import functools
+import subprocess
+import sys
+from pathlib import Path
+
+from mnemosyne.experience import guards
+from mnemosyne.experience.guards import LearningGuardError
+
+ROOT = Path(__file__).resolve().parents[1]
+GUARD_SUITES = [
+    "tests/test_learning_guards.py",
+    "tests/test_learning_fault_injection.py",
+    "tests/test_learning_late_host_events.py",
+    "tests/test_learning_defect_replay.py",
+    "tests/test_mem_learning_credit.py",
+    "tests/test_learning_sequences.py",
+]
+
+
+def _dual_validate(full, before, after, operation, *, source_lookup=None, changed=None, index=None):
+    """Run incremental (cached and from scratch) and full validation; all must agree
+    whenever the stored ``before`` state is itself valid, as every committed write is."""
+
+    def outcome(state=after, **kwargs):
+        try:
+            full(before, state, operation, source_lookup=source_lookup, **kwargs)
+        except LearningGuardError as error:
+            return error
+        return None
+
+    if outcome(before, changed=None) is not None:  # audits of invalid history are full-only
+        return full(before, after, operation, source_lookup=source_lookup)
+
+    scratch = guards.changed_records(before, after)
+    results = [
+        outcome(changed=scratch if changed is None else changed, index=index),
+        outcome(changed=scratch),
+        outcome(),
+    ]
+    codes = [getattr(result, "code", None) for result in results]
+    assert codes[0] == codes[1] == codes[2], (operation, codes)
+    if results[2] is not None:
+        raise results[2]
+
+
+def pytest_configure(config):
+    """Plugin hook used only when this module is loaded with ``-p`` by the parity test."""
+    from mnemosyne.experience import writer
+
+    dual = functools.partial(_dual_validate, guards.validate)
+    guards.validate = writer.validate = dual
+
+
+def test_incremental_validation_accepts_and_rejects_exactly_like_full_validation():
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+         "-p", "tests.test_sw_learning_ledger_perf", *GUARD_SUITES],
+        cwd=ROOT, capture_output=True, text=True, timeout=900,
+    )
+    assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-2000:]
+
+
+def _episode(identifier, **fields):
+    return {"id": identifier, "tenant_id": "t", "user_id": "u", "session_id": "s",
+            "task_class": "chores", "status": "open", "receipt_ids": [],
+            "signals": [{"kind": "tests", "value": 1.0, "weight": 0.9, "source": "ci"}],
+            "prediction": 0.5, **fields}
+
+
+def test_guard_work_per_write_follows_changed_rows_not_ledger_size(tmp_path, monkeypatch):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.experience.writer import LearningWriter
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    calls = []
+    real_require = guards.require
+    monkeypatch.setattr(guards, "require", lambda *args: (calls.append(1), real_require(*args))[1])
+
+    def checks_for_one_write(engine, size):
+        writer = LearningWriter(engine)
+        writer.apply("t", "observe", lambda state: state["episodes"].update(
+            {f"old-{i}": _episode(f"old-{i}") for i in range(size)}))
+        calls.clear()
+        writer.apply("t", "observe", lambda state: state["episodes"].update(new=_episode("new")))
+        return len(calls)
+
+    for make in (lambda name: SqliteEngine(tmp_path / name), lambda name: LocalMemoryEngine()):
+        assert checks_for_one_write(make("small"), 10) == checks_for_one_write(make("large"), 2000)
+
+
+def test_full_audit_still_rejects_an_unchanged_bad_row_that_incremental_skips():
+    from copy import deepcopy
+
+    from tests.fault_injection.learning import baseline, source_lookup
+
+    before = baseline()
+    before["episodes"]["episode"]["signals"][0]["source"] = "assistant"  # history that never passed X7
+    after = deepcopy(before)
+    after["episodes"]["new"] = _episode("new")
+    guards.validate(before, after, "observe", source_lookup=source_lookup,
+                    changed=guards.changed_records(before, after))
+    try:
+        guards.validate(before, after, "observe", source_lookup=source_lookup)
+    except LearningGuardError as error:
+        assert error.code == "X7"
+    else:
+        raise AssertionError("the full audit must recheck every stored row")

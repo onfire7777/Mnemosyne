@@ -28,6 +28,11 @@ FORBIDDEN = {
     "popularity",
     "novelty_reward",
 }
+_MISSING = object()
+# Bulk operations may legitimately touch rows they did not change, so they keep full validation.
+FULL_VALIDATION_OPERATIONS = frozenset(
+    {"erasure", "rollback", "legacy_migration", "compatibility_save", "outcome_reprocess"}
+)
 ASYMMETRIC_RATES = {
     "positive_rate",
     "negative_rate",
@@ -62,6 +67,73 @@ def _target_key(row: dict) -> str:
     )
 
 
+def _rows(rows: dict, keys):
+    """Every row, or only the changed rows still present."""
+    return rows.items() if keys is None else [(key, rows[key]) for key in sorted(keys) if key in rows]
+
+
+def changed_records(before: dict, after: dict) -> dict[str, set]:
+    """Keys per collection that were added, deleted or no longer equal ``before``.
+
+    Copy-on-write rows that were never written are skipped by identity, so the
+    cost follows what a mutation touched rather than ledger size.
+    """
+    from .store import _CowDict, _CowList
+
+    changed = {}
+    for collection, rows in after.items():
+        old_rows = before.get(collection)
+        if not isinstance(rows, dict) or not isinstance(old_rows, dict):
+            changed[collection] = set()  # X1 rejects the malformed collection
+            continue
+        if isinstance(rows, _CowDict) and not rows._dirty and rows._origin is old_rows:
+            changed[collection] = set()
+            continue
+        keys = set(old_rows.keys() - rows.keys())
+        for key, new in dict.items(rows):
+            old = old_rows.get(key, _MISSING)
+            if old is new or (isinstance(new, (_CowDict, _CowList))
+                              and not new._dirty and new._origin is old):
+                continue
+            if old is _MISSING or old != new:
+                keys.add(key)
+        changed[collection] = keys
+    return changed
+
+
+def _outcome_bounds(episodes, receipts, base=None) -> tuple[dict, dict]:
+    """Add resolved outcomes to the per-target evidence ceilings for posterior counts."""
+    outcome_bounds, verified_bounds = (dict(base[0]), dict(base[1])) if base else ({}, {})
+    for episode in episodes:
+        if episode.get("status") != "resolved":
+            continue
+        task = episode["task_class"]
+        probability = (episode["reward"] + 1) / 2
+        general_verified = any(signal.get("kind") in {"verifier", "tests", "critic", "rating"}
+                               for signal in episode.get("signals", []))
+        keys = {digest(["class", task, 1, task]): (probability, general_verified)}
+        for receipt_id in episode.get("receipt_ids", []):
+            for item in receipts[receipt_id].get("items", []):
+                result = episode.get("target_outcomes", {}).get(item["item_id"])
+                target_probability = (result["value"] + 1) / 2 if result else probability
+                checked = bool(result) if episode.get("outcome_version", 1) >= 2 else general_verified
+                keys[digest([item["kind"], item["item_id"], item["revision"], task])] = (target_probability, checked)
+        for key, (probability, checked) in keys.items():
+            count, successes, failures = outcome_bounds.get(key, (0, 0.0, 0.0))
+            outcome_bounds[key] = (
+                count + 1,
+                successes + probability,
+                failures + 1 - probability,
+            )
+            if checked:
+                verified_count, verified_successes = verified_bounds.get(key, (0, 0.0))
+                verified_bounds[key] = (
+                    verified_count + 1,
+                    verified_successes + probability,
+                )
+    return outcome_bounds, verified_bounds
+
+
 def _forbidden_inputs(value, code: str) -> None:
     if isinstance(value, dict):
         require(
@@ -81,7 +153,7 @@ def _forbidden_inputs(value, code: str) -> None:
             _forbidden_inputs(child, code)
 
 
-def _validate_receipts(before: dict, after: dict, operation: str) -> None:
+def _validate_receipts(before: dict, after: dict, operation: str, keys=None) -> None:
     from .task_class import validated_scope_query
 
     if operation != "erasure":
@@ -90,7 +162,7 @@ def _validate_receipts(before: dict, after: dict, operation: str) -> None:
             "X12",
             "receipts cannot be deleted",
         )
-    for receipt_id, receipt in after["receipts"].items():
+    for receipt_id, receipt in _rows(after["receipts"], keys):
         prediction = receipt.get("prediction")
         require(_finite(prediction, 0, 1), "X12", "invalid prediction")
         require(
@@ -156,9 +228,10 @@ def _validate_receipts(before: dict, after: dict, operation: str) -> None:
                 )
 
 
-def _validate_episodes(before: dict, after: dict, operation: str, source_lookup=None) -> None:
+def _validate_episodes(before: dict, after: dict, operation: str, source_lookup=None, keys=None) -> None:
     consumed = set()
-    for episode_id, episode in after["episodes"].items():
+    contested = set()
+    for episode_id, episode in _rows(after["episodes"], keys):
         for item in episode.get("signals", []):
             require(
                 item.get("kind") in WEIGHTS
@@ -191,6 +264,11 @@ def _validate_episodes(before: dict, after: dict, operation: str, source_lookup=
                 receipt_id not in consumed, "X3", "receipt belongs to only one episode"
             )
             consumed.add(receipt_id)
+            # Only a receipt that existed before, outside this episode, can have an unchanged owner.
+            if keys is not None and receipt_id in before["receipts"] and receipt_id not in (
+                before["episodes"].get(episode_id) or {}
+            ).get("receipt_ids", []):
+                contested.add(receipt_id)
         previous = before["episodes"].get(episode_id)
         if previous and operation not in {"erasure", "rollback"}:
             expected_reprocess = None
@@ -269,13 +347,21 @@ def _validate_episodes(before: dict, after: dict, operation: str, source_lookup=
                 "X13",
                 "prediction error and reward must use the same scale",
             )
+    if contested:
+        require(
+            not any(receipt_id in contested
+                    for episode_id, episode in before["episodes"].items() if episode_id not in keys
+                    for receipt_id in episode.get("receipt_ids", [])),
+            "X3",
+            "receipt belongs to only one episode",
+        )
 
 
 def _validate_credit(
-    before: dict, after: dict, operation: str
+    before: dict, after: dict, operation: str, keys=None
 ) -> dict[str, list[dict]]:
     new_credit = {}
-    for credit_id, row in after["credit"].items():
+    for credit_id, row in _rows(after["credit"], keys):
         episode = after["episodes"].get(row.get("episode_id"))
         require(
             episode is not None and episode.get("status") == "resolved",
@@ -368,38 +454,29 @@ def _validate_credit(
 
 
 def _validate_stats(
-    before: dict, after: dict, operation: str, new_credit: dict
+    before: dict, after: dict, operation: str, new_credit: dict, changed=None, index=None
 ) -> None:
-    outcome_bounds = {}
-    verified_bounds = {}
-    for episode in after["episodes"].values():
-        if episode.get("status") != "resolved":
-            continue
-        task = episode["task_class"]
-        probability = (episode["reward"] + 1) / 2
-        general_verified = any(signal.get("kind") in {"verifier", "tests", "critic", "rating"}
-                               for signal in episode.get("signals", []))
-        keys = {digest(["class", task, 1, task]): (probability, general_verified)}
-        for receipt_id in episode.get("receipt_ids", []):
-            for item in after["receipts"][receipt_id].get("items", []):
-                result = episode.get("target_outcomes", {}).get(item["item_id"])
-                target_probability = (result["value"] + 1) / 2 if result else probability
-                checked = bool(result) if episode.get("outcome_version", 1) >= 2 else general_verified
-                keys[digest([item["kind"], item["item_id"], item["revision"], task])] = (target_probability, checked)
-        for key, (probability, checked) in keys.items():
-            count, successes, failures = outcome_bounds.get(key, (0, 0.0, 0.0))
-            outcome_bounds[key] = (
-                count + 1,
-                successes + probability,
-                failures + 1 - probability,
+    bounds = (index or {}).get("bounds")
+    if changed is not None and any(
+        (before["episodes"].get(key) or {}).get("status") == "resolved" for key in changed["episodes"]
+    ):
+        changed = None  # A removed outcome can lower any ceiling, so recheck every row.
+    if changed is None:
+        bounds = _outcome_bounds(after["episodes"].values(), after["receipts"])
+        rows = after["stats"].items()
+    else:
+        # Ceilings only grow with new outcomes, so unchanged rows still hold.
+        rows = _rows(after["stats"], changed["stats"])
+        if rows or bounds is not None:
+            bounds = _outcome_bounds(
+                [after["episodes"][key] for key in sorted(changed["episodes"]) if key in after["episodes"]],
+                after["receipts"],
+                bounds or _outcome_bounds(before["episodes"].values(), before["receipts"]),
             )
-            if checked:
-                verified_count, verified_successes = verified_bounds.get(key, (0, 0.0))
-                verified_bounds[key] = (
-                    verified_count + 1,
-                    verified_successes + probability,
-                )
-    for key, row in after["stats"].items():
+    if index is not None:
+        index["bounds"] = bounds
+    outcome_bounds, verified_bounds = bounds or ({}, {})
+    for key, row in rows:
         utility = row.get("utility", 1)
         require(_finite(utility, 0.8, 1.2), "X19", "utility must be finite and bounded")
         require(
@@ -835,8 +912,18 @@ def _validate_hypotheses(before, after, operation, source_lookup):
                     "X7", "review support must quote the exact current source version")
 
 
-def validate(before: dict, after: dict, operation: str, *, source_lookup=None) -> None:
-    """Reject invalid state before persistence, allowing writer containment to commit."""
+def validate(
+    before: dict, after: dict, operation: str, *, source_lookup=None, changed=None, index=None
+) -> None:
+    """Reject invalid state before persistence, allowing writer containment to commit.
+
+    ``changed`` (from :func:`changed_records`) limits row checks to the rows a
+    mutation touched, which accepts and rejects exactly what a full check does
+    when ``before`` itself passed validation. Omit it for a full audit.
+    ``index`` carries outcome ceilings from one write to the next.
+    """
+    if operation in FULL_VALIDATION_OPERATIONS:
+        changed = None
     require(
         after.keys() == before.keys()
         and all(isinstance(rows, dict) for rows in after.values()),
@@ -852,15 +939,24 @@ def validate(before: dict, after: dict, operation: str, *, source_lookup=None) -
         "defects",
     ):
         require(
-            all(isinstance(row, dict) for row in after[collection].values()),
+            all(isinstance(row, dict) for _, row in _rows(after[collection], changed and changed[collection])),
             "X1",
             "learning records must be mappings",
         )
-    _forbidden_inputs(after["policy"], "X2")
-    _validate_receipts(before, after, operation)
-    _validate_episodes(before, after, operation, source_lookup)
-    new_credit = _validate_credit(before, after, operation)
-    _validate_stats(before, after, operation, new_credit)
+    _forbidden_inputs(after["policy"] if changed is None else dict(_rows(after["policy"], changed["policy"])), "X2")
+    _validate_receipts(before, after, operation, changed and changed["receipts"])
+    _validate_episodes(before, after, operation, source_lookup, changed and changed["episodes"])
+    credit_keys = None
+    if changed is not None:
+        # Credit rows also depend on their episode staying resolved.
+        touched = {key for key in changed["episodes"] if key not in after["episodes"]
+                   or (before["episodes"].get(key) or {}).get("status") == "resolved"}
+        credit_keys = changed["credit"] | {
+            key for key, row in (before["credit"].items() if touched else ())
+            if row.get("episode_id") in touched
+        }
+    new_credit = _validate_credit(before, after, operation, credit_keys)
+    _validate_stats(before, after, operation, new_credit, changed, index)
     _validate_artifacts(before, after, operation, source_lookup)
     _validate_replay(before, after)
     _validate_hypotheses(before, after, operation, source_lookup)
