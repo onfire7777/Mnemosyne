@@ -182,6 +182,8 @@ required_tables = [
   "learning_artifacts",
   "learning_defects",
   "learning_policy_state",
+  "learning_revisions",
+  "learning_changes",
 
   "working_memory",
   "intentions",
