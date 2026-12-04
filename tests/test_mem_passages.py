@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+from mnemosyne import passages as passages_module
 from mnemosyne.models import Hit
 from mnemosyne.passages import rank_passages
 
@@ -55,3 +58,26 @@ def test_same_coverage_update_still_surfaces_newest_first() -> None:
     newer = _passage("new", "I swim laps at the community pool only on the first Sunday of each month.", "2023-06-15T10:00:00+00:00")
     ranked = rank_passages(object(), "How often do I swim laps at the community pool?", [older, newer], k=2)
     assert [hit.id for hit in ranked] == ["new", "old"]
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_passages_sharing_only_function_words_are_not_returned(monkeypatch, native: bool) -> None:
+    if not native:
+        monkeypatch.setattr(passages_module.text_kernels, "NATIVE", None)
+    elif passages_module.text_kernels.NATIVE is None:
+        pytest.skip("native kernel not built")
+    notes = [_passage(f"n{i}", f"{text} It is the one for the week.", "2024-03-01T10:00:00+00:00") for i, text in enumerate(_UNRELATED)]
+    answer = _passage("answer", "The rsync cron entry runs at 02:30 and mirrors the photo archive.", "2024-03-02T10:00:00+00:00")
+    uk = _passage("uk", "Flew back to the UK for the holidays.", "2024-03-03T10:00:00+00:00")
+    drink = _passage("drink", "Had a cold drink on the porch.", "2024-03-04T10:00:00+00:00")
+    corpus = [answer, uk, drink, *notes]
+
+    def ids(query: str) -> list[str]:
+        return [hit.id for hit in rank_passages(object(), query, corpus, k=20)]
+
+    assert ids("What did you tell me about the rsync cron entry?") == ["answer"]
+    assert ids("What is the tax code for the zeppelin?") == []
+    assert ids("What drink did Priya choose?") == ["drink"]
+    assert ids("When were we in the UK for the conference?") == ["uk"]
+    # No content/filler split in the query: nothing is filtered.
+    assert len(ids("Is it the one for the")) > 3

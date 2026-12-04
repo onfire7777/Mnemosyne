@@ -1300,6 +1300,34 @@ class PassageIndex:
 
         return expanded_counts, dict(stem_expanded)
 
+    def content_match_indices(self, query: str) -> set[int] | None:
+        """Passages matching at least one non-function-word query term; None = do not filter."""
+        from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
+        from mnemosyne.text import _BM25_STOPWORDS
+
+        # Same condition under which _prepare_query_weights gives every token full weight.
+        if not any(
+            t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2 and "-" not in t
+            for t in tokenize(query)
+        ):
+            return None
+        expanded, _ = self._prepare_query_weights(query)
+        content = {t: w for t, w in expanded.items() if t not in _BM25_STOPWORDS}
+        if not content or len(content) == len(expanded):
+            return None
+        stems: dict[str, float] = defaultdict(float)
+        for term, weight in content.items():
+            st = _stem_passage_token(term)
+            stems[st] = max(stems[st], weight)
+        if self._native is not None:
+            return set(self._native.score_docs(list(content.items()), list(stems.items())))
+        matched: set[int] = set()
+        for term in content:
+            matched.update(index for index, _count in self.postings.get(term, ()))
+        for st in stems:
+            matched.update(index for index, _count in self.stem_postings.get(st, ()))
+        return matched
+
     def scores(self, query: str) -> dict[int, float]:
         n_texts = len(self._texts)
         if n_texts == 0:
@@ -1714,6 +1742,11 @@ def rank_passages(
             for i, receipt in multi_granularity_receipts.items()
             if receipt["fused_score"] > 0.0
         }
+
+    # Relevance floor: a passage sharing only function words with the query is not a match.
+    allowed = index.content_match_indices(query)
+    if allowed is not None:
+        scores = {i: s for i, s in scores.items() if i in allowed}
 
     dts: dict[int, datetime] = {}
     for i, h in enumerate(passages):
