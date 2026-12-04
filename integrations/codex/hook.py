@@ -107,7 +107,7 @@ def fast_user_prompt(payload):
     (None, False) when the warm server is absent/unsupported so supervise() runs.
     """
     session = str(payload.get("session_id") or "")
-    if not session or os.environ.get("MNEMOSYNE_INTERNAL") == "1" or _is_subagent_fast(payload):
+    if not session or os.environ.get("MNEMOSYNE_INTERNAL") == "1":
         return {}, False
     if os.environ.get("MNEMOSYNE_LOCAL_RECALL") == "1" or not RECALL_SOCKET.exists():
         return None, False
@@ -343,7 +343,8 @@ if __name__ == "__main__":
         if arguments == [] and payload.get("hook_event_name") == "UserPromptSubmit" and _can_use_fast_socket():
             output, timed_out = fast_user_prompt(payload)
             if output is None:
-                output = supervise(payload, local_only=timed_out)
+                # A subagent's read-only recall is warm-only: it fails open instead of starting a cold facade.
+                output = {} if _is_subagent_fast(payload) else supervise(payload, local_only=timed_out)
         else:
             output = handle(payload) if arguments == ["--child"] else supervise(payload)
     except Exception as error:
