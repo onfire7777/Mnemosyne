@@ -25,6 +25,7 @@ CATEGORIES = (
     "single_source_gists",  # active summary of exactly one memory: retired like a superseded summary
     "cadence_killed_jobs",  # consolidation jobs the old 5-step cadence rail drove to 'dead': queued again
     "sqlite_free_pages",  # may still hold erased text; apply also rebuilds FTS, VACUUMs and truncates the WAL
+    "erased_objects",  # externalized payloads only tombstones reference (older forgets kept them): shredded
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -32,17 +33,21 @@ _SCRUBBED_CALIBRATION = {"dependency_erased": True}
 _PROPAGATED = {"assertions": "retracted_assertions", "relations": "expired_relations", "preferences": "retracted_preferences"}
 
 
-def residue_cleanup(engine: Any, runtime_state: Any = None, *, apply: bool = False) -> dict[str, Any]:
-    counts, file_bytes = _run(engine, runtime_state, apply=False)
+def residue_cleanup(
+    engine: Any, runtime_state: Any = None, *, apply: bool = False, object_store: Any = None
+) -> dict[str, Any]:
+    counts, file_bytes = _run(engine, runtime_state, apply=False, object_store=object_store)
     report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "ok": True}
     if apply:
-        _, report["file_bytes_after"] = _run(engine, runtime_state, apply=True)
-        report["after"], _ = _run(engine, runtime_state, apply=False)
+        _, report["file_bytes_after"] = _run(engine, runtime_state, apply=True, object_store=object_store)
+        report["after"], _ = _run(engine, runtime_state, apply=False, object_store=object_store)
         report["ok"] = not any(report["after"].values())
     return report
 
 
-def _run(engine: Any, runtime_state: Any, *, apply: bool) -> tuple[dict[str, int], dict[str, int]]:
+def _run(
+    engine: Any, runtime_state: Any, *, apply: bool, object_store: Any = None
+) -> tuple[dict[str, int], dict[str, int]]:
     counts = dict.fromkeys(CATEGORIES, 0)
     files: dict[str, int] = {}
     kind = type(engine).__name__
@@ -54,7 +59,49 @@ def _run(engine: Any, runtime_state: Any, *, apply: bool) -> tuple[dict[str, int
         _local(engine, counts, apply)
     if runtime_state is not None:
         _runtime_queue(runtime_state, counts, apply)
+    if object_store is not None:
+        _erased_objects(engine, object_store, counts, apply)
     return counts, files
+
+
+def _erased_pointers(engine: Any) -> set[str]:
+    """Distinct ``content_pointer`` values on tombstoned evidence, every tenant."""
+    kind = type(engine).__name__
+    found: set[str] = set()
+    if kind == "SqliteEngine":
+        for path in sorted(Path(engine.root_dir).glob("*.db")):
+            conn = sqlite3.connect(path)
+            try:
+                found.update(row[0] for row in conn.execute(
+                    "SELECT DISTINCT content_pointer FROM evidence WHERE erased = 1 AND COALESCE(content_pointer, '') != ''"))
+            except sqlite3.OperationalError:
+                continue  # not a store file
+            finally:
+                conn.close()
+    elif kind == "PostgresEngine":
+        with engine.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM tenants")
+            for (db_tenant_id,) in cur.fetchall():
+                engine._set_tenant(cur, db_tenant_id)
+                cur.execute("SELECT DISTINCT content_pointer FROM evidence WHERE tenant_id = %s AND erased "
+                            "AND COALESCE(content_pointer, '') <> ''", (db_tenant_id,))
+                found.update(row[0] for row in cur.fetchall())
+    else:
+        found.update(ev.content_pointer for ev in engine.evidence.values() if ev.erased and ev.content_pointer)
+    return found
+
+
+def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool) -> None:
+    for pointer in sorted(_erased_pointers(engine)):
+        try:
+            present = object_store.exists(pointer)
+        except ValueError:
+            continue  # not this store's object
+        if not present or engine.has_live_pointer_reference(pointer):
+            continue
+        counts["erased_objects"] += 1
+        if apply:
+            object_store.shred(pointer)
 
 
 def _single_source_gist(metadata: Any) -> bool:

@@ -1119,6 +1119,13 @@ class MemoryEngine(Protocol):
         """
         raise NotImplementedError
 
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        """True iff any live (non-erased) evidence row in ANY tenant or branch
+        still points at ``content_pointer``. Deliberately unscoped: object bytes
+        are keyed by plaintext sha256 alone, so identical payloads share one
+        object. Internal shred guard only; never returned to callers."""
+        raise NotImplementedError
+
     def export_tenant(self, tenant_id: str, ids: set[str] | None = None) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -4612,6 +4619,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         with self._lock:
             ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
             return bool(ev and ev.erased)
+
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        with self._lock:
+            return any(
+                ev.content_pointer == content_pointer and not ev.erased
+                for ev in self.evidence.values()
+            )
 
     def set_evidence_embedding(
         self,

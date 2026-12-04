@@ -3276,18 +3276,24 @@ class MemoryTools:
         if passage_graph is not None and erased_branches:
             # The passage index holds triples and vectors derived from this passage's text.
             per_branch[erased_branches[0]]["passage_index_purge"] = passage_graph.purge(tenant_id, [cid])
-        if (
-            mode is ErasureMode.HARD_DELETE_LEGAL
-            and live_pointers
-            and all(per_branch[name].get("erased") for name in live_pointers)
-        ):
+        # Every erasure mode shreds: a tombstone blanks the inline text, so leaving
+        # an externalized payload readable would make forgetting depend on size.
+        if live_pointers and all(per_branch[name].get("erased") for name in live_pointers):
             shred_reports: dict[str, Any] = {}
             for name, pointer in live_pointers.items():
                 if not pointer:
                     continue
                 report = shred_reports.get(pointer)
                 if report is None:
-                    report = self.ingestion.object_store.shred(pointer, tenant_id=tenant_id)
+                    # Objects are keyed by plaintext sha256 alone, so another live row
+                    # (any tenant, branch or cid) may still need the same bytes.
+                    if self.engine.has_live_pointer_reference(pointer):
+                        report = {"shredded": False, "reason": "shared_live_reference"}
+                    else:
+                        try:
+                            report = self.ingestion.object_store.shred(pointer, tenant_id=tenant_id)
+                        except ValueError:  # a caller-supplied pointer this store does not own
+                            report = {"shredded": False, "reason": "not_an_object_store_pointer"}
                     shred_reports[pointer] = report
                 per_branch[name]["object_shred"] = report
         primary = per_branch[branch]

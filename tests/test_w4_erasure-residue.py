@@ -1,0 +1,99 @@
+"""Wave-4 erasure residue: what a forget used to leave behind outside the evidence text."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.ingestion import IngestionPipeline
+from mnemosyne.mcp_tools import MemoryTools
+from mnemosyne.residue import residue_cleanup
+from mnemosyne.sqlite_engine import SqliteEngine
+from mnemosyne.storage import EncryptedLocalObjectStore, LocalObjectStore
+
+CANARY = "ZEPHYRQUOKKA7731"
+BIG = f"{CANARY} " + "filler words for an externalized payload. " * 500
+
+
+def _engine(kind: str, tmp_path: Path):
+    if kind == "sqlite":
+        return SqliteEngine(tmp_path / "db")
+    return LocalMemoryEngine(store_path=tmp_path / "m.json")
+
+
+def _tools(kind: str, tmp_path: Path, encrypted: bool = True) -> MemoryTools:
+    engine = _engine(kind, tmp_path)
+    store = EncryptedLocalObjectStore(tmp_path / "obj") if encrypted else LocalObjectStore(tmp_path / "obj")
+    return MemoryTools(engine, ingestion=IngestionPipeline(engine, object_store=store))
+
+
+def _ingest(tools: MemoryTools, tenant: str = "t", source_type: str = "chat") -> tuple[str, str]:
+    result = tools.ingest(tenant, "u", "user", source_type, content=BIG, trust_tier=0)
+    cid = result.get("cid") or result["evidence"]["cid"]
+    pointer = tools.engine.get_evidence(tenant, cid, "main").content_pointer
+    assert pointer
+    return cid, pointer
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "local"])
+@pytest.mark.parametrize("encrypted", [True, False])
+def test_default_forget_shreds_externalized_payload_and_keeps_replay_guard(kind, encrypted, tmp_path) -> None:
+    tools = _tools(kind, tmp_path, encrypted)
+    store = tools.ingestion.object_store
+    cid, pointer = _ingest(tools)
+
+    result = tools.forget("t", cid)
+
+    assert result["erased"] is True
+    assert result["object_shred"]["shredded"] is True
+    assert not store.exists(pointer)
+    with pytest.raises(Exception):
+        store.read_bytes(pointer)
+    assert tools.engine.evidence_is_erased("t", cid)
+    # Re-ingesting the forgotten payload still maps back to the tombstone.
+    again = tools.ingest("t", "u", "user", "chat", content=BIG, trust_tier=0)
+    assert tools.engine.get_evidence("t", again.get("cid") or again["evidence"]["cid"], "main") is None
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "local"])
+def test_forget_keeps_object_another_live_row_still_references(kind, tmp_path) -> None:
+    tools = _tools(kind, tmp_path)
+    store = tools.ingestion.object_store
+    first, pointer = _ingest(tools, source_type="chat")
+    second, other_pointer = _ingest(tools, source_type="mcp-upload")
+    assert first != second and pointer == other_pointer
+
+    result = tools.forget("t", first)
+
+    assert result["object_shred"] == {"shredded": False, "reason": "shared_live_reference"}
+    assert CANARY.encode() in store.read_bytes(pointer)
+
+
+def test_forget_in_one_tenant_keeps_the_other_tenants_identical_object(tmp_path) -> None:
+    tools = _tools("sqlite", tmp_path)
+    store = tools.ingestion.object_store
+    _ingest(tools, tenant="a")
+    cid_b, pointer = _ingest(tools, tenant="b")  # b wrote last, so the envelope is b's
+
+    tools.forget("b", cid_b)
+
+    assert CANARY.encode() in store.read_bytes(pointer)
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "local"])
+def test_residue_shreds_objects_only_tombstones_reference(kind, tmp_path) -> None:
+    tools = _tools(kind, tmp_path)
+    store = tools.ingestion.object_store
+    cid, pointer = _ingest(tools)
+    # An older forget: tombstone only, object left behind.
+    tools.engine.forget("t", cid, "main", requested_by="user")
+    assert store.exists(pointer)
+
+    dry = residue_cleanup(tools.engine, object_store=store)
+    assert dry["counts"]["erased_objects"] == 1
+    assert store.exists(pointer)
+    applied = residue_cleanup(tools.engine, object_store=store, apply=True)
+    assert applied["after"]["erased_objects"] == 0
+    assert not store.exists(pointer)

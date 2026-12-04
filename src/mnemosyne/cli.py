@@ -3732,7 +3732,9 @@ def cmd_vector_backfill_apply(args: argparse.Namespace) -> None:
 def cmd_residue_cleanup(args: argparse.Namespace) -> None:
     from mnemosyne.residue import residue_cleanup
 
-    report = residue_cleanup(load_engine(args), load_runtime_state(args), apply=bool(args.apply))
+    report = residue_cleanup(
+        load_engine(args), load_runtime_state(args), apply=bool(args.apply), object_store=load_object_store(args)
+    )
     emit(report)
     if not report["ok"]:
         raise SystemExit(1)

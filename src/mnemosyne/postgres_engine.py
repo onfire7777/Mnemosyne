@@ -3725,6 +3725,22 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 row = cur.fetchone()
         return bool(row) and bool(row[0])
 
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        """See ``MemoryEngine.has_live_pointer_reference``; RLS forces a per-tenant pass."""
+        with self.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM tenants")
+                for (db_tenant_id,) in list(cur.fetchall()):
+                    self._set_tenant(cur, db_tenant_id)
+                    cur.execute(
+                        "SELECT 1 FROM evidence WHERE tenant_id = %s AND content_pointer = %s "
+                        "AND erased = false LIMIT 1",
+                        (db_tenant_id, content_pointer),
+                    )
+                    if cur.fetchone() is not None:
+                        return True
+        return False
+
     def set_evidence_embedding(
         self,
         tenant_id: str,

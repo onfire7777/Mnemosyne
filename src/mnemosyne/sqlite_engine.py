@@ -3227,6 +3227,25 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         ev = self._fetch_evidence(tenant_id, cid, branch)
         return bool(ev and ev.erased)
 
+    def has_live_pointer_reference(self, content_pointer: str) -> bool:
+        """See ``MemoryEngine.has_live_pointer_reference``: scans every tenant file."""
+        for path in self._iter_tenant_db_paths():
+            conn, owned = self._borrow_conn(path)
+            try:
+                if conn.execute(
+                    "SELECT 1 FROM evidence WHERE content_pointer = ? AND erased = 0 LIMIT 1",
+                    (content_pointer,),
+                ).fetchone():
+                    return True
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc):
+                    raise
+                # A queue-only file holds no evidence.
+            finally:
+                if owned:
+                    conn.close()
+        return False
+
     def update_evidence_metadata(
         self,
         tenant_id: str,
