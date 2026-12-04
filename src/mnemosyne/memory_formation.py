@@ -203,10 +203,56 @@ def directive_body(clause: str) -> str:
     return _CORRECTION_OPENER.sub("", clause, count=1)
 
 
+_OWNER_NOTE = re.compile(
+    r"^(?:(?:preference|fact|note)\s*:\s*)?(?:the\s+)?user(?P<poss>['’]s)?\s+"
+    r"(?P<adv>(?:(?:now|currently|also|still|no\s+longer|usually|always|never|recently|really)\s+)?)(?P<verb>[a-z]+)\b", re.I,
+)
+_PREFERENCE_LABEL = re.compile(r"^preferences?\s*:\s*(?!(?:the\s+)?user\b)", re.I)
+
+
+def _owner_first_person(clause: str) -> str | None:
+    """First-person form of an agent's note about the owner ("User moved to Berlin." -> "I moved to Berlin.")."""
+    if _PREFERENCE_LABEL.match(clause):
+        return _PREFERENCE_LABEL.sub("I prefer ", clause, count=1)
+    match = _OWNER_NOTE.match(clause)
+    rest = clause[match.end():] if match else ""
+    # "The user is an admin and the toggle is broken" is developer prose about an app's user, not an owner note.
+    if match is None or re.search(r"\b(?:and|but)\s+(?!the\s+user\b)(?:the|this|that|these|those|it|its)\b", rest, re.I):
+        return None
+    verb = match["verb"]
+    if match["poss"]:
+        return f"My {match['adv']}{verb}{rest}"
+    lower = verb.lower()
+    if lower in {"is", "has", "does", "was"}:
+        verb = {"is": "am", "has": "have", "does": "do", "was": "was"}[lower]
+    elif re.search(r"[^aeiou]ies$", lower):
+        verb = verb[:-3] + "y"
+    elif re.search(r"(?:s|sh|ch|x|z|o)es$", lower):
+        verb = verb[:-2]
+    elif lower.endswith("s") and not lower.endswith("ss"):
+        verb = verb[:-1]
+    return f"I {match['adv']}{verb}{rest}"
+
+
+def _owner_note_forms(source_or_text, clauses: list[str]) -> dict[str, str]:
+    """Rewritten forms for a third-person owner note; empty unless every clause is about the owner.
+
+    Hook-mirrored turns are raw user words, where "The user is an admin" is about an app's user.
+    """
+    if getattr(source_or_text, "source_type", None) == "learning_turn":
+        return {}
+    forms = {clause: form for clause in clauses if (form := _owner_first_person(clause))}
+    if any(clause not in forms and not _FIRST_PERSON.match(_strip_temporal_affixes(_split_lead(clause)[1]))
+           for clause in clauses):
+        return {}
+    return forms
+
+
 def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> list[str]:
     """Return original declarative clauses, omitting quoted or uncertain prose."""
     def owned(clause: str) -> bool:
-        body = directive_body(clause) if include_directives else clause
+        text = notes.get(clause, clause)
+        body = directive_body(text) if include_directives else text
         core = _split_lead(body)[1]
         return bool(
             (_FIRST_PERSON.match(_strip_temporal_affixes(core)) or include_directives and _DIRECTIVE.match(body))
@@ -214,7 +260,9 @@ def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> 
             and not re.search(r"\b(?:says|said|told|claims|claimed|believes|believed|thinks|thought|suspects|guesses|according to)\b", clause, re.I)
             and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", core, re.I)
         )
-    return [clause for clause in memory_source_clauses(source_or_text) if owned(clause)]
+    clauses = memory_source_clauses(source_or_text)
+    notes = _owner_note_forms(source_or_text, clauses)
+    return [clause for clause in clauses if owned(clause)]
 
 
 def _scoped_assertions(engine, tenant_id: str, branch: str) -> list[dict]:
@@ -400,6 +448,7 @@ def project_direct_user_memory(
     if not all_clauses:
         result["reason"] = "no_supported_direct_claim"
         return result
+    notes = _owner_note_forms(source, all_clauses)
     retained_assertions = _scoped_assertions(engine, tenant_id, branch)
     retained_relations = _scoped_relation_ids(engine, tenant_id, branch)
     snapshot = {
@@ -413,7 +462,7 @@ def project_direct_user_memory(
     for clause in clauses:
         if is_owned_entity_clause(clause):
             continue  # The entity projector owns canonical identity and project scope.
-        lead, core = _split_lead(clause)
+        lead, core = _split_lead(notes.get(clause, clause))
         parser_text = re.sub(r"`([^`\n]{1,80})`", r"\1", (f"{lead}, {core}" if lead else core).replace("’", "'"))
         parser_text = _CONTRACTION_PATTERN.sub(
             lambda match: _CONTRACTIONS[match.group().lower()], parser_text,
@@ -428,6 +477,8 @@ def project_direct_user_memory(
         facts.assertions = [fact for fact in facts.assertions if _durable_direct_fact(fact)
                             and not _ROLE_NAMED_SUBJECT.fullmatch(fact.subject)]
         for fact in facts.assertions:
+            if clause in notes:
+                fact.calibration["normalized_from"] = "third_person_owner_note"
             if fact.predicate in {"has_family", "has_pet"}:
                 fact.calibration["entity_mentions"] = [fact.object]
                 fact.calibration["entity_kind"] = "pet" if fact.predicate == "has_pet" else "person"

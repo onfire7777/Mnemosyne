@@ -256,7 +256,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "capture",
-        "description": "Save something worth remembering beyond this session; set actor honestly (user for what the user said, assistant for your inference). Append verbatim evidence to the content-addressed ledger. created=true only when this call inserted a live row; idempotent=true only when that live row was already present. A blocked erased replay or a deferred write sets both to false. tenant_id must not be empty.",
+        "description": "Save something worth remembering beyond this session; set actor honestly (user for what the user said, assistant for your inference). With actor=user, record the user's own words in the first person. Append verbatim evidence to the content-addressed ledger. created=true only when this call inserted a live row; idempotent=true only when that live row was already present. A blocked erased replay or a deferred write sets both to false. tenant_id must not be empty.",
         "arguments": ["tenant_id", "user_id", "actor", "source_type", "content"],
     },
     {

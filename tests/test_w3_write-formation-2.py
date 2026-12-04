@@ -57,3 +57,35 @@ def test_pasted_first_person_text_never_replaces_owner_facts(engine, text):
 ])
 def test_own_statements_with_headers_still_form(text):
     assert direct_user_clauses(text)
+
+
+def test_third_person_owner_note_supersedes_and_keeps_original_quote(engine):
+    project_direct_user_memory(engine, "t", source(engine, "I live in Paris."))
+    project_direct_user_memory(engine, "t", source(engine, "User moved to Berlin."))
+    assert active(engine, "residence") == {"Berlin"}
+    row = next(row for row in engine.export_tenant("t")["assertions"]
+               if row["predicate"] == "residence" and row["status"] == "active")
+    assert row["calibration"]["source_quote"] == "User moved to Berlin."
+    assert row["calibration"]["normalized_from"] == "third_person_owner_note"
+
+
+@pytest.mark.parametrize("text,predicate", [
+    ("The user prefers concise answers.", "prefer"),
+    ("User's favorite color is blue.", "favorite_color"),
+    ("Fact: the user works at Google.", "work_at"),
+])
+def test_third_person_owner_note_forms_facts(engine, text, predicate):
+    project_direct_user_memory(engine, "t", source(engine, text))
+    assert active(engine, predicate)
+
+
+@pytest.mark.parametrize("text,kwargs", [
+    ("Sam lives in Denver.", {}),
+    ("Users are admins.", {}),
+    ("The user is an admin and the toggle is broken.", {}),
+    ("User lives in Berlin.", {"source_type": "learning_turn"}),
+    ("User lives in Berlin.", {"actor": "assistant"}),
+])
+def test_third_person_notes_outside_the_gate_form_nothing(engine, text, kwargs):
+    result = project_direct_user_memory(engine, "t", source(engine, text, **kwargs))
+    assert result["assertion_ids"] == []
