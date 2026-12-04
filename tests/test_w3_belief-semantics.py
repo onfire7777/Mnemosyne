@@ -140,3 +140,54 @@ def test_preference_choices_within_one_context_supersede(engine, first, second, 
     project_direct_user_memory(engine, TENANT, _user_source(engine, first, T1))
     project_direct_user_memory(engine, TENANT, _user_source(engine, second, T2))
     assert _active_objects(engine, "prefer") == expected
+
+
+# --- [deeper-consolidation-belief:4] a later confirmation settles a contest ------------
+
+
+def _contest(engine) -> str:
+    cid = _cid(engine)
+    engine.upsert_assertion(_assertion(id="a", object="topaz", valid_from=T1, cids=[cid]))
+    engine.upsert_assertion(_assertion(id="b", object="ruby", valid_from=T1, cids=[cid]))
+    assert {row["status"] for row in _rows(engine).values()} == {"contested"}
+    return cid
+
+
+def test_later_independent_mention_resolves_contest(engine):
+    _contest(engine)
+    fresh = _cid(engine, "A second note about the beacon.")
+    engine.upsert_assertion(_assertion(id="a2", object="topaz", valid_from=T2, cids=[fresh]))
+    rows = _rows(engine)
+    assert rows["a"]["status"] == "active"
+    assert "hypothesis_prob" not in rows["a"]["calibration"]
+    assert parse_dt(rows["a"]["calibration"]["last_confirmed_at"]) == T2
+    assert rows["b"]["status"] == "superseded"
+    assert rows["b"]["superseded_by"] == "a"
+    assert parse_dt(rows["b"]["valid_to"]) == T2
+
+
+@pytest.mark.parametrize("trust_tier,same_source", [(1, True), (2, False)])
+def test_replay_or_less_trusted_mention_leaves_contest_open(engine, trust_tier, same_source):
+    cid = _contest(engine)
+    source = cid if same_source else _cid(engine, "A second note about the beacon.")
+    engine.upsert_assertion(_assertion(id="a2", object="topaz", valid_from=T2, cids=[source], trust_tier=trust_tier))
+    rows = _rows(engine)
+    assert rows["a"]["status"] == rows["b"]["status"] == "contested"
+
+
+def test_schema_fast_path_rechecks_corroboration_on_reinforce(engine):
+    def congruent(id, content, session, valid_from):
+        cid = engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id="u", actor="user", source_type="chat", content=content,
+            session_id=session, access_policy={"tenant": TENANT}, created_at=T1,
+        ))
+        item = _assertion(id=id, object="topaz", valid_from=valid_from, cids=[cid])
+        item.calibration = {"schema_congruent": True}
+        engine.upsert_assertion(item)
+
+    congruent("a", "Beacon is topaz.", "s1", T1)
+    assert _rows(engine)["a"]["status"] == "contested"
+    congruent("a2", "The beacon light is topaz coloured.", "s2", T2)
+    row = _rows(engine)["a"]
+    assert row["status"] == "active"
+    assert row["calibration"]["schema_fast_path"]["corroboration_count"] == 2

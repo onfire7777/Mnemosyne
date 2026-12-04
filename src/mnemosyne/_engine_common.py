@@ -45,6 +45,7 @@ from mnemosyne.models import (
     Relation,
     RetrievalResult,
     dt_to_json,
+    parse_dt,
     utc_now,
 )
 from mnemosyne.pipeline import run_retrieval_pipeline
@@ -728,6 +729,7 @@ def upsert_assertion_transition(
             tenant_id=winner.tenant_id,
         )
         winner.confidence = max(winner.confidence, incoming.confidence)
+        confirms = bool(set(incoming.source_evidence_cids) - set(winner.source_evidence_cids))
         # A newer, equally trusted restatement keeps the user's latest spelling.
         if (winner.object != incoming.object and incoming.trust_tier <= winner.trust_tier
                 and (_to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC))
@@ -747,6 +749,42 @@ def upsert_assertion_transition(
         winner.trust_tier = more_trusted(winner.trust_tier, incoming.trust_tier)
         winner.last_accessed = utc_now() if now is None else now
         apply_reality_monitoring(winner)
+        fast_path = winner.calibration.get("schema_fast_path")
+        if (winner.status == "contested" and isinstance(fast_path, dict)
+                and fast_path.get("reason") == "uncorroborated_but_congruent"):
+            # Re-run the gate over the merged sources; it re-contests if support is still thin.
+            winner.status = "active"
+            apply_schema_fast_path(winner, "active")
+        inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC)
+        if confirms:
+            last = _to_utc_opt(parse_dt(winner.calibration.get("last_confirmed_at")))
+            winner.calibration = {**winner.calibration,
+                                  "last_confirmed_at": max(inc_vf, last or inc_vf).isoformat()}
+        rivals = [item for item in peers if item.status == "contested" and item is not winner
+                  and not assertions_same_value(item, winner) and assertions_conflict(item, winner)]
+        # A later, independently sourced mention of one side settles a contest it is trusted to settle.
+        if (rivals and confirms and incoming.status != "contested"
+                and revision_rank(incoming.trust_tier) <= min(revision_rank(item.trust_tier) for item in rivals)
+                and all(inc_vf > (_to_utc_opt(item.valid_from) or inc_vf) for item in rivals)):
+            winner.status = "active"
+            winner.calibration = {key: value for key, value in winner.calibration.items() if key != "hypothesis_prob"}
+            for rival in rivals:
+                rival.status, rival.superseded_by, rival.valid_to = "superseded", winner.id, incoming.valid_from
+                sync_relations(
+                    rival.subject,
+                    rival.predicate,
+                    rival.object,
+                    rival.valid_to,
+                    rival.source_evidence_cids if rival.user_id is not None else None,
+                )
+            if audit:
+                emitted_audits.append((
+                    "upsert_assertion.contest_resolved",
+                    winner.id,
+                    {"resolved_by": incoming.id, "superseded": [item.id for item in rivals],
+                     "source_evidence_cids": incoming.source_evidence_cids},
+                    incoming.trust_tier,
+                ))
         if audit:
             after = (
                 row_snapshot(winner)

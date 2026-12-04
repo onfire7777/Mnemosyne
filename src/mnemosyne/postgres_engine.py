@@ -5014,6 +5014,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     merged_confidence = max(
                         float(winner["confidence"]), incoming.confidence
                     )
+                    confirms = bool(set(incoming.source_evidence_cids)
+                                    - set(_bytes_list_to_cids(winner["source_evidence_cids"])))
                     merged_sources = sorted(
                         set(
                             _bytes_list_to_cids(winner["source_evidence_cids"])
@@ -5032,6 +5034,56 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     merged_calibration["reality_class"] = merged_monitoring[
                         "reality_class"
                     ]
+                    # Mirrors the reinforce branch of _engine_common.upsert_assertion_transition.
+                    winner_status = str(winner["status"])
+                    fast_path = merged_calibration.get("schema_fast_path")
+                    if (winner_status == "contested" and isinstance(fast_path, dict)
+                            and fast_path.get("reason") == "uncorroborated_but_congruent"):
+                        probe = Assertion.from_dict({**incoming.to_dict(), "status": "active",
+                                                     "calibration": merged_calibration,
+                                                     "source_evidence_cids": merged_sources})
+                        self._apply_schema_fast_path_projection_status(
+                            probe, requested_status="active", cur=cur, db_tenant_id=db_tenant_id,
+                        )
+                        winner_status, merged_calibration = probe.status, dict(probe.calibration)
+                    inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC)
+                    if confirms:
+                        last = _to_utc_opt(parse_dt(merged_calibration.get("last_confirmed_at")))
+                        merged_calibration["last_confirmed_at"] = max(inc_vf, last or inc_vf).isoformat()
+                    rivals = [row for row in peers if row["status"] == "contested" and row["id"] != winner["id"]
+                              and not assertions_same_value(row, winner) and assertions_conflict(row, winner)]
+                    if (rivals and confirms and incoming.status != "contested"
+                            and revision_rank(incoming.trust_tier)
+                            <= min(revision_rank(int(row["trust_tier"])) for row in rivals)
+                            and all(inc_vf > (_to_utc_opt(row["valid_from"]) or inc_vf) for row in rivals)):
+                        winner_status = "active"
+                        merged_calibration.pop("hypothesis_prob", None)
+                        for rival in rivals:
+                            cur.execute(
+                                "UPDATE assertions SET status = 'superseded', superseded_by = %s, valid_to = %s WHERE id = %s",
+                                (str(winner["id"]), incoming.valid_from, rival["id"]),
+                            )
+                            self._sync_relation_supersession(
+                                tenant_id=incoming.tenant_id,
+                                branch=branch,
+                                subject=str(rival["subject"]),
+                                predicate=str(rival["predicate"]),
+                                obj=str(rival["object"]),
+                                valid_to=incoming.valid_from,
+                                source_evidence_cids=_bytes_list_to_cids(rival["source_evidence_cids"]) if db_user_id is not None else None,
+                                cur=cur,
+                            )
+                        self._audit(
+                            cur,
+                            db_tenant_id,
+                            "engine",
+                            "upsert_assertion.contest_resolved",
+                            str(winner["id"]),
+                            {"resolved_by": incoming.id, "superseded": [str(row["id"]) for row in rivals],
+                             "source_evidence_cids": incoming.source_evidence_cids},
+                            source="assertion",
+                            trust_tier=incoming.trust_tier,
+                        )
                     # A newer, equally trusted restatement keeps the user's latest spelling.
                     winner_from = _to_utc_opt(winner["valid_from"]) or datetime.min.replace(tzinfo=UTC)
                     adopted_object = (
@@ -5044,7 +5096,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         """
                         UPDATE assertions
                         SET confidence = %s, calibration = %s, source_evidence_cids = %s, trust_tier = LEAST(trust_tier, %s),
-                            access_policy = %s, object = %s, last_accessed = now(), access_count = access_count + 1
+                            access_policy = %s, object = %s, last_accessed = now(), access_count = access_count + 1,
+                            status = %s
                         WHERE id = %s
                         """,
                         (
@@ -5054,6 +5107,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             incoming.trust_tier,
                             self._jsonb(merged_access_policy),
                             adopted_object,
+                            winner_status,
                             winner["id"],
                         ),
                     )
