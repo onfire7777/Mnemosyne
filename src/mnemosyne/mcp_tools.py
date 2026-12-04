@@ -395,7 +395,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "deep_search",
-        "description": "Use for multi-hop or entity-linked questions that search answers poorly. Expanded retrieval path with graph channel enabled when graph data exists. Takes session_id, token_budget and lean exactly as search does.",
+        "description": "Use for multi-hop or entity-linked questions that search answers poorly. Expanded retrieval path with graph channel enabled when graph data exists. Takes session_id, token_budget, lean and query_timezone exactly as search does.",
         "arguments": ["tenant_id", "query"],
     },
     {
@@ -2789,7 +2789,11 @@ class MemoryTools:
         lean: bool = False,
         session_identity: SessionIdentity | None = None,
         multi_hop: bool = False,
+        query_timezone: str | None = None,
     ) -> dict[str, Any]:
+        from mnemosyne.retrieval import resolve_query_timezone
+
+        resolve_query_timezone(query_timezone)
         start = perf_counter()
         filt = self._read_context(
             tenant_id,
@@ -2811,6 +2815,8 @@ class MemoryTools:
             filt["token_budget"] = token_budget
         if multi_hop:
             filt["multi_hop"] = True
+        if query_timezone is not None:
+            filt["query_timezone"] = query_timezone
         filt.setdefault("include_synthesized", True)
         result = self.engine.deep_search(query=query, tenant_id=tenant_id, branch=branch, filt=filt)
         payload = result.to_dict()
@@ -4326,6 +4332,8 @@ class MemoryTools:
                                      session_id=session_id, session_identity=session_identity)
             read_scope["agent_id"] = session_identity.agent_id
             read_scope["prospective_owner"] = {"user_id": user_id, "agent_id": session_identity.agent_id}
+        if query_timezone is not None:
+            read_scope["query_timezone"] = query_timezone  # the retrieval window uses the digest's calendar
         scope = {"session_id": session_id}
         if workspace:
             scope["workspace"] = workspace

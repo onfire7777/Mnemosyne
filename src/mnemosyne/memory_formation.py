@@ -381,7 +381,8 @@ def project_direct_user_memory(
         "evidence": _scoped_user_evidence(engine, source, branch),
     }
     batches = []
-    timezone = timezone or source.metadata.get("timezone") or source.metadata.get("time_zone")
+    # The source's own zone wins over a host default: it is where the words were said.
+    timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
     commitments = commitment_changes(source, all_clauses, timezone)
     commitment_quotes = {item["span"].quote for item in commitments}
     for clause in clauses:

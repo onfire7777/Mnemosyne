@@ -22,9 +22,10 @@ WRITE_SCOPE = "memory:write"
 _FIELDS = {
     "capture": ("content", "actor"),
     "search": ("query", "token_budget", "lean", "query_timezone", "multi_hop"),
-    "deep_search": ("query", "token_budget", "lean", "multi_hop"),
+    "deep_search": ("query", "token_budget", "lean", "query_timezone", "multi_hop"),
     "get": ("id",),
     "reflect": ("question",),
+    "list_intentions": (),
 }
 _ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
 
@@ -134,6 +135,9 @@ def build_owner_sdk_server(
             try:
                 _validate_tool_arguments(name, args, schemas)
                 identity = identity_provider(ctx, name)
+                if name in {"search", "deep_search"} and facade.source_timezone:
+                    # "Yesterday" is on the owner's calendar, not the server's.
+                    args.setdefault("query_timezone", facade.source_timezone)
                 if name == "fetch":
                     return types.CallToolResult.model_validate(
                         _tool_result(fetch_source(identity, args["id"]))
@@ -154,7 +158,8 @@ def build_owner_sdk_server(
                         source_type="chat",
                         source_identity=identity.agent_id,
                         session_id=identity.session_id,
-                        metadata={"agent_id": identity.agent_id},
+                        metadata={"agent_id": identity.agent_id,
+                                  **({"source_timezone": facade.source_timezone} if facade.source_timezone else {})},
                     )
                 bound = facade._bind_session_identity(name, args, identity)
                 response = facade.call_tool(name, bound)

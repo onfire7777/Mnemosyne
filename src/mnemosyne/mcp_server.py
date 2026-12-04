@@ -81,6 +81,7 @@ class MnemosyneMcpServer:
         fresh_local_embeddings: bool = False,
         lean_reads_default: bool = False,
         tool_profile: str | None = None,
+        source_timezone: str | None = None,
     ):
         if backend not in {"local", "postgres", "sqlite"}:
             raise ValueError(f"Unsupported MCP backend: {backend}")
@@ -144,6 +145,11 @@ class MnemosyneMcpServer:
         )
         self.stateless = stateless
         self.fresh_local_embeddings = fresh_local_embeddings
+        from mnemosyne.retrieval import resolve_query_timezone
+
+        resolve_query_timezone(source_timezone)
+        # The owner's calendar for dated commitments in captured text; unset means unresolved.
+        self.source_timezone = source_timezone
         # MNEMOSYNE_PASSAGE_* turn on the local passage graph for search, and live indexing:
         # a long-running server indexes each new memory in the background.
         from mnemosyne.passages import passage_graph_from_env
@@ -391,6 +397,9 @@ class MnemosyneMcpServer:
                 ),
             )
             tools = MemoryTools(engine, ingestion=ingestion, runtime_state=runtime_state, parametric=parametric)
+            from mnemosyne.experience.integration import configure_learning
+
+            configure_learning(engine, source_timezone=self.source_timezone)
         except BaseException:
             # A partially built bundle is never returned, so close() cannot
             # release it; release the already-claimed resources here without
@@ -2300,6 +2309,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.hosted_oauth and (not args.sdk_streamable_http or args.self_test):
         parser.error("--hosted-oauth requires serving with --sdk-streamable-http")
+    from mnemosyne.commitment_memory import default_source_timezone
+
     config = {
         "store_path": args.store,
         "auth_token": args.auth_token,
@@ -2332,6 +2343,8 @@ def main(argv: list[str] | None = None) -> None:
         "queue_tenant": args.queue_tenant,
         "stateless": args.stateless,
         "production_profile": args.production_profile,
+        # None on a UTC server, so dated commitments stay unresolved rather than shifted.
+        "source_timezone": default_source_timezone(),
     }
     if args.self_test:
         report = run_self_test(sdk=args.sdk, **config)

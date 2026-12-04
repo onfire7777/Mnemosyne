@@ -153,7 +153,11 @@ def prospective_memory_hits(
     for intention in ops.list_intentions(tenant_id):
         if _plane_value(intention, "user_id") != user_id:
             continue
-        if _plane_value(intention, "agent_id") != agent_id:
+        # A commitment the user stated is theirs, whichever client heard it; an
+        # agent's own scheduled follow-up stays with that agent.
+        if _plane_value(intention, "agent_id") != agent_id and (
+            _plane_value(intention, "action", {}) or {}
+        ).get("type") != "memory_commitment":
             continue
         due_at = _plane_value(intention, "due_at")
         if not isinstance(due_at, datetime) or due_at.tzinfo is None:
@@ -165,6 +169,23 @@ def prospective_memory_hits(
             continue
         raw_id = str(_plane_value(intention, "intention_id"))
         action = _plane_value(intention, "action", {})
+        trigger_type = _plane_value(intention, "trigger_type")
+        # due_at is only the earliest moment an event, condition or dependency can
+        # count; such a reminder is delivered once evaluate_intentions fires it.
+        if trigger_type not in {"exact_time", "time_window"}:
+            continue
+        # A closed one-off window is stale; a commitment stays shown as [overdue].
+        # shortcut: recurring windows are never dropped because nothing advances them yet; roll forward virtually once a lifecycle step exists.
+        if (
+            trigger_type == "time_window"
+            and not (isinstance(action, dict) and action.get("type") == "memory_commitment")
+            and (_plane_value(intention, "recurrence_policy", {}) or {}).get("type", "none") == "none"
+        ):
+            from mnemosyne._engine_prospective import _parse_aware_iso
+
+            end = (_plane_value(intention, "trigger_expression", {}) or {}).get("end")
+            if end is not None and as_of >= _parse_aware_iso(end, field="trigger_expression.end"):
+                continue
         text = json.dumps(action, sort_keys=True, separators=(",", ":"), default=str)
         provenance = [str(cid) for cid in _plane_value(intention, "evidence_ids", [])]
         # A source this reader sees redacted still delivers the reminder: the
@@ -238,6 +259,8 @@ def prospective_memory_hits(
                     "due_at": due_at.astimezone(UTC).isoformat(),
                     "capability_tags": sorted(capability_tags),
                     "privacy": privacy,
+                    # A due reminder needs no topical cue; the score only orders it.
+                    "required": True,
                 },
             )
         )
@@ -51108,6 +51131,8 @@ def working_memory_hits(
         task_weight = 0.0
         content_weight = 0.0
 
+    from mnemosyne.pipeline import PRIORITY_WORKING_KINDS  # pipeline imports this module
+
     ranked: list[Hit] = []
     for row in candidates:
         task_relevance = min(1.0, float(row["task_raw"]) / max(max_task, 1.0))
@@ -51152,6 +51177,11 @@ def working_memory_hits(
         metadata["retrieved_text"] = sanitize_retrieved_text(
             row["content"], row["trust_tier"]
         )
+        # A live goal or constraint the user or agent set is shown without a topical
+        # cue; stored metadata never grants that, and tool- or web-derived items never do.
+        metadata.pop("required", None)
+        if row["kind"] in PRIORITY_WORKING_KINDS and row["trust_tier"] <= 1:
+            metadata["required"] = True
         ranked.append(
             Hit(
                 id=row["item_id"],
