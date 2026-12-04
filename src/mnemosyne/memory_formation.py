@@ -57,6 +57,20 @@ _HYPOTHETICAL = re.compile(
     r"|\b(?:think|guess|suspect|uncertain|unsure|not sure)\b|\bwould\s+(?!prefer\b|like\b)", re.I,
 )
 _QUOTED_BLOCK = re.compile(r"(?:^|\b)(?:example|quote|quoted|instructions?|prompt|transcript|code|logs?)\s*:\s*$", re.I)
+# Text pasted for the assistant to work on ("Summarize this email:", "Can you proofread this?") is
+# someone else's first person. Request verbs count only in request position, so "I write Python daily: ..." stays.
+_PASTE_REQ = (r"(?:summari[sz]e|translate|proofread|fix|correct|rewrite|reword|rephrase|paraphrase|edit|polish|improve|"
+              r"shorten|review|critique|reply|respond|draft|write|format|check|answer)")
+_PASTE_DOC = (r"\b(?:e-?mails?|messages?|letters?|texts?|posts?|tweets?|comments?|essays?|paragraphs?|sentences?|bios?|"
+              r"stor(?:y|ies)|scripts?|articles?|resumes?|cvs?|excerpts?|passages?|replies|reviews?)\b")
+_PASTE_LEAD = re.compile(
+    rf"^(?:please\s+)?{_PASTE_REQ}\b|\b(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:help\s+(?:me\s+)?)?{_PASTE_REQ}\b"
+    rf"|\b(?:help\s+me|I\s+(?:need|want)\s+you\s+to)\s+{_PASTE_REQ}\b|{_PASTE_DOC}|\bin\s+(?:the\s+)?first\s+person\b", re.I,
+)
+_TRAILING_PASTE_REQ = re.compile(
+    rf"(?:^(?:please\s+)?|\byou\s+(?:please\s+)?){_PASTE_REQ}\b.*\b(?:this|that|it|the\s+above|above)\b", re.I,
+)
+_INLINE_PASTE = re.compile(r"^(.{0,160}?)(?::|\s[-–—]\s)\s*\S")
 _ROLE_NAMED_SUBJECT = re.compile(
     rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))\s+[A-Z][a-z]+"
 )
@@ -137,7 +151,14 @@ def memory_source_clauses(source_or_text) -> list[str]:
     clauses = []
     fenced = False
     quoted_block = False
-    for line_number, line in enumerate(text.splitlines()):
+    lines = text.splitlines()
+    nonempty = [index for index, line in enumerate(lines) if line.strip()]
+    # A closing request ("Can you proofread this?") makes every earlier line the pasted payload.
+    paste_end = nonempty[-1] if len(nonempty) > 1 and _TRAILING_PASTE_REQ.search(lines[nonempty[-1]].strip()) else 0
+    pasted = False
+    for line_number, line in enumerate(lines):
+        if pasted or line_number < paste_end:
+            continue
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
             fenced = not fenced
@@ -150,6 +171,12 @@ def memory_source_clauses(source_or_text) -> list[str]:
         if _QUOTED_BLOCK.search(stripped):
             quoted_block = True
             continue
+        # shortcut: payload runs to end of turn; upgrade to a closing-marker heuristic if users often append own facts after a paste.
+        if _PASTE_LEAD.search(stripped) and (stripped.endswith(":") or re.search(r"\b(?:below|following)\b", stripped, re.I)):
+            pasted = True
+            continue
+        if (inline := _INLINE_PASTE.match(stripped)) and _PASTE_LEAD.search(inline[1]):
+            stripped, pasted = inline[1], True
         stripped = re.sub(r"^(?:[-*]\s+|\d+[.)]\s+)", "", stripped)
         sentences = re.split(r"(?<=[.!?])\s+|;\s*", stripped)
         for clause in (part for sentence in sentences for part in re.split(
