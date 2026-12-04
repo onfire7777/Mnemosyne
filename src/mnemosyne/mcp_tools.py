@@ -4468,7 +4468,9 @@ class MemoryTools:
         if not runtime._enabled(state, "lessons"):
             return
         episode = state["episodes"][episode_id]
-        from mnemosyne.memory_formation import direct_user_clauses, directive_body
+        from mnemosyne.memory_formation import (
+            _DIRECTIVE, direct_user_clauses, directive_body, memory_source_clauses,
+        )
         from mnemosyne.user_model import detect_preference_drift
         sources = [source for cid in episode.get("source_cids", [])
                    if (source := self.engine.get_evidence(tenant_id, cid)) is not None
@@ -4501,7 +4503,22 @@ class MemoryTools:
         durable_pref_re = re.compile(
             r"(?:i (?:would )?prefer|from now on|always\b|never\b|"
             r"i (?:really )?(?:like|love|hate|dislike)\b|"
-            r"my preferred\b|default to\b|i switched to\b)",
+            r"my preferred\b|my preference is\b|i(?:['’]d| would) rather\b|"
+            r"i(?:['’]d| would) like you to always\b|"
+            r"default to\b|i switched to\b)",
+            re.IGNORECASE,
+        )
+        # Searched, not anchored: "Use uv instead of pip from now on." is standing.
+        durable_marker_re = re.compile(
+            r"\b(?:from now on|going forward|by default|in (?:the )?future|"
+            r"for all (?:future )?(?:sessions|projects))\b",
+            re.IGNORECASE,
+        )
+        # A reaction to the current turn ("I love this, thanks!") is not a standing preference.
+        sentiment_re = re.compile(
+            r"^i (?:really )?(?:like|love|hate|dislike)\s+(?:(?:this|that|it)\b(?!\s+\w+\s+(?:is|are))"
+            r"|how you|what you|when you|that (?:this|it|you)|the way you)"
+            r"|,\s*(?:thanks|thank you|thx)\b",
             re.IGNORECASE,
         )
         session_pref_re = re.compile(
@@ -4510,7 +4527,25 @@ class MemoryTools:
             r"(?:don't|do not|avoid)\s+(?:use|include|add|write|put|modify|touch)\b)",
             re.IGNORECASE,
         )
-        for clause in direct_user_clauses(sources[0], include_directives=True):
+        clauses = direct_user_clauses(sources[0], include_directives=True)
+        # The clause splitter drops a list header ("Always include:"); keep it
+        # only together with the bullet items that directly follow it.
+        listed = set(memory_source_clauses(sources[0]))
+        lines = sources[0].content.splitlines()
+        for index, line in enumerate(lines):
+            header = line.strip()
+            if not header.endswith(":") or not direct_user_clauses(header[:-1], include_directives=True):
+                continue
+            items = []
+            for item_line in lines[index + 1:index + 9]:
+                item = re.match(r"\s*(?:[-*]|\d+[.)])\s+(.+)", item_line)
+                if not item or item[1].strip() not in listed:
+                    break
+                items.append(item[1].strip())
+            statement = f"{header} {'; '.join(items)}"
+            if items and len(statement) <= 400:
+                clauses.append(statement)
+        for clause in clauses:
             if clause.rstrip().endswith("?"):
                 continue
             # "No, use bullets instead." is matched past its opener; the profile
@@ -4518,6 +4553,11 @@ class MemoryTools:
             body = directive_body(clause)
             is_durable = bool(durable_pref_re.match(body))
             is_session_pref = bool(session_pref_re.match(body))
+            if is_session_pref or _DIRECTIVE.match(body):
+                is_durable = is_durable or bool(durable_marker_re.search(body))
+            if (body.rstrip().endswith((":", "-")) or sentiment_re.search(body)
+                    or len([w for w in re.findall(r"\w+", body) if w.casefold() != "i"]) < 2):
+                is_durable = is_session_pref = False
             scope: dict[str, Any] = {} if is_durable else {"session_id": session_id}
             scope["_learning_source_cids"] = source_cids
             if is_durable or is_session_pref:
