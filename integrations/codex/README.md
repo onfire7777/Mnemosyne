@@ -32,8 +32,9 @@ query cache between wiki lookup and retrieval; private page/source embeddings
 bypass that cache. Delivery markers record the mode, duration and outcome of
 each provider/local attempt. A provider failure is never labeled a provider success.
 
-The only injected memory string is `prepare_context._context_text`. Its UTF-8
-byte length is a conservative token upper bound, including the instruction-
+The injected memory string is the compiled digest (`CodexAdapter._context_text`:
+`compiled_context.text` with any retained host sections), falling back to
+`prepare_context._context_text`. Its UTF-8 byte length is a conservative token upper bound, including the instruction-
 authority statement, reporting information and every memory section. Structured
 API fields retain diagnostics for admitted items; clients should not serialize
 the entire API response into the prompt. Atomic claims are omitted rather than
@@ -78,3 +79,16 @@ Use the returned `next_cursor` for the next batch. Only eligible direct-user
 sources are reprojected. Source text is never rewritten; imported historical
 records never become fresh user assertions. No backfill creates a task outcome,
 changes an acceptance threshold, or sends a reminder.
+
+## Claude Code
+
+The installer also writes `integrations/claude_code/hook.py` to `claude/hook.py`
+beside this directory. It uses the same runtime, warm recall server and store,
+with agent `claude` and `claude-` session ids. UserPromptSubmit injects the
+compiled digest under the no-instruction-authority header and queues the turn
+with its receipt. Stop records every queued turn with `observe_turn`, including
+the served `receipt_ids` and the main-thread tool results from the transcript.
+Pass `--claude-hooks` to add the UserPromptSubmit and Stop entries to
+`~/.claude/settings.json` (existing hooks are kept, a backup is written);
+without it the printed manifest includes the entries as `claude_hooks_snippet`.
+Remove any hand-written Mnemosyne hook first so memory is not injected twice.

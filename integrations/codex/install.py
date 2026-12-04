@@ -10,7 +10,9 @@ from pathlib import Path
 import plistlib
 import re
 import runpy
+import shlex
 import shutil
+import sys
 import tempfile
 import tomllib
 import zipfile
@@ -347,6 +349,34 @@ def update_host_configs(
     return updated
 
 
+def claude_hook_entries(hook_path: Path) -> dict:
+    """Claude Code settings.json hook entries for the installed memory hook."""
+    command = shlex.join([sys.executable, str(hook_path)])
+    return {event: [{"hooks": [{"type": "command", "command": command, "timeout": timeout}]}]
+            for event, timeout in (("UserPromptSubmit", 30), ("Stop", 60))}
+
+
+def update_claude_hooks(settings_path: Path, hook_path: Path, backup_dir: Path) -> str | None:
+    """Add the memory hook entries to Claude Code settings; existing hooks are kept. None when already present."""
+    original = settings_path.read_text(encoding="utf-8") if settings_path.is_file() else "{}"
+    data = json.loads(original)
+    hooks = data.setdefault("hooks", {})
+    changed = False
+    for event, entries in claude_hook_entries(hook_path).items():
+        present = hooks.setdefault(event, [])
+        command = entries[0]["hooks"][0]["command"]
+        if not any(hook.get("command") == command for entry in present for hook in entry.get("hooks", [])):
+            present.extend(entries)
+            changed = True
+    if not changed:
+        return None
+    if settings_path.is_file():
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copy2(settings_path, backup_dir / "claude_settings.json")
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    return _atomic_write_bytes(settings_path.parent, settings_path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+
 def _retained_embedding_config(config_path, *, model, dims, socket_path):
     """Resolve the exact configured provider before modifying any installed files."""
     config = runpy.run_path(str(config_path))
@@ -390,6 +420,8 @@ def install(
     codex_config=None,
     claude_config=None,
     antigravity_config=None,
+    claude_hooks_flag=False,
+    claude_settings=None,
     reembed=False,
     store_path=None,
     tenant_id="personal",
@@ -446,6 +478,19 @@ def install(
             shutil.copy2(path, backup / name)
         content = Path(__file__).with_name(source).read_bytes()
         manifest["files"][name] = _atomic_write_bytes(destination, path, content)
+    claude_dir = destination.parent / "claude"
+    claude_dir.mkdir(exist_ok=True, mode=0o700)
+    claude_hook = claude_dir / "hook.py"
+    if claude_hook.exists():
+        shutil.copy2(claude_hook, backup / "claude_hook.py")
+    manifest["claude_hook"] = _atomic_write_bytes(
+        claude_dir, claude_hook, (Path(__file__).parents[1] / "claude_code/hook.py").read_bytes())
+    if claude_hooks_flag:
+        settings = Path(claude_settings or Path.home() / ".claude/settings.json")
+        if (settings_hash := update_claude_hooks(settings, claude_hook, backup / "host-configs")) is not None:
+            manifest["claude_hooks"] = {str(settings): settings_hash}
+    else:
+        manifest["claude_hooks_snippet"] = {"hooks": claude_hook_entries(claude_hook)}
     if render_reranker:
         rt_mod = _load_sibling_module("runtime_template.py", "_mnemosyne_install_runtime_template")
         reranker_path = destination / "reranker_service.py"
@@ -600,6 +645,9 @@ if __name__ == "__main__":
     parser.add_argument("--codex-config", type=Path, default=None)
     parser.add_argument("--claude-config", type=Path, default=None)
     parser.add_argument("--antigravity-config", type=Path, default=None)
+    parser.add_argument("--claude-hooks", action="store_true",
+                        help="add the Claude Code memory hooks to ~/.claude/settings.json (existing hooks are kept)")
+    parser.add_argument("--claude-settings", type=Path, default=None)
     parser.add_argument("--reembed", action="store_true", help="re-embed SQLite store before switching retrieval_config")
     parser.add_argument("--store", type=Path, default=None)
     parser.add_argument("--tenant", type=str, default="personal")
@@ -625,6 +673,8 @@ if __name__ == "__main__":
                 codex_config=args.codex_config,
                 claude_config=args.claude_config,
                 antigravity_config=args.antigravity_config,
+                claude_hooks_flag=args.claude_hooks,
+                claude_settings=args.claude_settings,
                 reembed=args.reembed,
                 store_path=args.store,
                 tenant_id=args.tenant,
