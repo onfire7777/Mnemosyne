@@ -7,7 +7,7 @@ import json
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence
+from mnemosyne.models import Assertion, Evidence, Relation
 from mnemosyne.residue import residue_cleanup
 from mnemosyne.sqlite_engine import SqliteEngine
 
@@ -87,3 +87,35 @@ def test_pronoun_observations_are_retracted_and_named_or_agent_written_ones_stay
     assert engine.observation_get("t", "obs-that").status == "retracted"
     assert engine.observation_get("t", "obs-that").source_evidence_cids == [cid]
     assert {engine.observation_get("t", key).status for key in ("obs-redis", "obs-agent")} == {"active"}
+
+
+def test_stale_extractions_withdraw_what_the_regex_extractor_no_longer_reads(engine):
+    code = engine.append_evidence(Evidence("t", "alice", "tool", "learning_tool_result", "assert response is not None",
+                                           trust_tier=3, access_policy=POLICY))
+    prose = _user_turn(engine, "Redis is the cache. Alice has been employed by Acme since 2020. "
+                               "Redis requires port 6379.")
+    request = _user_turn(engine, "make sure the tests are green")
+    consolidated = {"projection_kind": "consolidated_fact"}
+    stale = _claim(engine, "assert response", "is", "not None", code, **consolidated)
+    engine.add_relation(Relation("t", "assert response", "is", "not None", source_evidence_cids=[code],
+                                 access_policy=POLICY))
+    kept = {_claim(engine, "Redis", "is", "the cache", prose, **consolidated),
+            # a model extractor's paraphrase, and a literal span the regex patterns never read: not re-judged
+            _claim(engine, "Alice", "works_at", "Acme", prose, **consolidated),
+            _claim(engine, "Redis", "requires", "port 6379", prose, **consolidated)}
+    _observation(engine, "obs-request", "make-sure-the-tests", "are", "make sure the tests are green", request)
+    _observation(engine, "obs-redis", "redis", "is", "Redis is the cache", prose)
+
+    dry = residue_cleanup(engine)
+    assert dry["counts"]["stale_extractions"] == 2
+    assert set(dry["samples"]["stale_extractions"]) == {stale, "obs-request"}
+
+    report = residue_cleanup(engine, apply=True, skip_compaction=True)
+    assert report["ok"] and report["after"]["stale_extractions"] == 0
+    rows = _statuses(engine)
+    assert rows[stale]["status"] == "superseded" and rows[stale]["valid_to"] and rows[stale]["source_evidence_cids"] == [code]
+    assert {rows[key]["status"] for key in kept} == {"active"}
+    assert engine.observation_get("t", "obs-request").status == "retracted"
+    assert engine.observation_get("t", "obs-redis").status == "active"
+    edges = engine.export_tenant("t")["relations"]  # the fact's own edge closed with it, no second edge
+    assert [row["valid_to"] is not None for row in edges if row["source"] == "assert response"] == [True]

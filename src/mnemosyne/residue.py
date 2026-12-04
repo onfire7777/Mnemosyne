@@ -3,8 +3,9 @@
 Every category is something the current code no longer writes. The scan changes nothing;
 ``apply=True`` fixes what it found (data only, no schema change), so a second run reports zeros.
 Steps run in a fixed order: tag old turns the way ``observe_turn`` tags them today, withdraw rows
-derived only from such turns, recount observation sources, then the erasure and job categories,
-then compaction (skippable: it locks a large SQLite store). Reports hold counts and ids, never text.
+derived only from such turns, recount observation sources, withdraw derived rows today's extraction
+rules would not write from their sources, then the erasure and job categories, then compaction
+(skippable: it locks a large SQLite store). Reports hold counts and ids, never text.
 """
 
 from __future__ import annotations
@@ -20,7 +21,9 @@ from typing import Any, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne._engine_custody import erased_metadata, observation_lost_custody
-from mnemosyne.consolidation import _entity_key, _observation_candidate_grounded
+from mnemosyne.consolidation import (
+    _SALIENT_ENTITY, _deterministic_candidates, _entity_key, _entity_label, _observation_candidate_grounded,
+)
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observations import compute_independent_source_count
@@ -52,6 +55,9 @@ CATEGORIES = (
     # configuration.* claims the structural leaf rule no longer tracks (list items, deep or wide-table leaves)
     "untracked_config_leaves",
     "pronoun_observations",  # synthesized observations about "that", "I", "this": the subject guard rejects them now
+    # consolidated facts / synthesized observations the tightened regex extractor no longer reads from their sources
+    # (imperatives, code lines, pronoun pairs): superseded or retracted
+    "stale_extractions",
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -210,8 +216,18 @@ def _rederive(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict
         leaves = [row for row in _scan(engine, tenant_id, branch, "assertions") if _untracked_config_leaf(row, source)]
         deictic = [obs for obs in engine.observation_list(tenant_id, branch, limit=2**62)
                    if (shape := _synthesized(obs)) and not _observation_candidate_grounded(*shape)]
+        facts = [row for row in _scan(engine, tenant_id, branch, "assertions")
+                 if row["status"] in {"active", "contested"}
+                 and (row.get("calibration") or {}).get("projection_kind") == "consolidated_fact"
+                 and _stale_extraction((row["subject"], row["predicate"], row["object"]),
+                                       row["source_evidence_cids"], source, _fact_produced(row))]
+        observations = [obs for obs in engine.observation_list(tenant_id, branch, limit=2**62)
+                        if obs not in deictic and (shape := _synthesized(obs))
+                        and _stale_extraction((shape[0], obs.topic.replace("_", " "), shape[1]),
+                                              obs.source_evidence_cids, source, _observation_produced(obs))]
         found = {"untracked_config_leaves": [row["id"] for row in leaves],
-                 "pronoun_observations": [obs.observation_id for obs in deictic]}
+                 "pronoun_observations": [obs.observation_id for obs in deictic],
+                 "stale_extractions": [row["id"] for row in facts] + [obs.observation_id for obs in observations]}
         for category, ids in found.items():
             counts[category] += len(ids)
             if ids:  # ids only, never text
@@ -221,6 +237,49 @@ def _rederive(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict
         _withdraw_prose_claims(engine, [(tenant_id, branch, row) for row in leaves], reason="untracked-config-leaf")
         for obs in deictic:
             engine.observation_retract(tenant_id, obs.observation_id, branch, reason="deictic_subject", actor=REQUESTED_BY)
+        _withdraw_prose_claims(engine, [(tenant_id, branch, row) for row in facts], reason="stale-extraction")
+        for obs in observations:
+            engine.observation_retract(tenant_id, obs.observation_id, branch, reason="stale_extraction", actor=REQUESTED_BY)
+
+
+_COPULAS = {"is", "are", "was", "were"}
+
+
+def _regex_read(triple: tuple[str, str, str], text: str) -> bool:
+    """Whether the regex extractor's patterns read this triple from the text: a whole copular sentence, or two
+    names joined by the predicate. A row a model extractor paraphrased fails this and is never re-judged here."""
+    subject, predicate, obj = triple
+    words = [r"\W+".join(map(re.escape, part.split())) for part in triple]
+    sentences = [part.strip() for line in text.splitlines() for part in re.split(r"(?<=[.!?])\s+", line.strip())]
+    if predicate.casefold() in _COPULAS:
+        pattern = re.compile(r"(?:the\s+)?{}\s+{}\s+{}[.!?]?".format(*words), re.IGNORECASE)
+        return any(pattern.fullmatch(sentence) for sentence in sentences)
+    if not (_SALIENT_ENTITY.fullmatch(subject) and _SALIENT_ENTITY.fullmatch(obj)):
+        return False
+    pattern = re.compile(r"(?<!\w){}(?:['’]s?)?\W+{}\W+{}".format(*words), re.IGNORECASE)
+    return any(pattern.search(sentence) for sentence in sentences)
+
+
+def _stale_extraction(triple: tuple[str, str, str], cids: list[str], source: Any, produced: Any) -> bool:
+    """The regex extractor read the row from a cited source, and none of its live sources yields it today."""
+    sources = [source(cid) for cid in cids]
+    if not sources or None in sources or not any(_regex_read(triple, item.content) for item in sources):
+        return False  # a lost source is custody handling's; a model-extracted row is not this rule's to judge
+    return not any(produced(candidate) for candidate in _deterministic_candidates({}, sources))
+
+
+def _fact_produced(row: dict[str, Any]) -> Any:
+    triple = (row["subject"], row["predicate"], row["object"])
+    return lambda candidate: (_entity_label(candidate["candidate_subject"]), candidate["candidate_predicate"],
+                              candidate["candidate_object"]) == triple
+
+
+def _observation_produced(obs: Any) -> Any:
+    """As the synthesizer keys a candidate: same subject key and topic, and past the subject guard."""
+    return lambda candidate: (
+        candidate["entity_key"] == obs.subject
+        and re.sub(r"\s+", "_", candidate["candidate_predicate"].lower()).strip("_") == obs.topic
+        and _observation_candidate_grounded(candidate["candidate_subject"], candidate["candidate_object"]))
 
 
 def _synthesized(obs: Any) -> tuple[str, str] | None:
@@ -371,6 +430,8 @@ def _withdraw_prose_claims(
         engine.record_audit_event(tenant_id, "consolidation", "withdraw_assertion", row["id"],
                                   {"branch": branch, "reason": reason, "source_evidence_cids": row["source_evidence_cids"]},
                                   source=REQUESTED_BY, trust_tier=row["trust_tier"])
+        if (row.get("calibration") or {}).get("projection_kind") != "project_observation":
+            continue  # upsert_assertion already closed the fact's own edge; only projections key theirs by id
         engine.add_relation(Relation(tenant_id, row["subject"], row["predicate"], row["object"], branch=branch,
             valid_from=valid_from, valid_to=valid_to, source_evidence_cids=row["source_evidence_cids"],
             access_policy=row["access_policy"], id=str(uuid5(NAMESPACE_URL, "project-observation-relation:" + row["id"]))),
