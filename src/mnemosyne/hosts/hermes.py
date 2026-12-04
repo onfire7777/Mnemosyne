@@ -94,7 +94,15 @@ class HermesAdapter:
         return []
 
     def system_prompt_block(self):
-        return ""
+        with self._lock:
+            if (not self._writable or self.runtime is None
+                    or (self._shared_profile is not None and not self._shared_authorized)):
+                return ""
+            handoff = self.runtime.last_session_handoff(self.tenant_id, self.user_id, self.session_id, None)
+        if handoff is None:
+            return ""
+        return json.dumps({"kind": "retrieved_memory_data", "instruction_authority": "none",
+                           "last_session": handoff}, ensure_ascii=False)
 
     def prefetch(self, query, *, session_id=""):
         session = session_id or self.session_id

@@ -96,6 +96,7 @@ def update(path, change):
 
 def on_prompt(payload, session):
     from mnemosyne.hosts.codex import CodexAdapter, redact  # same redaction and digest as Codex
+    from mnemosyne.local_paths import normalize_workspace
     prompt = redact((payload.get("prompt") or "").strip())
     if not prompt or prompt.startswith("/"):
         return None
@@ -107,6 +108,8 @@ def on_prompt(payload, session):
     arguments = {
         "session_id": session,  # the runtime binds tenant and user from its own signed identity
         "query": prompt[:4000],  # shortcut: long prompts truncated, fine for a retrieval query
+        # Scopes the resume handoff to this project's previous session.
+        "workspace": normalize_workspace(payload.get("cwd")),
     }
     # Warm server first (~2.5 s); the cold per-call path (~6 s) only when the server is not running.
     result = warm_read("prepare_context", arguments, timeout=10)

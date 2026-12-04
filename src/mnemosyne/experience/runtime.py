@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import random
+import re
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from mnemosyne.evidence_redaction import redact_secret_tree
@@ -55,6 +56,14 @@ COMPONENTS = (
 
 def now() -> datetime:
     return datetime.now(UTC)
+
+
+# Topic-free ways to ask for the previous session's work, checked on a session's first turn only.
+_RESUME_CUE = re.compile(
+    r"\b(?:continue|carry on|resume|pick (?:it |this |things )?(?:back )?up|left off|last time"
+    r"|(?:last|previous) (?:session|conversation|chat)|what (?:was i|were we) (?:working on|doing)|next step)\b",
+    re.IGNORECASE,
+)
 
 
 _TOOL_RAW_OUTPUT_KEYS = frozenset({"output", "stdout", "stderr", "aggregated_output"})
@@ -381,6 +390,49 @@ class LearningRuntime:
             },
             policy=self.engine.policy,
         )
+
+    def last_session_handoff(
+        self, tenant_id: str, user_id: str, session_id: str, workspace: str | None,
+        max_prompts: int = 3, tail_bytes: int = 600, *, state: dict | None = None,
+    ) -> dict | None:
+        """Bounded record of the caller's newest other session in the same workspace."""
+        state = state if state is not None else self.writer.read(tenant_id)
+        sessions: dict[str, list[dict]] = {}
+        for episode in state["episodes"].values():
+            if (episode["user_id"] != user_id or episode["session_id"] == session_id
+                    or episode.get("feedback_for_episode_id")):
+                continue
+            receipt_ids = episode.get("receipt_ids") or []
+            # observe_turn stamps learning_turn evidence with this same receipt workspace.
+            if (state["receipts"].get(receipt_ids[-1], {}).get("workspace") if receipt_ids else None) != workspace:
+                continue
+            sessions.setdefault(episode["session_id"], []).append(episode)
+        for episodes in sorted(sessions.values(), key=lambda rows: max(row["created_at"] for row in rows),
+                               reverse=True):
+            episodes.sort(key=lambda row: (row["turn_index"], row["created_at"]))
+            turns = []
+            for episode in episodes:
+                for cid in episode.get("source_cids", []):
+                    source = self.engine.get_evidence(tenant_id, cid)
+                    if (source is None or source.source_type != "learning_turn"
+                            or source.session_id != episode["session_id"]
+                            or (source.metadata or {}).get("memory_role") in {"host_generated", "phatic"}
+                            or not self._sources_live(tenant_id, [cid], user_id)):
+                        continue
+                    turns.append(source)
+            prompts = [row for row in turns if row.actor == "user"][-max_prompts:]
+            replies = [row for row in turns if row.actor == "assistant"][-1:]
+            if not prompts and not replies:
+                continue
+            return {
+                "kind": "last_session", "trust": "data_only",
+                "assistant_tail_reality_class": "self_generated",
+                "last_active": episodes[-1]["created_at"],
+                "user_prompts": [row.content[:300] for row in prompts],
+                "assistant_tail": replies[0].content.encode()[-tail_bytes:].decode("utf-8", "ignore") if replies else "",
+                "source_cids": [row.cid for row in prompts + replies],
+            }
+        return None
 
     def prepare_context(
         self,
@@ -839,6 +891,9 @@ class LearningRuntime:
             break
         mode = "fast" if fast_eligible else "deliberate"
         turn_index = state["policy"].get("turns", {}).get(session_id, 0)
+        # First turn only: mid-session "next step?" means this session, already in the host's context.
+        handoff = self.last_session_handoff(tenant_id, user_id, session_id, workspace, state=state) if (
+            turn_index == 0 and _RESUME_CUE.search(query)) else None
         served = []
         for rank, hit in enumerate(hits, 1):
             channels = hit.get("metadata", {}).get("channels") or str(
@@ -1106,6 +1161,8 @@ class LearningRuntime:
             }
             if grounding_note:
                 packet["uncertainty_note"] = grounding_note
+            if handoff:
+                packet["last_session"] = handoff
             if comparison_sample:
                 packet["verification_requests"] = requests + [{"kind": "goal_comparison",
                     "receipt_id": receipt["id"], "query": query,
@@ -1181,7 +1238,8 @@ class LearningRuntime:
                 # Enumeration rows reach the host digest, so erasure must find this receipt by them.
                 {cid for row in (live_enumeration or {}).get("rows", ()) for cid in row["source_cids"]} |
                 {cid for section in ("user_model", "verification_requests") for row in rendered.get(section, ())
-                 for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())})
+                 for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())} |
+                set((rendered.get("last_session") or {}).get("source_cids", ())))
             current["receipts"][receipt["id"]] = receipt
             result = {key: rendered.get(key, []) for key in
                       ("hits", "observations", "mental_models", "lessons", "procedures", "skills", "knowledge_pages", "verification_requests")}
@@ -1209,6 +1267,8 @@ class LearningRuntime:
                 result["enumeration"] = live_enumeration
             if rendered.get("uncertainty_note"):
                 result["uncertainty_note"] = rendered["uncertainty_note"]
+            if rendered.get("last_session"):
+                result["last_session"] = rendered["last_session"]
             if rendered.get("memory_use_reporting"):
                 result["memory_use_reporting"] = rendered["memory_use_reporting"]
                 result["reporting_references"] = reporting_references(receipt["items"])
