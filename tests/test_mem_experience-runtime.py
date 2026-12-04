@@ -134,3 +134,41 @@ def test_sdk_turn_capture_stores_the_reply_as_low_trust_self_generated():
         "Which port does the API use?", "The API listens on port 8443.")
     reply = next(ev for ev in engine.evidence.in_branch("t", "main").values() if ev.actor == "assistant")
     assert reply.trust_tier == 4 and reply.metadata["reality_class"] == "self_generated"
+
+
+def test_host_envelopes_and_list_headers_are_not_user_statements():
+    from mnemosyne.memory_formation import direct_user_clauses, is_host_envelope
+
+    assert direct_user_clauses("Always include:\n- a\n- b", include_directives=True) == []
+    assert direct_user_clauses("Always run the linter before committing.", include_directives=True)
+    assert direct_user_clauses("From now on: use tabs.", include_directives=True)
+    envelope = "<task-notification>\n<summary>I prefer short output. Always include the summary.</summary>\n</task-notification>"
+    assert is_host_envelope(envelope) and direct_user_clauses(envelope, include_directives=True) == []
+    for prose in ("Please fix this: <div>hi</div>", "Use List<int> here.", "<b>unclosed", "a < b and c > d"):
+        assert not is_host_envelope(prose)
+
+
+def test_host_generated_turn_is_low_trust_and_repeats_are_one_origin():
+    from types import SimpleNamespace
+
+    from mnemosyne.observations import compute_independent_source_count
+
+    engine = LocalMemoryEngine()
+    envelope = "<task-notification><summary>I prefer short output.</summary></task-notification>"
+    LearningRuntime(engine).observe_turn("t", "u", "s", envelope, "")
+    row = next(ev for ev in engine.evidence.in_branch("t", "main").values() if ev.content == envelope)
+    assert row.trust_tier == 3
+    assert row.metadata["reality_class"] == "externally_suggested"
+    assert row.metadata["memory_role"] == "host_generated"
+
+    def user_row(session, content, **metadata):
+        return SimpleNamespace(actor="user", source_identity=None, session_id=session, cid=None,
+                               content=content, metadata=metadata)
+
+    assert compute_independent_source_count(
+        [user_row(f"s{i}", "MEMORY block one Task") for i in range(8)]) == 1
+    assert compute_independent_source_count(
+        [user_row("s1", "Orion runs on Heroku."), user_row("s2", "Orion runs on Heroku!")]) == 2
+    assert compute_independent_source_count(
+        [user_row("s1", "Orion runs on Heroku."), user_row("s2", "x", memory_role="host_generated")]) == 1
+

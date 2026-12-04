@@ -77,6 +77,14 @@ def _eligible_user_source(source) -> bool:
     )
 
 
+_HOST_ENVELOPE = re.compile(r"\s*(?:<([A-Za-z][\w.-]*)(?:\s[^<>]*)?>.*?</\1>\s*)+", re.S)
+
+
+def is_host_envelope(text: str) -> bool:
+    """True when the whole message is markup elements with no prose outside them (host-generated)."""
+    return bool(text and text.strip() and _HOST_ENVELOPE.fullmatch(text))
+
+
 def memory_source_clauses(source_or_text) -> list[str]:
     """Return original unquoted clauses; interpretation applies its own gates."""
     if isinstance(source_or_text, str):
@@ -86,6 +94,8 @@ def memory_source_clauses(source_or_text) -> list[str]:
             return []
         text = source_or_text.content
     if re.search(r"<(?:instructions?|system|developer|environment_context)\b|^\s*#\s*AGENTS\.md\b", text, re.I | re.M):
+        return []
+    if is_host_envelope(text):
         return []
     quoted_lines = set()
     quote_pattern = r'''"[^"]*"|“[^”]*”|(?<!\w)'(?:[^']|'(?=\w))*'(?!\w)|‘[^’]*’'''
@@ -119,7 +129,8 @@ def memory_source_clauses(source_or_text) -> list[str]:
         for clause in re.split(r"(?<=[.!?])\s+|;\s*|\s+and\s+(?=(?:I|We|My|Our)\b)", stripped):
             clause = _DISCOURSE_LEAD.sub("", clause.strip())
             is_standalone_code = clause.startswith("`") and clause.endswith("`") and clause.count("`") == 2
-            if clause and not clause.endswith("?") and "```" not in clause and not is_standalone_code:
+            # A clause ending in ":" is a list header, not a complete statement.
+            if clause and not clause.endswith(("?", ":")) and "```" not in clause and not is_standalone_code:
                 clauses.append(clause)
     return list(dict.fromkeys(clauses))
 
