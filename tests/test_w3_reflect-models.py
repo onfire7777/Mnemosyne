@@ -85,3 +85,65 @@ def test_present_status_mental_model_question_needs_no_as_of():
     assert created["status"] == "pending"
     with pytest.raises(ValueError, match="as_of"):
         tools.mental_model_create("t", "u", "Recent", "What did I edit in the last 2 hours?")
+
+
+def test_locate_quote_folds_whitespace_and_quote_marks_but_rejects_fabrication():
+    from mnemosyne.answering import locate_quote
+
+    content = "Project Zephyr launches Friday.\nThe launch  venue is the “Oakland” office."
+    expected = {"The launch venue is": "The launch  venue is",
+                'the "Oakland" office': "the \u201cOakland\u201d office",
+                "Friday. The launch": "Friday.\nThe launch"}
+    for quote, original in expected.items():
+        start, end = locate_quote(content, quote)
+        assert content[start:end] == original
+    assert locate_quote(content, "launches Monday") is None
+    assert locate_quote("a  b a\tb", "a b") is None  # folded match is ambiguous
+    assert locate_quote("x a  b", "a b", unique=True) == (2, 6)
+
+
+def test_reader_proposal_keeps_grounded_claims_and_reports_dropped():
+    import hashlib
+
+    import pytest as _pytest
+
+    from mnemosyne.answering import GroundedAnswerOrchestrator
+
+    content = "Project Zephyr launches Friday.\nThe launch  venue is the Oakland office."
+    proposal = {"claims": [
+        {"spans": [{"cid": "c", "quote": "Friday"}]},
+        {"spans": [{"cid": "c", "quote": "The launch venue is the Oakland office."}]},
+        {"spans": [{"cid": "c", "quote": "launches Monday"}]},
+    ], "unresolved": False}
+    with _pytest.raises(ValueError):
+        GroundedAnswerOrchestrator._claims(proposal, {"c": content})
+    claims = GroundedAnswerOrchestrator._claims(proposal, {"c": content}, partial=True)
+    assert [c.text for c in claims] == ["Friday", "The launch  venue is the Oakland office."]
+    for claim in claims:
+        span = claim.spans[0]
+        assert hashlib.sha256(content[span.start:span.end].encode()).hexdigest() == span.slice_sha256
+
+    engine = LocalMemoryEngine()
+    _seed(engine, "Ada owns project Zephyr.")
+    cid = _seed(engine, "Project Zephyr launches Friday.")
+    provider = FixtureProvider({"claims": [
+        {"spans": [{"cid": cid, "quote": "Friday"}]},
+        {"spans": [{"cid": cid, "quote": "launches Monday"}]},
+    ], "unresolved": False})
+    result = MemoryTools(engine, grounded_provider_factory=lambda: provider).reflect(
+        "t", "When does project Zephyr launch?", user_id="u")
+    assert result["answer"] == "Friday" and result["dropped_claims"] == 1
+
+
+def test_role_llm_reader_drops_unplaceable_quotes_only(monkeypatch):
+    from tests.test_phase3_provider_profiles import _load_role_llm
+
+    role_llm = _load_role_llm()
+    monkeypatch.setattr(role_llm, "_model_content_digest", lambda: "a" * 64)
+    payload = {"question": "q", "evidence": [{"cid": "cid-1", "content": "Launch is on\nFriday."}]}
+    monkeypatch.setattr(role_llm, "_chat_once", lambda *_a, **_k: {"claims": [
+        {"spans": [{"cid": "cid-1", "quote": "Launch is on Friday."}]},
+        {"spans": [{"cid": "cid-1", "quote": "Monday"}]},
+    ]})
+    assert role_llm.grounded_reader(payload)["claims"] == [
+        {"spans": [{"cid": "cid-1", "quote": "Launch is on Friday."}]}]

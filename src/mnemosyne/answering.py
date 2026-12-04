@@ -87,6 +87,39 @@ def _comparison(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
+_FOLD = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+                       "\u2013": "-", "\u2014": "-", "\u00a0": " "})
+
+
+def _fold(text: str) -> tuple[str, list[int]]:
+    """Fold quote marks/dashes and collapse whitespace runs, keeping original offsets."""
+    chars: list[str] = []
+    offsets: list[int] = []
+    for index, char in enumerate(text.translate(_FOLD)):
+        if char.isspace():
+            if chars and chars[-1] == " ":
+                continue
+            char = " "
+        chars.append(char)
+        offsets.append(index)
+    return "".join(chars), offsets
+
+
+def locate_quote(content: str, quote: str, *, unique: bool = False) -> tuple[int, int] | None:
+    """Exact substring first; else a unique whitespace/quote-folded match mapped to raw offsets."""
+    start = content.find(quote)
+    if start >= 0:
+        if unique and content.find(quote, start + 1) >= 0:
+            return None
+        return start, start + len(quote)
+    folded, offsets = _fold(content)
+    needle = _fold(quote)[0].strip()
+    at = folded.find(needle) if needle else -1
+    if at < 0 or folded.find(needle, at + 1) >= 0:
+        return None
+    return offsets[at], offsets[at + len(needle) - 1] + 1
+
+
 def _required_content(row: Mapping[str, Any]) -> str:
     content = row.get("content")
     if not isinstance(content, str) or not content:
@@ -694,6 +727,8 @@ class GroundedAnswer:
     public_reason: str | None = None
     # Internal retry classification only; public_grounded_answer never emits it.
     failure_kind: GroundedFailureKind | None = None
+    # Reader claims dropped because their quotes could not be grounded.
+    dropped_claims: int = 0
 
 
 class QueryDecomposer(Protocol):
@@ -779,6 +814,7 @@ def public_grounded_answer(
             for claim in result.claims
         ],
         "abstained": result.abstained,
+        **({"dropped_claims": dropped} if (dropped := getattr(result, "dropped_claims", 0)) else {}),
         "hops": [
             {
                 "index": hop.index,
@@ -885,6 +921,7 @@ class GroundedAnswerOrchestrator:
                                 }
                             ),
                             {row.cid: row.content for row in h_evidence},
+                            partial=True,
                         )
                     except Exception:
                         h_claims = ()
@@ -974,13 +1011,14 @@ class GroundedAnswerOrchestrator:
             return self._abstain("replay_drift")
         try:
             replayed_map = {row.cid: row.content for row in replayed.evidence}
-            claims = self._claims(proposal, replayed_map) if proposal is not None else ()
+            claims = self._claims(proposal, replayed_map, partial=True) if proposal is not None else ()
+            dropped = len(proposal["claims"]) - len(claims) if claims else 0
             if not claims and use_adaptive_intent and adaptive_synthesis:
                 synth_fallback = adaptive_synthesize(
                     request.question, replayed.evidence, disposition=disp
                 )
                 if not synth_fallback.get("abstained") and synth_fallback.get("claims"):
-                    claims = self._claims(_adaptive_quote_proposal(synth_fallback), replayed_map)
+                    claims = self._claims(_adaptive_quote_proposal(synth_fallback), replayed_map, partial=True)
             if disp is not None and claims:
                 claims = _apply_disposition_to_claims(claims, disp, replayed.evidence)
             if not claims:
@@ -1007,6 +1045,7 @@ class GroundedAnswerOrchestrator:
                 episodes=replayed.episodes,
                 trace=replayed.trace,
                 abstained=False,
+                dropped_claims=dropped,
             )
         except Exception:
             return self._reader_abstain(replayed, "invalid_reader_proposal")
@@ -1498,7 +1537,10 @@ class GroundedAnswerOrchestrator:
         return proposals
 
     @staticmethod
-    def _claims(value: object, evidence: dict[str, str]) -> tuple[AnswerClaim, ...]:
+    def _claims(
+        value: object, evidence: dict[str, str], *, partial: bool = False
+    ) -> tuple[AnswerClaim, ...]:
+        """Validate reader claims; partial=True drops ungrounded claims instead of all."""
         if not evidence or any(
             not isinstance(cid, str)
             or not cid
@@ -1521,91 +1563,97 @@ class GroundedAnswerOrchestrator:
             raise ValueError("reader must return bounded claims")
         claims: list[AnswerClaim] = []
         for row in rows:
-            if not isinstance(row, dict) or set(row) not in ({"spans"}, {"synthesis"}):
-                raise ValueError("invalid claim schema")
-            synthesis = row["synthesis"] if "synthesis" in row else None
-            if "synthesis" in row:
-                if not isinstance(synthesis, dict) or set(synthesis) != {
-                    "operation",
-                    "spans",
-                }:
-                    raise ValueError("invalid synthesis schema")
-                raw_spans = synthesis["spans"]
-                max_spans = 16
-            else:
-                raw_spans = row["spans"]
-                max_spans = 3
-            if (
-                not isinstance(raw_spans, list)
-                or not raw_spans
-                or len(raw_spans) > max_spans
-            ):
-                raise ValueError("claim spans are invalid")
-            spans: list[AnswerSpan] = []
-            occupied: dict[str, list[tuple[int, int]]] = {}
-            for raw in raw_spans:
-                if not isinstance(raw, dict) or set(raw) != {"cid", "quote"}:
-                    raise ValueError("claim span schema is invalid")
-                cid, quote = raw["cid"], raw["quote"]
+            try:
+                if not isinstance(row, dict) or set(row) not in ({"spans"}, {"synthesis"}):
+                    raise ValueError("invalid claim schema")
+                synthesis = row["synthesis"] if "synthesis" in row else None
+                if "synthesis" in row:
+                    if not isinstance(synthesis, dict) or set(synthesis) != {
+                        "operation",
+                        "spans",
+                    }:
+                        raise ValueError("invalid synthesis schema")
+                    raw_spans = synthesis["spans"]
+                    max_spans = 16
+                else:
+                    raw_spans = row["spans"]
+                    max_spans = 3
                 if (
-                    not isinstance(cid, str)
-                    or cid not in evidence
-                    or not isinstance(quote, str)
-                    or not quote
-                    or len(quote) > 2_000
+                    not isinstance(raw_spans, list)
+                    or not raw_spans
+                    or len(raw_spans) > max_spans
                 ):
-                    raise ValueError("claim quote is invalid")
-                start = evidence[cid].find(quote)
-                if start < 0:
-                    raise ValueError("claim quote is outside authorized evidence")
-                if synthesis is not None and evidence[cid].find(quote, start + 1) >= 0:
-                    raise ValueError("synthesis claim quote is ambiguous")
-                end = start + len(quote)
-                if any(
-                    start < right and left < end
-                    for left, right in occupied.setdefault(cid, [])
+                    raise ValueError("claim spans are invalid")
+                spans: list[AnswerSpan] = []
+                occupied: dict[str, list[tuple[int, int]]] = {}
+                for raw in raw_spans:
+                    if not isinstance(raw, dict) or set(raw) != {"cid", "quote"}:
+                        raise ValueError("claim span schema is invalid")
+                    cid, quote = raw["cid"], raw["quote"]
+                    if (
+                        not isinstance(cid, str)
+                        or cid not in evidence
+                        or not isinstance(quote, str)
+                        or not quote
+                        or len(quote) > 2_000
+                    ):
+                        raise ValueError("claim quote is invalid")
+                    located = locate_quote(evidence[cid], quote, unique=synthesis is not None)
+                    if located is None:
+                        raise ValueError("claim quote is outside authorized evidence or ambiguous")
+                    start, end = located
+                    if any(
+                        start < right and left < end
+                        for left, right in occupied.setdefault(cid, [])
+                    ):
+                        raise ValueError("claim spans overlap")
+                    occupied[cid].append((start, end))
+                    spans.append(
+                        AnswerSpan(
+                            cid,
+                            start,
+                            end,
+                            hashlib.sha256(
+                                evidence[cid][start:end].encode("utf-8")
+                            ).hexdigest(),
+                        )
+                    )
+                if synthesis is not None:
+                    try:
+                        result = DeterministicSynthesizer().synthesize(synthesis)
+                    except Exception as exc:
+                        raise ValueError("invalid synthesis proposal") from exc
+                    if (
+                        set(result) != {"answer", "operation", "provenance", "unresolved"}
+                        or result["operation"] != synthesis["operation"]
+                        or result["provenance"] != raw_spans
+                        or result["unresolved"] is not False
+                    ):
+                        raise ValueError("invalid synthesis result")
+                    rendered = result["answer"]
+                else:
+                    rendered = " ".join(
+                        evidence[span.cid][span.start : span.end] for span in spans
+                    )
+                if (
+                    not isinstance(rendered, str)
+                    or not rendered.strip()
+                    or len(rendered) > 2_000
                 ):
-                    raise ValueError("claim spans overlap")
-                occupied[cid].append((start, end))
-                spans.append(
-                    AnswerSpan(
-                        cid,
-                        start,
-                        end,
-                        hashlib.sha256(quote.encode("utf-8")).hexdigest(),
+                    raise ValueError("claim span rendering is invalid")
+                claims.append(
+                    AnswerClaim(
+                        rendered,
+                        tuple(dict.fromkeys(span.cid for span in spans)),
+                        tuple(spans),
+                        synthesis["operation"] if synthesis is not None else None,
                     )
                 )
-            if synthesis is not None:
-                try:
-                    result = DeterministicSynthesizer().synthesize(synthesis)
-                except Exception as exc:
-                    raise ValueError("invalid synthesis proposal") from exc
-                if (
-                    set(result) != {"answer", "operation", "provenance", "unresolved"}
-                    or result["operation"] != synthesis["operation"]
-                    or result["provenance"] != raw_spans
-                    or result["unresolved"] is not False
-                ):
-                    raise ValueError("invalid synthesis result")
-                rendered = result["answer"]
-            else:
-                rendered = " ".join(
-                    evidence[span.cid][span.start : span.end] for span in spans
-                )
-            if (
-                not isinstance(rendered, str)
-                or not rendered.strip()
-                or len(rendered) > 2_000
-            ):
-                raise ValueError("claim span rendering is invalid")
-            claims.append(
-                AnswerClaim(
-                    rendered,
-                    tuple(dict.fromkeys(span.cid for span in spans)),
-                    tuple(spans),
-                    synthesis["operation"] if synthesis is not None else None,
-                )
-            )
+            except ValueError:
+                if not partial:
+                    raise
+        if not claims:
+            raise ValueError("no reader claim is grounded in authorized evidence")
         return tuple(claims)
 
     @staticmethod
@@ -3908,7 +3956,7 @@ class AgenticReflectController:
             if proposal is not None:
                 try:
                     candidate_claims = GroundedAnswerOrchestrator._claims(
-                        proposal, evidence_map
+                        proposal, evidence_map, partial=True
                     )
                 except Exception:
                     return self._fail_closed(
@@ -3925,7 +3973,7 @@ class AgenticReflectController:
                 if not synth.get("abstained") and synth.get("claims"):
                     try:
                         candidate_claims = GroundedAnswerOrchestrator._claims(
-                            _adaptive_quote_proposal(synth), evidence_map
+                            _adaptive_quote_proposal(synth), evidence_map, partial=True
                         )
                     except Exception:
                         candidate_claims = ()
