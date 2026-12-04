@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import quote
 
 from mnemosyne.mcp_server import (
+    MCP_INSTRUCTIONS,
     MnemosyneMcpServer,
     _tool_result,
     _validate_tool_arguments,
@@ -200,6 +201,7 @@ def build_owner_sdk_server(
         server = Server(
             "mnemosyne-memory",
             version=build_version(),
+            instructions=MCP_INSTRUCTIONS,
             on_list_tools=list_tools,
             on_call_tool=call_tool,
         )

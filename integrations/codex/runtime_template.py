@@ -29,7 +29,7 @@ if Path(__file__).resolve().parent == (ROOT / 'codex').resolve():
         sys.path.insert(0, str(release_root))
 
 from mnemosyne.mcp_server import MnemosyneMcpServer, build_sdk_server, _serve_sdk_stdio  # noqa: E402
-from mnemosyne.security import SessionIdentity, SessionTokenVerifier  # noqa: E402
+from mnemosyne.security import SessionIdentity, SessionTokenVerifier, TrustTier  # noqa: E402
 from mnemosyne.providers.extractive_decomposer import extract_hop_zero_anchor  # noqa: E402
 
 TENANT = os.environ.get('MNEMOSYNE_TENANT', 'personal')
@@ -672,7 +672,7 @@ def invoke(facade, name, arguments, session_id=None, agent_id=None):
     agent = agent_id or AGENT  # the recall server answers for several local hosts
     identity = SessionIdentity(
         tenant_id=TENANT, user_id=USER, agent_id=agent, role='operator',
-        source_trust_tier=claimed_trust(arguments),
+        source_trust_tier=claimed_trust(name, arguments),
         session_id=session_id or arguments.get('session_id') or os.environ.get('CODEX_THREAD_ID') or f'{agent}-{os.getpid()}',
         expires_at=int(time.time()) + 300,
         capabilities=('prospective:evaluate', 'prospective:read:tenant'),
@@ -682,10 +682,13 @@ def invoke(facade, name, arguments, session_id=None, agent_id=None):
     return facade.call_tool(name, prepared)
 
 
-def claimed_trust(arguments):
+def claimed_trust(name, arguments):
     value = arguments.get('trust_tier')
     if value is None:
         value = arguments.get('source_trust_tier')
+    if value is None and name in {'capture', 'ingest'} and arguments.get('actor') != 'user':
+        # An agent's own inference or imported material is not the user's word.
+        return int(TrustTier.AUTHENTICATED)
     return 0 if value is None else value
 
 
@@ -801,7 +804,8 @@ def fresh_call(name, arguments):
 
 def serve():
     _normalize_embedding_env()
-    server = build_sdk_server(**CONFIG, session_secret=secret(), require_session=True)
+    server = build_sdk_server(**CONFIG, session_secret=secret(), require_session=True,
+                              tool_profile=os.environ.get('MNEMOSYNE_MCP_TOOL_PROFILE', 'agent'))
     facade = server.mnemosyne_mcp_facade
     configure_retrieval(facade)
     original_prepare = facade.prepare_tool_arguments
@@ -810,7 +814,7 @@ def serve():
         # Only this local stdio transport can mint claims. No network listener exists.
         session = arguments.get('session_id') or os.environ.get('CODEX_THREAD_ID') or f'{AGENT}-{os.getpid()}'
         identity = SessionIdentity(TENANT, USER, 'operator',
-            claimed_trust(arguments),
+            claimed_trust(name, arguments),
             agent_id=AGENT, session_id=session, expires_at=int(time.time()) + 300,
             capabilities=('prospective:evaluate', 'prospective:read:tenant'))
         params = dict(params or {}, session_token=SessionTokenVerifier(secret()).sign(identity))

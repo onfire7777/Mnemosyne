@@ -137,3 +137,46 @@ def test_graph_tools_read_the_callers_own_relations_and_hide_others(tmp_path: Pa
     # A signed session binds the caller's identity into both tools.
     for name in ("graph_neighbors", "graph_query"):
         assert {"user_id", "role"} <= MnemosyneMcpServer._tool_parameter_names(name)
+
+
+def test_agent_profile_lists_a_described_compact_surface_and_keeps_every_tool_callable(tmp_path: Path) -> None:
+    from mnemosyne.mcp_server import _AGENT_TOOLS, MCP_INSTRUCTIONS
+    from mnemosyne.security import SessionIdentity, SessionTokenVerifier
+
+    secret = "s" * 32
+    full = MnemosyneMcpServer(store_path=tmp_path / "full.json")
+    agent = MnemosyneMcpServer(store_path=tmp_path / "agent.json", session_secret=secret,
+                               require_session=True, tool_profile="agent")
+    try:
+        full_listed = full.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        assert full_listed == full.tool_specs and len(full_listed) > len(_AGENT_TOOLS)
+        listed = agent.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        assert {tool["name"] for tool in listed} == _AGENT_TOOLS
+        assert len(json.dumps(listed, separators=(",", ":"))) < 20000
+        for tool in listed:
+            schema = tool["inputSchema"]
+            assert not {"tenant_id", "user_id", "role", "source_trust_tier", "break_glass", "lawful_basis"} & (
+                set(schema["properties"]) | set(schema["required"]))
+            assert all(prop.get("description") for prop in schema["properties"].values()), tool["name"]
+        init = agent.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})
+        assert init["result"]["instructions"] == MCP_INSTRUCTIONS
+
+        token = SessionTokenVerifier(secret).sign(SessionIdentity(
+            TENANT, USER, "operator", 0, agent_id="agent", session_id="s1", expires_at=2**31))
+        # A hidden tool and a call that still names the bound tenant both validate.
+        for name, arguments in (("mental_model_list", {}),
+                                ("search", {"tenant_id": TENANT, "query": "billing"})):
+            _rpc(agent, name, {**arguments, "session_token": token})
+    finally:
+        full.close()
+        agent.close()
+
+
+def test_runtime_claims_agent_trust_only_for_non_user_captures() -> None:
+    claimed_trust = _runtime().claimed_trust
+    assert claimed_trust("capture", {"actor": "assistant"}) == 2
+    assert claimed_trust("ingest", {"actor": "external"}) == 2
+    assert claimed_trust("capture", {"actor": "user"}) == 0
+    assert claimed_trust("capture", {"actor": "assistant", "trust_tier": 1}) == 1
+    for name in ("correct", "forget", "observe_turn"):
+        assert claimed_trust(name, {}) == 0
