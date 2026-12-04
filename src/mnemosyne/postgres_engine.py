@@ -11199,9 +11199,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if row is None:
                     return False
                 version = row["version"] + 1
+                # The vector is a derived copy of the retracted text; the column exists only with pgvector.
+                emb = ", embedding = NULL" if self._column_exists(cur, "observations", "embedding") else ""
                 cur.execute(
-                    """
-                    UPDATE observations SET status = 'retracted', standing = 0.0, version = %s, updated_at = now()
+                    f"""
+                    UPDATE observations SET status = 'retracted', standing = 0.0, version = %s, updated_at = now(){emb}
                     WHERE tenant_id = %s AND branch = %s AND observation_id = %s
                     """,
                     (version, db_tenant_id, branch, observation_id),
@@ -11224,10 +11226,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         cur.execute("SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s FOR UPDATE",
                     (db_tenant_id, branch))
         records = [_row_to_knowledge_page(row).to_dict() for row in cur.fetchall()]
+        emb = ", embedding = NULL" if self._column_exists(cur, "knowledge_pages", "embedding") else ""
         for row in scrub_automatic_pages(records, affected_cids):
             cur.execute("UPDATE knowledge_pages SET title = %s, path = %s, content_markdown = '', "
                         "source_evidence_cids = '{}', source_assertion_ids = '{}', source_observation_ids = '{}', "
-                        "maintenance = %s, version = %s, status = %s, updated_at = now() "
+                        f"maintenance = %s, version = %s, status = %s, updated_at = now(){emb} "
                         "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
                         (row["title"], row["path"], self._jsonb(row["maintenance"]), row["version"],
                          row["status"], db_tenant_id, branch, row["page_id"]))
@@ -11585,8 +11588,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._set_tenant(cur, db_tenant_id)
                 self._ensure_knowledge_pages_schema(cur)
                 new_version = page.version + 1
+                emb = ", embedding = NULL" if self._column_exists(cur, "knowledge_pages", "embedding") else ""
                 cur.execute(
-                    "UPDATE knowledge_pages SET status = 'archived', version = %s, updated_at = now() "
+                    f"UPDATE knowledge_pages SET status = 'archived', version = %s, updated_at = now(){emb} "
                     "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
                     (new_version, db_tenant_id, branch, page.page_id),
                 )

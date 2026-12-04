@@ -249,3 +249,63 @@ def test_codex_host_state_drops_observed_prompt_text(tmp_path) -> None:
     # Without a turn id the same text after observation is a new turn.
     host.event("UserPromptSubmit", prompt=prompt)
     assert json.loads(states[0].read_text())["turn_id"] != "t1"
+
+
+def _pg_engine():
+    import os
+
+    pytest.importorskip("psycopg")
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    from mnemosyne.postgres_engine import PostgresEngine
+
+    return PostgresEngine(dsn)
+
+
+def test_postgres_forget_scrubs_metadata_and_page_vectors_and_retract_drops_vector() -> None:
+    from uuid import uuid4
+
+    from mnemosyne.knowledge_pages import KnowledgePage
+    from mnemosyne.models import Evidence
+    from mnemosyne.observations import Observation
+    from mnemosyne.postgres_engine import _cid_to_bytes, _stable_uuid
+
+    engine = _pg_engine()
+    tenant = f"w4-erasure-{uuid4().hex[:8]}"
+    erased = engine.append_evidence(Evidence(
+        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=f"wifi {CANARY}",
+        metadata={"caption": CANARY, "embedding_partition": "public"},
+    ))
+    kept = engine.append_evidence(Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat",
+                                           content="The cabin is at the lake."))
+    page_id = engine.knowledge_page_create(KnowledgePage(
+        tenant_id=tenant, page_id=f"kp-{uuid4().hex[:8]}", path="topics/cabin", title="Cabin",
+        content_markdown=f"wifi {CANARY}", source_evidence_cids=[erased, kept],
+        maintenance={"schema": "mnemosyne.automatic-knowledge/v1", "topic_key": "cabin"},
+    ))
+    assert engine.set_knowledge_page_embedding(tenant, page_id, [0.1, 0.2, 0.3])
+    obs_id = engine.observation_upsert(Observation(
+        tenant_id=tenant, user_id="u", subject="Cabin", topic="Cabin", content="The cabin is at the lake.",
+        observation_id=f"obs-{uuid4().hex[:8]}", source_evidence_cids=[kept], independent_source_count=1,
+    ))
+    assert engine.set_observation_embedding(tenant, obs_id, [0.1, 0.2, 0.3])
+
+    assert engine.forget(tenant, erased)["erased"] is True
+    assert engine.observation_retract(tenant, obs_id)
+
+    db_tenant = _stable_uuid("tenant", tenant)
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, db_tenant)
+        cur.execute("SELECT metadata FROM evidence WHERE tenant_id = %s AND cid = %s",
+                    (db_tenant, _cid_to_bytes(erased)))
+        metadata = cur.fetchone()[0]
+        cur.execute("SELECT embedding FROM knowledge_pages WHERE tenant_id = %s AND page_id = %s", (db_tenant, page_id))
+        page_embedding = cur.fetchone()[0]
+        cur.execute("SELECT embedding FROM observations WHERE tenant_id = %s AND observation_id = %s",
+                    (db_tenant, obs_id))
+        observation_embedding = cur.fetchone()[0]
+    assert CANARY not in str(metadata) and metadata.get("embedding_partition") == "public"
+    assert page_embedding is None
+    assert observation_embedding is None
+    assert engine.has_live_pointer_reference("local-object://sha256/" + "0" * 64) is False
