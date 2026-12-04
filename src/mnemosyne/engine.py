@@ -912,6 +912,20 @@ def _merge_relation_overlap_component(
     )
 
 
+def entity_bearing_assertion(predicate: str, status: str, calibration: Mapping[str, Any]) -> bool:
+    """A live or superseded direct-user row that names an entity: the only rows
+    ``build_entity_context`` can use. The SQL engines express the same test."""
+    return (status in {"active", "superseded"}
+            and calibration.get("epistemic_class") == "direct_user"
+            and (predicate == "entity_alias" or bool(calibration.get("entity_mentions"))))
+
+
+def _check_knowledge_source_scan(collection: str, limit: int, entity_bearing: bool, citing: str | None) -> None:
+    if (collection not in {"assertions", "evidence"} or not 1 <= limit <= 4096
+            or (collection != "assertions" and (entity_bearing or citing is not None))):
+        raise ValueError("invalid knowledge source scan")
+
+
 @runtime_checkable
 class MemoryEngine(Protocol):
     """Promoted runtime engine contract shared by every backend.
@@ -1507,6 +1521,9 @@ class MemoryEngine(Protocol):
         after: str = "",
         limit: int = 256,
         ids: list[str] | None = None,
+        user_id: str | None = None,
+        entity_bearing: bool = False,
+        citing: str | None = None,
     ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -3966,15 +3983,23 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     def knowledge_source_batch(self, tenant_id: str, branch: str = "main", *,
                                collection: str = "assertions", after: str = "",
-                               limit: int = 256, ids: list[str] | None = None) -> list[dict[str, Any]]:
-        """Bounded ordered source rows for automatic knowledge maintenance."""
-        if collection not in {"assertions", "evidence"} or not 1 <= limit <= 4096:
-            raise ValueError("invalid knowledge source scan")
+                               limit: int = 256, ids: list[str] | None = None,
+                               user_id: str | None = None, entity_bearing: bool = False,
+                               citing: str | None = None) -> list[dict[str, Any]]:
+        """Bounded ordered source rows for automatic knowledge maintenance.
+
+        ``user_id``, ``entity_bearing`` (see :func:`entity_bearing_assertion`) and
+        ``citing`` (any status) narrow assertion scans without changing row shape."""
+        _check_knowledge_source_scan(collection, limit, entity_bearing, citing)
         with self._lock:
             rows = getattr(self, collection).in_branch(tenant_id, branch).values()
             key = "id" if collection == "assertions" else "cid"
             selected = [r for r in rows if (getattr(r, key) or "") > after
-                        and (ids is None or getattr(r, key) in ids)]
+                        and (ids is None or getattr(r, key) in ids)
+                        and (user_id is None or r.user_id == user_id)
+                        and (citing is None or citing in r.source_evidence_cids)
+                        and (not entity_bearing or entity_bearing_assertion(
+                            r.predicate, r.status, r.calibration))]
             return [r.to_dict() for r in sorted(selected, key=lambda r: getattr(r, key))[:limit]]
 
     def knowledge_page_create(

@@ -90,3 +90,67 @@ def test_source_change_log_prune_keeps_the_readable_window(tmp_path):
     assert engine.mental_model_source_changes("t", "main", current - 12) == [("*", "*", "*")]
     assert engine.prune_source_changes("t", keep=8) == 0
     engine.close()
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_capture_reads_do_not_grow_with_unrelated_facts(tmp_path, monkeypatch, backend):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = LocalMemoryEngine() if backend == "local" else SqliteEngine(tmp_path / "store")
+    seeded = 0
+
+    def capture(text, session="s"):
+        cid = engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text,
+            session_id=session, trust_tier=1, access_policy={"tenant": "t", "allow_principals": ["u"]}))
+        return project_direct_user_memory(engine, "t", cid)
+
+    def seed(total):
+        nonlocal seeded
+        while seeded < total:
+            capture(f"I like tea number {seeded}.", session=f"seed-{seeded}")
+            seeded += 1
+
+    def reads(text):
+        rows, exports = [], []
+        batch, export = engine.knowledge_source_batch, engine.export_tenant
+        monkeypatch.setattr(engine, "knowledge_source_batch",
+                            lambda *a, **kw: rows.append(len(found := batch(*a, **kw))) or found)
+        monkeypatch.setattr(engine, "export_tenant", lambda *a, **kw: exports.append(1) or export(*a, **kw))
+        capture(text, session=f"probe-{seeded}")
+        monkeypatch.undo()
+        assert exports == []
+        return len(rows), sum(rows)
+
+    seed(10)
+    small = reads("Sounds good, thanks."), reads("I like coffee.")
+    seed(60)
+    assert (reads("Sounds good, thanks."), reads("I like cocoa.")) == small
+    engine.close()
+
+
+def test_recapture_on_a_branch_copy_keeps_retired_rows_retained(tmp_path):
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path / "store")
+    cid = engine.append_evidence(Evidence(
+        tenant_id="t", user_id="u", actor="user", source_type="chat", content="I like green tea.",
+        trust_tier=1, access_policy={"tenant": "t", "allow_principals": ["u"]}))
+    assert project_direct_user_memory(engine, "t", cid)["created_count"] > 0
+    engine.branch("b", tenant_id="t")
+
+    def branch_assertions():
+        return sorted(row["id"] for row in engine.export_tenant("t")["assertions"] if row["branch"] == "b")
+
+    copied = branch_assertions()
+    # The copy has a new id: only the status-agnostic citing read can find it.
+    assert project_direct_user_memory(engine, "t", cid, branch="b")["assertion_ids"] == copied
+    with engine._lock:
+        engine._connect("t").execute("UPDATE assertions SET status = 'retracted' WHERE branch = 'b'")
+        engine._connect("t").commit()
+    project_direct_user_memory(engine, "t", cid, branch="b")
+    assert branch_assertions() == copied
+    engine.close()

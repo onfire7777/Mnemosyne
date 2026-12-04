@@ -52,7 +52,7 @@ from mnemosyne._temporal_anchors import (
     format_temporal_anchor_index_text,
     lexical_index_text_for_hit,
 )
-from mnemosyne.engine import _candidate_time_metadata, trimmed_calibration
+from mnemosyne.engine import _candidate_time_metadata, _check_knowledge_source_scan, trimmed_calibration
 from mnemosyne._engine_common import (
     metadata_patch_affects_custody,
     MEDIA_LINEAGE_KEYS,
@@ -11577,10 +11577,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     def knowledge_source_batch(self, tenant_id: str, branch: str = "main", *,
                                collection: str = "assertions", after: str = "",
-                               limit: int = 256, ids: list[str] | None = None) -> list[dict[str, Any]]:
+                               limit: int = 256, ids: list[str] | None = None,
+                               user_id: str | None = None, entity_bearing: bool = False,
+                               citing: str | None = None) -> list[dict[str, Any]]:
         """Bounded keyset scan with the same source representation as export."""
-        if collection not in {"assertions", "evidence"} or not 1 <= limit <= 4096:
-            raise ValueError("invalid knowledge source scan")
+        _check_knowledge_source_scan(collection, limit, entity_bearing, citing)
         key = "s.id::text" if collection == "assertions" else "encode(s.cid, 'hex')"
         args: list[Any] = [_stable_uuid("tenant", tenant_id), branch, after]
         where = ""
@@ -11589,6 +11590,21 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 return []
             where = f" AND {key} = ANY(%s)"
             args.append(ids)
+        if user_id is not None:
+            where += " AND s.user_id = %s"
+            args.append(_stable_uuid("user", user_id))
+        if citing is not None:
+            cited = _cid_bytes_or_none(citing)
+            if cited is None:
+                return []
+            where += " AND %s = ANY(s.source_evidence_cids)"
+            args.append(cited)
+        if entity_bearing:
+            # engine.entity_bearing_assertion; falsy JSON values mirror Python truthiness.
+            where += (" AND s.status IN ('active', 'superseded')"
+                      " AND s.calibration->>'epistemic_class' = 'direct_user'"
+                      " AND (s.predicate = 'entity_alias' OR COALESCE(s.calibration->'entity_mentions', 'null'::jsonb)"
+                      " NOT IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb, '\"\"'::jsonb, '0'::jsonb, 'false'::jsonb))")
         args.append(limit)
         select_cols = "s.*, t.name AS tenant_name"
         if collection == "assertions":
@@ -11627,17 +11643,23 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 return {row[0] for row in cur.fetchall()}
 
-    def scoped_user_evidence(self, tenant_id: str, branch: str, user_id: str) -> list[dict[str, Any]]:
-        """Unerased user-actor evidence of one user, same row shape as the export."""
+    def scoped_user_evidence(self, tenant_id: str, branch: str, user_id: str, *,
+                             session_only: bool = False, session_id: str | None = None) -> list[dict[str, Any]]:
+        """Unerased user-actor evidence of one user (of one session with ``session_only``),
+        same row shape as the export."""
         db_tenant_id = _stable_uuid("tenant", tenant_id)
+        session_clause, args = "", [db_tenant_id, branch, _stable_uuid("user", user_id)]
+        if session_only:
+            session_clause = " AND e.session_id IS NOT DISTINCT FROM %s"
+            args.append(_stable_uuid("session", session_id) if session_id else None)
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
                 cur.execute(
                     "SELECT e.*, t.name AS tenant_name FROM evidence e "
                     "JOIN tenants t ON t.id = e.tenant_id WHERE e.tenant_id = %s AND e.branch = %s "
-                    "AND e.user_id = %s AND e.actor = 'user' AND e.erased = false",
-                    (db_tenant_id, branch, _stable_uuid("user", user_id)),
+                    "AND e.user_id = %s AND e.actor = 'user' AND e.erased = false" + session_clause,
+                    args,
                 )
                 rows = cur.fetchall()
         return [_row_to_evidence(row, _bytes_to_cid(row["cid"])).to_dict() for row in rows]

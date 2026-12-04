@@ -104,6 +104,7 @@ from mnemosyne.engine import (
     LocalMemoryEngine,
     _candidate_context_key,
     _candidate_memo_enabled,
+    _check_knowledge_source_scan,
     _merge_relation_overlap_component,
     reality_monitoring_report,
     trimmed_calibration,
@@ -9949,10 +9950,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     def knowledge_source_batch(self, tenant_id: str, branch: str = "main", *,
                                collection: str = "assertions", after: str = "",
-                               limit: int = 256, ids: list[str] | None = None) -> list[dict[str, Any]]:
+                               limit: int = 256, ids: list[str] | None = None,
+                               user_id: str | None = None, entity_bearing: bool = False,
+                               citing: str | None = None) -> list[dict[str, Any]]:
         """Bounded keyset scan; no whole-tenant export on a maintenance tick."""
-        if collection not in {"assertions", "evidence"} or not 1 <= limit <= 4096:
-            raise ValueError("invalid knowledge source scan")
+        _check_knowledge_source_scan(collection, limit, entity_bearing, citing)
         key = "id" if collection == "assertions" else "cid"
         where = ""
         args: list[Any] = [tenant_id, branch, after]
@@ -9961,6 +9963,18 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 return []
             where = f" AND {key} IN ({','.join('?' for _ in ids)})"
             args.extend(ids)
+        if user_id is not None:
+            where += " AND user_id = ?"
+            args.append(user_id)
+        if citing is not None:
+            where += " AND EXISTS (SELECT 1 FROM json_each(source_evidence_cids) WHERE value = ?)"
+            args.append(citing)
+        if entity_bearing:
+            # engine.entity_bearing_assertion; falsy JSON values mirror Python truthiness.
+            where += (" AND status IN ('active', 'superseded') AND json_valid(calibration)"
+                      " AND json_extract(calibration, '$.epistemic_class') = 'direct_user'"
+                      " AND (predicate = 'entity_alias' OR COALESCE("
+                      "json_extract(calibration, '$.entity_mentions'), '') NOT IN ('', '[]', '{}', 0))")
         args.append(limit)
         with self._lock:
             rows = self._connect(tenant_id).execute(
