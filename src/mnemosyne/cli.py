@@ -1083,6 +1083,12 @@ def cmd_session_exchange(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_recall_report(args: argparse.Namespace) -> None:
+    from mnemosyne.hosts.deadlines import summarize_recall_telemetry
+
+    print(json.dumps(summarize_recall_telemetry(args.state_dir, days=args.days), indent=2, sort_keys=True))
+
+
 def cmd_idp_jwks_live_check(args: argparse.Namespace) -> None:
     from mnemosyne.security import SessionAuthError
 
@@ -21516,6 +21522,13 @@ def build_parser() -> argparse.ArgumentParser:
     from mnemosyne.profile_cli import add_arguments as add_profile_arguments
 
     add_profile_arguments(sub.add_parser("profile", help="Share one memory across clients and subscriptions"))
+
+    recall_report = sub.add_parser(
+        "recall-report", help="Summarise local recall telemetry (full/degraded/empty, wait p50/p95); never opens the store"
+    )
+    recall_report.add_argument("--state-dir", type=Path, required=True)
+    recall_report.add_argument("--days", type=int, default=7)
+    recall_report.set_defaults(func=cmd_recall_report)
 
     session_exchange = sub.add_parser("session-exchange")
     session_exchange.add_argument("--idp-token", default=os.environ.get("MNEMOSYNE_IDP_TOKEN"))

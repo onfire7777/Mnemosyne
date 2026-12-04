@@ -2881,6 +2881,82 @@ def _lift_current_over_superseded(
     return lifted[: max(limit, len(ordered))]
 
 
+_STATE_CHANGE_CUE = re.compile(
+    r"\b(?:now|instead|no longer|anymore|switched|changed|moved|cancell?ed|replaced"
+    r"|(?:raised|lowered|increased|decreased|cut|bumped)\b[^.;]{0,40}?\bto)\b",
+    re.IGNORECASE,
+)
+_ADDITIVE_CUE = re.compile(r"\b(?:also|too|as well|another|second|additional)\b", re.IGNORECASE)
+_HISTORY_INTENT = re.compile(r"\b(?:before|previous(?:ly)?|used to|originally|formerly|earlier)\b", re.IGNORECASE)
+
+
+def _order_restated_statements(
+    ops: RetrievalPipelineOps, ordered: list[Hit], filt: dict[str, Any], query: str
+) -> list[Hit]:
+    """Serve a plain-language restatement above the statement it replaces.
+
+    Extractor-independent fallback for user evidence with no assertion chain
+    (and assertions projected from exactly one such statement): when two of the
+    owner's statements are both in the top score band and share
+    a query term, and the later one carries a state-change cue, the later one is
+    placed directly above the earlier one and the pair is tagged
+    (``earlier_statement_of`` / ``later_statement_of``). Only reorders the
+    returned set; never drops a hit or changes an assertion.
+    """
+    if len(ordered) < 2 or _HISTORY_INTENT.search(query):
+        return ordered
+    terms = {normalise_query_term(t) for t in tokenize(query)} - set(QUERY_SUPPORT_STOPWORDS)
+    top = max((float(h.score or 0.0) for h in ordered), default=0.0)
+    if not terms or top <= 0.0:
+        return ordered
+    band = [
+        h for h in ordered
+        if ((h.kind == "evidence" and h.metadata.get("actor") == "user")
+            or (h.kind == "assertion" and len(h.provenance) == 1 and h.metadata.get("status", "active") == "active"))
+        and not h.metadata.get("supersedes") and not h.metadata.get("superseded_by")
+        and float(h.score or 0.0) >= top * 0.55
+    ]
+    if not any(_STATE_CHANGE_CUE.search(h.text) and not _ADDITIVE_CUE.search(h.text) for h in band):
+        return ordered
+    tenant_id, branch = filt["tenant_id"], filt["branch"]
+    cands: list[tuple[Hit, Any, set[str]]] = []
+    for h in band:
+        row = ops.get_evidence(tenant_id, h.id if h.kind == "evidence" else h.provenance[0], branch)
+        if row is None or getattr(row, "created_at", None) is None or row.actor != "user":
+            continue
+        shared = {normalise_query_term(t) for t in tokenize(row.content)} & terms
+        if shared:
+            cands.append((h, row, shared))
+    earlier_of: dict[str, list[str]] = {}
+    later_of: dict[str, list[str]] = {}
+    for later, lrow, lterms in cands:
+        if not _STATE_CHANGE_CUE.search(lrow.content) or _ADDITIVE_CUE.search(lrow.content):
+            continue
+        for earlier, erow, eterms in cands:
+            # A less-trusted (higher tier) statement never demotes a more-trusted one.
+            if (earlier.id != later.id and erow.created_at < lrow.created_at
+                    and erow.user_id == lrow.user_id and eterms & lterms
+                    and int(getattr(lrow, "trust_tier", 0) or 0) <= int(getattr(erow, "trust_tier", 0) or 0)):
+                earlier_of.setdefault(earlier.id, []).append(later.id)
+                later_of.setdefault(later.id, []).append(earlier.id)
+    if not later_of:
+        return ordered
+    result = [
+        replace(h, metadata={**h.metadata,
+                             **({"earlier_statement_of": earlier_of[h.id]} if h.id in earlier_of else {}),
+                             **({"later_statement_of": later_of[h.id]} if h.id in later_of else {})})
+        if h.id in earlier_of or h.id in later_of else h
+        for h in ordered
+    ]
+    for later_id, earlier_ids in later_of.items():
+        pos = {h.id: i for i, h in enumerate(result)}
+        first = min(pos[e] for e in earlier_ids)
+        if pos[later_id] > first:
+            moved = result.pop(pos[later_id])
+            result.insert(first, replace(moved, score=max(float(moved.score or 0.0), float(result[first].score or 0.0))))
+    return result
+
+
 def run_retrieval_pipeline(
     ops: RetrievalPipelineOps,
     *,
@@ -4083,6 +4159,7 @@ def run_retrieval_pipeline(
     # Questions about a past time or an explicit first/last order want the old statement.
     if window is None and not chronological_order and historical_time is None:
         ordered = _lift_current_over_superseded(ops, ordered, effective_filter, k)
+        ordered = _order_restated_statements(ops, ordered, effective_filter, query)
     priority_sub_budget = 0
     priority_tokens_used = 0
     priority_items_retained = 0
