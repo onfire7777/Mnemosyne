@@ -187,3 +187,32 @@ def test_growing_session_keeps_one_active_digest_over_all_turns(tmp_path, backen
         assert again.sleep_receipt["session_digests"]["unchanged"] == 1
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_default_recall_prefers_turns_and_sensemaking_serves_the_digest(tmp_path, backend):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    engine = _engine(backend, tmp_path / backend)
+    try:
+        runtime = LearningRuntime(engine)
+        for text in SESSION_TURNS:
+            runtime.observe_turn(TENANT, USER, "s1", text, "Noted.")
+        query = "What is the Apollo Postgres pool size?"
+        sensemaking = {"query_mode": "global_sensemaking", "user_id": USER}
+
+        def fact_ids():
+            result = engine.retrieve(query, TENANT, filt={"user_id": USER}, record_access=False)
+            return [(hit.kind, hit.id) for hit in result.hits]
+
+        before = fact_ids()
+        assert engine.retrieve("Apollo themes", TENANT, filt=sensemaking, record_access=False).hits == []
+
+        _sleep(engine, _user_turn_cids(engine, "s1"), T0)
+        [digest] = _digests(engine)
+
+        assert fact_ids() == before
+        themes = engine.retrieve("Apollo themes", TENANT, filt=sensemaking, record_access=False)
+        assert [hit.id for hit in themes.hits] == [digest["cid"]]
+    finally:
+        engine.close()
