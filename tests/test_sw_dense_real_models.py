@@ -323,3 +323,33 @@ def test_postgres_same_width_model_switch_reembeds_old_vectors():
         assert top.id == cids[1] and top.score == pytest.approx(1.0, abs=1e-4)
     finally:
         engine.close_connections()
+
+
+def test_postgres_branch_copy_keeps_the_assertion_vector_space():
+    import os
+    from uuid import uuid4
+
+    from mnemosyne.models import Assertion
+    from mnemosyne.postgres_engine import PostgresEngine
+
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL DSN not configured")
+    tenant = f"space-{uuid4().hex}"
+    engine = PostgresEngine(dsn)
+    try:
+        _use(engine, WideTopicEmbedding())
+        cid = engine.append_evidence(Evidence(
+            tenant_id=tenant, user_id="u", actor="user", source_type="document",
+            content="The garden plan is ready.", trust_tier=0, access_policy={"tenant": tenant}))
+        aid = engine.upsert_assertion(Assertion(
+            tenant_id=tenant, user_id="u", subject="garden plan", predicate="is", object="ready",
+            source_evidence_cids=[cid], confidence=0.9, status="active"))
+        assert engine.set_assertion_embedding(tenant, aid, WideTopicEmbedding().embed("garden plan"),
+                                              space="another-model@1024")
+        engine.branch("fork", tenant_id=tenant)
+        # A forked copy of a foreign-space vector must stay foreign, not become a trusted legacy vector.
+        targets = engine.list_unembedded_targets(tenant, "fork", space="topic-model-wide@1024")
+        assert len(targets["assertions"]) == 1
+    finally:
+        engine.close_connections()

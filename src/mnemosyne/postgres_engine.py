@@ -9715,20 +9715,24 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         (name, db_tenant_id, frm),
                     )
                     self._copy_document_records(cur, db_tenant_id, frm, name)
+                    # The copy keeps its vector's space stamp, as Local and SQLite branch copies do.
+                    a_space = (
+                        ", embedding_space" if self._column_exists(cur, "assertions", "embedding_space") else ""
+                    )
                     cur.execute(
-                        """
+                        f"""
                         INSERT INTO assertions (
                           id, tenant_id, user_id, branch, subject, predicate, object, scope,
                           confidence, calibration, valid_from, valid_to, transaction_time,
                           expired_at, justification_id, source_evidence_cids, status, version,
                           superseded_by, trust_tier, sensitivity, access_policy, embedding,
-                          embedding_partition, lexeme, last_accessed, access_count
+                          embedding_partition, lexeme, last_accessed, access_count{a_space}
                         )
                         SELECT gen_random_uuid(), tenant_id, user_id, %s, subject, predicate,
                           object, scope, confidence, calibration, valid_from, valid_to,
                           transaction_time, expired_at, justification_id, source_evidence_cids,
                           status, version, superseded_by, trust_tier, sensitivity,
-                          access_policy, embedding, embedding_partition, lexeme, last_accessed, access_count
+                          access_policy, embedding, embedding_partition, lexeme, last_accessed, access_count{a_space}
                         FROM assertions
                         WHERE tenant_id = %s AND branch = %s
                         """,
