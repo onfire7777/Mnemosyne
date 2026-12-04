@@ -112,3 +112,63 @@ def test_claude_recover_waits_for_an_idle_transcript_before_replaying_the_last_t
     _age(transcript, 2000)
     hook.recover()
     assert [row["observation_id"] for row in observed] == ["claude:" + turn["turn"]]
+
+
+def test_runtime_state_publishes_through_one_fixed_private_temp_name(tmp_path, monkeypatch):
+    import os
+
+    from mnemosyne.runtime_state import RuntimeState
+
+    state = RuntimeState(tmp_path / "db.runtime.json")
+    replaced, real_replace = [], os.replace
+
+    def replace(source, destination):
+        replaced.append((source, os.stat(source).st_mode & 0o777))
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace)
+    state.save()
+    state.save()
+    assert {str(source) for source, _ in replaced} == {str(tmp_path / "db.runtime.json.tmp")}
+    assert all(mode == 0o600 for _, mode in replaced)
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["db.runtime.json", "db.runtime.json.lock"]
+
+
+def test_passage_sidecar_save_sweeps_only_stale_temp_copies(tmp_path):
+    from mnemosyne.passages import _save_passage_sidecar
+
+    class Index:
+        def to_bytes(self):
+            return b"index"
+
+    sidecar = tmp_path / ".passage_bm25_abc.mnpb"
+    stale, fresh = (tmp_path / f"{sidecar.name}.{pid}.1.tmp" for pid in (11, 12))
+    stale.write_text("old copy")
+    fresh.write_text("a concurrent writer")
+    _age(stale, 120)
+    _save_passage_sidecar(sidecar, 1, Index())
+    assert sidecar.exists() and fresh.exists() and not stale.exists()
+
+
+def test_residue_cleanup_counts_and_removes_stale_temp_copies(tmp_path):
+    from mnemosyne.residue import residue_cleanup
+    from mnemosyne.runtime_state import RuntimeState
+
+    engine = SqliteEngine(tmp_path / "store")
+    state = RuntimeState(tmp_path / "db.runtime.json")
+    state.save()
+    leftovers = [tmp_path / "db.runtime.jsonhr78feat", tmp_path / "db.runtime.json.tmp",
+                 tmp_path / "store" / ".passage_bm25_6bed8b7f6e8eb6eb.mnpb.123.456.tmp"]
+    for item in leftovers:
+        item.write_text("forgotten text")
+        _age(item, 120)
+    fresh = tmp_path / "db.runtime.jsonabcd1234"
+    fresh.write_text("a save in progress")
+    try:
+        dry = residue_cleanup(engine, state)
+        assert dry["counts"]["stale_temp_files"] == 3 and all(item.exists() for item in leftovers)
+        applied = residue_cleanup(engine, state, apply=True)
+        assert applied["ok"] and not any(item.exists() for item in leftovers)
+        assert fresh.exists() and (tmp_path / "db.runtime.json").exists() and (tmp_path / "db.runtime.json.lock").exists()
+    finally:
+        engine.close()
