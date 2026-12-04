@@ -5582,6 +5582,13 @@ class ProviderDisclosurePolicy:
     endpoint_region: str = "local"
     runtime_region: str = "local"
     pseudonym_salt: str = field(default_factory=lambda: secrets.token_hex(16))
+    # Opt-in: show a local extractor whole turns in windows of this many chars (0 = bounded gist).
+    evidence_window_chars: int = 0
+
+    @property
+    def window_chars(self) -> int:
+        """Windows are honoured only for a local endpoint; any other class keeps the bounded gist."""
+        return max(0, int(self.evidence_window_chars)) if self.endpoint_class == "local" else 0
 
     @property
     def in_region(self) -> bool:
@@ -5861,6 +5868,8 @@ def _provider_payload_metadata_view(metadata: Any) -> dict[str, Any]:
 def _provider_evidence_view(
     evidence: Sequence[Evidence],
     disclosure_policy: ProviderDisclosurePolicy | None = None,
+    *,
+    windows: bool = False,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in evidence:
@@ -5869,22 +5878,60 @@ def _provider_evidence_view(
             sensitivity=item.sensitivity,
             disclosure_policy=disclosure_policy,
         )
-        rows.append(
-            {
-                "cid": item.cid,
-                "actor": item.actor,
-                "source_type": item.source_type,
-                "modality": item.modality,
-                "trust_tier": item.trust_tier,
-                "sensitivity": item.sensitivity,
-                "capability_tags": list(item.capability_tags),
-                "access_policy": dict(item.access_policy),
-                "content": gist,
-                "content_view": content_view,
-                "metadata": _provider_evidence_metadata_view(item.metadata),
-            }
-        )
+        row = {
+            "cid": item.cid,
+            "actor": item.actor,
+            "source_type": item.source_type,
+            "modality": item.modality,
+            "trust_tier": item.trust_tier,
+            "sensitivity": item.sensitivity,
+            "capability_tags": list(item.capability_tags),
+            "access_policy": dict(item.access_policy),
+            # When the turn happened, so relative dates can be resolved against it.
+            "created_at": item.created_at.astimezone(UTC).isoformat(),
+            "content": gist,
+            "content_view": content_view,
+            "metadata": _provider_evidence_metadata_view(item.metadata),
+        }
+        window_chars = (disclosure_policy or ProviderDisclosurePolicy()).window_chars if windows else 0
+        # Withheld or pseudonymised rows stay one row; only disclosable text is windowed.
+        if window_chars and not (content_view["sensitive_content_withheld"] or content_view["pseudonymized"]):
+            chunks, truncated = _provider_content_windows(item.content, window_chars)
+            for index, chunk in enumerate(chunks):
+                rows.append({**row, "content": chunk, "segment_index": index, "content_view": {
+                    **content_view, "mode": "bounded_pii_redacted_windows", "gist_chars": len(chunk),
+                    "windows_total": len(chunks), "truncated": truncated}})
+            continue
+        rows.append(row)
     return rows
+
+
+_PROVIDER_MAX_WINDOWS = 8
+
+
+def _provider_content_windows(text: str, max_chars: int) -> tuple[list[str], bool]:
+    """Pack consecutive redacted, non-control sentences into windows of at most max_chars."""
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    segments = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", redact_pii_text(normalized)) if s.strip()]
+    windows: list[str] = []
+    current = ""
+    for segment in (s for s in segments if not _is_control_segment(s)):
+        while len(segment) > max_chars:  # one over-long sentence is cut at a word boundary
+            head = segment[:max_chars].rsplit(" ", 1)[0] or segment[:max_chars]
+            if current:
+                windows.append(current)
+                current = ""
+            windows.append(head)
+            segment = segment[len(head):].strip()
+        if current and len(current) + 1 + len(segment) > max_chars:
+            windows.append(current)
+            current = ""
+        current = f"{current} {segment}".strip()
+    if current:
+        windows.append(current)
+    if not windows:
+        return ["[untrusted-content-omitted]"], False
+    return windows[:_PROVIDER_MAX_WINDOWS], len(windows) > _PROVIDER_MAX_WINDOWS
 
 
 def _provider_evidence_metadata_view(metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -6249,34 +6296,50 @@ class CommandCandidateExtractor(_CommandRoleTransport):
         self.proposal_branch = "main"
 
     def extract(self, tenant_id: str, payload: dict[str, Any], evidence: Sequence[Evidence]) -> dict[str, Any]:
-        parsed = self._role_transport(
-            {
-                "tenant_id": tenant_id,
-                "prompt_boundary": _provider_prompt_boundary("candidate_extractor", self.disclosure_policy),
-                "payload": _provider_payload_view(payload, self.disclosure_policy),
-                "evidence": _provider_evidence_view(evidence, self.disclosure_policy),
-            },
-            tenant_id=tenant_id,
-            role="candidate_extractor",
-            provider_name="candidate extractor",
-        )
-        proposal_record = _provider_pop_proposal_record(parsed)
-        rows = parsed.get("candidates")
-        if not isinstance(rows, list):
-            raise ValueError("candidate extractor response requires candidates array")
-        candidates = [_normalize_candidate(row, evidence, payload) for row in rows]
-        if proposal_record.get("cid"):
-            for candidate in candidates:
-                candidate["proposal_cids"] = [str(proposal_record["cid"])]
-        metadata = parsed.get("metadata", {})
-        if metadata is not None and not isinstance(metadata, dict):
-            raise ValueError("candidate extractor metadata must be a JSON object")
-        metadata = dict(metadata or {})
+        # One request per window index keeps each request small for a local model; the
+        # default (no windows) is a single request exactly as before.
+        groups: dict[int, list[dict[str, Any]]] = {}
+        for row in _provider_evidence_view(evidence, self.disclosure_policy, windows=True):
+            groups.setdefault(int(row.get("segment_index", 0)), []).append(row)
+        candidates: list[dict[str, Any]] = []
+        signatures: set[str] = set()
+        metadata: dict[str, Any] = {}
+        proposal_record: dict[str, Any] = {}
+        for index in sorted(groups) or [0]:
+            parsed = self._role_transport(
+                {
+                    "tenant_id": tenant_id,
+                    "prompt_boundary": _provider_prompt_boundary("candidate_extractor", self.disclosure_policy),
+                    "payload": _provider_payload_view(payload, self.disclosure_policy),
+                    "evidence": groups.get(index, []),
+                },
+                tenant_id=tenant_id,
+                role="candidate_extractor",
+                provider_name="candidate extractor",
+            )
+            record = _provider_pop_proposal_record(parsed)
+            proposal_record = proposal_record or record
+            rows = parsed.get("candidates")
+            if not isinstance(rows, list):
+                raise ValueError("candidate extractor response requires candidates array")
+            for candidate in (_normalize_candidate(row, evidence, payload) for row in rows):
+                if candidate["signature"] in signatures:
+                    continue
+                signatures.add(candidate["signature"])
+                if record.get("cid"):
+                    candidate["proposal_cids"] = [str(record["cid"])]
+                candidates.append(candidate)
+            window_metadata = parsed.get("metadata", {})
+            if window_metadata is not None and not isinstance(window_metadata, dict):
+                raise ValueError("candidate extractor metadata must be a JSON object")
+            metadata.update(window_metadata or {})
         details = {
             "strategy": self.strategy,
             "evidence_count": len(evidence),
             "metadata": metadata,
         }
+        if len(groups) > 1:
+            details["evidence_windows"] = len(groups)
         if proposal_record:
             details["proposal_record"] = proposal_record
         return {

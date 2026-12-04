@@ -837,6 +837,7 @@ def load_proposal_disclosure_policy(args: argparse.Namespace):
         retention=args.proposal_provider_retention,
         endpoint_region=args.proposal_provider_region or args.runtime_residency or "local",
         runtime_region=args.runtime_residency or "local",
+        evidence_window_chars=getattr(args, "proposal_evidence_window_chars", 0),
     )
 
 
@@ -21320,6 +21321,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--proposal-provider-region",
         default=os.environ.get("MNEMOSYNE_PROPOSAL_PROVIDER_REGION"),
         help="Processing region for model-backed proposal role providers",
+    )
+    parser.add_argument(
+        "--proposal-evidence-window-chars",
+        type=int,
+        default=int(os.environ.get("MNEMOSYNE_PROPOSAL_EVIDENCE_WINDOW_CHARS", "0")),
+        help="Opt-in: show a local candidate extractor whole turns in windows of this many characters "
+             "(0 keeps the bounded gist; ignored unless --proposal-provider-class local)",
     )
     parser.add_argument(
         "--candidate-extractor-provider",
