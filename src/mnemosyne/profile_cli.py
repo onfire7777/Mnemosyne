@@ -8,6 +8,8 @@ import importlib.util
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 from mnemosyne.client_catalog import CLIENTS, client_recipe, install_client
@@ -38,6 +40,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     call.add_argument("tool")
     call.add_argument("--agent", default="cli", help="Provenance label of the calling agent")
     doctor = sub.add_parser("doctor", help="Start a fresh client connection and verify memory search")
+    maintain = sub.add_parser("maintain", help="Run one bounded maintenance tick (knowledge pages, expiry)")
     host = sub.add_parser("host", help="Serve this profile to OAuth-authenticated remote MCP apps")
     host.add_argument("--oauth-config", type=Path, required=True)
     host.add_argument("--port", type=int, default=8765, help="Listen on this loopback port behind HTTPS")
@@ -48,8 +51,37 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     config.add_argument("--subject", required=True, action="append", help="Authorized OAuth subject, repeatable")
     config.add_argument("--client", required=True, action="append", help="Registered CLIENT_ID=AGENT, repeatable")
     config.add_argument("--out", type=Path, help="Write a new configuration file (default: print JSON)")
-    for child in (init, show, clients, connect, serve, call, doctor, host, config):
+    for child in (init, show, clients, connect, serve, call, doctor, maintain, host, config):
         child.add_argument("--profile", type=Path, help="Path to the shared profile file")
+
+
+def _profile_tick(profile: SharedProfile) -> dict:
+    """One tick on a private engine, so it never shares the request engine's connection."""
+    from mnemosyne.hosts.maintenance import run_profile_tick
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(profile.store)
+    try:
+        return run_profile_tick(engine, profile.tenant_id, profile.user_id, profile.store / "maintenance")
+    finally:
+        engine.close()
+
+
+def _maintenance_trigger(profile: SharedProfile, interval_seconds: float = 600.0):
+    """After a capture, start one background tick when the last one is older than the interval."""
+    marker = profile.store / "maintenance" / "last-tick"
+
+    def trigger() -> None:
+        try:
+            if time.time() - marker.stat().st_mtime < interval_seconds:
+                return
+        except FileNotFoundError:
+            pass
+        marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        marker.touch()
+        threading.Thread(target=_profile_tick, args=(profile,), daemon=True).start()
+
+    return trigger
 
 
 def launcher(path: Path, agent: str) -> tuple[str, list[str]]:
@@ -125,6 +157,9 @@ def _run(args: argparse.Namespace) -> dict | None:
         return {**installed, "profile": str(path), "agent": agent}
     if command == "doctor":
         return {**asyncio.run(_doctor(path)), "profile": str(path)}
+    if command == "maintain":
+        bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+        return {**_profile_tick(profile), "profile": str(path)}
     if command == "host-config":
         from mnemosyne.hosted_oauth import hosted_configuration
 
@@ -150,14 +185,16 @@ def _run(args: argparse.Namespace) -> dict | None:
         if any(binding != owner for binding in auth.owners.values()):
             raise ValueError("Every authorized subject must map to this profile's tenant_id and user_id")
         serve_sdk_streamable_http(hosted_oauth=auth, backend="sqlite", store_path=profile.store,
-                                  streamable_http_path=auth.resource_url.path, port=args.port)
+                                  streamable_http_path=auth.resource_url.path, port=args.port,
+                                  after_capture=_maintenance_trigger(profile))
         return None
     from mnemosyne.mcp_server import _serve_sdk_stdio
     from mnemosyne.owner_mcp import build_owner_sdk_server
 
     identity = profile.session(args.agent)
     bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
-    server = build_owner_sdk_server(lambda _ctx, _name: identity, backend="sqlite", store_path=profile.store)
+    server = build_owner_sdk_server(lambda _ctx, _name: identity, backend="sqlite", store_path=profile.store,
+                                    after_capture=_maintenance_trigger(profile) if command == "serve" else None)
     try:
         if command == "serve":
             asyncio.run(_serve_sdk_stdio(server))

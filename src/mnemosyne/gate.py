@@ -318,6 +318,8 @@ class PromotionGate:
         total = max(len(passed) + len(failed), 1)
         margin = len(passed) / total - self.noise_margin
         promoted = not protected_regressions and not failed and margin > 0
+        if not promoted and not passed and not failed:
+            failed.append("no_relevant_gate_cases")  # an honest reason instead of an empty rejection
         counterfactual: dict[str, Any] | None = None
         if self.counterfactual_hook is not None:
             verdict = self.counterfactual_hook(tenant_id, candidate, self.engine, passed, failed)

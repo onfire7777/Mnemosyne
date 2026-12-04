@@ -194,6 +194,8 @@ from mnemosyne.models import (
     Hit,
     Justification,
     MergeReport,
+    OPERATIONAL_SOURCE_TYPES,
+    OPERATIONAL_SOURCE_TYPES_SQL,
     Preference,
     Relation,
     dt_to_json,
@@ -457,7 +459,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
     if not ev.cid:
         raise ValueError("sqlite evidence rows require a cid")
     anchor_text = ""
-    if not ev.erased and ev.source_type != "learning_tool_result" and ev.content:
+    if not ev.erased and ev.source_type not in OPERATIONAL_SOURCE_TYPES and ev.content:
         anchors = extract_write_time_temporal_anchors(
             ev.content,
             created_at=ev.created_at,
@@ -1069,7 +1071,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 existing_rows = conn.execute(
                     "SELECT rowid, content, created_at, actor FROM evidence "
-                    "WHERE source_type != 'learning_tool_result' AND erased = 0 AND content != ''"
+                    f"WHERE source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND erased = 0 AND content != ''"
                 ).fetchall()
                 for erow in existing_rows:
                     anchors = extract_write_time_temporal_anchors(
@@ -1096,6 +1098,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 or "new.erased = 0" not in fts_triggers.get("evidence_fts_ai", "")
                 or "learning_tool_result" not in fts_triggers.get("evidence_fts_ad", "")
                 or "learning_tool_result" not in fts_triggers.get("evidence_fts_au", "")
+                or "learning_host_amendment" not in fts_triggers.get("evidence_fts_ai", "")
+                or "learning_host_amendment" not in fts_triggers.get("evidence_fts_ad", "")
+                or "learning_host_amendment" not in fts_triggers.get("evidence_fts_au", "")
                 or "AFTER UPDATE OF" not in fts_triggers.get("evidence_fts_au", "")
                 or "temporal_anchors" not in fts_triggers.get("evidence_fts_au", "")
                 or "new.erased = 0" not in fts_triggers.get("evidence_fts_au", "")
@@ -1104,9 +1109,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 conn.execute("DROP TRIGGER IF EXISTS evidence_fts_ad")
                 conn.execute("DROP TRIGGER IF EXISTS evidence_fts_au")
                 conn.execute(
-                    """
+                    f"""
                     CREATE TRIGGER IF NOT EXISTS evidence_fts_ai AFTER INSERT ON evidence
-                    WHEN new.source_type != 'learning_tool_result' AND new.erased = 0
+                    WHEN new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND new.erased = 0
                     BEGIN
                         INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
                         VALUES (
@@ -1124,16 +1129,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     CREATE TRIGGER IF NOT EXISTS evidence_fts_ad AFTER DELETE ON evidence
-                    WHEN old.source_type != 'learning_tool_result'
+                    WHEN old.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
                     BEGIN
                         DELETE FROM evidence_fts WHERE rowid = old.rowid;
                     END
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     CREATE TRIGGER IF NOT EXISTS evidence_fts_au
                     AFTER UPDATE OF cid, tenant_id, branch, content, source_type, erased, temporal_anchors ON evidence
                     BEGIN
@@ -1149,13 +1154,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                     THEN new.content || char(10) || new.temporal_anchors
                                 ELSE new.content
                             END
-                        WHERE new.source_type != 'learning_tool_result' AND new.erased = 0;
+                        WHERE new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND new.erased = 0;
                     END
                     """
                 )
                 conn.execute("DELETE FROM evidence_fts")
                 conn.execute(
-                    """
+                    f"""
                     INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
                     SELECT
                         rowid,
@@ -1168,7 +1173,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             ELSE content
                         END
                     FROM evidence
-                    WHERE tenant_id = ? AND source_type != 'learning_tool_result' AND erased = 0
+                    WHERE tenant_id = ? AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND erased = 0
                     """,
                     (tenant_id,),
                 )
@@ -3673,7 +3678,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         """Round-robin among canary snapshots that still have unindexed records."""
         with self._lock:
             row = self._connect(tenant_id).execute(
-                """SELECT b.rowid, b.name FROM branches b
+                f"""SELECT b.rowid, b.name FROM branches b
                    WHERE b.tenant_id = ? AND b.kind = 'canary' AND (
                        EXISTS (SELECT 1 FROM assertions a WHERE a.tenant_id = b.tenant_id
                            AND a.branch = b.name AND a.user_id = ? AND a.embedding IS NULL
@@ -3684,7 +3689,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                            AND e.trust_tier <= ?
                            AND COALESCE(json_extract(e.metadata, '$.quarantine_reason'), '') = ''
                            AND COALESCE(json_extract(e.access_policy, '$.embed_ok'), 1) != 0
-                           AND e.source_type != 'learning_tool_result' AND e.content != ''))
+                           AND e.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND e.content != ''))
                    ORDER BY (b.rowid <= ?), b.rowid LIMIT 1""",
                 (tenant_id, user_id, user_id, self.policy.max_trust_tier, after),
             ).fetchone()
@@ -3713,7 +3718,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT cid, user_id, content, source_type, sensitivity, access_policy, metadata "
                 "FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
                 "AND retired_at IS NULL AND embedding IS NULL "
-                "AND source_type != 'learning_tool_result' ORDER BY cid",
+                f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} ORDER BY cid",
                 (tenant_id, branch),
             ):
                 if len(ev_targets) >= cap:
@@ -4527,7 +4532,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     or row["sensitivity"] > max_sensitivity
                     or (
                         exclude_operational
-                        and row["source_type"] == "learning_tool_result"
+                        and row["source_type"] in OPERATIONAL_SOURCE_TYPES
                         and item_id not in cited_op
                     )
                 ):
@@ -5025,7 +5030,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if exclude_operational:
                     ev_rows = conn.execute(
                         "SELECT rowid, * FROM evidence WHERE tenant_id = ? AND branch = ? "
-                        "AND erased = 0 AND source_type != 'learning_tool_result' "
+                        f"AND erased = 0 AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} "
                         "AND trust_tier <= ? AND sensitivity <= ? ORDER BY rowid",
                         (tenant_id, branch, max_trust, max_sensitivity),
                     ).fetchall()
@@ -6340,7 +6345,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         with self._lock:
             rows = conn.execute(
                 "SELECT branch, cid, content, erased, temporal_anchors FROM evidence "
-                "WHERE tenant_id = ? AND source_type != 'learning_tool_result' "
+                f"WHERE tenant_id = ? AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} "
                 "ORDER BY branch, cid",
                 (tenant_id,),
             ).fetchall()
@@ -6370,7 +6375,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "ELSE content "
                 "END "
                 "FROM evidence "
-                "WHERE tenant_id = ? AND source_type != 'learning_tool_result' AND erased = 0",
+                f"WHERE tenant_id = ? AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND erased = 0",
                 (tenant_id,),
             )
 

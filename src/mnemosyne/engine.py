@@ -89,6 +89,7 @@ from mnemosyne.models import (
     Hit,
     Justification,
     MergeReport,
+    OPERATIONAL_SOURCE_TYPES,
     Preference,
     Relation,
     RetrievalResult,
@@ -261,7 +262,7 @@ def _candidate_time_metadata(
     source_tz = metadata.get("source_timezone")
     if valid_source_timezone(source_tz) is None:
         source_tz = None
-    if source_type != "learning_tool_result":
+    if source_type not in OPERATIONAL_SOURCE_TYPES:
         if redacted:
             anchors = (
                 extract_write_time_temporal_anchors(
@@ -4396,7 +4397,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     }
                 self.evidence[key] = stored
                 if (
-                    stored.source_type != "learning_tool_result"
+                    stored.source_type not in OPERATIONAL_SOURCE_TYPES
                     and not stored.erased
                     and stored.content
                 ):
@@ -4913,7 +4914,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     or ev.erased
                     or ev.retired_at is not None
                     or ev.embedding
-                    or ev.source_type == "learning_tool_result"
+                    or ev.source_type in OPERATIONAL_SOURCE_TYPES
                     or is_retired_summary_metadata(ev.metadata)
                     or not may_embed_item(
                         sensitivity=int(ev.sensitivity),
@@ -6216,7 +6217,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         or ev.branch != rel_branch
                     ):
                         continue
-                    if not include_operational and ev.source_type == "learning_tool_result":
+                    if not include_operational and ev.source_type in OPERATIONAL_SOURCE_TYPES:
                         continue
                     if not evidence_current_for_context(ev, graph_filter):
                         continue
@@ -8219,7 +8220,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if ev.erased or ev.tenant_id != tenant_id or ev.branch != branch:
                 continue
             if (filt.get("_exclude_operational_evidence")
-                    and ev.source_type == "learning_tool_result"):
+                    and ev.source_type in OPERATIONAL_SOURCE_TYPES):
                 # Relevance-only pushdown: retain the source in the ledger and
                 # oracle so assertions may still prove their custody against it.
                 continue
@@ -8258,7 +8259,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             )
             ev_key = self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
             precomputed_anchors: list[str] | None = None
-            if not decision.redacted and ev.source_type != "learning_tool_result":
+            if not decision.redacted and ev.source_type not in OPERATIONAL_SOURCE_TYPES:
                 anchors_cache = self._temporal_anchors_cache()
                 precomputed_anchors = anchors_cache.get(ev_key)
                 if precomputed_anchors is None:

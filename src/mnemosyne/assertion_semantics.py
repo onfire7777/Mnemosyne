@@ -4,6 +4,7 @@ from collections.abc import Mapping, Collection
 from functools import lru_cache
 import re
 from typing import Any
+import unicodedata
 
 
 # These describe members or events rather than a single current attribute.
@@ -65,15 +66,16 @@ def assertions_share_interval(left: Any, right: Any) -> bool:
     return True
 
 
-def _object_key(item: Any) -> str:
-    return " ".join(str(_field(item, "object")).casefold().split())
+def assertion_object_key(value: Any) -> str:
+    """Value identity across spelling noise: NFKC, whitespace, trailing punctuation, case."""
+    return " ".join(unicodedata.normalize("NFKC", str(value)).split()).rstrip(".,;:!? ").casefold()
 
 
 def assertions_same_value(left: Any, right: Any) -> bool:
     return (
         assertion_predicate_key(_field(left, "predicate"))
         == assertion_predicate_key(_field(right, "predicate"))
-        and _object_key(left) == _object_key(right)
+        and assertion_object_key(_field(left, "object")) == assertion_object_key(_field(right, "object"))
         and assertions_share_interval(left, right)
     )
 
@@ -84,7 +86,8 @@ def assertions_conflict(left: Any, right: Any) -> bool:
     right_key, right_negative = assertion_predicate_key(_field(right, "predicate"))
     if left_key != right_key or not assertions_share_interval(left, right):
         return False
-    left_object, right_object = _object_key(left), _object_key(right)
+    left_object = assertion_object_key(_field(left, "object"))
+    right_object = assertion_object_key(_field(right, "object"))
     same_object = left_object == right_object
     if left_negative != right_negative:
         # Directional: "not coffee" retires "coffee with milk", never the reverse.

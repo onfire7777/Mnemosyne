@@ -839,6 +839,7 @@ def load_proposal_disclosure_policy(args: argparse.Namespace):
         retention=args.proposal_provider_retention,
         endpoint_region=args.proposal_provider_region or args.runtime_residency or "local",
         runtime_region=args.runtime_residency or "local",
+        evidence_window_chars=getattr(args, "proposal_evidence_window_chars", 0),
     )
 
 
@@ -20164,7 +20165,7 @@ def compact_local_store(
     import gzip
     import sqlite3
     from datetime import timedelta
-    from mnemosyne.models import parse_dt
+    from mnemosyne.models import OPERATIONAL_SOURCE_TYPES_SQL, parse_dt
     from mnemosyne.sqlite_schema import pack_embedding
 
     db_path = Path(db_path)
@@ -20259,7 +20260,7 @@ def compact_local_store(
                 est["evidence_fts"]["operational_rows_to_remove"] = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM evidence_fts f JOIN evidence e ON e.rowid = f.rowid "
-                        "WHERE e.source_type = 'learning_tool_result'"
+                        f"WHERE e.source_type IN {OPERATIONAL_SOURCE_TYPES_SQL}"
                     ).fetchone()[0]
                 )
             if compact_tool_metadata and "evidence" in tables:
@@ -20695,9 +20696,9 @@ def compact_local_store(
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     CREATE TRIGGER evidence_fts_ai AFTER INSERT ON evidence
-                    WHEN new.source_type != 'learning_tool_result'
+                    WHEN new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
                     BEGIN
                         INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
                         VALUES (new.rowid, new.cid, new.tenant_id, new.branch, new.content);
@@ -20705,32 +20706,32 @@ def compact_local_store(
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     CREATE TRIGGER evidence_fts_ad AFTER DELETE ON evidence
-                    WHEN old.source_type != 'learning_tool_result'
+                    WHEN old.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
                     BEGIN
                         DELETE FROM evidence_fts WHERE rowid = old.rowid;
                     END
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     CREATE TRIGGER evidence_fts_au
                     AFTER UPDATE OF cid, tenant_id, branch, content, source_type ON evidence
                     BEGIN
                         DELETE FROM evidence_fts WHERE rowid = old.rowid;
                         INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
                         SELECT new.rowid, new.cid, new.tenant_id, new.branch, new.content
-                        WHERE new.source_type != 'learning_tool_result';
+                        WHERE new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL};
                     END
                     """
                 )
                 conn.execute(
-                    """
+                    f"""
                     INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
                     SELECT rowid, cid, tenant_id, branch, content
                     FROM evidence
-                    WHERE source_type != 'learning_tool_result'
+                    WHERE source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
                     """
                 )
                 conn.execute("INSERT INTO evidence_fts(evidence_fts) VALUES('optimize')")
@@ -21335,6 +21336,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--proposal-provider-region",
         default=os.environ.get("MNEMOSYNE_PROPOSAL_PROVIDER_REGION"),
         help="Processing region for model-backed proposal role providers",
+    )
+    parser.add_argument(
+        "--proposal-evidence-window-chars",
+        type=int,
+        default=int(os.environ.get("MNEMOSYNE_PROPOSAL_EVIDENCE_WINDOW_CHARS", "0")),
+        help="Opt-in: show a local candidate extractor whole turns in windows of this many characters "
+             "(0 keeps the bounded gist; ignored unless --proposal-provider-class local)",
     )
     parser.add_argument(
         "--candidate-extractor-provider",
@@ -23749,7 +23757,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--compact-fts",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Upgrade evidence_fts triggers and rebuild slim FTS excluding learning_tool_result",
+        help="Upgrade evidence_fts triggers and rebuild slim FTS excluding operational tool rows",
     )
     compact_local.add_argument(
         "--compact-tool-metadata",

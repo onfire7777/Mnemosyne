@@ -130,6 +130,8 @@ from mnemosyne.models import (
     Hit,
     Justification,
     MergeReport,
+    OPERATIONAL_SOURCE_TYPES,
+    OPERATIONAL_SOURCE_TYPES_SQL,
     Preference,
     Relation,
     dt_to_json,
@@ -3039,7 +3041,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     embedding = None
                 temporal_anchor_text: str | None = None
                 if (
-                    ev.source_type != "learning_tool_result"
+                    ev.source_type not in OPERATIONAL_SOURCE_TYPES
                     and not ev.erased
                     and ev.content
                 ):
@@ -4297,13 +4299,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
                 cur.execute(
-                    """
+                    f"""
                     SELECT cid, metadata->>'_external_user_id' AS user_id, content,
                            source_type, sensitivity, access_policy, metadata
                     FROM evidence
                     WHERE tenant_id = %s AND branch = %s AND erased = false
                       AND retired_at IS NULL AND embedding IS NULL
-                      AND source_type <> 'learning_tool_result'
+                      AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
                     ORDER BY cid ASC
                     LIMIT %s
                     """,
@@ -5024,11 +5026,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     merged_calibration["reality_class"] = merged_monitoring[
                         "reality_class"
                     ]
+                    # A newer, equally trusted restatement keeps the user's latest spelling.
+                    winner_from = _to_utc_opt(winner["valid_from"]) or datetime.min.replace(tzinfo=UTC)
+                    adopted_object = (
+                        incoming.object
+                        if incoming.trust_tier <= int(winner["trust_tier"])
+                        and (_to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC)) >= winner_from
+                        else str(winner["object"])
+                    )
                     cur.execute(
                         """
                         UPDATE assertions
                         SET confidence = %s, calibration = %s, source_evidence_cids = %s, trust_tier = LEAST(trust_tier, %s),
-                            access_policy = %s, last_accessed = now(), access_count = access_count + 1
+                            access_policy = %s, object = %s, last_accessed = now(), access_count = access_count + 1
                         WHERE id = %s
                         """,
                         (
@@ -5037,6 +5047,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             _cid_list_to_bytes(merged_sources),
                             incoming.trust_tier,
                             self._jsonb(merged_access_policy),
+                            adopted_object,
                             winner["id"],
                         ),
                     )

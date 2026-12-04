@@ -35,7 +35,7 @@ from mnemosyne.gate import (
 )
 from mnemosyne.learning import Lesson, Procedure
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, apply_rehearsal_schedule, demotion_decision
-from mnemosyne.models import Assertion, Contradiction, Evidence, Hit, Relation, parse_dt, utc_now
+from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, Contradiction, Evidence, Hit, Relation, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy, validate_cadence_tier
 from mnemosyne.privacy import detect_pii_tags, redact_pii_text
 from mnemosyne.retrieval import HashingEmbeddingProvider, derived_source_cids, is_retired_summary_metadata
@@ -2474,7 +2474,7 @@ class ConsolidationWorker:
         incoming_norm = " ".join(str(incoming_obs.content).split()).casefold()
         if existing_norm == incoming_norm:
             return "corroborate"
-        neg_re = re.compile(r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b", re.I)
+        neg_re = _NEGATION_CUE_RE
         neg_existing = bool(neg_re.search(str(existing_obs.content)))
         neg_incoming = bool(neg_re.search(str(incoming_obs.content)))
         topic_phrase = str(getattr(existing_obs, "topic", "") or "").replace("_", " ").strip().casefold()
@@ -2579,7 +2579,7 @@ class ConsolidationWorker:
         def _is_eligible_obs_evidence(ev: Evidence | None) -> bool:
             if ev is None or not ev.cid or ev.erased or ev.retired_at is not None:
                 return False
-            if self._is_derived_evidence_record(ev) or ev.source_type == "learning_tool_result":
+            if self._is_derived_evidence_record(ev) or ev.source_type in OPERATIONAL_SOURCE_TYPES:
                 return False
             if ev.actor == "assistant" or int(ev.trust_tier) > 3:
                 return False
@@ -2690,10 +2690,7 @@ class ConsolidationWorker:
             for idx, cid in enumerate(payload.get("source_evidence_cids") or [])
             if cid
         }
-        neg_re = re.compile(
-            r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b",
-            re.I,
-        )
+        neg_re = _NEGATION_CUE_RE
         grouped_items: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
 
         for cand_idx, cand in enumerate(working_candidates):
@@ -2701,6 +2698,8 @@ class ConsolidationWorker:
             pred_label = str(cand.get("candidate_predicate") or "").strip()
             obj_label = str(cand.get("candidate_object") or "").strip()
             if not (subj_label and pred_label and obj_label):
+                continue
+            if not _observation_candidate_grounded(subj_label, obj_label):
                 continue
             subject_key = str(cand.get("entity_key") or _entity_key(subj_label)).strip()
             topic_key = re.sub(r"\s+", "_", pred_label.lower()).strip("_")
@@ -3746,7 +3745,7 @@ class ConsolidationWorker:
                         continue
                     if int(getattr(ev, "trust_tier", 0)) > 3 or str(getattr(ev, "actor", "") or "") == "assistant":
                         continue
-                    if self._is_derived_evidence_record(ev) or getattr(ev, "source_type", "") == "learning_tool_result":
+                    if self._is_derived_evidence_record(ev) or getattr(ev, "source_type", "") in OPERATIONAL_SOURCE_TYPES:
                         continue
                     ev_meta = ev.metadata if isinstance(getattr(ev, "metadata", None), Mapping) else {}
                     if ev_meta.get("quarantine_reason"):
@@ -4618,6 +4617,7 @@ class ConsolidationWorker:
                     "from_tier": state.tier.value,
                     "to_tier": next_state.tier.value,
                     "salience": next_state.salience,
+                    "utility": next_state.utility,
                     "demoted": changed,
                     "rehearsed": rehearsed,
                     "successful_rehearsals": next_state.successful_rehearsals,
@@ -4646,6 +4646,9 @@ class ConsolidationWorker:
         # Rows the pre-fix forgetter wrote have no last_outcome_at; their tier/salience/importance came from 0.1 defaults.
         if data.get("updated_by") == "consolidation.forgetter" and not data.get("last_outcome_at"):
             data = {k: v for k, v in data.items() if k not in {"tier", "salience", "importance", "confabulation_risk"}}
+        # Older forgetter passes wrote utility back into salience, inflating it per pass.
+        if data.get("updated_by") == "consolidation.forgetter" and "utility" not in data:
+            data = {k: v for k, v in data.items() if k != "salience"}
         tier_raw = str(data.get("tier") or FidelityTier.VERBATIM.value)
         try:
             tier = FidelityTier(tier_raw)
@@ -4770,6 +4773,13 @@ class ConsolidationWorker:
     @staticmethod
     def _content_tokens(text: str) -> set[str]:
         return {tok.lower() for tok in re.findall(r"[A-Za-z0-9]{3,}", text or "")}
+
+    @staticmethod
+    def _row_asserts_claim(content: str, needle: set[str]) -> bool:
+        """A row supports a claim only where it states it: not as a question or a retraction."""
+        sentences = [part for part in re.split(r"(?<=[.!?])\s+|\n+", content or "") if part.strip()]
+        covering = [s for s in sentences if needle <= ConsolidationWorker._content_tokens(s)] or [content or ""]
+        return any(not s.rstrip().endswith("?") and not _NEGATION_CUE_RE.search(s) for s in covering)
 
     def _local_corroboration_index(self, tenant_id: str) -> dict[str, Any] | None:
         """Lookups ``_corroboration_cids_for_job`` repeats for every candidate, built once.
@@ -4912,6 +4922,9 @@ class ConsolidationWorker:
         needle = self._content_tokens(f"{job.candidate_subject} {job.candidate_object}")
         if len(needle) < 2:
             return base
+        # A negative claim is corroborated by negative rows, so only positive claims screen.
+        screen = not _NEGATION_CUE_RE.search(
+            f"{job.candidate_subject} {job.candidate_predicate} {job.candidate_object}")
         found = list(base)
         seen = set(found)
 
@@ -4926,6 +4939,8 @@ class ConsolidationWorker:
             if record is None and self._cid_is_derived_for_job(job, key):
                 return
             if not needle <= self._content_tokens(content):
+                return
+            if screen and not self._row_asserts_claim(content, needle):
                 return
             seen.add(key)
             found.append(key)
@@ -5007,6 +5022,8 @@ class ConsolidationWorker:
         # few rows rather than a walk over every row that says 'born' or 'located'.
         extra: list[str] = []
         extra_seen: set[str] = set()
+        screen = not _NEGATION_CUE_RE.search(
+            f"{job.candidate_subject} {job.candidate_predicate} {job.candidate_object}")
         postings = cache["postings"]
         sets = [postings.get(token) for token in needle]
         if any(members is None for members in sets):
@@ -5024,6 +5041,8 @@ class ConsolidationWorker:
                 continue
             key = str(cid)
             if key in base_members or key in extra_seen:
+                continue
+            if screen and not self._row_asserts_claim(cache["tokens"].get(cid, ("",))[0], needle):
                 continue
             extra_seen.add(key)
             extra.append(key)
@@ -5331,6 +5350,9 @@ class ConsolidationWorker:
         return _PreparedFact(job=job, candidate=candidate, access_policy=validated_access_policy)
 
 
+_NEGATION_CUE_RE = re.compile(r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b", re.I)
+
+
 _SALIENT_ENTITY = re.compile(
     r"\b(?:[A-Z][A-Za-z0-9'/-]*|Q[1-4])"
     r"(?:\s+(?:[A-Z][A-Za-z0-9'/-]*|Q[1-4]|\d{4})){0,5}\b"
@@ -5344,12 +5366,41 @@ _FUNCTION_WORDS = frozenset(
 )
 
 
+_PERSONAL_PRONOUNS = frozenset("i me we us you he him she her it they them".split())
+# Closed-class words that cannot open a factual subject: pronouns, demonstratives,
+# expletives, wh-words and subordinators ("That is what I meant", "If x is None").
+_NON_SUBJECT_OPENERS = _PERSONAL_PRONOUNS | frozenset(
+    "this that these those there what who whom whose which where when why how "
+    "if whether because since unless although though while".split()
+)
+_DETERMINERS = frozenset("a an the this that these those my your our their his her its".split())
+_PREPOSITIONS = frozenset(
+    "of in on at for from with to by about into onto over under between after before during".split()
+)
+_CODE_LINE = re.compile(
+    r"^(?:\$|>>>)|\\$|==|!=|:=|^(?:assert|return|import|raise|def|class|elif|except|lambda|yield)\b"
+)
+
+
 def _entity_span(span: str) -> str:
     """A capitalised span without leading function words or a trailing possessive."""
     words = span.split()
-    while words and words[0].lower() in _FUNCTION_WORDS:
+    while words and re.sub(r"'s?$", "", words[0]).lower() in _FUNCTION_WORDS:
         words.pop(0)
-    return re.sub(r"'s?$", "", " ".join(words))
+    entity = re.sub(r"'s?$", "", " ".join(words))
+    return "" if entity.lower() in _PERSONAL_PRONOUNS else entity
+
+
+def _factual_subject(subject: str) -> bool:
+    """A copular subject names something; it is not a pronoun, clause or instruction."""
+    tokens = [re.sub(r"'s?$", "", token) for token in subject.lower().split()]
+    if not tokens or tokens[0] in _NON_SUBJECT_OPENERS or len(tokens) > 6:
+        return False
+    # "make sure the tests": a determiner inside the subject not opened by a preposition.
+    return not any(
+        token in _DETERMINERS and tokens[index - 1] not in _PREPOSITIONS
+        for index, token in enumerate(tokens[1:], start=1)
+    )
 
 
 def _extract_simple_fact(
@@ -5358,6 +5409,13 @@ def _extract_simple_fact(
     lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
     if strip_title and lines:
         lines = lines[1:]
+    prose, in_fence = [], False
+    for line in lines:
+        if line.startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and not _CODE_LINE.search(line):
+            prose.append(line)
+    lines = prose
     sentences = [
         sentence
         for line in lines
@@ -5378,7 +5436,8 @@ def _extract_simple_fact(
         if copular:
             subject = copular.group("subject").strip()
             object_value = copular.group("object").strip()
-            if subject and object_value:
+            if (subject and object_value and _factual_subject(subject)
+                    and subject.casefold() != object_value.casefold()):
                 facts.add((subject, copular.group("predicate").lower(), object_value))
             continue
 
@@ -5393,6 +5452,7 @@ def _extract_simple_fact(
             if (
                 not subject
                 or not obj
+                or subject.casefold() == obj.casefold()
                 or not words
                 or len(words) > 4
                 or any(word in {"and", "or", "but"} or len(word) == 1 for word in words)
@@ -5523,6 +5583,13 @@ class ProviderDisclosurePolicy:
     endpoint_region: str = "local"
     runtime_region: str = "local"
     pseudonym_salt: str = field(default_factory=lambda: secrets.token_hex(16))
+    # Opt-in: show a local extractor whole turns in windows of this many chars (0 = bounded gist).
+    evidence_window_chars: int = 0
+
+    @property
+    def window_chars(self) -> int:
+        """Windows are honoured only for a local endpoint; any other class keeps the bounded gist."""
+        return max(0, int(self.evidence_window_chars)) if self.endpoint_class == "local" else 0
 
     @property
     def in_region(self) -> bool:
@@ -5802,6 +5869,8 @@ def _provider_payload_metadata_view(metadata: Any) -> dict[str, Any]:
 def _provider_evidence_view(
     evidence: Sequence[Evidence],
     disclosure_policy: ProviderDisclosurePolicy | None = None,
+    *,
+    windows: bool = False,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in evidence:
@@ -5810,22 +5879,60 @@ def _provider_evidence_view(
             sensitivity=item.sensitivity,
             disclosure_policy=disclosure_policy,
         )
-        rows.append(
-            {
-                "cid": item.cid,
-                "actor": item.actor,
-                "source_type": item.source_type,
-                "modality": item.modality,
-                "trust_tier": item.trust_tier,
-                "sensitivity": item.sensitivity,
-                "capability_tags": list(item.capability_tags),
-                "access_policy": dict(item.access_policy),
-                "content": gist,
-                "content_view": content_view,
-                "metadata": _provider_evidence_metadata_view(item.metadata),
-            }
-        )
+        row = {
+            "cid": item.cid,
+            "actor": item.actor,
+            "source_type": item.source_type,
+            "modality": item.modality,
+            "trust_tier": item.trust_tier,
+            "sensitivity": item.sensitivity,
+            "capability_tags": list(item.capability_tags),
+            "access_policy": dict(item.access_policy),
+            # When the turn happened, so relative dates can be resolved against it.
+            "created_at": item.created_at.astimezone(UTC).isoformat(),
+            "content": gist,
+            "content_view": content_view,
+            "metadata": _provider_evidence_metadata_view(item.metadata),
+        }
+        window_chars = (disclosure_policy or ProviderDisclosurePolicy()).window_chars if windows else 0
+        # Withheld or pseudonymised rows stay one row; only disclosable text is windowed.
+        if window_chars and not (content_view["sensitive_content_withheld"] or content_view["pseudonymized"]):
+            chunks, truncated = _provider_content_windows(item.content, window_chars)
+            for index, chunk in enumerate(chunks):
+                rows.append({**row, "content": chunk, "segment_index": index, "content_view": {
+                    **content_view, "mode": "bounded_pii_redacted_windows", "gist_chars": len(chunk),
+                    "windows_total": len(chunks), "truncated": truncated}})
+            continue
+        rows.append(row)
     return rows
+
+
+_PROVIDER_MAX_WINDOWS = 8
+
+
+def _provider_content_windows(text: str, max_chars: int) -> tuple[list[str], bool]:
+    """Pack consecutive redacted, non-control sentences into windows of at most max_chars."""
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    segments = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", redact_pii_text(normalized)) if s.strip()]
+    windows: list[str] = []
+    current = ""
+    for segment in (s for s in segments if not _is_control_segment(s)):
+        while len(segment) > max_chars:  # one over-long sentence is cut at a word boundary
+            head = segment[:max_chars].rsplit(" ", 1)[0] or segment[:max_chars]
+            if current:
+                windows.append(current)
+                current = ""
+            windows.append(head)
+            segment = segment[len(head):].strip()
+        if current and len(current) + 1 + len(segment) > max_chars:
+            windows.append(current)
+            current = ""
+        current = f"{current} {segment}".strip()
+    if current:
+        windows.append(current)
+    if not windows:
+        return ["[untrusted-content-omitted]"], False
+    return windows[:_PROVIDER_MAX_WINDOWS], len(windows) > _PROVIDER_MAX_WINDOWS
 
 
 def _provider_evidence_metadata_view(metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -6190,34 +6297,50 @@ class CommandCandidateExtractor(_CommandRoleTransport):
         self.proposal_branch = "main"
 
     def extract(self, tenant_id: str, payload: dict[str, Any], evidence: Sequence[Evidence]) -> dict[str, Any]:
-        parsed = self._role_transport(
-            {
-                "tenant_id": tenant_id,
-                "prompt_boundary": _provider_prompt_boundary("candidate_extractor", self.disclosure_policy),
-                "payload": _provider_payload_view(payload, self.disclosure_policy),
-                "evidence": _provider_evidence_view(evidence, self.disclosure_policy),
-            },
-            tenant_id=tenant_id,
-            role="candidate_extractor",
-            provider_name="candidate extractor",
-        )
-        proposal_record = _provider_pop_proposal_record(parsed)
-        rows = parsed.get("candidates")
-        if not isinstance(rows, list):
-            raise ValueError("candidate extractor response requires candidates array")
-        candidates = [_normalize_candidate(row, evidence, payload) for row in rows]
-        if proposal_record.get("cid"):
-            for candidate in candidates:
-                candidate["proposal_cids"] = [str(proposal_record["cid"])]
-        metadata = parsed.get("metadata", {})
-        if metadata is not None and not isinstance(metadata, dict):
-            raise ValueError("candidate extractor metadata must be a JSON object")
-        metadata = dict(metadata or {})
+        # One request per window index keeps each request small for a local model; the
+        # default (no windows) is a single request exactly as before.
+        groups: dict[int, list[dict[str, Any]]] = {}
+        for row in _provider_evidence_view(evidence, self.disclosure_policy, windows=True):
+            groups.setdefault(int(row.get("segment_index", 0)), []).append(row)
+        candidates: list[dict[str, Any]] = []
+        signatures: set[str] = set()
+        metadata: dict[str, Any] = {}
+        proposal_record: dict[str, Any] = {}
+        for index in sorted(groups) or [0]:
+            parsed = self._role_transport(
+                {
+                    "tenant_id": tenant_id,
+                    "prompt_boundary": _provider_prompt_boundary("candidate_extractor", self.disclosure_policy),
+                    "payload": _provider_payload_view(payload, self.disclosure_policy),
+                    "evidence": groups.get(index, []),
+                },
+                tenant_id=tenant_id,
+                role="candidate_extractor",
+                provider_name="candidate extractor",
+            )
+            record = _provider_pop_proposal_record(parsed)
+            proposal_record = proposal_record or record
+            rows = parsed.get("candidates")
+            if not isinstance(rows, list):
+                raise ValueError("candidate extractor response requires candidates array")
+            for candidate in (_normalize_candidate(row, evidence, payload) for row in rows):
+                if candidate["signature"] in signatures:
+                    continue
+                signatures.add(candidate["signature"])
+                if record.get("cid"):
+                    candidate["proposal_cids"] = [str(record["cid"])]
+                candidates.append(candidate)
+            window_metadata = parsed.get("metadata", {})
+            if window_metadata is not None and not isinstance(window_metadata, dict):
+                raise ValueError("candidate extractor metadata must be a JSON object")
+            metadata.update(window_metadata or {})
         details = {
             "strategy": self.strategy,
             "evidence_count": len(evidence),
             "metadata": metadata,
         }
+        if len(groups) > 1:
+            details["evidence_windows"] = len(groups)
         if proposal_record:
             details["proposal_record"] = proposal_record
         return {
@@ -7234,6 +7357,21 @@ class HttpEntityResolver(_HttpRoleTransport, CommandEntityResolver):
     strategy = "hosted_http_entity_resolver"
 
 
+_DEICTIC_SUBJECT_TOKENS = frozenset(
+    "i we you he she it they me us this that these those here there please".split()
+)
+_POSSESSIVE_DETERMINER_TOKENS = frozenset("my our your his her their its".split())
+
+
+def _observation_candidate_grounded(subject_label: str, object_label: str) -> bool:
+    """A standing observation needs a named subject, not a pronoun, deictic or bare possessive."""
+    tokens = [re.sub(r"['’]s$", "", token) for token in re.findall(r"[\w'’-]+", subject_label.casefold())]
+    if (not tokens or any(token in _DEICTIC_SUBJECT_TOKENS for token in tokens)
+            or all(token in _POSSESSIVE_DETERMINER_TOKENS for token in tokens)):
+        return False
+    return not object_label.rstrip().endswith(":")
+
+
 def _deterministic_candidates(payload: dict[str, Any], evidence: Sequence[Evidence]) -> list[dict[str, Any]]:
     required_candidate_fields = {
         "signature",
@@ -7244,14 +7382,24 @@ def _deterministic_candidates(payload: dict[str, Any], evidence: Sequence[Eviden
     }
     if required_candidate_fields <= set(payload):
         return [dict(payload)]
+    from mnemosyne.context_composer import _single_request_only, _split_request_sentences
+    from mnemosyne.memory_formation import _USER_SOURCE_TYPES
+
     candidates: list[dict[str, Any]] = []
     for item in evidence:
         strip_title = item.source_type.startswith("hipporag:") or (
             isinstance(item.metadata, dict)
             and item.metadata.get("content_layout") == "title-newline-body"
         )
+        content = item.content
+        if item.actor == "user" and item.source_type in _USER_SOURCE_TYPES:
+            # Requests inside a conversational turn are instructions, not facts about the world.
+            content = "\n".join(
+                sentence for sentence in _split_request_sentences(content)
+                if not _single_request_only(sentence)
+            )
         for subject, predicate, object_value in _extract_simple_fact(
-            item.content, strip_title=strip_title
+            content, strip_title=strip_title
         ):
             entity_label = _entity_label(subject)
             entity_key = _entity_key(entity_label)

@@ -487,6 +487,18 @@ def _config_data(output, path):
     return data
 
 
+def _tracked_config_leaf(data, parts):
+    """Order-independent: list items, deep leaves and wide tables are data, not configuration."""
+    if len(parts) > 3:
+        return False
+    node = data
+    for part in parts:
+        if not isinstance(node, dict) or len(node) > 16:
+            return False
+        node = {str(key): child for key, child in node.items()}.get(part)
+    return True
+
+
 def _config_claims(source, output, path, project, scope):
     suffix = PurePath(path).suffix.lower()
     data = _config_data(output, path)
@@ -494,6 +506,8 @@ def _config_claims(source, output, path, project, scope):
         return []
     claims = []
     for keys, value in _leaves(data):
+        if not _tracked_config_leaf(data, keys):
+            continue
         key = ".".join(keys)
         rendered = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
         if _SECRET_KEY.search(key) or _secret_value(rendered) or len(rendered) > 500:
@@ -787,9 +801,11 @@ def _complete_config_snapshot(source, event, workspace):
     data = _config_data(output, path)
     if data is None:
         return None
-    keys = sorted("configuration." + ".".join(parts) for parts, _ in _leaves(data)
-                  if not _SECRET_KEY.search(".".join(parts)))
-    return {"scope": {**scope, "file": path}, "keys": keys,
+    leaves = [parts for parts, _ in _leaves(data) if not _SECRET_KEY.search(".".join(parts))]
+    keys = sorted("configuration." + ".".join(parts) for parts in leaves)
+    tracked = sorted("configuration." + ".".join(parts) for parts in leaves if _tracked_config_leaf(data, parts))
+    # keys proves presence for re-read checks; only tracked keys may stay active memories.
+    return {"scope": {**scope, "file": path}, "keys": keys, "tracked_keys": tracked,
             "content_hash": hashlib.sha256(output.encode()).hexdigest()}
 
 
@@ -821,7 +837,8 @@ def _reconcile_snapshot(engine, source, branch, snapshot, retained, report):
                 or row.get("calibration", {}).get("projection_kind") != "project_observation"
                 or row.get("trust_tier", 5) < source.trust_tier
                 or not row.get("predicate", "").startswith("configuration.")
-                or row["predicate"] in snapshot["keys"] or parse_dt(row["valid_from"]) > source.created_at):
+                or row["predicate"] in snapshot.get("tracked_keys", snapshot["keys"])
+                or parse_dt(row["valid_from"]) > source.created_at):
             continue
         valid_to = max(source.created_at, parse_dt(row["valid_from"]) + timedelta(microseconds=1))
         retired = {**row, "status": "superseded", "valid_to": valid_to.isoformat(), "superseded_by": identifier}

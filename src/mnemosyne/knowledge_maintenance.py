@@ -27,7 +27,7 @@ from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.access_policy import may_read_item, merge_access_policies, vector_partition_for_item
 from mnemosyne.answering import AnswerReadContext
 from mnemosyne.knowledge_pages import KnowledgePage, KnowledgePageConflict, scrub_automatic_pages
-from mnemosyne.models import parse_dt, utc_now
+from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, parse_dt, utc_now
 from mnemosyne.retrieval import HashingEmbeddingProvider, projection_sources_readable
 from mnemosyne.security import SecurityPolicy
 
@@ -102,6 +102,8 @@ def _terms(text: str) -> set[str]:
 
 
 def _durable_role(predicate: str) -> str | None:
+    if predicate.casefold().startswith("configuration."):
+        return None  # a config key name is not a decision, constraint or failure mode
     terms = set(re.findall(r"\w+", predicate.casefold().replace("_", " ")))
     if terms & {"decide", "decides", "decided", "deciding", "decision", "decisions", "chose", "chosen", "rationale"}:
         return "Decisions"
@@ -216,7 +218,7 @@ def _topic(value: Any, owner: str) -> tuple[str, str] | None:
         title = collapsed.strip(" .?!\"'")
     key = _normal(title)
     if (len(key) < 2 or len(title) > 80 or len(title.split()) > 8
-            or key in _PRONOUNS or key == _normal(owner) or "\n" in value):
+            or key in _PRONOUNS or key == _normal(owner) or key == "user" or "\n" in value):
         return None
     return key, title
 
@@ -438,6 +440,27 @@ def _render(title: str, claims: list[dict[str, Any]], links: list[dict[str, Any]
     return "\n".join(lines)
 
 
+def _render_delivery(title: str, claims: list[dict[str, Any]]) -> str:
+    """Delivered view: one line per claim, no Overview, subject resolved on the line itself."""
+    lines = [f"# {title}"]
+    for section in _SECTIONS:
+        items = [claim for claim in claims if claim["section"] == section]
+        if not items:
+            continue
+        lines += ["", f"## {section}"]
+        for claim in items:
+            citations = " ".join(f"[source:{span['cid']}:{span['start']}-{span['end']}]" for span in claim["spans"])
+            observed = f" (observed {claim['observed_at']})" if claim.get("epistemic_class") in {"observed_tool", "consolidated_evidence"} and claim.get("observed_at") else ""
+            subject = str(claim.get("subject") or "")
+            lead = ""
+            if subject and subject.casefold() not in claim["text"].casefold():
+                file = (claim.get("scope") or {}).get("file")
+                lead = (f"{subject} — {claim['predicate'].replace('_', ' ')}: {claim['object']}"
+                        + (f" (file: {file})" if file else "") + " | ")
+            lines.append(f"- {lead}{claim['text']}{observed} {citations}")
+    return "\n".join(lines)
+
+
 def _cached_knowledge_pages(engine: Any, tenant_id: str, branch: str) -> list[tuple[Any, set[str], set[str]]]:
     """Return ``(page, content_and_title_terms, title_terms)`` with a SQLite watermark cache."""
     watermark = None
@@ -583,15 +606,21 @@ def read_knowledge_context(engine: Any, context: AnswerReadContext, query: str, 
             if current is None or current.version != page.version or not automatic_page_current(engine, current, context):
                 continue
         claims = []
+        # Title terms match every claim's subject; only the rest of the query can select a leaf.
+        demand = terms - _terms(page.title)
         for claim in _ordered_claims(page.maintenance.get("claims", []), terms):
+            if demand and claim["section"] in {"Observed configuration", "Observed command outcomes"} and not demand & _terms(
+                    " ".join([str(claim.get(key, "")) for key in ("predicate", "object", "text")]
+                             + [str((claim.get("scope") or {}).get("file", ""))])):
+                continue
             candidate = claims + [copy.deepcopy(claim)]
-            if len(_render(page.title, candidate, []).encode("utf-8")) <= remaining:
+            if len(_render_delivery(page.title, candidate).encode("utf-8")) <= remaining:
                 claims = candidate
         if not claims:
             continue
-        remaining -= len(_render(page.title, claims, []).encode("utf-8"))
+        remaining -= len(_render_delivery(page.title, claims).encode("utf-8"))
         output.append({"page_id": page.page_id, "version": page.version, "title": page.title,
-                       "path": page.path, "text": _render(page.title, claims, []), "claims": claims,
+                       "path": page.path, "text": _render_delivery(page.title, claims), "claims": claims,
                        "source_evidence_cids": sorted({cid for claim in claims for cid in claim["source_evidence_cids"]})})
         if len(output) >= max_pages:
             break
@@ -721,7 +750,7 @@ class KnowledgeMaintenanceWorker:
                         if found:
                             self._discovering[row["id"]] = {_digest(key): "" for key in found}
                     elif (self._collection == "evidence" and row.get("actor") == "user"
-                          and row.get("source_type") != "learning_tool_result"
+                          and row.get("source_type") not in OPERATIONAL_SOURCE_TYPES
                           and int(row.get("trust_tier", 5)) <= 1 and not row.get("erased")
                           and "?" in str(row.get("content", "")) and projection_sources_readable(
                               self.engine, [row["cid"]], tenant_id=self.context.tenant_id,
@@ -791,12 +820,23 @@ class KnowledgeMaintenanceWorker:
                 self._offset %= len(ordered)
                 ordered = ordered[self._offset:] + ordered[:self._offset]
             processed = report["merged"]
+            provider = getattr(getattr(self.engine, "adapters", None), "embedding", None)
+            inner_provider = getattr(provider, "provider", provider)
+            # A hashing-only maintainer never rebuilds a page another embedding model owns,
+            # so two maintainers of one store do not republish it on alternate ticks.
+            yields = (provider is None or isinstance(provider, HashingEmbeddingProvider)
+                      or isinstance(inner_provider, HashingEmbeddingProvider)
+                      or getattr(inner_provider, "name", None) == "local-hashing")
+            own_identity = _embedding_identity(self.engine)
             for key in ordered:
                 if processed >= self.max_batch or monotonic() >= deadline or report["tokens"] >= self.max_tokens:
                     break
                 previous = existing.get(key)
                 if previous and previous.status in {"archived", "retired"}:
                     continue  # An explicit deletion is a regeneration tombstone.
+                if yields and previous and previous.maintenance.get("embedding_identity") not in {None, own_identity}:
+                    report["yielded"] = report.get("yielded", 0) + 1
+                    continue
                 revision = self._revision()
                 rows = _source_rows(self.engine, self.context, topics[key][:4096])
                 claims = []
@@ -816,6 +856,7 @@ class KnowledgeMaintenanceWorker:
                         demand_terms.update(_terms(source.content[:4000]) - _terms(titles[key]))
                 seen = set()
                 page_tokens = 0
+                observed_counts: dict[str, int] = defaultdict(int)
                 admitted = []
                 for row in sorted(rows, key=lambda r: (_claim_priority(r, demand_terms), r.get("transaction_time", ""), r["id"]), reverse=True):
                     if monotonic() >= deadline:
@@ -833,6 +874,11 @@ class KnowledgeMaintenanceWorker:
                         break
                     if combined_tokens > self.max_tokens:
                         continue
+                    if claim["section"] in {"Observed configuration", "Observed command outcomes"}:
+                        # Machine-observed leaves are capped per page; highest demand first.
+                        if observed_counts[claim["section"]] >= max(2, self.max_claims // 6):
+                            continue
+                        observed_counts[claim["section"]] += 1
                     seen.add(text_key)
                     claims.append(claim)
                     page_tokens = combined_tokens
@@ -871,7 +917,7 @@ class KnowledgeMaintenanceWorker:
                              branch=self.context.branch, filt=self.context.to_filter(), policy=self.engine.policy)][:12]
                 cids = sorted(set(cids).union(*(link["source_evidence_cids"] for link in links)))
                 identity = _embedding_identity(self.engine)
-                fingerprint = _digest([[c["fingerprint"] for c in claims], links, identity, 3])
+                fingerprint = _digest([[c["fingerprint"] for c in claims], links, identity, 4])
                 embedding_allowed = bool(claims) and all(c["embedding_allowed"] for c in claims)
                 if previous and previous.status == "active" and previous.maintenance.get("fingerprint") == fingerprint:
                     retry_at = parse_dt(previous.maintenance.get("embedding_retry_at"))
@@ -893,7 +939,7 @@ class KnowledgeMaintenanceWorker:
                     status="active" if claims else "stale",
                     maintenance={"schema": SCHEMA, "topic_key": canonical_key, "context": asdict(self.context),
                                  "claims": claims, "fingerprint": fingerprint, "related_topics": links,
-                                 "derivation_version": 3, "embedding": embedding, "embedding_identity": identity,
+                                 "derivation_version": 4, "embedding": embedding, "embedding_identity": identity,
                                  "embedding_retry_at": (utc_now() + timedelta(seconds=60)).isoformat() if embedding_allowed and not embedding else None})
                 if not claims:
                     if previous is None or (previous.status == "stale" and not previous.content_markdown):

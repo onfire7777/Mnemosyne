@@ -14,6 +14,8 @@ import socket
 import threading
 from typing import Any
 
+from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, OPERATIONAL_SOURCE_TYPES_SQL
+
 
 class VectorSpaceMismatchError(ValueError):
     """Raised when an embedding provider's model/dimensions do not match the store's vector space."""
@@ -107,7 +109,7 @@ def inspect_store_vector_space(
                     "evidence",
                     "SELECT embedding FROM evidence WHERE tenant_id = ? "
                     "AND erased = 0 AND retired_at IS NULL AND modality = 'text' "
-                    "AND source_type != 'learning_tool_result'",
+                    f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}",
                     (tenant_id,),
                 ),
                 (
@@ -141,7 +143,7 @@ def inspect_store_vector_space(
                     "evidence",
                     "SELECT embedding FROM evidence WHERE tenant_id = ? AND branch = ? "
                     "AND erased = 0 AND retired_at IS NULL AND modality = 'text' "
-                    "AND source_type != 'learning_tool_result'",
+                    f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}",
                     (tenant_id, branch),
                 ),
                 (
@@ -209,7 +211,7 @@ def inspect_store_vector_space(
         for row in exported.get("evidence", []):
             if (not all_branches and row.get("branch", "main") != branch) or row.get("erased") or row.get("retired_at"):
                 continue
-            if row.get("source_type") == "learning_tool_result":
+            if row.get("source_type") in OPERATIONAL_SOURCE_TYPES:
                 continue
             emb = row.get("embedding")
             if emb:

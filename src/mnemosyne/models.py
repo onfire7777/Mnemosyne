@@ -20,6 +20,10 @@ AssertionStatus = Literal[
 ]
 BeliefOperation = Literal["ADD", "UPDATE", "SUPERSEDE", "NOOP", "CONTEST", "CONTRACTION"]
 
+# Tool transcripts kept for custody but outside ordinary recall, indexes and anchors.
+OPERATIONAL_SOURCE_TYPES = frozenset({"learning_tool_result", "learning_host_amendment"})
+OPERATIONAL_SOURCE_TYPES_SQL = "('learning_tool_result', 'learning_host_amendment')"
+
 
 def utc_now() -> datetime:
     return datetime.now(UTC)

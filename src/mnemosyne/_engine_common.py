@@ -683,6 +683,11 @@ def upsert_assertion_transition(
             tenant_id=winner.tenant_id,
         )
         winner.confidence = max(winner.confidence, incoming.confidence)
+        # A newer, equally trusted restatement keeps the user's latest spelling.
+        if (winner.object != incoming.object and incoming.trust_tier <= winner.trust_tier
+                and (_to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC))
+                >= (_to_utc_opt(winner.valid_from) or datetime.min.replace(tzinfo=UTC))):
+            winner.object = incoming.object
         if union_sources is not None:
             winner.source_evidence_cids = union_sources(
                 winner.source_evidence_cids, incoming.source_evidence_cids
@@ -1281,7 +1286,10 @@ class _EngineCommonMixin:
             "activation": activation.get("score")
             if isinstance(activation, dict)
             else 0.0,
-            "lifecycle_salience": lifecycle.get("salience", 0.0),
+            # Forgetter rows carry a predicted utility; legacy ones only a pass-inflated salience.
+            "lifecycle_salience": lifecycle.get("utility", 0.0)
+            if lifecycle.get("updated_by") == "consolidation.forgetter"
+            else lifecycle.get("salience", 0.0),
             "birth_groundedness": earned_autonomy.get(
                 "birth_groundedness",
                 hit.metadata.get("birth_groundedness")

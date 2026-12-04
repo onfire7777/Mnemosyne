@@ -1543,7 +1543,23 @@ def compile_retrieved_context(
                 )
             )
 
-            raw_snippet = " ".join(entry["text"].split())
+            text = entry["text"]
+            if entry["kind"] == "knowledge_page":
+                # Cut a page at a claim-line boundary instead of mid-claim at 480 characters.
+                kept: list[str] = []
+                for line in text.splitlines():
+                    flat = _SOURCE_SPAN_REF_RE.sub(
+                        lambda m: f"[ref:{m.group(1)[:8]}:{m.group(2)}-{m.group(3)}]",
+                        " ".join(" ".join([*kept, line]).split()),
+                    )
+                    # Always keep the first claim line; an over-long one is truncated below as before.
+                    if len(flat) > 480 and any(row.lstrip().startswith("- ") for row in kept):
+                        break
+                    kept.append(line)
+                while len(kept) > 1 and (not kept[-1].strip() or kept[-1].lstrip().startswith("#")):
+                    kept.pop()
+                text = "\n".join(kept)
+            raw_snippet = " ".join(text.split())
 
             def _replace_span_ref(match: re.Match[str]) -> str:
                 cid_hex, start, end = match.group(1), match.group(2), match.group(3)
