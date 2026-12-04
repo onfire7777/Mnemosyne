@@ -75,11 +75,11 @@ def _instant(value):
 
 
 def _turn_mentioned_at(turn):
-    """The transcript's start time for a turn, so a late-recovered turn keeps the day it was said."""
+    """When the prompt was sent (else the turn start), so a late-recovered turn keeps the day it was said."""
     from mnemosyne._temporal_anchors import parse_mentioned_at
     try:
-        return {"mentioned_at": parse_mentioned_at(_instant(turn.get("started_at"))).isoformat()}
-    except ValueError:
+        return {"mentioned_at": parse_mentioned_at(_instant(turn.get("said_at") or turn.get("started_at"))).isoformat()}
+    except (ValueError, OverflowError, OSError):
         return {}
 
 
@@ -740,8 +740,11 @@ def _read_transcript(path, session):
             item = payload.get("item", {})
             if item.get("type") == "UserMessage":
                 turn["prompt"] = redact(_text(item.get("content")))
+                # Each message keeps its own time, so a mid-turn correction stays later than what it corrects.
+                turn["said_at"] = row.get("timestamp")
                 # Mid-turn steering messages share the turn id; keep each one.
-                turn.setdefault("exchanges", []).append({"prompt": turn["prompt"], "assistant_text": ""})
+                turn.setdefault("exchanges", []).append(
+                    {"prompt": turn["prompt"], "assistant_text": "", "said_at": turn["said_at"]})
             elif item.get("type") == "AgentMessage" and item.get("phase") in {"final", "final_answer"}:
                 turn["assistant_text"] = redact(_text(item.get("content")))
                 if turn.get("exchanges"):
@@ -1412,7 +1415,7 @@ class CodexAdapter:
                     "assistant_text": exchange["assistant_text"], "tool_events": [],
                     "receipt_ids": [], "used_skills": [], "used_lessons": [],
                     "observation_id": f"codex:{turn_id}#{index}",
-                    **_turn_mentioned_at(turn),
+                    **_turn_mentioned_at({"started_at": turn.get("started_at"), **exchange}),
                 }, session)
                 done.append(index)
                 self._save(path, state)

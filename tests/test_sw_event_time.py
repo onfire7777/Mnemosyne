@@ -212,3 +212,28 @@ def test_observed_turn_keeps_the_hosts_turn_time_and_codex_sends_it() -> None:
     assert datetime.fromisoformat(user_turn["created_at"]) >= before
     assert _turn_mentioned_at({"started_at": "2025-03-10T12:00:00Z"}) == {"mentioned_at": SAID}
     assert _turn_mentioned_at({"started_at": None}) == _turn_mentioned_at({"started_at": "2999-01-01T00:00:00Z"}) == {}
+    assert _turn_mentioned_at({"started_at": 1e30}) == {}  # an unreadable time never loses the turn
+
+
+def test_codex_mid_turn_messages_keep_their_own_times(tmp_path) -> None:
+    from mnemosyne.hosts.codex import _read_transcript, _turn_mentioned_at
+
+    def row(stamp, payload):
+        return json.dumps({"type": "event_msg", "timestamp": stamp, "payload": {"thread_id": "s", **payload}})
+
+    def message(stamp, text):
+        return row(stamp, {"type": "item_completed", "turn_id": "t1",
+                           "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}})
+
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("\n".join([
+        json.dumps({"type": "session_meta", "payload": {"id": "s"}}),
+        row("2025-03-10T12:00:00Z", {"type": "task_started", "turn_id": "t1"}),
+        message("2025-03-10T12:01:00Z", "I use Python 3.11."),
+        message("2025-03-10T12:05:00Z", "Actually I moved to Python 3.12."),
+    ]) + "\n")
+    [turn] = _read_transcript(path, "s")
+    first, last = turn["exchanges"]
+    # The main observation is the last prompt; an earlier exchange stays earlier, so the correction wins.
+    assert _turn_mentioned_at(turn) == {"mentioned_at": "2025-03-10T12:05:00+00:00"}
+    assert _turn_mentioned_at({"started_at": turn["started_at"], **first}) == {"mentioned_at": "2025-03-10T12:01:00+00:00"}
