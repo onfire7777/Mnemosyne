@@ -1,0 +1,51 @@
+from __future__ import annotations
+
+import copy
+
+from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.experience.candidates import verification_requests
+from mnemosyne.experience.runtime import LearningRuntime
+
+TASK = "update the deploy script for staging"
+
+
+def _runtime_with_resolved_turns() -> LearningRuntime:
+    runtime = LearningRuntime(LocalMemoryEngine())
+    facts = [
+        "Staging deploys run through the helm chart in infra/charts.",
+        "The staging database listens on port 5433.",
+    ]
+    for n in range(4):
+        receipt = runtime.prepare_context("t", "u", f"s{n}", TASK, ["shell"])
+        episode = runtime.observe_turn(
+            "t", "u", f"s{n}", f"{TASK}. Note: {facts[n % 2]}", "Done.",
+            receipt_ids=[receipt["receipt_id"]],
+            tool_events=[{"name": "shell", "source": "tool", "verdict": True, "output": "3 passed"}],
+        )
+        runtime.resolve("t", episode["episode_id"])
+    runtime.consolidate("t")
+    return runtime
+
+
+def test_consolidate_no_longer_stores_or_serves_sandbox_dream_hypotheses():
+    runtime = _runtime_with_resolved_turns()
+    hypotheses = runtime.writer.read("t")["policy"].get("hypotheses", {})
+    assert not [key for key in hypotheses if key.startswith("dream:")]
+    context = runtime.prepare_context("t", "u", "probe", TASK, ["shell"])
+    assert "Sandbox replay hypothesis" not in context["_context_text"]
+
+
+def test_legacy_dream_rows_are_not_served_but_real_reviews_are():
+    runtime = _runtime_with_resolved_turns()
+    state = runtime.writer.read("t")
+    episode = next(iter(state["episodes"].values()))
+    row = {"content": "Sandbox replay hypothesis: passed may relate to staging.",
+           "source_cids": episode["source_cids"], "task_class": episode["task_class"],
+           "user_id": "u", "conditions": [], "status": "inconclusive", "steps": []}
+    hypotheses = state["policy"].setdefault("hypotheses", {})
+    hypotheses["dream:x"] = {**copy.deepcopy(row), "id": "dream:x"}
+    hypotheses["review:x"] = {**copy.deepcopy(row), "id": "review:x"}
+    ids = {item["id"] for item in verification_requests(
+        runtime, "t", "u", episode["task_class"], TASK, state=state)}
+    assert "dream:x" not in ids
+    assert "review:x" in ids

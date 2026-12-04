@@ -1009,6 +1009,8 @@ def verification_requests(
         if (
             item.get("status") in {"verified", "rejected"}
             or item.get("user_id") != user
+            # Retired sandbox-dreamer word-pair guesses kept in pre-upgrade stores; no checkable claim.
+            or str(item.get("id", "")).startswith("dream:")
         ):
             continue
         if not applicable(item) or not runtime._sources_live(

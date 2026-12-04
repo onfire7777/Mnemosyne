@@ -729,46 +729,13 @@ def _dream_hypotheses(
     runtime, tenant: str, episodes: list[dict], state: dict | None = None,
     proposal_misses: dict | None = None,
 ) -> list[dict]:
-    from mnemosyne.dreamer import SandboxedDreamer
-    from .hypotheses import experiment_proposals, factual_proposals, typed_hypothesis
+    from .hypotheses import experiment_proposals, factual_proposals
 
-    groups = defaultdict(list)
-    for episode in episodes:
-        groups[(episode["user_id"], episode["task_class"])].append(episode)
-    hypotheses = []
-    for (user, task), rows in groups.items():
-        sources = {}
-        for episode in rows:
-            for cid in episode["source_cids"]:
-                if runtime._sources_live(tenant, [cid], user):
-                    source = runtime.engine.get_evidence(tenant, cid)
-                    if source.actor != "assistant":
-                        sources[cid] = source
-        report = SandboxedDreamer().dream(list(sources.values()), tenant_id=tenant)
-        for item in report.candidates:
-            hypotheses.append(typed_hypothesis(runtime, tenant,
-                {
-                    "id": item.id,
-                    "content": item.content,
-                    "source_cids": sorted(set(item.source_evidence_cids)
-                                          | ({item.metadata["bridge_cid"]} if item.metadata.get("bridge_cid") in sources else set())),
-                    "task_class": task,
-                    "user_id": user,
-                    "source_episode_ids": [row["id"] for row in rows],
-                    "conditions": [],
-                    "reality_class": "self_generated",
-                    "reward_weight": 0.0,
-                    "shadow_only": True,
-                    "status": "awaiting_external_verifier",
-                    "instruction_authority": "none",
-                    "capability_tags": ["data-only", "no-write-authority"],
-                }, kind="contradiction" if item.candidate_kind == "contradiction" else "factual"
-            ))
     # Contrastive planning needs successful and failed histories, not only the
     # newest replay batch. Source liveness is independently rechecked by planner.
     experiment_episodes = list(state["episodes"].values()) if state else episodes
     from .environment_experiments import environment_proposals
-    return [*hypotheses, *factual_proposals(runtime, tenant, episodes),
+    return [*factual_proposals(runtime, tenant, episodes),
             *experiment_proposals(runtime, tenant, experiment_episodes),
             *environment_proposals(runtime, tenant, experiment_episodes, misses=proposal_misses)]
 
