@@ -57,6 +57,7 @@ from mnemosyne.calibration import (
 )
 from mnemosyne.cid_lists import shared_or_copy
 from mnemosyne.context_composer import _history_request, _words, is_conversational_request
+from mnemosyne.local_paths import normalize_workspace, same_workspace
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Hit, RetrievalResult, is_passage, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
@@ -70,6 +71,7 @@ from mnemosyne.retrieval import (
     PROSPECTIVE_MEMORY_CHANNEL,
     RetrievalAdapters,
     WORKING_MEMORY_CHANNEL,
+    WORKSPACE_SCOPE_FILTER_KEY,
     _extract_user_grounding_text,
     activation_explain,
     answer_grounding_floor_report,
@@ -345,6 +347,7 @@ def _result_cache_key(
     k: int,
     graph_k: int,
     policy: OperatingPolicy,
+    workspace_scope: str | None = None,
 ) -> tuple[Any, ...] | None:
     if retrieval_result_cache_size() <= 0 or deep or workspace_broadcast.get("applied"):
         return None
@@ -382,6 +385,7 @@ def _result_cache_key(
         _cache_fingerprint(effective_filter),
         _cache_fingerprint(policy.to_dict()),
         _adapter_cache_key(ops),
+        workspace_scope,
     )
 
 
@@ -925,6 +929,58 @@ def _best_round_word_span(hit: Hit) -> tuple[int, int] | None:
         span = (span[0] if span else first, first + len(words) - 1)
         pos = at + len(needle) - 1
     return span
+
+
+#: Score multiplier for hits captured in the asking workspace (boost only, never a penalty).
+WORKSPACE_AFFINITY_FACTOR = 1.15
+
+
+def _boost_same_workspace(
+    ops: RetrievalPipelineOps, hits: list[Hit], workspace: str, *, tenant_id: str, branch: str, width: int
+) -> tuple[list[Hit], dict[str, Any]]:
+    """Lift the top ``width`` hits captured in ``workspace`` (or a parent or subdirectory of it).
+
+    Evidence reads its own metadata, a derived hit its sources' (any match counts). Erased or
+    missing rows have no workspace. Boosted hits move up past lower scores; nothing moves down.
+    """
+    head = hits[:width]
+    sources = {
+        (hit.kind, hit.id): [hit.id] if hit.kind == "evidence" else [cid for cid in hit.provenance if isinstance(cid, str)]
+        for hit in head
+    }
+    cids = list(dict.fromkeys(cid for cited in sources.values() for cid in cited))
+    meta_many = getattr(ops, "evidence_metadata_many", None)
+    if callable(meta_many):
+        metas = meta_many(tenant_id, cids, branch) if cids else {}
+    else:
+        metas = {}
+        for cid in cids:
+            row = ops.get_evidence(tenant_id, cid, branch)
+            if row is not None and not getattr(row, "erased", False):
+                metas[cid] = row.metadata
+
+    def captured_here(cid: str) -> bool:
+        meta = metas.get(cid)
+        if not isinstance(meta, Mapping):
+            return False
+        tool = meta.get("tool_observation")
+        where = meta.get("workspace") or (tool.get("cwd") if isinstance(tool, Mapping) else None)
+        return same_workspace(normalize_workspace(where), workspace)
+
+    boosted = {
+        (hit.kind, hit.id) for hit in head
+        if math.isfinite(hit.score) and hit.score > 0 and any(map(captured_here, sources[(hit.kind, hit.id)]))
+    }
+    report = {"applied": bool(boosted), "factor": WORKSPACE_AFFINITY_FACTOR,
+              "boosted_ids": [hit.id for hit in head if (hit.kind, hit.id) in boosted]}
+    if not boosted:
+        return hits, report
+    up = [replace(hit, score=hit.score * WORKSPACE_AFFINITY_FACTOR) for hit in head if (hit.kind, hit.id) in boosted]
+    rest = [hit for hit in head if (hit.kind, hit.id) not in boosted]
+    merged: list[Hit] = []
+    while up and rest:  # both keep their own order; a lifted hit passes only lower scores
+        merged.append(up.pop(0) if up[0].score > rest[0].score else rest.pop(0))
+    return merged + up + rest + hits[width:], report
 
 
 def _score_cliff(hits: list[Hit], ratio: float | None, skip: str | None) -> tuple[list[Hit], dict[str, Any]]:
@@ -3192,6 +3248,7 @@ def run_retrieval_pipeline(
                 raise ValueError("learned policy cannot weaken abstention")
         policy = replace(policy, **overrides)
     workspace_broadcast = workspace_broadcast_from_context(filt)
+    workspace_scope = normalize_workspace((filt or {}).get(WORKSPACE_SCOPE_FILTER_KEY))
     effective_filter = strip_workspace_broadcast_filter(filt)
     effective_filter.update({"tenant_id": tenant_id, "branch": branch, "_retrieval_deep": deep})
     historical_time = effective_filter.get("as_of")
@@ -3277,6 +3334,7 @@ def run_retrieval_pipeline(
             k=k,
             graph_k=graph_k,
             policy=policy,
+            workspace_scope=workspace_scope,
         )
     )
     if cache_key is not None:
@@ -3313,6 +3371,7 @@ def run_retrieval_pipeline(
                 k=k,
                 graph_k=graph_k,
                 policy=policy,
+                workspace_scope=workspace_scope,
             )
             stored = current_cache_key == cache_key
             result.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=False, stored=stored)
@@ -4353,6 +4412,11 @@ def run_retrieval_pipeline(
         ))
     else:
         reranked, schema_fast_path = schema_fast_path_rerank(query, reranked, policy)
+    workspace_affinity: dict[str, Any] | None = None
+    if workspace_scope and window is None and not chronological_window:
+        reranked, workspace_affinity = _boost_same_workspace(
+            ops, reranked, workspace_scope, tenant_id=tenant_id, branch=branch, width=max(k * 2, policy.rerank_width)
+        )
     if semantic:
         diversified = _cap_fact_hits(reranked, slots=max(1, k // 4))[:k]
     elif window is not None or passage_mode or source_ranked is not None:
@@ -4746,7 +4810,16 @@ def run_retrieval_pipeline(
                 }
                 support_score = max(support_score, QUERY_SUPPORT_THRESHOLD)
     insufficient_support = support_score < QUERY_SUPPORT_THRESHOLD
-    confidence = ops._confidence(query, unechoed, support_score=support_score)
+    # The workspace boost orders hits; confidence is judged on their own scores, best first.
+    boosted_ids = set((workspace_affinity or {}).get("boosted_ids", ()))
+    confidence = ops._confidence(
+        query,
+        sorted(
+            (replace(h, score=h.score / WORKSPACE_AFFINITY_FACTOR) if h.id in boosted_ids else h for h in unechoed),
+            key=lambda h: -h.score,
+        ) if boosted_ids else unechoed,
+        support_score=support_score,
+    )
     isotonic_cal = ops._isotonic_for(tenant_id, "fact") if hasattr(ops, "_isotonic_for") else None
     confidence, neural_cal_info = calibrate_neural_margin_confidence(
         unechoed,
@@ -4904,6 +4977,8 @@ def run_retrieval_pipeline(
     if observation_dedup_report is not None:
         explain["observation_dedup"] = observation_dedup_report
     explain["score_cliff"] = score_cliff
+    if workspace_affinity is not None:
+        explain["workspace_affinity"] = workspace_affinity
     if enumeration is not None:
         explain["enumeration"] = enumeration
     result = RetrievalResult(
@@ -4928,6 +5003,7 @@ def run_retrieval_pipeline(
             k=k,
             graph_k=graph_k,
             policy=policy,
+            workspace_scope=workspace_scope,
         )
         stored = current_cache_key == cache_key and rerank_skipped is None
         result.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=False, stored=stored)

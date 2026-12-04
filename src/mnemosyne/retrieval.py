@@ -100,8 +100,10 @@ WORKSPACE_RETRIEVAL_ADVISORY_FILTER_KEYS = (
     "apply_workspace_retrieval_advisory",
     "workspace_retrieval_advisory_mode",
 )
+# The asking workspace (a normalized path): ranking reads it, candidate filters never see it.
+WORKSPACE_SCOPE_FILTER_KEY = "workspace_scope"
 WORKSPACE_CONTROLLER_FILTER_KEYS = (
-    WORKSPACE_BROADCAST_FILTER_KEYS + WORKSPACE_RETRIEVAL_ADVISORY_FILTER_KEYS
+    WORKSPACE_BROADCAST_FILTER_KEYS + WORKSPACE_RETRIEVAL_ADVISORY_FILTER_KEYS + (WORKSPACE_SCOPE_FILTER_KEY,)
 )
 WORKING_MEMORY_ROUTE_VERSION = "working-memory-route.v1"
 WORKING_MEMORY_TASK_WEIGHT = 0.75

@@ -287,3 +287,74 @@ def test_relative_score_cutoff_policy_trims_the_tail_and_defaults_to_shadow() ->
         assert all(h["score"] >= 0.9 * cut["hits"][0]["score"] for h in cut["hits"])
     finally:
         engine.close()
+
+
+# --- deeper-retrieval-ranking:4: a same-workspace hit is lifted inside the pipeline, boost only.
+
+_TESTS_QUERY = "How do I run the tests for this project?"
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+def test_the_asking_workspace_lifts_its_own_command_without_touching_confidence(engine_kind, tmp_path) -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = LocalMemoryEngine() if engine_kind == "local" else SqliteEngine(tmp_path)
+    try:
+        for text, where in [("Run the tests for this project with npm test.", "/work/web-app"),
+                            ("Run the tests for this project with pytest -x -q.", "/work/api-server")]:
+            engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                            content=text, metadata={"workspace": where}))
+        seen: list[dict] = []
+        search = engine.lexical_search
+
+        def spy(query, k, filt=None):
+            seen.append(dict(filt or {}))
+            return search(query, k, filt)
+
+        engine.lexical_search = spy
+
+        def ask(workspace):
+            return engine.retrieve(_TESTS_QUERY, "t", record_access=False,
+                                   filt={"workspace_scope": workspace} if workspace else None)
+
+        base, web, api, sub, web_again, nowhere = (
+            ask(w) for w in (None, "/work/web-app", "/work/api-server", "/work/api-server/src", "/work/web-app",
+                             "/elsewhere"))
+        assert "npm test" in web.hits[0].text and "npm test" in web_again.hits[0].text  # no cache leak
+        assert "pytest" in api.hits[0].text and "pytest" in sub.hits[0].text  # a subdirectory cwd counts
+        assert api.explain["workspace_affinity"]["applied"] and "/work" not in str(api.explain["workspace_affinity"])
+        for result in (web, api, sub, nowhere):
+            assert (result.abstained, result.confidence) == (base.abstained, base.confidence)
+        # No workspace, or one that matches nothing: the same hits as before, nothing boosted.
+        assert [(h.id, h.score) for h in nowhere.hits] == [(h.id, h.score) for h in base.hits]
+        assert "workspace_affinity" not in base.explain and not nowhere.explain["workspace_affinity"]["applied"]
+        assert seen and all("workspace_scope" not in filt for filt in seen)  # candidate caches never split
+    finally:
+        engine.close()
+
+
+def test_derived_hits_use_their_sources_and_erased_rows_are_never_read() -> None:
+    from mnemosyne.models import Evidence
+    from mnemosyne.pipeline import _boost_same_workspace
+
+    rows = {
+        "turn-b": Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat", content="x",
+                           metadata={"workspace": "/work/api-server"}),
+        "gone": Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat", content="x",
+                         metadata={"workspace": "/work/api-server"}, erased=True),
+    }
+
+    class Ops:  # no evidence_metadata_many: the get_evidence fallback
+        def get_evidence(self, tenant_id, cid, branch="main"):
+            return rows.get(cid)
+
+    hits = [_hit("plain", 3.0), _hit("erased-src", 2.95, kind="assertion"), _hit("fact", 2.9, kind="assertion"),
+            _hit("signed", -1.0)]
+    hits[1].provenance.append("gone")
+    hits[2].provenance.extend(["missing", "turn-b"])
+    lifted, report = _boost_same_workspace(Ops(), hits, "/work/api-server", tenant_id="t", branch="main", width=8)
+    assert report["boosted_ids"] == ["fact"]
+    assert [h.id for h in lifted] == ["fact", "plain", "erased-src", "signed"]
+    assert lifted[0].score == pytest.approx(2.9 * 1.15)
