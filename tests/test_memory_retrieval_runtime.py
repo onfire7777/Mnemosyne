@@ -194,7 +194,8 @@ def test_neural_provenance_and_dense_score_rescue_without_spoofed_http_reranker(
     assert res.abstained is False
     target = next(h for h in res.hits if h.id == cid)
     assert math.isfinite(target.metadata["dense_score"]) and target.metadata["dense_score"] >= 0.9
-    assert target.metadata["rerank_is_neural"] is False
+    # Source-only semantic search fuses dense with BM25; the local term reranker stays out of it.
+    assert target.metadata.get("rerank_is_neural") is not True
     assert res.explain["confidence"]["query_support"]["semantic"]["source"] == "dense_cosine"
     eng.close()
 

@@ -167,7 +167,24 @@ def test_nonempty_additional_routes_are_not_replaced(engine, monkeypatch, route)
     assert "source_only_local_fallback" not in result.explain
 
 
-@pytest.mark.parametrize("provider", ["embedding", "reranker", "lexical", "graph"])
+@pytest.mark.parametrize("provider", ["embedding", "reranker"])
+def test_custom_embedder_and_reranker_keep_the_bm25_passage_route(engine, provider):
+    append(engine, "Quasar observatory notes")
+
+    class OtherEmbedding(HashingEmbeddingProvider):
+        pass
+
+    class OtherReranker(LocalSimilarityReranker):
+        pass
+
+    if provider == "embedding":
+        engine.adapters = replace(engine.adapters, embedding=OtherEmbedding())
+    else:
+        engine.adapters = replace(engine.adapters, reranker=OtherReranker())
+    assert retrieve(engine).explain["source_only_local_fallback"]["ranker"] == "scoped_bm25"
+
+
+@pytest.mark.parametrize("provider", ["lexical", "graph"])
 def test_custom_provider_routes_are_not_replaced(engine, monkeypatch, provider):
     append(engine, "Quasar observatory notes")
 
