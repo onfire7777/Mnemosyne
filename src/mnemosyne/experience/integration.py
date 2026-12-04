@@ -110,7 +110,7 @@ def _after_outcomes(runtime, tenant_id, user_id):
     def claim(state):
         if not runtime._enabled(state, "lessons"):
             return False
-        resolved = [row for row in state["episodes"].values()
+        resolved = [row for row in dict.values(state["episodes"])  # read-only: skip copy-on-write wrapping
                     if row["user_id"] == user_id and row["status"] == "resolved"]
         triggers = {"failure:" + row["id"] for row in resolved if row["reward"] < 0}
         triggers.update("batch:" + str(index) for index in range(1, len(resolved) // 10 + 1))

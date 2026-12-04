@@ -52,7 +52,7 @@ class LearningWriter:
 
     def read(self, tenant: str) -> dict:
         state = self.store.read(tenant)
-        if "legacy_learning" in state["policy"] or any("legacy_trajectory" in row for row in state["episodes"].values()):
+        if "legacy_learning" in state["policy"] or any("legacy_trajectory" in row for row in dict.values(state["episodes"])):
             from mnemosyne.learning import merge_legacy_learning
             self.apply(tenant, "legacy_migration",
                        lambda current: merge_legacy_learning(current, self.store.engine, tenant))
