@@ -4935,8 +4935,10 @@ class MemoryTools:
                 if retained != history:
                     histories_changed = True
                     # The statement that reversed this entry is gone, so the entry stands again.
+                    # Only once the replacing entry itself is gone: never two contradicting active entries.
                     undone = [row for row in history if isinstance(row, dict) and row.get("superseded")
-                              and row not in retained] if isinstance(history, list) else []
+                              and row not in retained and getattr(user_model.entries.get(
+                                  row.get("superseded_by")), "status", None) != "active"] if isinstance(history, list) else []
                     if undone and entry.status == "superseded" and entry.statement != ERASED_STATEMENT:
                         entry.status, entry.valid_to = "active", None
                         entry.confidence = float(undone[-1].get("previous_confidence", entry.confidence))

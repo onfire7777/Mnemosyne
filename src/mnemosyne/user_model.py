@@ -433,10 +433,14 @@ def detect_preference_drift(
         ):
             matched_topic = new_topic or old_topic or parsed_new["explicit_old"]
             drift_type = "explicit_transition"
-            # Whole words, not substrings: "from neovim" does not name "vim".
-            named = set(re.findall(r"[a-z0-9_+#.-]+", parsed_new["explicit_old"]))
+            # Whole words, not substrings: "from neovim" does not name "vim"; a
+            # pronoun ("instead of it") names nothing. Leaving a value the old
+            # entry already rejected ("Avoid pip" -> "uv instead of pip") agrees.
+            named = set(re.findall(r"[a-z0-9_+#.-]+", parsed_new["explicit_old"])) - {
+                "it", "this", "that", "these", "those", "them", "the", "a", "an"}
             old_words = set(re.findall(r"[a-z0-9_+#.-]+", old_val))
-            reversal = bool(named and old_words) and (old_words <= named or named <= old_words)
+            reversal = (parsed_old["polarity"] == 1 and bool(named and old_words)
+                        and (old_words <= named or named <= old_words))
 
         # Case 2: Polarity inversion on the same value/target (e.g. "likes dark mode" vs "dislikes dark mode")
         elif (

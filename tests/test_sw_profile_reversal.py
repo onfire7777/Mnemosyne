@@ -86,3 +86,19 @@ def test_postgres_retire_closes_an_unlinked_legacy_twin():
     entry = tools.profile_add(tenant, user, kind="explicit_preference", statement="Prefers tables.")
     assert tools.profile_retire(tenant, user, entry["id"])["preference_ids"] == [legacy]
     assert tools._active_preference_ids(tenant, user, "Prefers tables.") == []
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("Avoid pip", "Use uv instead of pip"),  # leaves a value the old entry already rejected
+    ("Never use unittest", "Use pytest over unittest"),
+    ("Keep it short", "Use bullet lists instead of it"),  # a pronoun names no value
+])
+def test_naming_a_value_is_not_a_reversal_when_the_old_entry_agrees(old, new):
+    from mnemosyne.user_model import UserMemoryKind, UserModelEntry, detect_preference_drift
+
+    def entry(statement):
+        return UserModelEntry(tenant_id="t", user_id="u", kind=UserMemoryKind.EXPLICIT_PREFERENCE, statement=statement)
+
+    prior = entry(old)
+    detect_preference_drift([prior], new, supersede_by=entry(new))
+    assert prior.status == "active"
