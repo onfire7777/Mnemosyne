@@ -387,6 +387,7 @@ def detect_preference_drift(
     new_evidence_cid: str | None = None,
     *,
     decay_factor: float = 0.5,
+    supersede_by: UserModelEntry | None = None,
 ) -> list[dict[str, Any]]:
     """Detect when ``new_statement`` contradicts or drifts from active preferences (R5.3).
 
@@ -395,6 +396,11 @@ def detect_preference_drift(
     vs ``"now prefers Rust for scripting"``, ``"likes dark mode"`` vs
     ``"switched to light mode"``, ``"uses vim"`` vs ``"migrated to neovim"``),
     decays the outdated entry's confidence and returns structured drift records.
+
+    With ``supersede_by`` (the entry stating ``new_statement``), an outright
+    reversal - the new statement names the old value ("from X to Y", "Y
+    instead of X") or flips it ("Always X" -> "Never X") on the same topic -
+    also closes the old entry as superseded. The lexical heuristics only decay.
     """
 
     if not (new_statement or "").strip():
@@ -419,6 +425,7 @@ def detect_preference_drift(
         drift_type: str | None = None
         reported_old_val = old_val
         reported_new_val = new_val
+        reversal = False
 
         # Case 1: Explicit "from X to Y" or "Y instead of X" matching old_val
         if parsed_new["explicit_old"] and (
@@ -426,6 +433,14 @@ def detect_preference_drift(
         ):
             matched_topic = new_topic or old_topic or parsed_new["explicit_old"]
             drift_type = "explicit_transition"
+            # Whole words, not substrings: "from neovim" does not name "vim"; a
+            # pronoun ("instead of it") names nothing. Leaving a value the old
+            # entry already rejected ("Avoid pip" -> "uv instead of pip") agrees.
+            named = set(re.findall(r"[a-z0-9_+#.-]+", parsed_new["explicit_old"])) - {
+                "it", "this", "that", "these", "those", "them", "the", "a", "an"}
+            old_words = set(re.findall(r"[a-z0-9_+#.-]+", old_val))
+            reversal = (parsed_old["polarity"] == 1 and bool(named and old_words)
+                        and (old_words <= named or named <= old_words))
 
         # Case 2: Polarity inversion on the same value/target (e.g. "likes dark mode" vs "dislikes dark mode")
         elif (
@@ -436,6 +451,7 @@ def detect_preference_drift(
         ):
             matched_topic = new_topic or old_topic or old_val
             drift_type = "polarity_inversion"
+            reversal = True
 
         # Case 3: Same explicit topic phrase (e.g., "for scripting") with different values ("python" vs "rust")
         elif (
@@ -496,6 +512,13 @@ def detect_preference_drift(
             "confidence_delta": round(decayed_conf - old_conf, 4),
             "new_evidence_cid": new_evidence_cid,
         }
+        # A reversal scoped narrower than the old entry ("Never X for Y" vs
+        # "Always X") leaves it standing; a general one replaces it.
+        if supersede_by is not None and reversal and (not new_topic or new_topic == old_topic):
+            entry.status = "superseded"
+            entry.valid_to = supersede_by.valid_from
+            drift_record["superseded"] = True
+            drift_record["superseded_by"] = supersede_by.id
         history = list(entry.scope.get("drift_history", []))
         # An audit hint: the source cid is kept, so bound what each record repeats.
         history.append({**drift_record, "old_statement": str(entry.statement).strip()[:_DRIFT_TEXT_LIMIT],
@@ -755,6 +778,9 @@ class UserModel:
                 drift_candidates,
                 entry.statement,
                 new_evidence_cid=new_evidence_cid,
+                # Only what the user stated outright replaces a value; an inference only decays it.
+                supersede_by=entry if entry.kind in {
+                    UserMemoryKind.EXPLICIT_PREFERENCE, UserMemoryKind.HARD_INSTRUCTION} else None,
             )
 
         self.entries[entry.id] = entry

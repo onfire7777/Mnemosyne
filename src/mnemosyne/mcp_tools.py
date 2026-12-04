@@ -61,7 +61,8 @@ from mnemosyne.security import SecurityPolicy, SessionIdentity, TrustTier, Write
 from mnemosyne.source_truth import apply_markdown_git_source, export_markdown_memory
 from mnemosyne.text import tokenize
 from mnemosyne.user_model import (
-    _INTERNAL_SCOPE_KEYS, UserMemoryKind, UserMistakeEvent, UserModel, UserModelEntry, correction_kind,
+    _INTERNAL_SCOPE_KEYS, ERASED_STATEMENT, UserMemoryKind, UserMistakeEvent, UserModel, UserModelEntry,
+    correction_kind,
 )
 
 
@@ -1844,7 +1845,15 @@ class MemoryTools:
                 and getattr(p, "status", "active") == "active"
                 and str(p.statement or "").strip().casefold() == norm
             ]
-        # shortcut: Postgres has no statement fallback, only linked twins close; backfill links if legacy rows matter.
+        if hasattr(self.engine, "connect") and hasattr(self.engine, "_set_tenant"):
+            with self.engine.connect() as conn, conn.cursor() as cur:
+                self.engine._set_tenant(cur, stable_uuid("tenant", tenant_id))
+                cur.execute(
+                    "SELECT id FROM preferences WHERE tenant_id = %s AND user_id = %s "
+                    "AND status = 'active' AND lower(btrim(statement)) = %s",
+                    (stable_uuid("tenant", tenant_id), stable_uuid("user", user_id), norm),
+                )
+                return [str(row[0]) for row in cur.fetchall()]
         return []
 
     def _close_preference_twin(self, tenant_id: str, user_id: str, entry: UserModelEntry,
@@ -1854,7 +1863,8 @@ class MemoryTools:
         ids = [linked] if linked else self._active_preference_ids(tenant_id, user_id, entry.statement)
         closed = []
         for row in self.engine.export_tenant(tenant_id, set(ids)).get("preferences", []) if ids else []:
-            if row.get("user_id") != user_id or row.get("status") != "active":
+            # Postgres exports a row without user evidence under its stored user uuid.
+            if stable_uuid("user", str(row.get("user_id"))) != stable_uuid("user", user_id) or row.get("status") != "active":
                 continue
             twin = Preference.from_dict(row)
             twin.status, twin.valid_to = status, at  # type: ignore[assignment]
@@ -4006,6 +4016,8 @@ class MemoryTools:
         if session_identity is not None and session_identity.session_id:
             scope["independent_sessions"] = [session_identity.session_id]
         self._refresh_user_model()
+        active_before = [e for e in self.user_model.entries.values()
+                         if e.tenant_id == tenant_id and e.user_id == user_id and e.status == "active"]
         entry_id = self.user_model.add_entry(
             UserModelEntry(
                 tenant_id=tenant_id,
@@ -4019,7 +4031,20 @@ class MemoryTools:
             )
         )
         self._save_user_model()
-        return {"id": entry_id, "security": decision}
+        result: dict[str, Any] = {"id": entry_id, "security": decision}
+        # An entry this one replaced takes its searchable twin with it; the link
+        # lets erasing the replacement reopen both.
+        preference_ids = []
+        for old in active_before:
+            if old.status == "superseded":
+                closed = self._close_preference_twin(tenant_id, user_id, old, "superseded", old.valid_to)
+                if closed:
+                    old.scope.setdefault("_preference_id", closed[0])
+                preference_ids += closed
+        if preference_ids:
+            self._save_user_model()
+            result["preference_ids"] = preference_ids
+        return result
 
     def profile_context(self, tenant_id: str, user_id: str, scope: dict[str, Any] | None = None) -> dict[str, Any]:
         self._refresh_user_model()
@@ -4160,13 +4185,16 @@ class MemoryTools:
         corrected = self.user_model.entries[result["id"]]
         if corrected.scope.get("_preference_id") == prior.scope.get("_preference_id"):
             corrected.scope.pop("_preference_id", None)  # copied with the old scope
-        result["preference_ids"] = []
+        # A correction that reverses the prior already closed its twin (and linked it) in profile_add.
+        twin_ids = []
         if result["superseded"]:
-            result["preference_ids"] = self._close_preference_twin(
+            twin_ids = self._close_preference_twin(
                 tenant_id, user_id, self.user_model.entries[id], "superseded", corrected_at)
-        if result["preference_ids"] and "_preference_id" not in corrected.scope:
+        result["preference_ids"] = [*result.get("preference_ids", []), *twin_ids]
+        prior_twin = self.user_model.entries[id].scope.get("_preference_id") or next(iter(twin_ids), None)
+        if prior_twin in result["preference_ids"] and "_preference_id" not in corrected.scope:
             old_twin = Preference.from_dict(
-                self.engine.export_tenant(tenant_id, {result["preference_ids"][0]})["preferences"][0])
+                self.engine.export_tenant(tenant_id, {prior_twin})["preferences"][0])
             corrected.scope["_preference_id"] = self.engine.add_preference(Preference(
                 tenant_id=tenant_id,
                 user_id=user_id,
@@ -4917,6 +4945,7 @@ class MemoryTools:
                 return any(not source_verdicts[(user_id, source)] for source in sources)
 
             histories_changed = False
+            reopened_twins = []
             for entry in user_model.entries.values():
                 if entry.tenant_id != tenant_id:
                     continue
@@ -4924,10 +4953,21 @@ class MemoryTools:
                 retained = [row for row in history if isinstance(row, dict)
                             and (row.get("entry_id") is None or isinstance(row.get("entry_id"), str))
                             and row.get("entry_id") not in affected
+                            and row.get("superseded_by") not in changed
                             and not unsupported_sources(entry.user_id, [row["new_evidence_cid"]]
                                                         if row.get("new_evidence_cid") else [])] if isinstance(history, list) else []
                 if retained != history:
                     histories_changed = True
+                    # The statement that reversed this entry is gone, so the entry stands again.
+                    # Only once the replacing entry itself is gone: never two contradicting active entries.
+                    undone = [row for row in history if isinstance(row, dict) and row.get("superseded")
+                              and row not in retained and getattr(user_model.entries.get(
+                                  row.get("superseded_by")), "status", None) != "active"] if isinstance(history, list) else []
+                    if undone and entry.status == "superseded" and entry.statement != ERASED_STATEMENT:
+                        entry.status, entry.valid_to = "active", None
+                        entry.confidence = float(undone[-1].get("previous_confidence", entry.confidence))
+                        if entry.scope.get("_preference_id"):
+                            reopened_twins.append((entry.user_id, entry.scope["_preference_id"]))
                     if retained:
                         entry.scope["drift_history"] = retained
                     else:
@@ -4947,6 +4987,12 @@ class MemoryTools:
             if changed or removed or strategies or histories_changed or latent_removed:
                 if runtime_state is not None:
                     runtime_state.save_user_model(user_model)
+            for user_id, preference_id in reopened_twins if engine is not None else ():
+                for row in engine.export_tenant(tenant_id, {preference_id}).get("preferences", []):
+                    if stable_uuid("user", str(row.get("user_id"))) == stable_uuid("user", user_id) and row.get("status") == "superseded":
+                        twin = Preference.from_dict(row)
+                        twin.status, twin.valid_to = "active", None  # type: ignore[assignment]
+                        engine.add_preference(twin)
             return {"profile_entries":len(changed), "mistake_events":len(removed), "support_strategies":len(strategies),
                     "retracted_profile_entries": changed}
         except BaseException:
@@ -4979,7 +5025,7 @@ class MemoryTools:
         durable_pref_re = re.compile(
             r"(?:i (?:would )?prefer|from now on|always\b|never\b|"
             r"i (?:really )?(?:like|love|hate|dislike)\b|"
-            r"my preferred\b|my preference is\b|default to\b|i switched to\b|"
+            r"my preferred\b|my preference is\b|default to\b|i switched (?:from \S+(?: \S+)? )?to\b|"
             r"i(?:['’]d| would) rather\s+(?:you|use|have|see|get|keep|write|work)\b|"
             r"i(?:['’]d| would) like you to always\b|"
             r"(?:please\s+)?stop\s+(?:asking|adding|apologi[sz]ing|summari[sz]ing|repeating|including)\b)",
