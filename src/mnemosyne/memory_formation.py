@@ -50,6 +50,9 @@ _DIRECTIVE = re.compile(
     r")",
     re.I,
 )
+# "Never commit to main; always open a branch first.": a rule that follows an owned directive is one too,
+# whatever its verb. Alone, "Never mind." stays out.
+_FOLLOW_ON_DIRECTIVE = re.compile(r"^(?:please\s+)?(?:always|never|do\s+not|don['’]t)\s+(?!mind\b)\w", re.I)
 # A correction often opens with an interjection ("No, use bullets instead.").
 # It is still the user's own directive: profile mode matches past the opener
 # while the stored clause keeps the user's exact words.
@@ -261,19 +264,27 @@ def _owner_note_forms(source_or_text, clauses: list[str]) -> dict[str, str]:
 
 def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> list[str]:
     """Return original declarative clauses, omitting quoted or uncertain prose."""
-    def owned(clause: str) -> bool:
+    def owned(clause: str, follow_on: bool = False) -> bool:
         text = notes.get(clause, clause)
         body = directive_body(text) if include_directives else text
         core = _split_lead(body)[1]
         return bool(
-            (_FIRST_PERSON.match(_strip_temporal_affixes(core)) or include_directives and _DIRECTIVE.match(body))
+            (_FIRST_PERSON.match(_strip_temporal_affixes(core))
+             or include_directives and (_DIRECTIVE.match(body) or follow_on and _FOLLOW_ON_DIRECTIVE.match(body)))
             and not _HYPOTHETICAL.search(clause)
             and not re.search(r"\b(?:says|said|told|claims|claimed|believes|believed|thinks|thought|suspects|guesses|according to)\b", clause, re.I)
             and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", core, re.I)
         )
     clauses = memory_source_clauses(source_or_text)
     notes = _owner_note_forms(source_or_text, clauses)
-    return [clause for clause in clauses if owned(clause)]
+    kept, after_directive = [], False
+    for clause in clauses:
+        keep = owned(clause, after_directive)
+        body = directive_body(clause)
+        after_directive = keep and include_directives and bool(_DIRECTIVE.match(body) or _FOLLOW_ON_DIRECTIVE.match(body))
+        if keep:
+            kept.append(clause)
+    return kept
 
 
 def _scoped_assertions(engine, tenant_id: str, branch: str) -> list[dict]:
