@@ -64,3 +64,40 @@ def test_split_entity_support_keeps_answerable(query: str, needles: tuple[str, .
     report = query_support(query, _pick(*needles))
     assert "split_entity_support" not in report["anchor_grounding"]["missing_arguments"]
     assert report["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text"),
+    [
+        ("Did I pay 1200 for the couch?", "I paid $1,200 for the new couch."),
+        ("Did I pay $1,200 for the couch?", "I paid 1200 for the new couch."),
+        ("Is the rate limit 100k requests?", "The rate limit is 100,000 requests."),
+        ("Did I run 5 miles?", "I ran five miles on Saturday."),
+        ("Is the standup at 3pm?", "The standup is at 3 pm."),
+        ("Is the standup at 3 pm?", "The standup is at 3pm."),
+        ("Is the standup at 15:00?", "The standup is at 3 pm."),
+        ("Is the standup at 3pm?", "The standup is at 15:00."),
+        ("Is the monitor 4k?", "The monitor is 4K."),
+    ],
+)
+def test_numerals_match_across_formats(query: str, hit_text: str) -> None:
+    report = query_support(query, _hits(hit_text))
+    assert report["anchor_grounding"]["satisfied"], report["anchor_grounding"]
+    assert report["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text"),
+    [
+        ("Did I pay 1300 for the couch?", "I paid $1,200 for the new couch."),
+        ("Is the rate limit 200k requests?", "The rate limit is 100,000 requests."),
+        ("Did I run 6 miles?", "I ran five miles on Saturday."),
+        ("Is the standup at 4pm?", "The standup is at 3 pm."),
+        ("Is the standup at 16:00?", "The standup is at 3 pm."),
+        ("Is the service on v2?", "The service is on v3."),
+    ],
+)
+def test_numerals_keep_different_values_missing(query: str, hit_text: str) -> None:
+    report = query_support(query, _hits(hit_text))
+    assert not report["anchor_grounding"]["satisfied"]
+    assert report["score"] < QUERY_SUPPORT_THRESHOLD

@@ -28,6 +28,7 @@ from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezone
 
 from mnemosyne._temporal_anchors import (
     _MONTH_MAP as _ANCHOR_MONTH_MAP,
+    _NUMBER_WORDS as _ANCHOR_NUMBER_WORDS,
     _CLAUSE_FINITE_PAST_VERBS,
     _IRREGULAR_PAST_TO_BASE,
     _parse_num_word,
@@ -25148,10 +25149,41 @@ def query_support(query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = 
     return report
 
 
+_NUM_THOUSANDS_RE = re.compile(r"(?<![\d.,])(\d{1,3})((?:,\d{3})+)(?!\d|,\d)")
+_NUM_K_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)k\b", re.IGNORECASE)
+_NUM_AMPM_RE = re.compile(r"(?<![\w:])(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b\.?", re.IGNORECASE)
+
+
+def _canonical_numerals(text: str) -> str:
+    """One spelling per number for support matching: 1,200 -> 1200, 100k -> 100000, 3pm -> 3 pm."""
+    text = _NUM_THOUSANDS_RE.sub(lambda m: m.group(1) + m.group(2).replace(",", ""), text)
+    text = _NUM_K_RE.sub(lambda m: str(round(float(m.group(1)) * 1000)), text)
+    return _NUM_AMPM_RE.sub(
+        lambda m: f"{m.group(1)}{':' + m.group(2) if m.group(2) else ''} {m.group(3).lower()}m", text
+    )
+
+
+def _numeral_extras(text: str) -> list[str]:
+    """Hit-side equivalents of canonical text: digits for number words, 24h and 12h clock forms."""
+    out = [
+        str(_ANCHOR_NUMBER_WORDS[w]) for w in re.findall(r"[a-z]+", text.lower())
+        if w in _ANCHOR_NUMBER_WORDS and w not in {"a", "an", "couple"}
+    ]
+    for m in re.finditer(r"\b(\d{1,2})(?::(\d{2}))? ([ap])m\b", text):
+        if int(m.group(1)) <= 12:
+            out.append(f"{int(m.group(1)) % 12 + (12 if m.group(3) == 'p' else 0)}:{m.group(2) or '00'}")
+    for m in re.finditer(r"\b(\d{1,2}):(\d{2})\b(?! [ap]m\b)", text):
+        if (h := int(m.group(1))) < 24:
+            mins = "" if m.group(2) == "00" else ":" + m.group(2)
+            out.append(f"{h % 12 or 12}{mins} {'pm' if h >= 12 else 'am'}")
+    return out
+
+
 def _compute_query_support(
     query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()
 ) -> dict[str, Any]:
     """Specificity-weighted query support with proper-noun, compound-noun, and focal-object grounding."""
+    query = _canonical_numerals(query)
     norm_query_apos = query.replace("’", "'")
     word_matches = list(
         re.finditer(r"[A-Za-z0-9À-ÖØ-öø-ɏ]+(?:[\x27\x2D][A-Za-z0-9À-ÖØ-öø-ɏ]+)*", norm_query_apos)
@@ -25170,7 +25202,8 @@ def _compute_query_support(
         key = (text, min_len)
         if key in hit_token_cache:
             return hit_token_cache[key]
-        toks = tokenize(text)
+        canon = _canonical_numerals(text)
+        toks = tokenize(canon) + tokenize(" ".join(_numeral_extras(canon)))
         out: list[str] = []
         for idx_t, t in enumerate(toks):
             if len(t) < min_len:
@@ -25842,7 +25875,8 @@ def _compute_query_support(
         )
         if not found_num:
             for text in hit_texts:
-                if re.search(rf"\b{re.escape(num)}\b", text):
+                canon = _canonical_numerals(text)
+                if re.search(rf"\b{re.escape(num)}\b", " ".join([canon, *_numeral_extras(canon)])):
                     found_num = True
                     break
         if not found_num:
