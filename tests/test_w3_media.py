@@ -130,3 +130,36 @@ def test_mcp_path_ingest_is_stdio_only_and_root_confined(tmp_path, monkeypatch) 
         os.truncate(image, 64 * 1024 * 1024)
         with pytest.raises(ValueError, match="byte limit"):
             server.call_tool("ingest", {**base, "path": str(image)})
+
+
+def test_failing_media_embedder_keeps_the_write_without_a_media_vector(tmp_path) -> None:
+    import sys
+
+    from mnemosyne.retrieval import CommandMediaEmbeddingProvider
+
+    engine = LocalMemoryEngine()
+    pipeline = IngestionPipeline(
+        engine,
+        LocalObjectStore(tmp_path),
+        media_embedding_provider=CommandMediaEmbeddingProvider(
+            [sys.executable, "-c", "raise SystemExit(3)"], dims=4
+        ),
+    )
+    result = pipeline.ingest(
+        IngestRequest(
+            tenant_id=TENANT,
+            user_id=USER,
+            actor="user",
+            source_type="image-capture",
+            data=_png(),
+            modality="image",
+            media_type="image/png",
+            metadata={"caption": "receipt for the new bike"},
+        )
+    )
+    stored = engine.get_evidence(TENANT, result.cid)
+    assert result.created and stored.content == "receipt for the new bike"
+    assert "media_embedding" not in stored.metadata
+    assert stored.metadata["media_embedding_status"] == "unavailable"
+    assert "raw-media-embedding-indexed" not in stored.capability_tags
+    assert engine.retrieve("receipt bike", TENANT)

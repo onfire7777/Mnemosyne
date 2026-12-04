@@ -412,19 +412,25 @@ class IngestionPipeline:
 
         embedding: list[float] | None = None
         if should_externalize and request.modality != "text" and self.media_embedding_provider is not None:
-            embedding = self.media_embedding_provider.embed_media(
-                payload,
-                media_type=request.media_type,
-                modality=request.modality,
-                metadata=metadata,
-            )
-            metadata["media_embedding"] = {
-                "provider": self.media_embedding_provider.name,
-                "dims": self.media_embedding_provider.dims,
-                "source": "raw-externalized-media",
-            }
-            capability_tags.append("raw-media-embedding-indexed")
-            capability_tags = sorted(set(capability_tags))
+            try:
+                embedding = self.media_embedding_provider.embed_media(
+                    payload,
+                    media_type=request.media_type,
+                    modality=request.modality,
+                    metadata=metadata,
+                )
+            except (ValueError, OSError):
+                # keep the write; the retrieval maintenance pass embeds its text later.
+                # No "media_embedding" key: engines read that key as "row carries a media vector".
+                metadata["media_embedding_status"] = "unavailable"
+            else:
+                metadata["media_embedding"] = {
+                    "provider": self.media_embedding_provider.name,
+                    "dims": self.media_embedding_provider.dims,
+                    "source": "raw-externalized-media",
+                }
+                capability_tags.append("raw-media-embedding-indexed")
+                capability_tags = sorted(set(capability_tags))
 
         content = request.content or ""
         derived_text, derived_sources = extract_derived_text(metadata)

@@ -32,7 +32,8 @@ def embed_media_request(request: dict, path: Path) -> dict[str, list[float]]:
             for key in ('derived_text', 'ocr_text', 'transcript', 'caption', 'alt_text', 'description')
         ).strip()
     if not text:
-        text = str(request.get('modality') or 'binary') + ' media asset'
+        # no shared placeholder vector: the caller stores the row and text maintenance fills it later
+        raise SystemExit('no embeddable text in media asset')
     return {'embedding': embedding_provider().embed_sensitive(text)}
 
 
