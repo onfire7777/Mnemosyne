@@ -163,7 +163,8 @@ def on_tool_failure(payload, session):
 def first_failure_recall(session, signature):
     """Whether this signature is new in the session's current turn; it is marked as recalled there.
 
-    No queued turn (no state file) means nothing to key on, so it recalls. A busy session lock means no recall."""
+    No queued turn (no state file, or an empty queue after Stop) means nothing to key on, so it recalls.
+    A busy session lock means no recall."""
     from mnemosyne.hosts.locking import bounded_lock
     path = state_path(session)
     if not path.exists():
@@ -172,7 +173,9 @@ def first_failure_recall(session, signature):
     try:
         with bounded_lock(path.with_suffix(".lock"), timeout=0.1):
             turns = load(path)
-            if not turns or digest in turns[-1].get("failure_recalls", []):
+            if not turns:
+                return True
+            if digest in turns[-1].get("failure_recalls", []):
                 return False
             turns[-1]["failure_recalls"] = [*turns[-1].get("failure_recalls", []), digest]
             save(path, turns)

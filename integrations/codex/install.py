@@ -205,10 +205,13 @@ def install_launchagents(
     if maintenance_plist.is_file():
         shutil.copy2(maintenance_plist, backup_launchd / maintenance_plist.name)
         existing = plistlib.loads(maintenance_plist.read_bytes())
-    # An operator-made agent keeps its interpreter and environment.
+    # An operator-made agent keeps its Python interpreter and environment; a shell wrapper is not reused.
+    python = (existing.get("ProgramArguments") or [None])[0]
+    if not (isinstance(python, str) and Path(python).name.startswith("python")):
+        python = sys.executable
     maintenance_bytes = render_maintenance_plist(
         destination, state_dir=target_state, label=label,
-        python=(existing.get("ProgramArguments") or [sys.executable])[0],
+        python=python,
         environment=existing.get("EnvironmentVariables"),
     )
     results[maintenance_plist.name] = _atomic_write_bytes(

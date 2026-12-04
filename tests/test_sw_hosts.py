@@ -46,6 +46,13 @@ def test_install_launchagents_renders_maintenance_agent_and_keeps_an_operator_ma
     assert updated["EnvironmentVariables"]["PATH"] == "/opt/bin"
     assert (tmp_path / "bak2/launchd/com.jake.mnemosyne-maintenance.plist").is_file()
 
+    # A shell-wrapper agent does not lend its interpreter to worker.py.
+    plist.write_bytes(plistlib.dumps({"Label": "com.jake.mnemosyne-maintenance",
+                                      "ProgramArguments": ["/bin/sh", "-c", "run-worker"]}))
+    installer.install(dest, tmp_path / "bak2b", install_launchagents_flag=True, launchd_dir=launchd,
+                      state_dir=state, providers_python=tmp_path / "py")
+    assert plistlib.loads(plist.read_bytes())["ProgramArguments"][0] != "/bin/sh"
+
     # A custom label names every rendered agent.
     installer.install(dest, tmp_path / "bak3", install_launchagents_flag=True, launchd_dir=launchd, state_dir=state,
                       providers_python=tmp_path / "py", launchd_label="alice")
@@ -150,6 +157,10 @@ def test_claude_failure_recall_fires_once_per_signature_per_turn(tmp_path, monke
     with bounded_lock(path.with_suffix(".lock")):
         assert hook.on_tool_failure({**failing, "error": "KeyError: missing"}, "claude-s") is None
     assert len(calls) == 3
+    # An empty queue (every turn observed by Stop) has no turn to key on, so it recalls.
+    hook.save(path, [])
+    assert hook.on_tool_failure(failing, "claude-s") is not None
+    assert len(calls) == 4
 
 
 def _codex_adapter(tmp_path, invoke):
