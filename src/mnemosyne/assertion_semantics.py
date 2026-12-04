@@ -105,7 +105,7 @@ def assertions_same_value(left: Any, right: Any) -> bool:
     )
 
 
-_PREF_CMP = re.compile(r"^(.+?)\s+(?:over|instead of|rather than)\s+(.+)$")
+_PREF_CMP = re.compile(r"^(.+?)\s+(?:over|to|instead of|rather than)\s+(.+)$")
 _PREF_CTX = re.compile(r"\s+(?=(?:for|in|on|at|when|while|during|with)\s)")
 
 

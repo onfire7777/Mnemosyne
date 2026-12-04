@@ -136,3 +136,15 @@ def test_base_verb_of_gerunds():
 def test_role_tail_is_the_occupation_not_part_of_the_employer(engine, statements, expected):
     say(engine, *statements)
     assert active(engine) == expected
+
+
+@pytest.mark.parametrize("old,new,conflict", [
+    ("tea to coffee", "coffee to tea", True),
+    ("tabs over spaces", "spaces over tabs", True),
+    ("tea to coffee", "tea to juice", False),
+    ("talking to people in person", "people to talking in person", False),
+])
+def test_comparative_preference_swap_is_one_choice(old, new, conflict):
+    from mnemosyne.assertion_semantics import assertions_conflict
+
+    assert assertions_conflict(_row("prefer", old), _row("prefers", new)) is conflict
