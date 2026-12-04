@@ -99,3 +99,28 @@ def test_preference_reaches_profile_and_profile_closes_its_twin(engine):
     active = [r for r in engine.export_tenant("t")["preferences"]
               if r["status"] == "active" and "comparisons" in r["statement"]]
     assert active == [new_row]
+
+
+def test_changed_knowledge_topic_is_rebuilt_on_the_next_tick(tmp_path):
+    from mnemosyne.answering import AnswerReadContext
+    from mnemosyne.knowledge_maintenance import KnowledgeMaintenanceWorker, read_knowledge_context
+    from tests.test_automatic_knowledge import fact
+
+    store = SqliteEngine(tmp_path / "kp")
+    context = AnswerReadContext("tenant", user_id="alice", role="agent", source_trust_tier=1)
+    for index in range(40):
+        fact(store, f"Server{index:02d} runs Debian.", "runs", "Debian", entity=f"Server{index:02d}")
+        fact(store, f"Server{index:02d} hosts billing.", "hosts", "billing", entity=f"Server{index:02d}")
+    worker = KnowledgeMaintenanceWorker(store, context, max_batch=1)
+    for _ in range(200):
+        report = worker.run_once()
+        if report["discovery_complete"] and not report["created"] and not report["updated"]:
+            break
+    # Unchanged pages do not use up the per-tick page budget.
+    assert worker.run_once()["unchanged"] > 1
+
+    fact(store, "Server07 runs Fedora.", "runs", "Fedora", entity="Server07")
+    worker.run_once()
+    pages = read_knowledge_context(store, context, "What OS does Server07 run?")
+    assert pages and "Fedora" in pages[0]["text"]
+    store.close()
