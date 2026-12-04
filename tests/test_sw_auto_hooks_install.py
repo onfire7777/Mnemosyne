@@ -154,8 +154,9 @@ def test_installer_takes_the_owner_from_the_existing_store_and_refuses_to_guess(
     with pytest.raises(ValueError, match="pass --user"):
         install.resolve_owner(destination, store, "personal")
     engine = SqliteEngine(store)
-    for user in ("alice", "alice", "bob"):
-        engine.append_evidence(Evidence(tenant_id="personal", user_id=user, actor="user", source_type="chat",
+    for user in ("system", "alice", "alice", "bob"):  # system: an unclaimed store's provider proposals
+        engine.append_evidence(Evidence(tenant_id="personal", user_id=user, actor="system" if user == "system" else "user",
+                                        source_type="chat",
                                         content=f"{user} wrote this.", trust_tier=0,
                                         access_policy={"tenant": "personal", "allow_principals": [user]}))
         if user == "alice":

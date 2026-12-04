@@ -391,7 +391,9 @@ def _store_owners(store: Path, tenant: str) -> set[str]:
         row = conn.execute("SELECT value FROM meta WHERE key = 'shared_profile_owner'").fetchone()
         if row:
             return {row[0]}
-        return {value for (value,) in conn.execute("SELECT DISTINCT user_id FROM evidence WHERE user_id <> ''")}
+        # An unclaimed store files provider proposals under the 'system' actor and user (bound_proposal_owner).
+        return {value for (value,) in conn.execute(
+            "SELECT DISTINCT user_id FROM evidence WHERE user_id <> '' AND NOT (user_id = 'system' AND actor = 'system')")}
 
 
 def resolve_owner(destination: Path, store: Path, tenant: str, user: str | None = None) -> str:
