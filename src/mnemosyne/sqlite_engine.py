@@ -507,7 +507,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261204
+_SCHEMA_FAST_STAMP = 20261205
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -1200,6 +1200,17 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     END
                     """
                 )
+            # Replace older evidence/assertion update triggers so access marks stop counting as source changes.
+            for statement in ENSURE_STATEMENTS:
+                for trigger in ("memory_source_evidence_update", "memory_source_assertions_update"):
+                    if statement.startswith(f"CREATE TRIGGER IF NOT EXISTS {trigger} "):
+                        stored = conn.execute(
+                            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                            (trigger,),
+                        ).fetchone()
+                        if stored is None or stored[0] != statement.replace(" IF NOT EXISTS", "", 1):
+                            conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+                            conn.execute(statement)
             # FTS5 only marks deleted terms; secure-delete removes them, so a forgotten token leaves the index.
             # shortcut: needs SQLite 3.42, older builds keep erased terms until segments merge; a store that
             # has this option set can no longer be opened by SQLite older than 3.42.
@@ -4422,7 +4433,35 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             entry["source_rev"] = current_rev
             entry["fp"] = fp
             return True
+        return self._apply_scan_oracle_changes(
+            conn,
+            entry,
+            relevant,
+            tenant_id=tenant_id,
+            branch=branch,
+            max_trust=max_trust,
+            max_sensitivity=max_sensitivity,
+            exclude_operational=exclude_operational,
+            current_rev=current_rev,
+            fp=fp,
+        )
 
+    def _apply_scan_oracle_changes(
+        self,
+        conn: sqlite3.Connection,
+        entry: dict[str, Any],
+        relevant: list[tuple[str, str]],
+        *,
+        tenant_id: str,
+        branch: str,
+        max_trust: int,
+        max_sensitivity: int,
+        exclude_operational: bool,
+        current_rev: int,
+        fp: tuple[int, int],
+    ) -> bool:
+        """Re-read the ``(collection, item_id)`` rows in ``relevant`` into ``entry``'s
+        oracle; False means the entry cannot be patched and must be rehydrated."""
         oracle: LocalMemoryEngine = entry["oracle"]
         raw_blobs: dict[str, bytes | None] = entry["raw_blobs"]
         old_item_blobs: dict[tuple[str, str, str, str], bytes | None] = dict(
@@ -7899,13 +7938,15 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 _want(hit.tenant_id, hit.branch, hit.id)
             for cid in hit.provenance:
                 _want(hit.tenant_id, hit.branch, cid)
+        written: dict[str, dict[str, list[tuple[str, str]]]] = {}
         with self._lock, ExitStack() as txns:
             conns = [
                 self._connect(tenant_id)
                 for tenant_id in sorted({*assertion_refs, *ev_refs})
             ]
             # Inside a caller's transaction, keep the blocking behaviour.
-            nowait = not wait and not any(conn.in_transaction for conn in conns)
+            nested = any(conn.in_transaction for conn in conns)
+            nowait = not wait and not nested
             try:
                 for conn in conns:
                     if nowait:
@@ -7963,12 +8004,47 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         key
                     ):
                         self._update_assertion_row(conn, item)
+                        written.setdefault(tenant_id, {}).setdefault(item.branch, []).append(
+                            ("assertions", item.id)
+                        )
                 for key, item in evidence_map.items():
                     if item.tenant_id == tenant_id and item.to_dict() != ev_before.get(
                         key
                     ):
                         self._write_evidence_metadata(conn, item)
+                        written.setdefault(tenant_id, {}).setdefault(item.branch, []).append(
+                            ("evidence", item.cid or "")
+                        )
+        if written:
+            self._refresh_scan_oracles_after_access(written, drop=nested)
         return result
+
+    def _refresh_scan_oracles_after_access(
+        self, written: dict[str, dict[str, list[tuple[str, str]]]], *, drop: bool
+    ) -> None:
+        """Lifecycle-only updates emit no source change rows (trigger WHEN), so patch
+        this process's scan oracles from the written rows. Other processes keep
+        slightly old access counters until a row really changes; nothing ranks on
+        them. Inside a caller's transaction (which may roll back) drop instead."""
+        with self._lock:
+            for scope_key, entry in list(self._scan_oracle_memo.items()):
+                tenant_id, branch, max_trust, max_sensitivity, exclude_operational, _ = scope_key
+                relevant = written.get(tenant_id, {}).get(branch)
+                if not relevant:
+                    continue
+                if drop or not self._apply_scan_oracle_changes(
+                    self._connect(tenant_id),
+                    entry,
+                    relevant,
+                    tenant_id=tenant_id,
+                    branch=branch,
+                    max_trust=max_trust,
+                    max_sensitivity=max_sensitivity,
+                    exclude_operational=exclude_operational,
+                    current_rev=entry["source_rev"],
+                    fp=entry["fp"],
+                ):
+                    del self._scan_oracle_memo[scope_key]
 
     @staticmethod
     def _redact_working_digests(value: Any, placeholder_map: dict[str, str]) -> Any:

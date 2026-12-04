@@ -285,6 +285,8 @@ def test_local_persistence_and_sqlite_legacy_migration(tmp_path: Path) -> None:
         conn.execute("DROP TRIGGER IF EXISTS evidence_fts_ai")
         conn.execute("DROP TRIGGER IF EXISTS evidence_fts_ad")
         conn.execute("DROP TRIGGER IF EXISTS evidence_fts_au")
+        # Legacy stores predate the column-filtered source update trigger too.
+        conn.execute("DROP TRIGGER IF EXISTS memory_source_evidence_update")
         conn.execute("ALTER TABLE evidence DROP COLUMN temporal_anchors")
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_fast_stamp', '20261121:1')"

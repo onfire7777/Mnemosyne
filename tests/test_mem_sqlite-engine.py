@@ -294,3 +294,84 @@ def test_dense_match_skips_the_fts_prefilter_with_identical_scores(
         assert not any(erased_text in text for text in oracle._bm25_stats_cache)
     finally:
         engine.close()
+
+
+def _revision(conn) -> tuple[int, int]:
+    rev = conn.execute("SELECT revision FROM memory_source_revisions").fetchone()
+    return (rev[0] if rev else 0), conn.execute("SELECT count(*) FROM memory_source_changes").fetchone()[0]
+
+
+def test_access_marks_are_not_source_changes_but_real_updates_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MNEMOSYNE_ASYNC_ACCESS_TRACKING", "0")
+    engine = SqliteEngine(tmp_path)
+    other = None
+    try:
+        cids = _seed(engine)
+        conn = engine._connect(TENANT)
+        engine.retrieve("helios launch checklist", TENANT)  # first access adds the lifecycle key
+        after_first = _revision(conn)
+        for _ in range(3):
+            result = engine.retrieve("helios launch checklist", TENANT)
+        assert _revision(conn) == after_first
+        hit = next(h for h in result.hits if h.kind == "evidence")
+        assert hit.metadata["lifecycle"]["access_count"] == 3  # oracle exact: marks before this read
+        stored = conn.execute(
+            "SELECT json_extract(metadata, '$.lifecycle.access_count') FROM evidence WHERE cid = ?",
+            (hit.id,),
+        ).fetchone()[0]
+        assert stored == 4
+        # A second engine on the same store does not rehydrate after many foreign reads.
+        other = SqliteEngine(tmp_path)
+        other.retrieve("helios launch checklist", TENANT, record_access=False)
+        for _ in range(10):
+            engine.retrieve("helios launch checklist", TENANT)
+        hydrations = []
+        real = SqliteEngine._hydrate_scan_oracle
+        monkeypatch.setattr(
+            SqliteEngine, "_hydrate_scan_oracle", lambda self, f: hydrations.append(f) or real(self, f)
+        )
+        other.retrieve("helios launch checklist", TENANT, record_access=False)
+        assert hydrations == []
+        # Real changes still count: re-embed, non-lifecycle metadata, malformed metadata, forget.
+        rev = _revision(conn)
+        engine.set_evidence_embedding(TENANT, cids[0], [0.1, 0.2, 0.3])
+        assert _revision(conn) > rev
+        rev = _revision(conn)
+        engine.forget(TENANT, cids[2])
+        assert _revision(conn) > rev
+        rev = _revision(conn)
+        with conn:
+            conn.execute("UPDATE evidence SET metadata = 'not json' WHERE cid = ?", (cids[1],))
+        assert _revision(conn) > rev
+    finally:
+        engine.close()
+        if other is not None:
+            other.close()
+
+
+def test_unfiltered_source_update_triggers_are_replaced_on_open(tmp_path: Path) -> None:
+    engine = SqliteEngine(tmp_path)
+    conn = engine._connect(TENANT)
+    with conn:
+        for table in ("evidence", "assertions"):
+            conn.execute(f"DROP TRIGGER memory_source_{table}_update")
+            conn.execute(
+                f"CREATE TRIGGER memory_source_{table}_update AFTER UPDATE ON {table} BEGIN "
+                "INSERT INTO memory_source_revisions VALUES (NEW.tenant_id, 1) "
+                "ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1; END"
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_fast_stamp', '20261204:1')"
+        )
+    engine.close()
+    reopened = SqliteEngine(tmp_path)
+    try:
+        for table in ("evidence", "assertions"):
+            sql = reopened._connect(TENANT).execute(
+                "SELECT sql FROM sqlite_master WHERE name = ?", (f"memory_source_{table}_update",)
+            ).fetchone()[0]
+            assert " WHEN " in sql
+    finally:
+        reopened.close()
