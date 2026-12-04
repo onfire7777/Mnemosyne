@@ -78,7 +78,8 @@ _PARAGRAPH_BREAK_RE = re.compile(r"\n\s*\n+")
 _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
 _LINE_BREAK_RE = re.compile("\n")
 # Pasted logs, stack traces and tables have no blank lines and no sentence ends; whole lines
-# are packed into blocks of at most this many chars (a longer single line stays one block).
+# are packed into blocks of at most this many chars, counted after ``_normalize_for_passage_index``
+# (a longer single line stays one block).
 # Mirrored by Rust ``passage_bm25::split_line_blocks``.
 _LINE_BLOCK_MAX_CHARS = 2000
 
@@ -111,14 +112,21 @@ def _prose_units(text: str) -> tuple[str | None, list[tuple[str, int, int]]]:
         return "window_index", [
             (" ".join(text[s:e] for s, e in w), w[0][0], w[-1][1]) for w in windows
         ]
-    blocks: list[tuple[int, int]] = []
-    for s, e in _stripped_spans(text, _LINE_BREAK_RE):
-        if blocks and e - blocks[-1][0] <= _LINE_BLOCK_MAX_CHARS:
-            blocks[-1] = (blocks[-1][0], e)
+    lines = _stripped_spans(text, _LINE_BREAK_RE)
+    # Size blocks on the text the native index segments (casefold/accent folding can change
+    # char counts), so both pick the same boundaries and native round indexes map back here.
+    norm = _normalize_for_passage_index(text)
+    sizes = _stripped_spans(norm, _LINE_BREAK_RE) if norm is not text else lines
+    if len(sizes) != len(lines):
+        sizes = lines
+    blocks: list[tuple[int, int, int]] = []  # raw start, raw end, sized start
+    for (s, e), (ns, ne) in zip(lines, sizes):
+        if blocks and ne - blocks[-1][2] <= _LINE_BLOCK_MAX_CHARS:
+            blocks[-1] = (blocks[-1][0], e, blocks[-1][2])
         else:
-            blocks.append((s, e))
+            blocks.append((s, e, ns))
     if len(blocks) > 1:
-        return "line_block_index", [(text[s:e], s, e) for s, e in blocks]
+        return "line_block_index", [(text[s:e], s, e) for s, e, _ in blocks]
     return None, [(text, 0, len(text))]
 
 

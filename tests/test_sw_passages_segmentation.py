@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import types
+import unicodedata
 
 import pytest
 
@@ -71,7 +72,9 @@ def test_native_segmentation_matches_python():
     if text_mod.NATIVE is None or passages._stem_fn_native_cls(text_mod.NATIVE.NativePassageIndex) is None:
         pytest.skip("current native build not available")
     unicode_log = _log(80).replace("worker", "wörker-é") + "\n\t\n" + _log(40)
-    docs = [_log(), _log(needle_at=5), unicode_log, _PROSE, _SENTENCES, _DIALOGUE, "one line", _log(10)]
+    # Decomposed accents change char counts under index normalization; blocks must not drift.
+    folded_log = unicodedata.normalize("NFD", _log(needle_at=100).replace("worker", "café-zoé"))
+    docs = [_log(), _log(needle_at=5), unicode_log, folded_log, _PROSE, _SENTENCES, _DIALOGUE, "one line", _log(10)]
     native_idx = PassageIndex(docs)
     saved = text_mod.NATIVE
     text_mod.NATIVE = None
