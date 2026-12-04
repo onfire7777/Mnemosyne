@@ -603,7 +603,8 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
         subject_owned = re.match(r"^(?:My|Our)\s+" + _ASSET + r"\s+", resolved, re.I)
         mentioned = next((name for name in sorted(known, key=len, reverse=True) if resolved.startswith(name + " ")), None)
         if mentioned is None:  # "ATLAS"/"atlas" for a known "Atlas", only when one known name folds to it.
-            folded = [name for name in known if resolved.casefold().startswith(name.casefold() + " ")]
+            # Compare equal-length prefixes: casefold can change length ("ß" -> "ss") and misalign the rewrite.
+            folded = [name for name in known if resolved[:len(name) + 1].casefold() == name.casefold() + " "]
             if len(folded) == 1:
                 mentioned = folded[0]
                 resolved = mentioned + resolved[len(mentioned):]
