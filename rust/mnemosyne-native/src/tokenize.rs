@@ -64,20 +64,37 @@ pub fn for_each_token(text: &str, mut f: impl FnMut(&str)) {
     }
 }
 
+/// Emits the `_`-parts of an identifier with an ASCII letter, mirroring
+/// `mnemosyne.text._underscore_parts`: each stripped of "./:+-", non-empty.
+fn for_each_underscore_part(term: &str, f: &mut impl FnMut(&str)) {
+    if !term.contains('_') || !term.bytes().any(|b| b.is_ascii_lowercase()) {
+        return;
+    }
+    for part in term.split('_') {
+        let cleaned = part.trim_matches(|c| matches!(c, '.' | '/' | ':' | '+' | '-'));
+        if !cleaned.is_empty() {
+            f(cleaned);
+        }
+    }
+}
+
 /// Emits the sub-terms of `token`, mirroring `mnemosyne.text._sub_terms`:
 /// `-`-parts always, and `-`/`/`/`:`-parts when the token has '/' or ':' and an
 /// ASCII letter (paths, URLs, host:port), each stripped of "./:+-", non-empty
-/// and different from the token, in order.
+/// and different from the token, in order, each followed by its own `_`-parts;
+/// or the token's `_`-parts when it does not split.
 pub(crate) fn for_each_sub_term(token: &str, mut f: impl FnMut(&str)) {
     let split_all = (token.contains('/') || token.contains(':'))
         && token.bytes().any(|b| b.is_ascii_lowercase());
     if !split_all && !token.contains('-') {
+        for_each_underscore_part(token, &mut f);
         return;
     }
     for part in token.split(|c| c == '-' || (split_all && (c == '/' || c == ':'))) {
         let cleaned = part.trim_matches(|c| matches!(c, '.' | '/' | ':' | '+' | '-'));
         if !cleaned.is_empty() && cleaned != token {
             f(cleaned);
+            for_each_underscore_part(cleaned, &mut f);
         }
     }
 }

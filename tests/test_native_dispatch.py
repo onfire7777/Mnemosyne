@@ -211,9 +211,9 @@ def test_lexical_search_scores_all_candidates_in_one_bm25_batch(monkeypatch):
     calls: list[int] = []
     real = text_mod.bm25_lexical_scan
 
-    def counting(query, texts):
+    def counting(query, texts, **options):
         calls.append(len(texts))
-        return real(query, texts)
+        return real(query, texts, **options)
 
     monkeypatch.setattr(text_mod, "bm25_lexical_scan", counting)
     hits = engine.lexical_search("alpha beta item", 12, {"tenant_id": TENANT})

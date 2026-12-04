@@ -27,6 +27,14 @@ def source_entity_scope(source) -> dict:
     return {}
 
 
+def prior_user_evidence(rows, source, scope) -> list:
+    """The user's earlier same-scope turns, the only rows discourse focus reads."""
+    return [row for row in rows if row.get("cid") != source.cid
+            and row.get("user_id") == source.user_id and row.get("actor") == "user"
+            and row.get("branch", "main") == source.branch and source_entity_scope(row) == scope
+            and parse_dt(row.get("created_at")) is not None and parse_dt(row["created_at"]) < source.created_at]
+
+
 def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
     from mnemosyne.semantic_memory import SourceSpan
 
@@ -144,10 +152,7 @@ def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
         context["sensitivities"][alias] = max(context["sensitivities"][canonical], row.get("sensitivity", 0))
     context["roles"] = {role: sorted(names) for role, names in context["roles"].items()}
 
-    previous = [row for row in snapshot["evidence"] if row.get("cid") != source.cid
-                and row.get("user_id") == source.user_id and row.get("actor") == "user"
-                and row.get("branch", "main") == source.branch and source_entity_scope(row) == scope
-                and parse_dt(row.get("created_at")) is not None and parse_dt(row["created_at"]) < source.created_at]
+    previous = prior_user_evidence(snapshot["evidence"], source, scope)
     in_session = [row for row in previous if row.get("session_id") == source.session_id]
     # Cross-session bare references need an explicitly recorded project scope.
     focus_sources = in_session or (previous if scope else [])

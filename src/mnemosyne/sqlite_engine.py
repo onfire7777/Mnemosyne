@@ -107,6 +107,7 @@ from mnemosyne.engine import (
     LocalMemoryEngine,
     _candidate_context_key,
     _candidate_memo_enabled,
+    _check_knowledge_source_scan,
     _merge_relation_overlap_component,
     reality_monitoring_report,
     trimmed_calibration,
@@ -277,8 +278,8 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
     return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 # A query token is FTS5-safe when it is a bare word under the unicode61
-# tokenizer (which we configure with ``tokenchars '_'`` so ``_`` counts too).
-_FTS_SAFE_TOKEN = re.compile(r"[a-z0-9_]+")
+# tokenizer (``_`` included: unicode61 splits it like the app tokenizer's identifier parts).
+_FTS_SAFE_TOKEN = re.compile(r"_*[a-z0-9][a-z0-9_]*")  # an all-"_" token has no FTS term
 
 
 def fts_safe_query(tokens: list[str]) -> bool:
@@ -286,7 +287,7 @@ def fts_safe_query(tokens: list[str]) -> bool:
     :func:`mnemosyne.text.tokenize`).
 
     Rationale (tokenizer-mismatch): the ``evidence_fts`` index tokenizes with
-    unicode61 (``tokenchars '_'``), which splits on ``:+./-`` — characters the
+    unicode61, which splits on ``:+./-`` — characters the
     app-side tokenizer keeps INSIDE a token (URLs, ``v1.2.3``, ``data-only``).
     When a query token carries any of those characters the two tokenizers can
     disagree on the term boundary, so an FTS MATCH could MISS a row that
@@ -1154,6 +1155,18 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS evidence_anchor_version_idx ON evidence(anchor_version)"
             )
+            # Older stores kept '_' inside FTS tokens; identifier parts need the
+            # current tokenizer, so recreate the table and re-index it below.
+            fts_table = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'evidence_fts'"
+            ).fetchone()
+            retokenize = fts_table is not None and "tokenchars" in (fts_table[0] or "")
+            if retokenize:
+                conn.execute("DROP TABLE evidence_fts")
+                conn.execute(next(
+                    statement for statement in ENSURE_STATEMENTS
+                    if statement.strip().startswith("CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts")
+                ))
             # Migrate legacy evidence_fts triggers so metadata-only updates do not
             # re-index content and learning_tool_result/erased rows stay excluded.
             fts_triggers = {
@@ -1164,7 +1177,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ).fetchall()
             }
             if (
-                "learning_tool_result" not in fts_triggers.get("evidence_fts_ai", "")
+                retokenize
+                or "learning_tool_result" not in fts_triggers.get("evidence_fts_ai", "")
                 or "new.erased = 0" not in fts_triggers.get("evidence_fts_ai", "")
                 or "learning_tool_result" not in fts_triggers.get("evidence_fts_ad", "")
                 or "learning_tool_result" not in fts_triggers.get("evidence_fts_au", "")
@@ -2446,6 +2460,27 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         if len(rows) != current - after or len(rows) > 4096:
             return [("*", "*", "*")]
         return list(dict.fromkeys(tuple(row) for row in rows if row[1] in {branch, "*"}))
+
+    def prune_source_changes(self, tenant_id: str, keep: int = 4096, batch: int = 50_000) -> int:
+        """Drop change rows older than the newest ``keep`` revisions, in short
+        transactions. No reader looks further back: the scan oracles patch at
+        most 128 revisions and :meth:`mental_model_source_changes` 4096."""
+        pruned = 0
+        while True:
+            with self._lock:
+                conn = self._connect(tenant_id)
+                with conn:
+                    current, oldest = conn.execute(
+                        "SELECT (SELECT revision FROM memory_source_revisions WHERE tenant_id = ?), "
+                        "(SELECT MIN(revision) FROM memory_source_changes WHERE tenant_id = ?)",
+                        (tenant_id, tenant_id),
+                    ).fetchone()
+                    if current is None or oldest is None or oldest >= current - keep:
+                        return pruned
+                    pruned += conn.execute(
+                        "DELETE FROM memory_source_changes WHERE tenant_id = ? AND revision < ?",
+                        (tenant_id, min(oldest + batch, current - keep)),
+                    ).rowcount
 
     def mental_model_source_rows(self, tenant_id: str, changes: list[tuple[str, str, str]]) -> list[dict[str, Any]]:
         result = []
@@ -10070,6 +10105,17 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             return drop_lost_custody_observations(
                 self, tenant_id, branch, [_observation_from_row(r) for r in rows], status)
 
+    def observation_watermark(self, tenant_id: str, branch: str = "main") -> tuple[Any, ...]:
+        """Moves whenever an observation of the branch is added, changed or removed."""
+        with self._lock:
+            conn = self._connect(tenant_id)
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(version), 0), COALESCE(MAX(updated_at), '') "
+                "FROM observations WHERE tenant_id = ? AND branch = ?",
+                (tenant_id, branch),
+            ).fetchone()
+            return (id(conn), *row)
+
     def observation_reconcile(
         self,
         tenant_id: str,
@@ -10172,10 +10218,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     def knowledge_source_batch(self, tenant_id: str, branch: str = "main", *,
                                collection: str = "assertions", after: str = "",
-                               limit: int = 256, ids: list[str] | None = None) -> list[dict[str, Any]]:
+                               limit: int = 256, ids: list[str] | None = None,
+                               user_id: str | None = None, entity_bearing: bool = False,
+                               citing: str | None = None) -> list[dict[str, Any]]:
         """Bounded keyset scan; no whole-tenant export on a maintenance tick. Preferences are tenant-wide."""
-        if collection not in {"assertions", "evidence", "relations", "preferences"} or not 1 <= limit <= 4096:
-            raise ValueError("invalid knowledge source scan")
+        _check_knowledge_source_scan(collection, limit, entity_bearing, citing)
         key = "cid" if collection == "evidence" else "id"
         tenant_wide = collection == "preferences"
         where = ""
@@ -10185,6 +10232,18 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 return []
             where = f" AND {key} IN ({','.join('?' for _ in ids)})"
             args.extend(ids)
+        if user_id is not None:
+            where += " AND user_id = ?"
+            args.append(user_id)
+        if citing is not None:
+            where += " AND EXISTS (SELECT 1 FROM json_each(source_evidence_cids) WHERE value = ?)"
+            args.append(citing)
+        if entity_bearing:
+            # engine.entity_bearing_assertion; falsy JSON values mirror Python truthiness.
+            where += (" AND status IN ('active', 'superseded') AND json_valid(calibration)"
+                      " AND json_extract(calibration, '$.epistemic_class') = 'direct_user'"
+                      " AND (predicate = 'entity_alias' OR COALESCE("
+                      "json_extract(calibration, '$.entity_mentions'), '') NOT IN ('', '[]', '{}', 0))")
         args.append(limit)
         with self._lock:
             rows = self._connect(tenant_id).execute(

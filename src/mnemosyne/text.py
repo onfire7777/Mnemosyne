@@ -48,20 +48,35 @@ _ACCENT_RE = re.compile("(?<=[a-z])[\u0300-\u036f]+")  # Latin only: Cyrillic й
 _SUB_TERM_SPLIT_RE = re.compile(r"[-/:]")
 
 
-def _sub_terms(token: str) -> list[str]:
-    """Hyphen parts, plus '/' and ':' parts of tokens with a letter (paths, URLs, host:port).
+def _underscore_parts(term: str) -> list[str]:
+    """'_' parts of an identifier with a letter: ``api_port`` -> ``api``, ``port``."""
+    if "_" not in term or not any("a" <= c <= "z" for c in term):
+        return []
+    return [c for c in (part.strip("./:+-") for part in term.split("_")) if c]
 
-    Mirrored by Rust ``tokenize::for_each_term`` and ``passage_bm25::for_each_term_any``.
-    Letterless tokens ("10:30", "12/04/2026") and '.' ("v1.2.3", "main.py") never split.
-    Stored hashing vectors of path/URL rows drift until re-embedded; lexical/BM25 still reach them.
+
+def _sub_terms(token: str) -> list[str]:
+    """Hyphen parts, plus '/' and ':' parts of tokens with a letter (paths, URLs, host:port),
+    each followed by its own '_' parts (identifiers), or the token's '_' parts when unsplit.
+
+    Mirrored by Rust ``tokenize::for_each_sub_term``. Letterless tokens ("10:30",
+    "12/04/2026", "10_000") and '.' ("v1.2.3", "main.py") never split; neither do camelCase
+    humps, which the FTS5 and tsvector candidate indexes cannot split (they must stay a
+    superset of the rows BM25 scores). Stored hashing vectors of path/URL/identifier rows
+    drift until re-embedded; lexical/BM25 still reach them.
     """
     if ("/" in token or ":" in token) and any("a" <= c <= "z" for c in token):
         parts = _SUB_TERM_SPLIT_RE.split(token)
     elif "-" in token:
         parts = token.split("-")
     else:
-        return []
-    return [c for c in (part.strip("./:+-") for part in parts) if c and c != token]
+        return _underscore_parts(token)
+    terms: list[str] = []
+    for c in (part.strip("./:+-") for part in parts):
+        if c and c != token:
+            terms.append(c)
+            terms.extend(_underscore_parts(c))
+    return terms
 
 
 def _tokenize_pure(text: str) -> list[str]:

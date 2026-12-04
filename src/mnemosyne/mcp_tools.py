@@ -4599,9 +4599,9 @@ class MemoryTools:
             _finite_vector,
             _hybrid_layer_scores,
             _layer_dense_floor,
+            cached_active_observations,
             _query_embedding_if_semantic,
             _query_substantive_terms,
-            _stored_item_embedding,
         )
         from mnemosyne.retrieval import projection_sources_readable
 
@@ -4618,48 +4618,41 @@ class MemoryTools:
             return q_vec_cache
 
         observations_out: list[dict[str, Any]] = []
-        raw_obs: list[Any] = []
-        for method_name in ("list_observations", "observation_list"):
-            fn = getattr(engine, method_name, None)
-            if callable(fn):
-                try:
-                    raw_obs = list(
-                        fn(
-                            read_ctx.tenant_id,
-                            branch=read_ctx.branch,
-                            user_id=read_ctx.user_id,
-                            status="active",
-                        )
-                    )
+        prepared = cached_active_observations(
+            engine, read_ctx.tenant_id, read_ctx.branch, read_ctx.user_id, filt
+        )
+        if prepared:
+            obs_vecs = [vec for _, _, vec in prepared]
+            q_vec = _q_vec() if any(v is not None for v in obs_vecs) else None
+            scores = _hybrid_layer_scores(
+                query,
+                [text for _, text, _ in prepared],
+                obs_vecs,
+                q_terms=q_terms,
+                mission_terms=set(),
+                query_vec=q_vec,
+            )
+            ranked_obs = []
+            obs_floor = _layer_dense_floor(obs_vecs, scores, q_vec)
+            for (obs_dict, _, _), (overlap, bm25, dense_cos, hybrid_sc) in zip(
+                prepared, scores, strict=True
+            ):
+                # Same rule as knowledge pages: one shared word of a multi-term query is not enough.
+                if q_terms and dense_cos < obs_floor and overlap < min(2, len(q_terms)):
+                    continue
+                standing = float(obs_dict.get("standing", 0.51) or 0.51)
+                ranked_obs.append((-hybrid_sc, -standing, obs_dict, dense_cos))
+            ranked_obs.sort(key=lambda item: (item[0], item[1]))
+            get_live = getattr(engine, "observation_get", None)
+            for _, _, obs_dict, dense_cos in ranked_obs:
+                if len(observations_out) >= limit:
                     break
-                except TypeError:
-                    try:
-                        raw_obs = list(fn(read_ctx.tenant_id, branch=read_ctx.branch))
-                        break
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-        if raw_obs:
-            cand_obs: list[dict[str, Any]] = []
-            obs_texts: list[str] = []
-            obs_vecs: list[list[float] | None] = []
-            for item in raw_obs:
-                obs_dict = (
-                    item.to_dict()
-                    if hasattr(item, "to_dict")
-                    else (dict(item) if isinstance(item, dict) else None)
-                )
-                if not isinstance(obs_dict, dict):
-                    continue
-                if obs_dict.get("status", "active") != "active":
-                    continue
-                if (
-                    read_ctx.user_id
-                    and obs_dict.get("user_id")
-                    and obs_dict.get("user_id") != read_ctx.user_id
-                ):
-                    continue
+                obs_id = str(obs_dict.get("observation_id") or obs_dict.get("id") or "")
+                # Custody is checked per prompt, only on the rows that would be served.
+                if callable(get_live):
+                    live = get_live(read_ctx.tenant_id, obs_id, branch=read_ctx.branch)
+                    if live is None or live.status != "active":
+                        continue
                 cids = list(dict.fromkeys(obs_dict.get("source_evidence_cids") or []))
                 if not cids or not projection_sources_readable(
                     engine,
@@ -4670,66 +4663,29 @@ class MemoryTools:
                     policy=engine.policy,
                 ):
                     continue
-                obs_id = str(obs_dict.get("observation_id") or obs_dict.get("id") or "")
-                cand_obs.append(obs_dict)
-                obs_texts.append(
-                    f"{obs_dict.get('subject', '')} {obs_dict.get('topic', '')} {obs_dict.get('content', '')}"
-                )
-                obs_vecs.append(
-                    _stored_item_embedding(
-                        engine,
-                        read_ctx.tenant_id,
-                        read_ctx.branch,
-                        "observation",
-                        obs_id,
-                        obs_dict,
-                        filt=filt,
-                    )
-                )
-            if cand_obs:
-                q_vec = _q_vec() if any(v is not None for v in obs_vecs) else None
-                scores = _hybrid_layer_scores(
-                    query,
-                    obs_texts,
-                    obs_vecs,
-                    q_terms=q_terms,
-                    mission_terms=set(),
-                    query_vec=q_vec,
-                )
-                ranked_obs = []
-                obs_floor = _layer_dense_floor(obs_vecs, scores, q_vec)
-                for obs_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
-                    cand_obs, scores, strict=True
-                ):
-                    # Same rule as knowledge pages: one shared word of a multi-term query is not enough.
-                    if q_terms and dense_cos < obs_floor and overlap < min(2, len(q_terms)):
-                        continue
-                    row = {
-                        "id": str(obs_dict.get("observation_id") or obs_dict.get("id") or ""),
-                        "observation_id": str(obs_dict.get("observation_id") or obs_dict.get("id") or ""),
-                        "kind": "observation",
-                        "subject": obs_dict.get("subject", ""),
-                        "topic": obs_dict.get("topic", ""),
-                        "content": obs_dict.get("content", ""),
-                        "text": obs_dict.get("content", ""),
-                        "standing": float(obs_dict.get("standing", 0.51) or 0.51),
-                        "salience": float(obs_dict.get("salience", 0.5) or 0.5),
-                        "version": int(obs_dict.get("version", 1) or 1),
-                        "status": "active",
-                        "branch": read_ctx.branch,
-                        "source_evidence_cids": list(obs_dict.get("source_evidence_cids") or []),
-                        "source_cids": list(obs_dict.get("source_evidence_cids") or []),
-                        "independent_source_count": int(obs_dict.get("independent_source_count", 1) or 1),
-                        "created_at": obs_dict.get("created_at"),
-                        "metadata": (
-                            {"dense_score": min(1.0, dense_cos), "rerank_is_neural": False}
-                            if dense_cos >= obs_floor
-                            else {}
-                        ),
-                    }
-                    ranked_obs.append((-hybrid_sc, -row["standing"], row))
-                ranked_obs.sort(key=lambda item: (item[0], item[1]))
-                observations_out = [item[2] for item in ranked_obs[:limit]]
+                observations_out.append({
+                    "id": obs_id,
+                    "observation_id": obs_id,
+                    "kind": "observation",
+                    "subject": obs_dict.get("subject", ""),
+                    "topic": obs_dict.get("topic", ""),
+                    "content": obs_dict.get("content", ""),
+                    "text": obs_dict.get("content", ""),
+                    "standing": float(obs_dict.get("standing", 0.51) or 0.51),
+                    "salience": float(obs_dict.get("salience", 0.5) or 0.5),
+                    "version": int(obs_dict.get("version", 1) or 1),
+                    "status": "active",
+                    "branch": read_ctx.branch,
+                    "source_evidence_cids": list(obs_dict.get("source_evidence_cids") or []),
+                    "source_cids": list(obs_dict.get("source_evidence_cids") or []),
+                    "independent_source_count": int(obs_dict.get("independent_source_count", 1) or 1),
+                    "created_at": obs_dict.get("created_at"),
+                    "metadata": (
+                        {"dense_score": min(1.0, dense_cos), "rerank_is_neural": False}
+                        if dense_cos >= obs_floor
+                        else {}
+                    ),
+                })
 
         models_out: list[dict[str, Any]] = []
         if read_ctx.user_id and not read_ctx.break_glass:

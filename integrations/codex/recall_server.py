@@ -20,6 +20,7 @@ import json
 import os
 import socketserver
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -202,6 +203,13 @@ def recall(facade, tool, arguments, session_id, agent):
         return invoke(facade, tool, dict(arguments), session_id, agent), 'provider'
     except PermissionError:
         raise
+    except sqlite3.OperationalError as error:
+        from mnemosyne.sqlite_engine import _is_busy_error
+
+        if _is_busy_error(error):
+            raise  # local recall would wait on the same write lock again
+        print(f'provider recall failed ({type(error).__name__}); answering by local recall', file=sys.stderr, flush=True)
+        return local_invoke(facade, tool, dict(arguments), session_id, agent), 'local'
     except Exception as error:  # the type only: messages can carry private query text
         print(f'provider recall failed ({type(error).__name__}); answering by local recall', file=sys.stderr, flush=True)
         return local_invoke(facade, tool, dict(arguments), session_id, agent), 'local'
@@ -414,6 +422,9 @@ def main():
         else:
             embed_hedge = 1.4
         embedder = scoped.provider = HedgedEmbedder(scoped.provider, embed_hedge, embed_timeout)
+        from mnemosyne.experience.integration import configure_learning
+        # Reply before the learning receipt is written; shutdown flushes it.
+        configure_learning(facade.engine, defer_receipt_writes=True)
         # Warm the fast retrieval, learning, and knowledge-page caches before accepting
         # requests. `search` records no learning receipt.
         try:
@@ -475,6 +486,11 @@ def main():
                     facade.engine.flush_access_tracking()
                 except Exception:
                     pass
+            try:
+                from mnemosyne.experience.writer import flush_deferred_writes
+                flush_deferred_writes(facade.engine)
+            except Exception:
+                pass
             server.server_close()
             SOCKET.unlink(missing_ok=True)
 

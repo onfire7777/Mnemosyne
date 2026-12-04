@@ -528,7 +528,11 @@ class LearningRuntime:
         delivery_envelope: dict | None = None,
         exclude_recent_session_turns: int = 0,
         in_context: list[str] | None = None,
+        defer_writes: bool | None = None,
     ) -> dict:
+        """``defer_writes`` (default: the engine's ``defer_receipt_writes``
+        learning configuration, set only by the warm recall server) returns
+        before the receipt is written; see :meth:`flush_pending_writes`."""
         tools = available_tools or []
         task = classify(query, tools, task_type)
         if risk_level not in {None, "low", "normal", "high"}:
@@ -1445,7 +1449,31 @@ class LearningRuntime:
                 result["in_context"] = sorted(held)
             return result
 
+        if defer_writes is None:
+            defer_writes = bool(getattr(self.engine, "_learning_configuration", {}).get("defer_receipt_writes"))
+        if defer_writes and not probation:
+            # The receipt insert is capture's only write, and no trial allocation
+            # depends on the transaction: reply now, write on the background writer.
+            current = self.writer.read(tenant_id)
+            result = capture(current)
+            receipt = copy.deepcopy(dict.get(current["receipts"], result["receipt_id"]))
+
+            def write_receipt(cur):
+                # A forget that committed after capture has already scrubbed receipts
+                # citing its source: never write one that would bring it back.
+                if all(self.engine.get_evidence(tenant_id, cid) is not None
+                       for cid in receipt["source_cids"]):
+                    cur["receipts"][receipt["id"]] = receipt
+
+            self.writer.apply_deferred(tenant_id, "capture", write_receipt)
+            return copy.deepcopy(result)
         return self.writer.apply(tenant_id, "capture", capture)
+
+    def flush_pending_writes(self, timeout: float = 5.0) -> None:
+        """Block until receipts deferred by ``prepare_context`` are written."""
+        from .writer import flush_deferred_writes
+
+        flush_deferred_writes(self.engine, timeout)
 
     def _is_superseded_source(self, tenant_id: str, cid: str, branch: str = "main") -> bool:
         """Return True if any superseded assertion (with valid_to) cites ``cid``."""

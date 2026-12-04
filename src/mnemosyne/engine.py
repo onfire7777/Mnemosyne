@@ -944,6 +944,20 @@ def _merge_relation_overlap_component(
     )
 
 
+def entity_bearing_assertion(predicate: str, status: str, calibration: Mapping[str, Any]) -> bool:
+    """A live or superseded direct-user row that names an entity: the only rows
+    ``build_entity_context`` can use. The SQL engines express the same test."""
+    return (status in {"active", "superseded"}
+            and calibration.get("epistemic_class") == "direct_user"
+            and (predicate == "entity_alias" or bool(calibration.get("entity_mentions"))))
+
+
+def _check_knowledge_source_scan(collection: str, limit: int, entity_bearing: bool, citing: str | None) -> None:
+    if (collection not in {"assertions", "evidence", "relations", "preferences"} or not 1 <= limit <= 4096
+            or (collection != "assertions" and (entity_bearing or citing is not None))):
+        raise ValueError("invalid knowledge source scan")
+
+
 @runtime_checkable
 class MemoryEngine(Protocol):
     """Promoted runtime engine contract shared by every backend.
@@ -1338,6 +1352,7 @@ class MemoryEngine(Protocol):
         subject: str | None = None,
         topic: str | None = None,
         status: str | None = None,
+        limit: int = 100,
     ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -1540,6 +1555,9 @@ class MemoryEngine(Protocol):
         after: str = "",
         limit: int = 256,
         ids: list[str] | None = None,
+        user_id: str | None = None,
+        entity_bearing: bool = False,
+        citing: str | None = None,
     ) -> list[dict[str, Any]]:
         raise NotImplementedError
 
@@ -1918,6 +1936,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self._store_version = 0
         self._source_change_revision = 0
         self._source_change_events: list[tuple[int, str, str, str, str]] = []
+        # BM25 doc stats keyed by index text (a pure function of it): no global
+        # LRU cliff. Erasure drops it; other writes bound its stale keys.
+        self._bm25_stats_cache: dict[str, tuple[dict[str, int], int]] = {}
+        self._bm25_stats_stale = 0
         self._source_change_epoch = evidence_epoch()
         self._retrieval_result_cache_nonce = secrets.token_hex(16)
         # Entries carry the earliest future source or access-policy expiry:
@@ -2064,6 +2086,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     def _record_source_change(self, change: tuple[str, str, str, str] | bool) -> None:
         self._source_change_revision += 1
+        # shortcut: every change counts as one stale BM25 text, so the dict is rebuilt
+        # once per max(1024, size/8) writes; count real text removals if that shows up.
+        self._bm25_stats_stale += 1
+        if self._bm25_stats_stale > max(1024, len(self._bm25_stats_cache) // 8):
+            self._bm25_stats_cache, self._bm25_stats_stale = {}, 0
         if change is True:
             # Unknown/bulk writes and erasures invalidate every cached raw row.
             # Discard identifiers from old events on this reset as well.
@@ -3916,6 +3943,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             items.sort(key=lambda item: item.created_at, reverse=True)
             return drop_lost_custody_observations(self, tenant_id, branch, items[:limit], status)
 
+    def observation_watermark(self, tenant_id: str, branch: str = "main") -> tuple[Any, ...]:
+        """Moves whenever an observation changes: every mutator persists, bumping the version."""
+        with self._lock:
+            return (id(self), self._store_version)
+
     def observation_reconcile(
         self,
         tenant_id: str,
@@ -4019,16 +4051,24 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     def knowledge_source_batch(self, tenant_id: str, branch: str = "main", *,
                                collection: str = "assertions", after: str = "",
-                               limit: int = 256, ids: list[str] | None = None) -> list[dict[str, Any]]:
-        """Bounded ordered source rows for automatic knowledge maintenance (preferences are tenant-wide)."""
-        if collection not in {"assertions", "evidence", "relations", "preferences"} or not 1 <= limit <= 4096:
-            raise ValueError("invalid knowledge source scan")
+                               limit: int = 256, ids: list[str] | None = None,
+                               user_id: str | None = None, entity_bearing: bool = False,
+                               citing: str | None = None) -> list[dict[str, Any]]:
+        """Bounded ordered source rows for automatic knowledge maintenance (preferences are tenant-wide).
+
+        ``user_id``, ``entity_bearing`` (see :func:`entity_bearing_assertion`) and
+        ``citing`` (any status) narrow assertion scans without changing row shape."""
+        _check_knowledge_source_scan(collection, limit, entity_bearing, citing)
         with self._lock:
             rows = ([p for p in self.preferences.values() if p.tenant_id == tenant_id] if collection == "preferences"
                     else getattr(self, collection).in_branch(tenant_id, branch).values())
             key = "cid" if collection == "evidence" else "id"
             selected = [r for r in rows if (getattr(r, key) or "") > after
-                        and (ids is None or getattr(r, key) in ids)]
+                        and (ids is None or getattr(r, key) in ids)
+                        and (user_id is None or r.user_id == user_id)
+                        and (citing is None or citing in r.source_evidence_cids)
+                        and (not entity_bearing or entity_bearing_assertion(
+                            r.predicate, r.status, r.calibration))]
             return [r.to_dict() for r in sorted(selected, key=lambda r: getattr(r, key))[:limit]]
 
     def knowledge_page_create(
@@ -6233,7 +6273,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         templates = self._candidate_templates(filt)
         finish = getattr(templates, "finish", None)
         scores = text_kernels.bm25_lexical_scan(
-            query, [lexical_index_text_for_hit(template) for template in templates]
+            query, [lexical_index_text_for_hit(template) for template in templates],
+            stats_cache=self._bm25_stats_cache,
         )
         for template, score in zip(templates, scores, strict=True):
             if score > 0:
@@ -7691,6 +7732,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         "min_corroboration_for_delete": minimum,
                         "blocking_assertions": blocking,
                     }
+            self._bm25_stats_cache = {}  # erased text must not linger as a cache key
             if mode is ErasureMode.HARD_DELETE_LEGAL:
                 self.evidence.pop(key, None)
                 self._temporal_anchors_cache().pop(key, None)

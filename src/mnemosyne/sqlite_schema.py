@@ -548,12 +548,12 @@ ENSURE_STATEMENTS: list[str] = [
     """,
     # evidence_fts (Task 4) — FTS5 candidate-recall index over evidence.content.
     #
-    # The unicode61 tokenizer is configured with ``tokenchars '_'`` so an
-    # underscore is a token character on BOTH sides (matching mnemosyne.text's
-    # tokenizer, whose TOKEN_RE keeps ``_``). That makes the ``[a-z0-9_]+``
-    # ``fts_safe_query`` predicate sound: for a query whose every token is
-    # unicode61-safe, the FTS MATCH candidate set is a SUPERSET of the rows
-    # ``lexical_score`` would score > 0, so the app-side rescore (which is the
+    # The unicode61 tokenizer splits on ``_`` as mnemosyne.text's tokenizer
+    # does for identifier parts (``api_port`` also yields ``api`` and ``port``;
+    # a quoted ``"api_port"`` MATCH is the phrase ``api port``). That makes the
+    # ``[a-z0-9_]+`` ``fts_safe_query`` predicate sound: for a query whose every
+    # token is unicode61-safe, the FTS MATCH candidate set is a SUPERSET of the
+    # rows ``lexical_score`` would score > 0, so the app-side rescore (which is the
     # ONLY ranking authority — FTS5 never ranks) reproduces LocalMemoryEngine's
     # full-scan result exactly. Tokens carrying ``:+./-`` are unsafe (unicode61
     # would split them differently) → the engine full-scans instead of
@@ -566,7 +566,7 @@ ENSURE_STATEMENTS: list[str] = [
         tenant_id UNINDEXED,
         branch UNINDEXED,
         content,
-        tokenize = "unicode61 tokenchars '_'"
+        tokenize = "unicode61"
     )
     """,
     # Keep evidence_fts in lockstep with non-operational evidence rows (standard

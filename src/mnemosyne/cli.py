@@ -20480,7 +20480,7 @@ def compact_local_store(
                         tenant_id UNINDEXED,
                         branch UNINDEXED,
                         content,
-                        tokenize = "unicode61 tokenchars '_'"
+                        tokenize = "unicode61"
                     )
                     """
                 )

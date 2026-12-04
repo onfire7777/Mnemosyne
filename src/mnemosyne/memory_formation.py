@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 from uuid import NAMESPACE_URL, uuid5
@@ -19,6 +20,7 @@ from mnemosyne.retrieval import projection_sources_readable
 from mnemosyne.security import is_write_tainted
 from mnemosyne.semantic_memory import build_semantic_projection, semantic_metadata, source_spans, is_owned_entity_clause
 from mnemosyne.commitment_memory import commitment_changes, project_commitment_memory
+from mnemosyne.entity_context import prior_user_evidence, source_entity_scope
 
 
 _USER_SOURCE_TYPES = {"chat", "learning_turn", "correction", "conversation", "message", "note", "user"}
@@ -277,13 +279,27 @@ def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> 
     return [clause for clause in clauses if owned(clause)]
 
 
-def _scoped_assertions(engine, tenant_id: str, branch: str) -> list[dict]:
-    """Read branch assertions via keyset scan without exporting raw evidence."""
+def _accepts_keywords(fn, names) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return all(name in params for name in names) or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
+def _scoped_assertions(engine, tenant_id: str, branch: str, **filters) -> list[dict]:
+    """Read branch assertions via keyset scan without exporting raw evidence.
+
+    ``filters`` (knowledge_source_batch's ``user_id``/``entity_bearing``/``citing``)
+    only narrow the read: an engine without them returns every row, and callers
+    re-check each row themselves."""
     batch_fn = getattr(engine, "knowledge_source_batch", None)
     if callable(batch_fn):
+        if not _accepts_keywords(batch_fn, filters):
+            filters = {}
         rows, after = [], ""
         while True:
-            chunk = batch_fn(tenant_id, branch, collection="assertions", after=after, limit=4096)
+            chunk = batch_fn(tenant_id, branch, collection="assertions", after=after, limit=4096, **filters)
             rows.extend(chunk)
             if len(chunk) < 4096:
                 return rows
@@ -320,6 +336,17 @@ def _scoped_relation_ids(engine, tenant_id: str, branch: str) -> set[str]:
 
 
 def _scoped_user_evidence(engine, source, branch: str) -> list[dict]:
+    """Read the user's turns for entity-context focus: this session's, and every
+    session's only when a scoped source has no prior same-scope turn in its own
+    (``build_entity_context`` reads ``in_session or (previous if scope else [])``)."""
+    rows = _user_evidence_rows(engine, source, branch, session_only=True)
+    scope = source_entity_scope(source)
+    if scope and not prior_user_evidence(rows, source, scope):
+        rows = _user_evidence_rows(engine, source, branch, session_only=False)
+    return rows
+
+
+def _user_evidence_rows(engine, source, branch: str, *, session_only: bool) -> list[dict]:
     """Read only user-actor evidence rows for entity-context focus without exporting tool logs."""
     if hasattr(engine, "_connect") and hasattr(engine, "_lock"):
         try:
@@ -327,8 +354,9 @@ def _scoped_user_evidence(engine, source, branch: str) -> list[dict]:
                 conn = engine._connect(source.tenant_id)
                 rows = conn.execute(
                     "SELECT cid, user_id, actor, branch, metadata, created_at, session_id, content "
-                    "FROM evidence WHERE tenant_id = ? AND branch = ? AND user_id = ? AND actor = 'user'",
-                    (source.tenant_id, branch, source.user_id),
+                    "FROM evidence WHERE tenant_id = ? AND branch = ? AND user_id = ? AND actor = 'user'"
+                    + (" AND session_id IS ?" if session_only else ""),
+                    (source.tenant_id, branch, source.user_id) + ((source.session_id,) if session_only else ()),
                 ).fetchall()
             result = []
             for row in rows:
@@ -362,14 +390,18 @@ def _scoped_user_evidence(engine, source, branch: str) -> list[dict]:
             and getattr(item, "branch", "main") == branch
             and getattr(item, "user_id", None) == source.user_id
             and getattr(item, "actor", None) == "user"
+            and (not session_only or getattr(item, "session_id", None) == source.session_id)
         ]
     scoped = getattr(engine, "scoped_user_evidence", None)
     if callable(scoped):
+        if session_only and _accepts_keywords(scoped, ["session_only", "session_id"]):
+            return scoped(source.tenant_id, branch, source.user_id, session_only=True, session_id=source.session_id)
         return scoped(source.tenant_id, branch, source.user_id)
     return [
         row
         for row in engine.export_tenant(source.tenant_id).get("evidence", [])
         if row.get("branch", "main") == branch and row.get("user_id") == source.user_id and row.get("actor") == "user"
+        and (not session_only or row.get("session_id") == source.session_id)
     ]
 
 
@@ -380,7 +412,8 @@ def restated_segment_id(engine, evidence, branch: str = "main") -> str | None:
     deduplicate the third statement onto the first row and leave Berlin current.
     """
     base = segment = evidence.document_segment_id
-    seen, rows = set(), None
+    seen = set()
+    citing = getattr(engine, "assertions_citing", None)
     while base is not None:
         cid = evidence_cid(
             evidence.content, tenant_id=evidence.tenant_id, user_id=evidence.user_id,
@@ -390,8 +423,8 @@ def restated_segment_id(engine, evidence, branch: str = "main") -> str | None:
         if cid in seen or engine.get_evidence(evidence.tenant_id, cid, branch) is None:
             break
         seen.add(cid)
-        if rows is None:
-            rows = _scoped_assertions(engine, evidence.tenant_id, branch)
+        rows = ([row.to_dict() for row in citing(evidence.tenant_id, [cid], branch)] if callable(citing)
+                else _scoped_assertions(engine, evidence.tenant_id, branch))
         # superseded_by with valid_to means a newer value replaced it; trust-rejected and commitment rows lack one.
         replaced = sorted(row["superseded_by"] for row in rows if row.get("branch", "main") == branch
                           and cid in row.get("source_evidence_cids", []) and row["status"] == "superseded"
@@ -506,10 +539,10 @@ def project_direct_user_memory(
         result["reason"] = "no_supported_direct_claim"
         return result
     notes = _owner_note_forms(source, all_clauses)
-    retained_assertions = _scoped_assertions(engine, tenant_id, branch)
-    retained_relations = _scoped_relation_ids(engine, tenant_id, branch)
+    # Only rows build_entity_context can use; idempotence rows and relation ids load when first needed.
+    retained_assertions = retained_relations = None
     snapshot = {
-        "assertions": retained_assertions,
+        "assertions": _scoped_assertions(engine, tenant_id, branch, user_id=source.user_id, entity_bearing=True),
         "evidence": _scoped_user_evidence(engine, source, branch),
     }
     batches = []
@@ -594,11 +627,14 @@ def project_direct_user_memory(
                      and rel.predicate == fact.predicate and rel.target == fact.object]
         batches.append((fact.calibration["source_quote"], ExtractedFacts([fact], relations)))
     id_pairs: dict[str, tuple | None] = {}  # assertion id -> (subject, object), None when not known without a read
+    def assertion_id(fact) -> str:
+        identity = ["direct-user-assertion", tenant_id, source.user_id, branch, cid,
+                    fact.subject, fact.predicate, fact.object, fact.scope]
+        return str(uuid5(NAMESPACE_URL, json.dumps(identity, sort_keys=True)))
+
     for clause, facts in batches:
         for fact in facts.assertions:
-            identity = ["direct-user-assertion", tenant_id, source.user_id, branch, cid,
-                        fact.subject, fact.predicate, fact.object, fact.scope]
-            fact.id = str(uuid5(NAMESPACE_URL, json.dumps(identity, sort_keys=True)))
+            fact.id = assertion_id(fact)
             span = source_spans(source, [clause])[0]
             metadata = semantic_metadata(source, span)
             metadata.update(fact.calibration)
@@ -611,6 +647,14 @@ def project_direct_user_memory(
                 }
             fact.calibration = metadata
             fact.calibration["projection_version"] = 3
+            if retained_assertions is None:
+                # Any status: a retired or branch-copied row citing this source still counts as retained.
+                retained_assertions = {row["id"]: row for row in _scoped_assertions(
+                    engine, tenant_id, branch, citing=cid)}
+                retained_assertions.update((row["id"], row) for row in _scoped_assertions(
+                    engine, tenant_id, branch, ids=[assertion_id(item) for _, batch in batches
+                                                    for item in batch.assertions]))
+                retained_assertions = list(retained_assertions.values())
             retained = next((row for row in retained_assertions if row["id"] == fact.id or (
                 cid in row.get("source_evidence_cids", []) and row.get("user_id") == source.user_id
                 and row["subject"] == fact.subject and row["predicate"] == fact.predicate
@@ -655,6 +699,8 @@ def project_direct_user_memory(
                         relation.source, relation.predicate, relation.target]
             relation.id = str(uuid5(NAMESPACE_URL, json.dumps(identity)))
             identifier = relation.id
+            if retained_relations is None:
+                retained_relations = _scoped_relation_ids(engine, tenant_id, branch)
             if identifier not in retained_relations:
                 engine.add_relation(relation, branch=branch)
                 result["created_count"] += 1

@@ -495,7 +495,9 @@ class LearningStore:
         return snapshot
 
     @contextmanager
-    def transaction(self, tenant: str):
+    def transaction(self, tenant: str, *, nowait: bool = False):
+        """``nowait`` (SQLite only) raises the busy error at once instead of
+        holding the engine lock while another process holds the write lock."""
         with self.lock:
             if self.backend == "local":
                 if not hasattr(self.engine, "_learning_data"):
@@ -513,7 +515,15 @@ class LearningStore:
                         raise RuntimeError(
                             "learning cannot join an unmanaged transaction"
                         )
-                    if not nested:
+                    if not nested and nowait:
+                        from mnemosyne.sqlite_schema import BUSY_TIMEOUT_MS
+
+                        conn.execute("PRAGMA busy_timeout=0")
+                        try:
+                            conn.execute("BEGIN IMMEDIATE")
+                        finally:
+                            conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+                    elif not nested:
                         conn.execute("BEGIN IMMEDIATE")
                     pending_snapshot = None
                     try:
