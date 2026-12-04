@@ -57,6 +57,9 @@ def test_prompt_injects_headed_compiled_digest_without_ids(tmp_path, monkeypatch
         result = _context(query)
         hook, _ = _hook(tmp_path, monkeypatch, [result])
         output = hook.on_prompt({"prompt": query}, "claude-s")
+        if output is None:  # nothing admitted for this prompt: the hook injects nothing
+            assert not CodexAdapter._context_text(result)
+            continue
         text = output["hookSpecificOutput"]["additionalContext"]
         assert text.startswith(hook.HEADER)
         assert not re.search(r"\b[0-9a-f]{64}\b", text)

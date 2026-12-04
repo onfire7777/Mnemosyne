@@ -1485,8 +1485,8 @@ class LearningRuntime:
                             if actor == "user"
                             else "self_generated",
                             **({"memory_role": "host_generated"} if host_generated
-                               else {"memory_role": "conversational_request"} if is_conv_request
-                               else {"memory_role": "phatic"} if is_low_information_turn(text) else {}),
+                               else {"memory_role": "phatic"} if is_low_information_turn(text)
+                               else {"memory_role": "conversational_request"} if is_conv_request else {}),
                             **({"workspace": turn_workspace} if turn_workspace else {}),
                             **({"source_timezone": self.engine._learning_configuration["source_timezone"]}
                                if getattr(self.engine, "_learning_configuration", {}).get("source_timezone") else {}),

@@ -77,8 +77,10 @@ def test_agent_hosts_read_lean_by_default_and_lean_false_restores_explain(tmp_pa
             full = _rpc(server, name, {**ask, "lean": False})
             assert "explain" not in bare and "explain" in full
             assert [h["id"] for h in bare["hits"]] == [h["id"] for h in full["hits"]]
-            for key in ("abstained", "confidence", "uncertainty_note", "token_budget", "used_tokens"):
+            for key in ("abstained", "uncertainty_note", "token_budget", "used_tokens"):
                 assert bare[key] == full[key]
+            # Activation recency reads the wall clock, so two calls differ in the last digits.
+            assert bare["confidence"] == pytest.approx(full["confidence"], abs=1e-6)
             assert len(json.dumps(bare)) * 3 <= len(json.dumps(full))
         # The library method keeps its full answer.
         assert "explain" in server.tools.search(**ask)
