@@ -220,3 +220,32 @@ def test_forget_and_residue_remove_passage_bm25_sidecars(kind, tmp_path) -> None
     assert residue_cleanup(tools.engine)["counts"]["passage_sidecars"] == 1
     assert residue_cleanup(tools.engine, apply=True)["after"]["passage_sidecars"] == 0
     assert not sidecars[0].exists()
+
+
+def test_codex_host_state_drops_observed_prompt_text(tmp_path) -> None:
+    from tests.test_codex_lifecycle import LocalHost
+
+    host = LocalHost(tmp_path)
+    prompt = f"Also note the door pin is {CANARY} too."
+    host.event("UserPromptSubmit", turn_id="t1", prompt=prompt)
+    host.event("Stop", last_assistant_message="noted")
+    states = list((tmp_path / "state").glob("session-*.json"))
+    state = json.loads(states[0].read_text())
+    assert "t1" in state["observed_turns"]
+    assert not any(CANARY in path.read_text() for path in states)
+
+    # The same turn resubmitted is recognised by digest: no second prepare.
+    receipts = host.runtime.writer.read("t")["receipts"]
+    assert host.event("UserPromptSubmit", turn_id="t1", prompt=prompt) == {}
+    assert host.runtime.writer.read("t")["receipts"] == receipts
+    assert json.loads(states[0].read_text())["receipt_id"] == state["receipt_id"]
+
+    # A late tool event for the observed turn still reaches native reconciliation.
+    host.event("PostToolUse", turn_id="t1", tool_name="Bash", tool_input={"command": "ls"},
+               tool_response="ok", tool_use_id="late-1")
+    after = json.loads(states[0].read_text())
+    assert "t1" in after["late_tool_events"]
+
+    # Without a turn id the same text after observation is a new turn.
+    host.event("UserPromptSubmit", prompt=prompt)
+    assert json.loads(states[0].read_text())["turn_id"] != "t1"
