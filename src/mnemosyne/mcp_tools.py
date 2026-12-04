@@ -1333,7 +1333,8 @@ class MemoryTools:
             content=content,
             metadata=metadata or {},
             trust_tier=trust_tier,
-            access_policy={"tenant": tenant_id},
+            # Whoever wrote it, a capture is the user's memory: readable as that user, not tenant-wide.
+            access_policy={"tenant": tenant_id, **({"allow_principals": [user_id]} if user_id else {})},
         )
         cid, created, idempotent, formation = self._capture_evidence(
             evidence, branch, session_id, session_identity
@@ -5999,6 +6000,7 @@ class MemoryTools:
             branch=branch,
             proof_quotes=quotes,
             source_evidence_cids=list(source_evidence_cids or []),
+            access_policy={"tenant": tenant_id, "allow_principals": [user_id]},
         )
         if observation_id:
             existing = self.engine.observation_get(tenant_id, observation_id, branch=branch, validate_custody=False)
@@ -6077,6 +6079,7 @@ class MemoryTools:
             branch=branch,
             proof_quotes=quotes,
             source_evidence_cids=list(source_evidence_cids or []),
+            access_policy={"tenant": tenant_id, "allow_principals": [user_id]},
         )
         reconciled, is_contradiction = self.engine.observation_reconcile(tenant_id, branch=branch, observation=obs)
         return {

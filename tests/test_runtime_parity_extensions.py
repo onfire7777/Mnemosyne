@@ -950,8 +950,8 @@ def test_ingestion_pipeline_externalizes_multimodal_bytes_and_quarantines_bad_pr
     assert "quarantined" in evidence.capability_tags
     assert "data-only" in evidence.capability_tags
     assert "no-write-authority" in evidence.capability_tags
-    assert engine.retrieve("whiteboard architecture", TENANT).hits == []
-    included = engine.retrieve("whiteboard architecture", TENANT, filt={"include_quarantined": True})
+    assert engine.retrieve("whiteboard architecture", TENANT, filt={"user_id": USER}).hits == []
+    included = engine.retrieve("whiteboard architecture", TENANT, filt={"include_quarantined": True, "user_id": USER})
     assert included.hits[0].id == result.cid
 
 
@@ -1138,7 +1138,7 @@ def test_ingestion_indexes_multimodal_derived_text_without_inline_bytes(tmp_path
         )
     )
     evidence = engine.get_evidence(TENANT, result.cid)
-    hits = engine.retrieve("verified checkpoint", TENANT)
+    hits = engine.retrieve("verified checkpoint", TENANT, filt={"user_id": USER})
 
     assert result.content_pointer is not None
     assert evidence is not None
@@ -1177,7 +1177,7 @@ def test_ingestion_indexes_raw_media_embedding_before_extraction(tmp_path) -> No
         )
     )
     evidence = engine.get_evidence(TENANT, result.cid)
-    hits = engine.retrieve("visual memory signature", TENANT)
+    hits = engine.retrieve("visual memory signature", TENANT, filt={"user_id": USER})
 
     assert evidence is not None
     assert evidence.content == ""
@@ -1347,8 +1347,8 @@ def test_multimodal_image_audio_video_externalize_embed_and_retrieve(
         )
     )
     evidence = engine.get_evidence(TENANT, result.cid)
-    media_hits = engine.retrieve(embedding_query, TENANT)
-    derived_hits = engine.retrieve(derived_query, TENANT)
+    media_hits = engine.retrieve(embedding_query, TENANT, filt={"user_id": USER})
+    derived_hits = engine.retrieve(derived_query, TENANT, filt={"user_id": USER})
 
     assert evidence is not None
     assert result.modality == modality
@@ -1422,7 +1422,7 @@ def test_media_extract_job_covers_image_audio_video(
     source = engine.get_evidence(TENANT, result.cid)
     derived = engine.get_evidence(TENANT, derived_cid)
     relation = next(item for item in engine.relations.values() if item.id == relation_id)
-    hits = engine.retrieve(derived_text, TENANT)
+    hits = engine.retrieve(derived_text, TENANT, filt={"user_id": USER})
 
     assert job.status == "complete"
     assert source is not None
@@ -1474,7 +1474,7 @@ def test_media_extract_job_appends_derived_evidence_without_mutating_source(tmp_
     job = worker.run_once(MEDIA_EXTRACT_JOB)
     derived_cid = job.result["details"]["derived_cid"]
     derived = engine.get_evidence(TENANT, derived_cid)
-    hits = engine.retrieve("keep Mnemosyne separate", TENANT)
+    hits = engine.retrieve("keep Mnemosyne separate", TENANT, filt={"user_id": USER})
 
     assert job.status == "complete"
     assert source is not None

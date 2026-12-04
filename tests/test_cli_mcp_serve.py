@@ -123,7 +123,7 @@ def test_cli_and_mcp_server_read_a_store_in_its_stored_vector_width(tmp_path, mo
     monkeypatch.delenv("MNEMOSYNE_EMBEDDING_DIMS", raising=False)
     monkeypatch.delenv("MNEMOSYNE_EMBEDDING_PROVIDER", raising=False)
     text = "The deploy server is hosted in Frankfurt."
-    filt = {"tenant_id": "t", "branch": "main"}
+    filt = {"tenant_id": "t", "branch": "main", "user_id": "u"}
 
     def cli_engine(store, *flags):
         return cli.load_engine(cli.build_parser().parse_args(["--backend", "sqlite", "--store", str(store), *flags, "search", "--tenant", "t", "--query", "x"]))

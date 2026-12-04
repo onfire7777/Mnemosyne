@@ -597,6 +597,7 @@ class ShadowPolicyOptimizer:
         variant: PolicyVariant,
         *,
         counterfactual_hook: CounterfactualHook | None = None,
+        reader: str | None = None,
     ) -> GateResult:
         candidate = Candidate(
             id=variant.id,
@@ -627,7 +628,7 @@ class ShadowPolicyOptimizer:
         original_policy = self.engine.policy
         original_snapshot = original_policy.to_dict()
         try:
-            result = gate.evaluate(tenant_id, candidate, apply)
+            result = gate.evaluate(tenant_id, candidate, apply, reader=reader)
         finally:
             restored = OperatingPolicy.from_dict(original_snapshot)
             for key, value in restored.to_dict().items():

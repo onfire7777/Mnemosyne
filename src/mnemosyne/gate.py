@@ -244,6 +244,12 @@ class PromotionGate:
         # §23.3 / §7 #17 policy floor for fact-candidate external corroboration.
         self.policy = policy if policy is not None else OperatingPolicy()
 
+    def _reader_context(self, reader: str | None) -> dict[str, Any]:
+        # Cases replay as the candidate's owner, who alone can read its owner-scoped sources.
+        if not reader:
+            return self.retrieval_context
+        return {**self.retrieval_context, "user_id": reader, "principal": reader}
+
     def relevant_cases(self, candidate: Candidate) -> list[RegressionCase]:
         signature_terms = set(candidate.signature.lower().split())
         relevant = []
@@ -295,8 +301,10 @@ class PromotionGate:
         pre_merge_check: Callable[[LocalMemoryEngine, str], str | None] | None = None,
         *,
         _case_evaluator: Callable[[RegressionCase, str], bool | None] | None = None,
+        reader: str | None = None,
     ) -> GateResult:
         branch = candidate.branch
+        context = self._reader_context(reader)
         self._reset_branch(branch, tenant_id)
         self._branch(branch, tenant_id)
         apply_candidate(self.engine, branch)
@@ -306,7 +314,7 @@ class PromotionGate:
         for case in self.relevant_cases(candidate):
             ok = _case_evaluator(case, branch) if _case_evaluator is not None else None
             if ok is None:
-                result = self.engine.retrieve(case.query, tenant_id=tenant_id, branch=branch, deep=case.tier != "smoke", record_access=False, filt=self.retrieval_context)
+                result = self.engine.retrieve(case.query, tenant_id=tenant_id, branch=branch, deep=case.tier != "smoke", record_access=False, filt=context)
                 rendered = "\n".join(hit.text for hit in result.hits)
                 ok = case.expected_substring.lower() in rendered.lower() and not result.abstained
             if ok:
@@ -418,6 +426,8 @@ class PromotionGate:
         candidates: Sequence[Candidate],
         apply_candidates: Callable[[LocalMemoryEngine, str], None],
         pre_merge_check: Callable[[LocalMemoryEngine, str], str | None] | None = None,
+        *,
+        reader: str | None = None,
     ) -> GroupGateResult:
         """Apply every candidate on ONE canary branch, run the union of their relevant cases
         once, and merge the branch only when every case passes and the rail check is clean.
@@ -433,6 +443,7 @@ class PromotionGate:
             raise ValueError("group evaluation needs no counterfactual hook and no ignition rail")
         digest = sha256("\n".join(candidate.signature for candidate in candidates).encode("utf-8")).hexdigest()
         branch = f"canary-batch-{digest[:16]}"
+        context = self._reader_context(reader)
         self._reset_branch(branch, tenant_id)
         self._branch(branch, tenant_id)
         apply_candidates(self.engine, branch)
@@ -440,7 +451,7 @@ class PromotionGate:
         failed: list[str] = []
         protected_regressions: list[str] = []
         for case in self.group_relevant_cases(candidates):
-            result = self.engine.retrieve(case.query, tenant_id=tenant_id, branch=branch, deep=case.tier != "smoke", record_access=False)
+            result = self.engine.retrieve(case.query, tenant_id=tenant_id, branch=branch, deep=case.tier != "smoke", record_access=False, filt=context)
             rendered = "\n".join(hit.text for hit in result.hits)
             ok = case.expected_substring.lower() in rendered.lower() and not result.abstained
             if ok:

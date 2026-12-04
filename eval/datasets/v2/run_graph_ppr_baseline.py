@@ -75,7 +75,7 @@ def _run_retrieval(
         cid_to_doc[cid] = runtime["source_identity"]
 
     query_rows = [
-        {"question_id": row["qid"], "tenant": tenant, "query": row["query"]}
+        {"question_id": row["qid"], "tenant": tenant, "user": dataset["user"], "query": row["query"]}
         for row in dataset["queries"]
     ]
     query_path = output / "queries.jsonl"

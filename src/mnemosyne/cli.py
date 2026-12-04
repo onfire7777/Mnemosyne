@@ -2190,7 +2190,7 @@ def cmd_eval_query_batch(args: argparse.Namespace) -> None:
                 ) from exc
             if (
                 not isinstance(row, dict)
-                or set(row) != {"question_id", "tenant", "query"}
+                or set(row) - {"user"} != {"question_id", "tenant", "query"}
                 or any(not isinstance(value, str) or not value for value in row.values())
             ):
                 raise ValueError(
@@ -2216,7 +2216,7 @@ def cmd_eval_query_batch(args: argparse.Namespace) -> None:
         if getattr(args, "retrieval_mode", None):
             search_kwargs["query_mode"] = args.retrieval_mode
         started = time.perf_counter()
-        search = tools.search(tenant_id=row["tenant"], query=row["query"], **search_kwargs)
+        search = tools.search(tenant_id=row["tenant"], query=row["query"], user_id=row.get("user"), **search_kwargs)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
         explanation = search.get("explain") if isinstance(search, dict) else None
         if not isinstance(explanation, dict):
@@ -3371,7 +3371,7 @@ def _read_context_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 def _add_read_context_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--role", default="reader", choices=["reader", "agent", "consolidator", "operator"])
     parser.add_argument(
-        "--user", help="the person whose memory to read; without it their first-person memories are invisible"
+        "--user", help="the person whose memory to read; without it their captured memories are invisible"
     )
     parser.add_argument("--max-sensitivity", type=int)
     parser.add_argument("--capability-tag", action="append", default=[])
@@ -3755,6 +3755,58 @@ def cmd_privacy_backfill_apply(args: argparse.Namespace) -> None:
     }
     emit(report)
     if not report["ok"]:
+        raise SystemExit(1)
+
+
+# Access-policy keys MemoryTools.capture and the ingestion pipeline wrote before captures were owner-scoped.
+_LEGACY_CAPTURE_POLICY_KEYS = frozenset({
+    "tenant", "max_sensitivity", "data_class", "residency", "allowed_residencies", "runtime_residency",
+    "cross_region_transfer", "allowed_residency_transfers",
+})
+
+
+def cmd_owner_scope_captures(args: argparse.Namespace) -> None:
+    """Report (or with --apply, owner-scope) captures stored readable tenant-wide before owner scoping.
+
+    Older captures and ingests by any writer carried only {"tenant": ...}, so every user of a shared
+    tenant could read them. Nothing tells such a row from one meant to be shared, so this never runs
+    by itself: the operator runs it, and only rows whose policy is exactly what capture/ingest wrote
+    change, each through the audited evidence-policy backfill.
+    """
+    engine = load_engine(args)
+    branch = str(args.branch)
+    rows = engine.export_tenant(args.tenant).get("evidence")
+    if not isinstance(rows, list):
+        raise SystemExit("tenant export did not return evidence rows")
+    candidates = [
+        row for row in rows
+        if isinstance(row, Mapping) and str(row.get("branch") or "main") == branch
+        and not row.get("erased") and row.get("actor") != "system" and str(row.get("user_id") or "")
+        and isinstance(row.get("access_policy"), Mapping) and not row["access_policy"].get("allow_principals")
+        and set(row["access_policy"]) <= _LEGACY_CAPTURE_POLICY_KEYS
+    ]
+    applied: list[str] = []
+    failures: list[str] = []
+    if args.apply:
+        backfill = getattr(engine, "backfill_evidence_privacy", None)
+        if not callable(backfill):
+            raise SystemExit("configured engine does not support audited evidence-policy backfill")
+        for row in candidates:
+            ok = backfill(args.tenant, str(row["cid"]), [], branch=branch, actor=str(args.actor),
+                          source="owner_scope_captures", owner_principal=str(row["user_id"]))
+            (applied if ok else failures).append(str(row["cid"]))
+    emit({
+        "ok": not failures,
+        "tenant_id": args.tenant,
+        "branch": branch,
+        "applied": bool(args.apply),
+        "candidate_count": len(candidates),
+        "owners": sorted({str(row["user_id"]) for row in candidates}),
+        "candidates": [str(row["cid"]) for row in candidates],
+        "applied_count": len(applied),
+        "failures": failures,
+    })
+    if failures:
         raise SystemExit(1)
 
 
@@ -22028,6 +22080,16 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     privacy_backfill_apply.add_argument("--actor", default="operator")
     privacy_backfill_apply.add_argument("--confirm-apply", action="store_true")
     privacy_backfill_apply.set_defaults(func=cmd_privacy_backfill_apply)
+
+    owner_scope_captures = sub.add_parser(
+        "owner-scope-captures",
+        help="Count captures older versions left readable tenant-wide; --apply limits each to its owner",
+    )
+    owner_scope_captures.add_argument("--tenant", required=True)
+    owner_scope_captures.add_argument("--branch", default="main")
+    owner_scope_captures.add_argument("--actor", default="operator")
+    owner_scope_captures.add_argument("--apply", action="store_true", help="Change the store (default: count only)")
+    owner_scope_captures.set_defaults(func=cmd_owner_scope_captures)
 
     vector_backfill_apply = sub.add_parser("vector-backfill-apply")
     vector_backfill_apply.add_argument("--tenant", required=True)

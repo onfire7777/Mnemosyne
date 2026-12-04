@@ -389,6 +389,8 @@ class IngestionPipeline:
             "runtime_residency": target_residency,
             "cross_region_transfer": cross_region_transfer,
             "allowed_residency_transfers": list(self.allowed_residency_transfers),
+            # Ingested material is its owner's memory, whoever wrote it, not tenant-wide knowledge.
+            **({"allow_principals": [request.user_id]} if request.user_id else {}),
         }
 
         content_pointer: str | None = None

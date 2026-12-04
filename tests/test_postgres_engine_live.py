@@ -1478,9 +1478,9 @@ def test_postgres_cli_backend_live_smoke() -> None:
         "--explicit",
     )
 
-    search = run_postgres_cli("search", "--tenant", tenant, "--query", "CLI backend Postgres retrieval")
-    deep = run_postgres_cli("deep-search", "--tenant", tenant, "--query", "CLI backend")
-    exported = run_postgres_cli("export", "--tenant", tenant)
+    search = run_postgres_cli("search", "--tenant", tenant, "--user", user, "--query", "CLI backend Postgres retrieval")
+    deep = run_postgres_cli("deep-search", "--tenant", tenant, "--user", user, "--query", "CLI backend")
+    exported = run_postgres_cli("export", "--tenant", tenant, "--user", user)
     run_postgres_cli(
         "branch",
         "--tenant",
@@ -1492,7 +1492,9 @@ def test_postgres_cli_backend_live_smoke() -> None:
         "--source-trust-tier",
         "0",
     )
-    branch_search = run_postgres_cli("search", "--tenant", tenant, "--branch", "cli-candidate", "--query", "CLI backend Postgres")
+    branch_search = run_postgres_cli(
+        "search", "--tenant", tenant, "--user", user, "--branch", "cli-candidate", "--query", "CLI backend Postgres"
+    )
     run_postgres_cli(
         "discard",
         "--tenant",
@@ -1526,7 +1528,7 @@ def test_postgres_cli_backend_live_smoke() -> None:
         "--erasure-mode",
         "hard_delete_legal",
     )
-    after_delete = run_postgres_cli("export", "--tenant", tenant)
+    after_delete = run_postgres_cli("export", "--tenant", tenant, "--user", user)
 
     assert asserted["id"]
     assert search["explain"]["channels"]["postgres_dense"] >= 1
@@ -1594,6 +1596,8 @@ def test_postgres_cli_uses_http_retrieval_providers_live() -> None:
             "search",
             "--tenant",
             tenant,
+            "--user",
+            user,
             "--query",
             "provider backed retrieval adapter parity",
         )
@@ -1602,6 +1606,8 @@ def test_postgres_cli_uses_http_retrieval_providers_live() -> None:
             "explain",
             "--tenant",
             tenant,
+            "--user",
+            user,
             "--query",
             "provider backed retrieval adapter parity",
         )
@@ -1678,8 +1684,9 @@ def test_postgres_cli_uses_command_retrieval_adapters_live(tmp_path: Path) -> No
         "apache-age",
     )
 
-    search = run_postgres_cli(*provider_args, "search", "--tenant", tenant, "--query", "command lexical retrieval")
-    deep = run_postgres_cli(*provider_args, "deep-search", "--tenant", tenant, "--query", "command graph retrieval")
+    user = "user-command-retrieval-live"
+    search = run_postgres_cli(*provider_args, "search", "--tenant", tenant, "--user", user, "--query", "command lexical retrieval")
+    deep = run_postgres_cli(*provider_args, "deep-search", "--tenant", tenant, "--user", user, "--query", "command graph retrieval")
     requests = json.loads(state.read_text(encoding="utf-8"))
 
     assert any(hit["id"] == source["cid"] and hit["text"] == "Command graph retrieval reached Apache AGE wrapper." for hit in search["hits"])
@@ -1774,7 +1781,7 @@ def test_postgres_mcp_backend_live_smoke() -> None:
             "method": "tools/call",
             "params": {
                 "name": "search",
-                "arguments": {"tenant_id": tenant, "query": "Postgres MCP backend production memory"},
+                "arguments": {"tenant_id": tenant, "user_id": user, "query": "Postgres MCP backend production memory"},
             },
         }
     )
@@ -1872,9 +1879,9 @@ def test_postgres_cli_ingests_file_with_c2pa_verifier(tmp_path) -> None:
         "--trust-tier",
         "5",
     )
-    exported = run_postgres_cli("export", "--tenant", tenant)
+    exported = run_postgres_cli("export", "--tenant", tenant, "--user", user)
     evidence = next(item for item in exported["evidence"] if item["cid"] == ingested["cid"])
-    search = run_postgres_cli("search", "--tenant", tenant, "--query", "binary camera capture")
+    search = run_postgres_cli("search", "--tenant", tenant, "--user", user, "--query", "binary camera capture")
 
     assert ingested["content_pointer"] is not None
     assert ingested["trust_tier"] == 3
@@ -1950,7 +1957,7 @@ def test_postgres_media_extract_job_appends_searchable_derived_evidence_live(
     job = worker.run_once(MEDIA_EXTRACT_JOB)
     derived_cid = job.result["details"]["derived_cid"]
     derived_relation_id = job.result["details"]["relation_id"]
-    search = engine.retrieve("quarterly planning moved", tenant)
+    search = engine.retrieve("quarterly planning moved", tenant, filt={"user_id": user})
     derived = engine.get_evidence(tenant, derived_cid)
     before_forget = engine.export_tenant(tenant)
     derived_relation = next(item for item in before_forget["relations"] if item["id"] == derived_relation_id)
@@ -2112,6 +2119,8 @@ def test_postgres_cli_ingests_raw_media_embedding_for_vector_retrieval_live(
         "search",
         "--tenant",
         tenant,
+        "--user",
+        user,
         "--query",
         embedding_query,
     )
@@ -2203,9 +2212,10 @@ def test_postgres_gated_consolidation_promotes_direct_user_fact_live() -> None:
             candidate_predicate="is",
             candidate_object="tenant aware",
             source_evidence_cids=[result.cid, result_b.cid],
+            user_id=user,
         )
     )
-    search = engine.retrieve("Postgres gate fact", tenant)
+    search = engine.retrieve("Postgres gate fact", tenant, filt={"user_id": user})
 
     assert job is not None
     assert promoted.promoted is True

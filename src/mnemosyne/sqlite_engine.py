@@ -2801,6 +2801,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         pii_sensitivity: int = 3,
         actor: str = "privacy_backfill",
         source: str = "privacy_backfill",
+        owner_principal: str | None = None,
     ) -> bool:
         tags = _normalise_privacy_tags(pii_tags)
         if tags and int(pii_sensitivity) < 3:
@@ -2823,6 +2824,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     current_metadata=ev.metadata,
                     tags=tags,
                     pii_sensitivity=int(pii_sensitivity),
+                    owner_principal=owner_principal,
                 )
                 ev.sensitivity = plan.target_sensitivity
                 ev.access_policy = plan.access_policy

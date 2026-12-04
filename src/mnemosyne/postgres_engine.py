@@ -1308,7 +1308,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     OR access_policy->'restricted' = 'true'::jsonb
                     OR access_policy->'hold' = 'true'::jsonb
                     OR access_policy->'embed_ok' = 'false'::jsonb
-                    OR access_policy ? 'allow_principals'
                     OR access_policy ? 'redact_fields'
                     OR access_policy ? 'min_role_for_raw'
                     THEN 'none'
@@ -1329,7 +1328,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                       OR access_policy->'restricted' = 'true'::jsonb
                       OR access_policy->'hold' = 'true'::jsonb
                       OR access_policy->'embed_ok' = 'false'::jsonb
-                      OR access_policy ? 'allow_principals'
                       OR access_policy ? 'redact_fields'
                       OR access_policy ? 'min_role_for_raw'
                     )
@@ -1357,7 +1355,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     OR access_policy->'restricted' = 'true'::jsonb
                     OR access_policy->'hold' = 'true'::jsonb
                     OR access_policy->'embed_ok' = 'false'::jsonb
-                    OR access_policy ? 'allow_principals'
                     OR access_policy ? 'redact_fields'
                     OR access_policy ? 'min_role_for_raw'
                     THEN 'none'
@@ -1378,7 +1375,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                       OR access_policy->'restricted' = 'true'::jsonb
                       OR access_policy->'hold' = 'true'::jsonb
                       OR access_policy->'embed_ok' = 'false'::jsonb
-                      OR access_policy ? 'allow_principals'
                       OR access_policy ? 'redact_fields'
                       OR access_policy ? 'min_role_for_raw'
                     )
@@ -4701,6 +4697,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         pii_sensitivity: int = 3,
         actor: str = "privacy_backfill",
         source: str = "privacy_backfill",
+        owner_principal: str | None = None,
     ) -> bool:
         tags = _normalise_privacy_tags(pii_tags)
         if tags and int(pii_sensitivity) < 3:
@@ -4733,6 +4730,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     current_metadata=dict(row["metadata"] or {}),
                     tags=tags,
                     pii_sensitivity=int(pii_sensitivity),
+                    owner_principal=owner_principal,
                 )
                 target_sensitivity = plan.target_sensitivity
                 access_policy = plan.access_policy

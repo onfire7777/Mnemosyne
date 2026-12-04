@@ -1489,7 +1489,7 @@ def test_mcp_server_initializes_lists_tools_and_calls_capture_search(tmp_path: P
             "method": "tools/call",
             "params": {
                 "name": "search",
-                "arguments": {"tenant_id": TENANT, "query": "MCP memory evidence"},
+                "arguments": {"tenant_id": TENANT, "user_id": USER, "query": "MCP memory evidence"},
             },
         }
     )
@@ -1695,7 +1695,7 @@ valid_from = "2026-06-20T00:00:00Z"
     lesson = mcp_call(server, "lesson_induce", {"trajectory_id": trajectory["id"]})
     procedure = mcp_call(server, "procedure_induce", {"lesson_id": lesson["id"]})
     lesson_search = mcp_call(server, "lesson_search", {"tenant_id": TENANT, "signature": "alias-gap"})
-    procedure_search = mcp_call(server, "procedure_search", {"tenant_id": TENANT, "query": "alias-gap"})
+    procedure_search = mcp_call(server, "procedure_search", {"tenant_id": TENANT, "user_id": USER, "query": "alias-gap"})
     outcome = mcp_call(server, "outcome_evaluate", {"trajectory_id": trajectory["id"]})
 
     assert attribution["cause"] == "alias gap"
@@ -1771,6 +1771,7 @@ def test_official_mcp_sdk_adapter_lists_tools_and_calls_capture_search(tmp_path:
                     "arguments": {
                         "auth_token": "token",
                         "tenant_id": TENANT,
+                        "user_id": USER,
                         "query": "SDK Mnemosyne memory",
                     },
                 }
@@ -1830,6 +1831,7 @@ def test_official_mcp_sdk_streamable_http_adapter_lists_tools_and_calls_capture_
                             "search",
                             {
                                 "tenant_id": TENANT,
+                                "user_id": USER,
                                 "query": "StreamableHTTP MCP captures Mnemosyne memory",
                             },
                         )
@@ -1870,7 +1872,7 @@ def test_mcp_server_honors_object_encryption_and_residency_config(tmp_path: Path
         },
     )
     raw_objects = [path.read_bytes() for path in objects.rglob("*") if path.is_file()]
-    exported = mcp_call(server, "export", {"tenant_id": TENANT})
+    exported = mcp_call(server, "export", {"tenant_id": TENANT, "user_id": USER})
     evidence = next(item for item in exported["evidence"] if item["cid"] == ingested["cid"])
     rejected = server.handle(
         {
@@ -1950,7 +1952,7 @@ def test_mcp_server_enforces_cross_region_residency_transfers(tmp_path: Path) ->
             "trust_tier": 0,
         },
     )
-    exported = mcp_call(allowed_server, "export", {"tenant_id": TENANT})
+    exported = mcp_call(allowed_server, "export", {"tenant_id": TENANT, "user_id": USER})
     evidence = next(item for item in exported["evidence"] if item["cid"] == accepted["cid"])
 
     assert denied["result"]["isError"] is True
@@ -2003,7 +2005,7 @@ def test_mcp_server_requires_runtime_residency_when_configured(tmp_path: Path) -
             "trust_tier": 0,
         },
     )
-    exported = mcp_call(allowed_server, "export", {"tenant_id": TENANT})
+    exported = mcp_call(allowed_server, "export", {"tenant_id": TENANT, "user_id": USER})
     evidence = next(item for item in exported["evidence"] if item["cid"] == accepted["cid"])
 
     assert denied["result"]["isError"] is True
@@ -2397,7 +2399,7 @@ def test_mcp_search_surfaces_gist_only_abstention(tmp_path: Path) -> None:
     summary = next(item for item in summary_run.pass_results if item["name"] == "summarizer")["details"]
 
     # Only the summary carries its fingerprint token (source CIDs left its text).
-    searched = mcp_call(server, "search", {"tenant_id": TENANT, "query": summary["source_fingerprint"]})
+    searched = mcp_call(server, "search", {"tenant_id": TENANT, "user_id": USER, "query": summary["source_fingerprint"]})
 
     assert searched["abstained"] is True
     assert searched["uncertainty_note"] == "Only gist-tier memory support was retrieved; inspect source evidence before answering."
@@ -2441,8 +2443,8 @@ def test_mcp_deep_search_suppresses_gist_derived_graph_without_source(tmp_path: 
         )
     )
 
-    deep_searched = mcp_call(server, "deep_search", {"tenant_id": TENANT, "query": source_key})
-    explained = mcp_call(server, "explain", {"tenant_id": TENANT, "query": source_key})
+    deep_searched = mcp_call(server, "deep_search", {"tenant_id": TENANT, "user_id": USER, "query": source_key})
+    explained = mcp_call(server, "explain", {"tenant_id": TENANT, "user_id": USER, "query": source_key})
 
     for result in (deep_searched, explained):
         relation_hits = [hit for hit in result["hits"] if hit["kind"] == "relation"]
@@ -2761,7 +2763,7 @@ def test_mcp_http_transport_health_lists_and_calls_capture_search(tmp_path: Path
                 "method": "tools/call",
                 "params": {
                     "name": "search",
-                    "arguments": {"tenant_id": TENANT, "query": "Hosted MCP HTTP transport"},
+                    "arguments": {"tenant_id": TENANT, "user_id": USER, "query": "Hosted MCP HTTP transport"},
                 },
             },
         )
@@ -2853,7 +2855,7 @@ def test_mcp_http_transport_surfaces_gist_only_abstention(tmp_path: Path) -> Non
                 "params": {
                     "name": "search",
                     # Only the summary carries its fingerprint token (source CIDs left its text).
-                    "arguments": {"tenant_id": TENANT, "query": summary["source_fingerprint"]},
+                    "arguments": {"tenant_id": TENANT, "user_id": USER, "query": summary["source_fingerprint"]},
                 },
             },
         )
@@ -2917,7 +2919,7 @@ def test_mcp_http_transport_suppresses_gist_derived_graph_without_source(tmp_pat
                 "method": "tools/call",
                 "params": {
                     "name": "deep_search",
-                    "arguments": {"tenant_id": TENANT, "query": source_key},
+                    "arguments": {"tenant_id": TENANT, "user_id": USER, "query": source_key},
                 },
             },
         )
@@ -2930,7 +2932,7 @@ def test_mcp_http_transport_suppresses_gist_derived_graph_without_source(tmp_pat
                 "method": "tools/call",
                 "params": {
                     "name": "explain",
-                    "arguments": {"tenant_id": TENANT, "query": source_key},
+                    "arguments": {"tenant_id": TENANT, "user_id": USER, "query": source_key},
                 },
             },
         )
@@ -3476,7 +3478,7 @@ def test_mcp_http_transport_stateless_mode_reloads_durable_state(tmp_path: Path)
                 "method": "tools/call",
                 "params": {
                     "name": "search",
-                    "arguments": {"tenant_id": TENANT, "query": "Hosted stateless MCP"},
+                    "arguments": {"tenant_id": TENANT, "user_id": USER, "query": "Hosted stateless MCP"},
                 },
             },
         )
@@ -3573,7 +3575,7 @@ def test_mcp_server_stateless_mode_reloads_durable_engine_and_runtime_state(tmp_
     writer.close()
     reader = MnemosyneMcpServer(store_path=store, stateless=True)
 
-    search = mcp_call(reader, "search", {"tenant_id": TENANT, "query": "stateless durable evidence"})
+    search = mcp_call(reader, "search", {"tenant_id": TENANT, "user_id": USER, "query": "stateless durable evidence"})
     profile = mcp_call(reader, "profile_context", {"tenant_id": TENANT, "user_id": USER, "scope": {"surface": "mcp"}})
 
     assert first_slip["promoted"] is False
@@ -3664,7 +3666,7 @@ def test_mcp_server_stateless_reader_rebuilds_after_close_and_sees_external_writ
 
     monkeypatch.setattr(reader, "_build_tools", counted_build_tools)
 
-    query = {"tenant_id": TENANT, "query": "externally written warm bundle evidence"}
+    query = {"tenant_id": TENANT, "user_id": USER, "query": "externally written warm bundle evidence"}
     assert mcp_call(reader, "search", query)["hits"] == []
     reader.close()
     with MnemosyneMcpServer(store_path=store, stateless=True) as external_writer:

@@ -112,6 +112,13 @@ above plus two merged batches that had not re-dumped: w3/trust-provenance adds
 ``erased_knowledge_pages`` / ``reprojected_sources`` to forget results and reconciles branch
 observations on merge, which opens 6 more contradictions in growth (13 -> 19).
 
+On sw/cross-user-captures growth and conflicts were re-dumped (thin/full identical) for one
+deliberate change: every capture is owner-scoped (``allow_principals`` = its user), whoever wrote
+it, so the facts it grounds carry that principal too and their hashed ids and justification ids
+move, and eval-query-batch rows now read as the corpus owner. Reading as the owner also lets
+the owner-scoped consolidated observations and facts rank among the hits. No gate decision,
+fact, open relation or abstention changed.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
