@@ -1341,7 +1341,9 @@ class MemoryTools:
         cid, created, idempotent, formation = self._capture_evidence(
             evidence, branch, session_id, session_identity
         )
-        if actor == "user" and trust_tier == int(TrustTier.DIRECT_USER) and branch == "main" and formation:
+        # Most captures project no assertion; skip the citing scan (a seq scan on Postgres) for them.
+        if (actor == "user" and trust_tier == int(TrustTier.DIRECT_USER) and branch == "main"
+                and formation and formation.get("assertion_ids")):
             self._admit_profile_constraints(tenant_id, user_id, [cid])
 
         working_item_id: str | None = None
