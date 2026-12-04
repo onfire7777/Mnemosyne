@@ -1970,6 +1970,26 @@ def deduplicate_observation_preferred(
     return combined, report
 
 
+def drop_session_digests_with_sources(hits: Sequence[Hit]) -> list[Hit]:
+    """Prefer a session's own turns over its digest: drop a digest when a turn it cites is a hit.
+
+    The digest only repeats those words and is gist-tier, so beside its source it adds nothing.
+    It stays when none of its turns was retrieved; global_sensemaking serves it unfiltered.
+    """
+    hit_ids = {hit.id for hit in hits}
+    kept: list[Hit] = []
+    for hit in hits:
+        summary = hit.metadata.get("summary")
+        if (
+            isinstance(summary, dict)
+            and summary.get("kind") == "session_digest"
+            and hit_ids.intersection(str(cid) for cid in summary.get("source_evidence_cids") or ())
+        ):
+            continue
+        kept.append(hit)
+    return kept
+
+
 def _distinct_learning_turns(
     hits: list[Hit], source_scope: Callable[[Hit], tuple[Any, ...]],
 ) -> list[Hit]:
@@ -4314,6 +4334,7 @@ def run_retrieval_pipeline(
         ))
     else:
         reranked, schema_fast_path = schema_fast_path_rerank(query, reranked, policy)
+    reranked = drop_session_digests_with_sources(reranked)
     if semantic:
         diversified = _cap_fact_hits(reranked, slots=max(1, k // 4))[:k]
     elif window is not None or passage_mode or source_ranked is not None or semantic_fusion:

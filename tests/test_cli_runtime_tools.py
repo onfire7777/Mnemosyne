@@ -5504,7 +5504,7 @@ def test_cli_search_surfaces_gist_only_abstention(tmp_path: Path) -> None:
                     "source_evidence_cids": [source_cid],
                     "source_fingerprint": fingerprint,
                     "status": "active",
-                    "strategy": "deterministic_first_sentence",
+                    "strategy": "deterministic_extractive_centrality",
                 },
             },
             trust_tier=2,

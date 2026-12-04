@@ -369,7 +369,7 @@ Each pass binds to a provider — deterministic/local or a pluggable model-backe
 | 4 | `belief_reviser` | AGM revision (per-candidate, gated) | deterministic |
 | 5 | `skill_inducer` | strategy provider | pluggable |
 | 6 | `lesson_distiller` | strategy provider | pluggable |
-| 7 | `summarizer` | `deterministic_first_sentence` (class default) | pluggable; builds a RAPTOR hierarchy (the multi-level result is labelled `deterministic_raptor_tree`) |
+| 7 | `summarizer` | `deterministic_extractive_centrality` (class default) | pluggable; builds a RAPTOR hierarchy (the multi-level result is labelled `deterministic_raptor_tree`) |
 | 8 | `forgetter` | `fidelity_lifecycle_policy` | deterministic |
 | 9 | `embedder` | `deterministic_hashing_embedding` | deterministic (or HTTP provider) |
 | 10 | `promotion_gate` | `protected_regression_gate` | deterministic |

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
 import sqlite3
 import subprocess
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -44,7 +45,7 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.security import SecurityPolicy, TrustTier
 from mnemosyne.standing import standing_from_authority_state
-from mnemosyne.text import hashing_embedding
+from mnemosyne.text import hashing_embedding, tokenize
 from mnemosyne.user_model import LatentUserProfile, UserModel
 
 CONSOLIDATE_EVIDENCE_JOB = "consolidate_evidence"
@@ -137,6 +138,12 @@ def _summary_source_fingerprint(source_cids: Sequence[str], *, level: int = 1) -
     normalized = sorted(str(cid) for cid in source_cids)
     payload = {"raptor_level": level, "source_evidence_cids": normalized}
     return sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+# A session digest needs enough turns to say more than any one of them; the cap bounds the
+# provider input and the sleep job's runtime. shortcut: a longer session keeps its newest turns.
+_SESSION_DIGEST_MIN_SOURCES = 3
+_SESSION_DIGEST_MAX_SOURCES = 64
 
 
 def _positive_int(value: object, *, default: int, minimum: int = 1) -> int:
@@ -1447,6 +1454,17 @@ class ConsolidationWorker:
         if user_id:
             queue_payload["user_id"] = user_id
         result = self.run_queue_payload(queue_payload)
+        session_digests = self._refresh_session_digests(
+            tenant_id,
+            branch,
+            selected,
+            exclusions,
+            now=now,
+            user_id=user_id,
+            deadline=started + timedelta(seconds=runtime_limit_seconds),
+        )
+        if session_digests.get("skipped") == "runtime_limit" and "runtime_limit" not in result.skipped:
+            result.skipped.append("runtime_limit")
         if "runtime_limit" in result.skipped and "runtime_limit" not in skipped_reasons:
             skipped_reasons.append("runtime_limit")
         result.sleep_receipt = self._sleep_receipt(
@@ -1463,8 +1481,172 @@ class ConsolidationWorker:
             skipped_reasons=skipped_reasons,
             policy=policy,
         )
+        result.sleep_receipt["session_digests"] = session_digests
         self._sleep_memo[memo_key] = result
         return result
+
+    def _refresh_session_digests(
+        self,
+        tenant_id: str,
+        branch: str,
+        selected: list[str],
+        exclusions: dict[str, str],
+        *,
+        now: datetime,
+        user_id: str | None,
+        deadline: datetime,
+    ) -> dict[str, Any]:
+        """One extractive digest per conversation session this sleep touched, citing its turns.
+
+        A digest re-reads its session's turns (from the learning episodes, and the sources its
+        active version cites), so a growing session keeps one digest over all of its turns. Only
+        host-eligible user turns the sleep gate admits count.
+        """
+        report: dict[str, Any] = {"written": [], "retired": [], "unchanged": 0}
+        export_tenant = getattr(self.engine, "export_tenant", None)
+        if not callable(export_tenant):
+            return {**report, "skipped": "backend_unavailable"}
+        if self._clock() >= deadline:
+            return {**report, "skipped": "runtime_limit"}
+
+        def eligible(item: Evidence) -> bool:
+            owner = str(item.user_id or "")
+            return bool(item.session_id) and _is_eligible_host_evidence(
+                item, tenant_id=tenant_id, user_id=owner, branch=branch
+            )
+
+        loaded, _ = self._load_evidence(tenant_id, selected, branch)
+        touched: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for item in loaded:
+            if eligible(item):
+                touched[(str(item.user_id or ""), str(item.session_id))].append(str(item.cid))
+        prior: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        try:
+            summary_rows = self._summary_rows_on_branch(tenant_id, branch, export_tenant)
+        except Exception:
+            summary_rows = []
+        for row in summary_rows:
+            metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            summary_meta = metadata.get("summary") if isinstance(metadata.get("summary"), dict) else {}
+            owner = str(row.get("user_id") or "")
+            if (
+                row.get("source_type") != "consolidation-summary"
+                or row.get("branch", branch) != branch
+                or row.get("erased")
+                or summary_meta.get("kind") != "session_digest"
+                or is_retired_summary_metadata(metadata)
+                or (user_id and owner != user_id)
+            ):
+                continue
+            prior[(owner, str(summary_meta.get("session_id") or ""))].append(row)
+        assertions: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        if prior or touched:
+            for row in self._export_snapshot(tenant_id).get("assertions", []):
+                if isinstance(row, dict) and row.get("branch", "main") == branch:
+                    for cid in {str(value) for value in row.get("source_evidence_cids", []) if value}:
+                        assertions[cid].append(row)
+        admitted_now = set(selected)
+        # A digest whose cited turn this sleep refused, or whose facts were all superseded or
+        # expired since, is re-derived without that turn even when its session got no new turn.
+        stale = {
+            key
+            for key, rows in prior.items()
+            if key not in touched
+            and any(
+                cid in exclusions or self._sleep_assertion_reason(assertions.get(str(cid), []), now) is not None
+                for row in rows
+                for cid in row["metadata"]["summary"].get("source_evidence_cids") or []
+            )
+        }
+        episodes: list[Any] = []
+        if touched or stale:
+            from mnemosyne.experience.store import LearningStore
+
+            try:
+                episodes = list((LearningStore(self.engine).read(tenant_id).get("episodes") or {}).values())
+            except Exception:
+                episodes = []
+        session_turns: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for episode in sorted(
+            (ep for ep in episodes if isinstance(ep, Mapping) and str(ep.get("status") or "") != "erased"),
+            key=lambda ep: (str(ep.get("created_at") or ""), str(ep.get("id") or "")),
+        ):
+            key = (str(episode.get("user_id") or ""), str(episode.get("session_id") or ""))
+            session_turns[key].extend(str(cid) for cid in episode.get("source_cids") or [] if cid)
+        update_metadata = getattr(self.engine, "update_evidence_metadata", None)
+        for key in sorted(set(touched) | stale):
+            if self._clock() >= deadline:
+                report["skipped"] = "runtime_limit"
+                break
+            cited = [
+                str(cid)
+                for row in prior.get(key, [])
+                for cid in (row["metadata"]["summary"].get("source_evidence_cids") or [])
+            ]
+            admitted = [
+                cid
+                # Episodes hold user and assistant turns: twice the cap still reaches the newest turns.
+                for cid in dict.fromkeys(
+                    [*cited, *session_turns.get(key, [])[-2 * _SESSION_DIGEST_MAX_SOURCES :], *touched.get(key, [])]
+                )
+                if cid in admitted_now
+                or self._sleep_cid_reason(
+                    tenant_id, branch, cid, assertions=assertions.get(cid, []), now=now, user_id=user_id
+                )
+                is None
+            ]
+            sources, _ = self._load_evidence(tenant_id, admitted, branch)
+            sources = sorted(
+                (item for item in sources if eligible(item) and (str(item.user_id or ""), str(item.session_id)) == key),
+                key=lambda item: (item.created_at, str(item.cid)),
+            )[-_SESSION_DIGEST_MAX_SOURCES:]
+            source_cids = [str(item.cid) for item in sources]
+            if len(sources) < _SESSION_DIGEST_MIN_SOURCES:
+                for row in prior.get(key, []) if callable(update_metadata) else []:
+                    retired = {
+                        **row["metadata"]["summary"],
+                        "status": "retired",
+                        "retired_at": _sleep_dt_json(now),
+                        "retired_by": "consolidation.session_digest",
+                        "retired_reason": "too_few_admissible_sources",
+                    }
+                    if update_metadata(
+                        tenant_id, row["cid"], {"summary": retired}, branch=branch,
+                        actor="consolidation", source="summary_refresh",
+                    ):
+                        report["retired"].append(row["cid"])
+                continue
+            if any(
+                sorted(row["metadata"]["summary"].get("source_evidence_cids") or []) == sorted(source_cids)
+                for row in prior.get(key, [])
+            ):
+                report["unchanged"] += 1
+                continue
+            with getattr(self.engine, "_lock", nullcontext()):
+                snapshot = _SourceCustody(self.engine).capture(tenant_id, branch, sources, reject_data_only=True)
+            if snapshot is None:
+                report.setdefault("source_changed", []).append(key[1])
+                continue
+            summary = self.summarizer.summarize(tenant_id, deepcopy(sources))
+            if not summary:
+                continue
+            summary = {
+                **summary,
+                "source_cids": source_cids,
+                "kind": "session_digest",
+                "session_id": key[1],
+                "time_range": {
+                    "start": _sleep_dt_json(sources[0].created_at),
+                    "end": _sleep_dt_json(sources[-1].created_at),
+                },
+            }
+            written = self._materialize_summary(
+                tenant_id, branch, summary, sources, source_snapshot=snapshot, raptor_level=1
+            )
+            if written.get("materialized"):
+                report["written"].append(written["summary_cid"])
+                report["retired"].extend(written.get("retired_summary_cids") or [])
+        return report
 
     def _audit_sleep(self, tenant_id: str, fingerprint: str, diff: dict[str, Any]) -> None:
         record_audit = getattr(self.engine, "record_audit_event", None)
@@ -1585,6 +1767,10 @@ class ConsolidationWorker:
             for row in assertions
             if cid in {str(value) for value in row.get("source_evidence_cids", []) if value}
         ]
+        return self._sleep_assertion_reason(sourced, now)
+
+    @staticmethod
+    def _sleep_assertion_reason(sourced: list[dict[str, Any]], now: datetime) -> str | None:
         live_support = False
         saw_superseded = False
         saw_valid_to_expired = False
@@ -4329,6 +4515,10 @@ class ConsolidationWorker:
         if source_summary_cids:
             summary_metadata["source_summary_cids"] = source_summary_cids
             summary_metadata["child_summary_cids"] = source_summary_cids
+        if summary.get("kind") == "session_digest":
+            summary_metadata.update(
+                kind="session_digest", session_id=summary.get("session_id"), time_range=summary.get("time_range")
+            )
         summary_cid = append_evidence(
             Evidence(
                 tenant_id=tenant_id,
@@ -4350,6 +4540,15 @@ class ConsolidationWorker:
             ),
             branch=branch,
         )
+        if summary_metadata["kind"] == "session_digest":
+            # A session back at an earlier turn set hashes to that set's retired digest: make it current again.
+            existing = getattr(self.engine, "get_evidence", lambda *_: None)(tenant_id, summary_cid, branch)
+            update_metadata = getattr(self.engine, "update_evidence_metadata", None)
+            if existing is not None and is_retired_summary_metadata(existing.metadata) and callable(update_metadata):
+                update_metadata(
+                    tenant_id, summary_cid, {"summary": summary_metadata}, branch=branch,
+                    actor="consolidation", source="summary_refresh",
+                )
         retired_summary_cids = self._retire_superseded_summaries(
             tenant_id,
             branch,
@@ -4358,6 +4557,11 @@ class ConsolidationWorker:
             generated_at=generated_at,
             raptor_level=raptor_level,
             mutation_budget=mutation_budget,
+            session_digest_of=(
+                (str(first.user_id or ""), str(summary.get("session_id") or ""))
+                if summary.get("kind") == "session_digest"
+                else None
+            ),
         )
         relation_ids: list[str] = []
         for source_cid in relation_source_cids:
@@ -4423,6 +4627,7 @@ class ConsolidationWorker:
         generated_at: str,
         raptor_level: int = 1,
         mutation_budget: MutationRailBudget | None = None,
+        session_digest_of: tuple[str, str] | None = None,
     ) -> list[str]:
         export_tenant = getattr(self.engine, "export_tenant", None)
         update_metadata = getattr(self.engine, "update_evidence_metadata", None)
@@ -4449,7 +4654,13 @@ class ConsolidationWorker:
             existing_level = _positive_int(summary_meta.get("raptor_level"), default=1)
             existing_sources = summary_meta.get("source_evidence_cids") or metadata.get("source_evidence_cids") or []
             existing_fingerprint = str(summary_meta.get("source_fingerprint") or "")
-            if existing_fingerprint:
+            if summary_meta.get("kind") == "session_digest":
+                # A digest is replaced only by its session's next digest, never by a gist over the same turns.
+                if session_digest_of is None or (
+                    str(row.get("user_id") or ""), str(summary_meta.get("session_id") or "")
+                ) != session_digest_of:
+                    continue
+            elif existing_fingerprint:
                 if existing_fingerprint != source_fingerprint:
                     continue
             elif _summary_source_fingerprint([str(item) for item in existing_sources], level=existing_level) != source_fingerprint:
@@ -6370,15 +6581,59 @@ class EvidenceSummarizer(Protocol):
 
 
 class DeterministicEvidenceSummarizer:
-    strategy = "deterministic_first_sentence"
+    """Extractive: the few most central source sentences, verbatim and in source order.
+
+    Centrality is the summed cosine of IDF-weighted term sets against every other sentence,
+    so a sentence the batch keeps returning to wins over an opening greeting. No text is made up.
+    """
+
+    strategy = "deterministic_extractive_centrality"
+    max_sentences = 3
+    max_tokens = 64
 
     def summarize(self, tenant_id: str, evidence: Sequence[Evidence]) -> dict[str, Any] | None:
         if not evidence:
             return None
-        combined = " ".join(item.content.strip() for item in evidence if item.content.strip())
-        first_sentence = re.split(r"(?<=[.!?])\s+", combined.strip())[0] if combined.strip() else ""
-        tokens = first_sentence.split()
-        summary = " ".join(tokens[:32])
+        sentences: list[str] = []
+        seen: set[str] = set()
+        for item in evidence:
+            # A child summary's provenance tag is not source text.
+            content = re.sub(r"\s*\[gist [0-9a-f]+\]\s*$", "", item.content or "")
+            for sentence in re.split(r"(?<=[.!?])\s+|\n+", content):
+                key = " ".join(sentence.split()).casefold()
+                if key and key not in seen:
+                    seen.add(key)
+                    sentences.append(sentence.strip())
+        terms = [set(tokenize(sentence)) for sentence in sentences]
+        df = Counter(term for found in terms for term in found)
+        idf = {term: math.log(1 + len(sentences) / count) for term, count in df.items()}
+        norms = [math.sqrt(sum(idf[term] ** 2 for term in found)) or 1.0 for found in terms]
+        # Summed cosine to every other sentence, in linear time: each term's 1/norm mass over all
+        # sentences, minus this sentence's own share.
+        mass: Counter[str] = Counter()
+        for found, norm in zip(terms, norms):
+            for term in found:
+                mass[term] += 1 / norm
+        centrality = [
+            sum(idf[term] ** 2 * (mass[term] - 1 / norm) for term in found) / norm
+            for found, norm in zip(terms, norms)
+        ]
+        chosen: list[int] = []
+        used = 0
+        for index in sorted(range(len(sentences)), key=lambda i: (-centrality[i], i)):
+            cost = len(sentences[index].split())
+            if len(chosen) >= self.max_sentences:
+                break
+            if used + cost <= self.max_tokens:
+                chosen.append(index)
+                used += cost
+        if not chosen and sentences:
+            # The most central sentence alone is over the cap: keep its verbatim opening words.
+            top = min(range(len(sentences)), key=lambda i: (-centrality[i], i))
+            cut = re.match(r"\s*(?:\S+\s+){%d}" % self.max_tokens, sentences[top])
+            sentences[top] = sentences[top][: cut.end()].rstrip() if cut else sentences[top]
+            chosen.append(top)
+        summary = " ".join(sentences[index] for index in sorted(chosen))
         return {
             "strategy": self.strategy,
             "evidence_count": len(evidence),
