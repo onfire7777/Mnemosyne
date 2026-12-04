@@ -183,3 +183,29 @@ def test_recall_server_spends_only_the_clients_remaining_budget(monkeypatch):
     with pytest.raises(server._ClientAbandoned):
         server._execute_recall(warm, "search", {}, "s", "codex", 1.0, expires_at=time.monotonic() - 0.1)
     assert calls == ["provider", "local"]
+
+
+def test_prompt_time_reads_only_the_transcript_header(tmp_path, monkeypatch):
+    import pytest
+
+    import mnemosyne.hosts.codex as codex
+
+    def full_parse(*args):
+        raise AssertionError("UserPromptSubmit must not parse every transcript turn")
+
+    monkeypatch.setattr(codex, "_read_transcript", full_parse)
+    host = LocalHost(tmp_path)
+    transcript = _steered_transcript(tmp_path, [("user", "ship it"), ("final", "shipped")])
+    host.event("UserPromptSubmit", turn_id="next", prompt="next request", transcript_path=str(transcript))
+    path, state = _session_state(tmp_path)
+    assert state["transcript_path"] == str(transcript.resolve()) and "unsupported_origin" not in state
+    rows = transcript.read_text().splitlines()
+    rows[0] = json.dumps({"type": "session_meta", "payload": {"id": "session", "session_id": "session",
+                                                             "source": "subagent"}})
+    transcript.write_text("\n".join(rows) + "\n")
+    assert host.event("UserPromptSubmit", turn_id="sub", prompt="x", transcript_path=str(transcript)) == {}
+    assert _session_state(tmp_path)[1]["unsupported_origin"] == "subagent"
+    rows[0] = json.dumps({"type": "session_meta", "payload": {"id": "other", "session_id": "other"}})
+    transcript.write_text("\n".join(rows) + "\n")
+    with pytest.raises(ValueError):
+        host.event("UserPromptSubmit", turn_id="bad", prompt="x", transcript_path=str(transcript))

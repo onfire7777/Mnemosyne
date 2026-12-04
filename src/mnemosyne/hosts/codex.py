@@ -665,20 +665,25 @@ def _merge_events(previous, incoming):
     return result
 
 
+def _transcript_identity(stream, session):
+    try:
+        meta = json.loads(next(stream))
+    except (StopIteration, ValueError) as error:
+        raise ValueError("Codex transcript has no session metadata") from error
+    identity = meta.get("payload", {})
+    if (
+        meta.get("type") != "session_meta"
+        or identity.get("id") != session
+        or identity.get("session_id", session) != session
+    ):
+        raise ValueError("Codex transcript session does not match the hook session")
+    return identity
+
+
 def _read_transcript(path, session):
     turns = {}
     with path.open() as stream:
-        try:
-            meta = json.loads(next(stream))
-        except (StopIteration, ValueError) as error:
-            raise ValueError("Codex transcript has no session metadata") from error
-        identity = meta.get("payload", {})
-        if (
-            meta.get("type") != "session_meta"
-            or identity.get("id") != session
-            or identity.get("session_id", session) != session
-        ):
-            raise ValueError("Codex transcript session does not match the hook session")
+        identity = _transcript_identity(stream, session)
         if _is_subagent(identity):
             return None
         for line in stream:
@@ -1031,7 +1036,7 @@ class CodexAdapter:
             state["consumed_spool_ids"] = sorted(consumed)
         return changed
 
-    def _transcript(self, payload, state, session, *, all_completed=False):
+    def _transcript(self, payload, state, session, *, all_completed=False, header_only=False):
         path = payload.get("transcript_path") or state.get("transcript_path")
         if not path:
             matches = list(self.transcript_root.glob(f"**/rollout-*-{session}.jsonl"))
@@ -1039,7 +1044,11 @@ class CodexAdapter:
                 return [] if all_completed else None
             path = matches[0]
         path = Path(path).expanduser().resolve()
-        turns = _read_transcript(path, session)
+        if header_only:  # prompt time needs only the session identity, not every turn
+            with path.open() as stream:
+                turns = None if _is_subagent(_transcript_identity(stream, session)) else []
+        else:
+            turns = _read_transcript(path, session)
         state["transcript_path"] = str(path)
         state.pop("transcript_missing", None)
         state.pop("transcript_missing_at", None)
@@ -1644,7 +1653,7 @@ class CodexAdapter:
                 self._stage("transcript", session, payload.get("turn_id"))
                 if not (state.get("transcript_missing") and not payload.get("transcript_path")):
                     try:
-                        self._transcript(payload, state, session)
+                        self._transcript(payload, state, session, header_only=True)
                     except FileNotFoundError:
                         if not payload.get("transcript_path") and state.get("transcript_path"):
                             state["transcript_missing"] = True
