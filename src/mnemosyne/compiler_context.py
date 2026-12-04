@@ -1392,6 +1392,8 @@ def annotate_hit_temporal_epistemic(
         annotation["conflicting_assertion_ids"] = conflicting_raw
     if meta.get("other_project"):
         annotation["other_project"] = str(meta["other_project"])
+    if meta.get("missing_workspace_paths"):
+        annotation["missing_workspace_paths"] = [str(path) for path in meta["missing_workspace_paths"]]
     annotation["header_tag"] = format_compiled_hit_prefix(annotation)
     return annotation
 
@@ -1418,6 +1420,8 @@ def format_compiled_hit_prefix(annotation: Mapping[str, Any]) -> str:
         parts.append(str(annotation["contested_note"]))
     if annotation.get("other_project"):
         parts.append(f"other project: {annotation['other_project']}")
+    if annotation.get("missing_workspace_paths"):
+        parts.append(f"not found in workspace: {', '.join(annotation['missing_workspace_paths'])}")
     return "[" + " | ".join(parts) + "]"
 
 

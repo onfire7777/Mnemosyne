@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from urllib.parse import unquote, urlsplit
 
 
@@ -29,3 +30,28 @@ def same_workspace(a, b):
         return os.path.commonpath([a, b]) in {a, b}
     except ValueError:
         return False
+
+
+_PATH_TOKEN = re.compile(r"[\w.~/-]+")
+
+
+def missing_cited_paths(text, root, limit=8):
+    """File paths a memory cites under ``root`` that no longer exist there; stat calls only."""
+    from mnemosyne.project_observations import _is_raw_repo_path
+
+    missing, checked = [], 0
+    for token in dict.fromkeys(_PATH_TOKEN.findall(str(text or ""))):
+        token = token.rstrip(".")
+        # A file name with a directory: prose like "and/or" and bare names are not checkable.
+        if "/" not in token or "." not in os.path.basename(token) or token.startswith(("~", "..")) \
+                or not _is_raw_repo_path(token):
+            continue
+        path = os.path.normpath(os.path.join(root, token))
+        if os.path.commonpath([root, path]) != root:
+            continue
+        checked += 1
+        if not os.path.lexists(path):
+            missing.append(token)
+        if checked >= limit:
+            break
+    return missing

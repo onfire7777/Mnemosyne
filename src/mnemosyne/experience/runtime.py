@@ -619,7 +619,7 @@ class LearningRuntime:
                 or (explain.get("answer_grounding_floor") or {}).get("active")
                 or (explain.get("gist_support") or {}).get("applied")
             ) else None
-            from mnemosyne.local_paths import normalize_workspace, same_workspace
+            from mnemosyne.local_paths import missing_cited_paths, normalize_workspace, same_workspace
 
             ws = normalize_workspace(workspace)
             origins: dict[int, object] = {}
@@ -674,7 +674,7 @@ class LearningRuntime:
                         entity_scope = scope.get("entity_scope")
                         origins[id(hit)] = scope.get("workspace") or (
                             entity_scope.get("workspace") if isinstance(entity_scope, dict) else None)
-                demoted = False
+                demoted, checked = False, 0
                 for hit in hits:
                     src_ws = normalize_workspace(origins.get(id(hit)))
                     if src_ws and not same_workspace(src_ws, ws):
@@ -684,6 +684,15 @@ class LearningRuntime:
                         hit["metadata"]["other_project"] = os.path.basename(src_ws) or src_ws
                         hit["score"] = float(hit.get("score", 0)) * self.engine.policy.workspace_mismatch_factor
                         demoted = True
+                    # This project's memory citing files that are gone: flag it. A hosted server
+                    # cannot see the client's workspace, so the check is off when the path is absent.
+                    elif src_ws and checked < 8 and os.path.isdir(root := min(src_ws, ws, key=len)):
+                        checked += 1
+                        missing = missing_cited_paths(hit.get("text"), root)
+                        if missing:
+                            if not isinstance(hit.get("metadata"), dict):
+                                hit["metadata"] = {}
+                            hit["metadata"]["missing_workspace_paths"] = missing
                 if demoted:
                     hits.sort(key=lambda hit: float(hit.get("score", 0)), reverse=True)
             if exclude_recent_session_turns > 0:

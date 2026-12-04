@@ -111,3 +111,37 @@ def test_scoped_project_facts_demoted_but_personal_facts_stay_global(kind, tmp_p
                                  session_identity=_ident("qres"))["hits"]
     london = next(hit for hit in hits if hit["kind"] == "assertion" and "London" in hit["text"])
     assert not (london.get("metadata") or {}).get("other_project")
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_this_project_memory_citing_missing_file_is_flagged(kind, tmp_path):
+    ws = tmp_path / "repo"
+    (ws / "src" / "auth").mkdir(parents=True)
+    (ws / "src" / "auth" / "tokens.py").write_text("")
+    engine = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path / "db")
+    tools = MemoryTools(engine)
+    for session, where, text in (
+        ("s1", str(ws), "Session refresh logic lives in src/auth/session.py, function refresh_session."),
+        ("s1", str(ws), "Session token signing lives in src/auth/tokens.py."),
+        ("s2", "/elsewhere/other", "Session cleanup lives in src/auth/cleanup.py."),
+    ):
+        prepared = tools.prepare_context("t", "u", session, text, workspace=where, session_identity=_ident(session))
+        tools.observe_turn("t", "u", session, text, "Noted.", receipt_ids=[prepared["receipt_id"]],
+                           session_identity=_ident(session))
+
+    def ask(where, session):
+        result = tools.prepare_context("t", "u", session, "which file does the session code live in?", workspace=where,
+                                       session_identity=_ident(session))
+        return result, {hit["text"]: (hit.get("metadata") or {}).get("missing_workspace_paths")
+                        for hit in result["hits"] if "lives in" in hit["text"]}
+
+    result, flags = ask(str(ws / "src"), "q1")
+    texts = [hit["text"] for hit in result["hits"]]
+    stale = next(t for t in texts if "session.py" in t)
+    fresh = next(t for t in texts if "tokens.py" in t)
+    assert flags[stale] == ["src/auth/session.py"] and flags[fresh] is None
+    assert texts.index(fresh) < texts.index(stale)
+    assert not flags[next(t for t in texts if "cleanup.py" in t)]  # another project's paths are never checked
+    assert "not found in workspace: src/auth/session.py" in result["compiled_context"]["text"]
+    for where in (None, "/hosted/client/repo"):
+        assert not any(ask(where, "q-" + str(where))[1].values())
