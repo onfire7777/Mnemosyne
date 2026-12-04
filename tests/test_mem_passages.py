@@ -114,3 +114,72 @@ def test_passage_graph_cache_survives_noop_index_and_other_scopes(tmp_path) -> N
     assert graph._graph(TENANT, hits, embedder) is not first
     graph.purge(TENANT, [hits[0].id])
     assert not graph._cache
+
+
+def test_incremental_passage_graph_build_equals_a_fresh_build(tmp_path) -> None:
+    np = pytest.importorskip("numpy")
+    from tests.test_passage_graph import OPENIE_PROMPT, BagEmbedder
+
+    from mnemosyne.passages import PassageGraphIndex, PassageIndexStore, text_sha
+
+    a, b, c = "red apple", " ".join(["red"] * 5 + ["apple"] * 4), " ".join(["red"] * 3 + ["apple"] * 4)
+    table = {
+        "Orchard one\nThe orchard grows a red apple.": [["orchard one", "grows", a]],
+        "Orchard two\nThe second orchard grows many apples.": [["orchard two", "grows", b]],
+        "Market\nThe market sells cider from the orchard.": [["market", "sells", "cider"]],
+        "Late orchard\nA late orchard grows apples too.": [["late orchard", "grows", c]],
+    }
+
+    class Chat:
+        model = "scripted"
+
+        def json(self, prompt: str) -> dict:
+            assert prompt.startswith(OPENIE_PROMPT.split("{passage}")[0][:40])
+            return {"triples": table[prompt.split("Passage:\n", 1)[1].strip()]}
+
+    def hit(text: str) -> Hit:
+        return Hit(
+            id="cid-" + text_sha(text)[:12], kind="evidence", tenant_id="t", branch="main", text=text,
+            score=0.0, channel="evidence", metadata={"source_type": "document"},
+        )
+
+    embedder = BagEmbedder()
+    store = PassageIndexStore(tmp_path / "index.sqlite")
+
+    def new_index() -> PassageGraphIndex:
+        return PassageGraphIndex(store=store, extractor="scripted", chat=Chat(), embedder=embedder, synonym_top_k=1)
+
+    texts = list(table)
+    incremental = new_index()
+    incremental.index("t", [hit(t) for t in texts[:3]], embedder)
+    incremental._graph("t", [hit(t) for t in texts[:3]], embedder)
+    incremental.index("t", [hit(t) for t in texts], embedder)
+    requested: list[tuple[str, list[str]]] = []
+    real_vectors = store.vectors
+
+    def spy(scope, kind, model, keys, **kw):
+        keys = list(keys)
+        requested.append((kind, keys))
+        return real_vectors(scope, kind, model, keys, **kw)
+
+    store.vectors = spy  # type: ignore[method-assign]
+    hits = [hit(t) for t in texts]
+    got = incremental._graph("t", hits, embedder)
+    # Only the new passage, its fact and its new entities are read back.
+    assert {kind: len(keys) for kind, keys in requested} == {"passage": 1, "entity": 2, "fact": 1}
+    assert got.stats["fresh_entities"] == 2
+    store.vectors = real_vectors  # type: ignore[method-assign]
+    want = new_index()._graph("t", hits, embedder)
+    assert got.stats["synonym_edges"] == want.stats["synonym_edges"] > 0
+    for name in ("passages", "indexed_passages", "entities", "facts", "temporal_edges", "causal_edges"):
+        assert got.stats[name] == want.stats[name]
+
+    def edges(graph) -> dict[tuple[int, int], float]:
+        return {(s, d): w for s, d, w in zip(graph.src.tolist(), graph.dst.tolist(), graph.transition.tolist())}
+
+    got_edges, want_edges = edges(got), edges(want)
+    assert got_edges.keys() == want_edges.keys()
+    assert all(abs(got_edges[e] - want_edges[e]) < 1e-5 for e in want_edges)
+    assert np.allclose(got.passage_vectors, want.passage_vectors)
+    reset = np.full(want.size, 1.0 / want.size)
+    assert np.allclose(incremental._ppr(got, reset), incremental._ppr(want, reset), atol=1e-5)

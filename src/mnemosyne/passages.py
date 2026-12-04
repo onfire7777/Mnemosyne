@@ -2501,6 +2501,25 @@ class _Graph:
     dangling: Any
     size: int
     stats: dict[str, Any]
+    #: What a later build of the same scope may reuse instead of reloading and recomputing.
+    base_id: tuple[str, str, str]
+    passage_rows: dict[tuple[str, str], int]
+    entity_rows: dict[str, int]
+    entity_vectors: Any
+    fact_rows: dict[tuple[str, str, str], int]
+    #: Above-threshold neighbours (before ``synonym_top_k``) by entity phrase.
+    synonyms: dict[str, dict[str, float]]
+
+
+def _reusable(np: Any, vectors: Any, rows_of: Mapping[Any, int], keys: Sequence[Any]) -> Any:
+    """(rows here, rows in a cached graph) whose vector can be copied: same key, non-zero."""
+    pairs = [(row, rows_of[key]) for row, key in enumerate(keys) if key in rows_of]
+    if not pairs:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    here, there = (np.asarray(side, dtype=np.int64) for side in zip(*pairs))
+    # A zero row was not embedded yet when that graph was built: fetch it again.
+    keep = np.any(vectors[there] != 0, axis=1)
+    return here[keep], there[keep]
 
 
 def _matrix(np: Any, blobs: dict[str, bytes], shas: Sequence[str], dims: int) -> Any:
@@ -2941,54 +2960,110 @@ class PassageGraphIndex:
             n_passages, n_entities = len(passages), len(entities)
             entity_list = list(entities)
             fact_list = list(facts)
+            # Reuse vectors (and synonym lists) from the largest cached graph of this scope, so a
+            # rebuild after one capture reads and compares only what is new. purge() empties the
+            # cache, so nothing erased is reused.
+            base_id = (scope, self.openie_model, embed_model)
+            base = max(
+                (g for g in self._cache.values() if g.base_id == base_id),
+                key=lambda g: g.n_passages,
+                default=None,
+            )
+            # Passage rows only on the same (cid, text, readable): the disclosure binding above.
+            passage_keys = [(cid, sha) if allowed else None for cid, sha, allowed in readable]
+            fact_shas = [text_sha(fact_text(*fact)) for fact in fact_list]
+            entity_shas = [text_sha(phrase) for phrase in entity_list]
+            empty = np.zeros(0, dtype=np.int64)
+            p_here = p_there = e_here = e_there = f_here = f_there = empty
+            if base is not None:
+                p_here, p_there = _reusable(
+                    np, base.passage_vectors, base.passage_rows, passage_keys
+                )
+                e_here, e_there = _reusable(
+                    np, base.entity_vectors, base.entity_rows, entity_list
+                )
+                f_here, f_there = _reusable(np, base.fact_vectors, base.fact_rows, fact_list)
+            skip = set(p_here.tolist())
             passage_vectors = _matrix(
                 np,
                 self.store.vectors(
                     scope,
                     "passage",
                     embed_model,
-                    expected_text_shas,
+                    [
+                        cid
+                        for row, (cid, _sha, allowed) in enumerate(readable)
+                        if allowed and row not in skip
+                    ],
                     expected_text_shas=expected_text_shas,
                 ),
                 shas,
                 dims,
             )
-            entity_shas = [text_sha(phrase) for phrase in entity_list]
+            reused_entities = set(e_here.tolist())
             entity_vectors = _matrix(
                 np,
-                self.store.vectors(scope, "entity", embed_model, entity_shas),
+                self.store.vectors(
+                    scope,
+                    "entity",
+                    embed_model,
+                    [s for row, s in enumerate(entity_shas) if row not in reused_entities],
+                ),
                 entity_shas,
                 dims,
             )
-            fact_shas = [text_sha(fact_text(*fact)) for fact in fact_list]
+            skip = set(f_here.tolist())
             fact_vectors = _matrix(
                 np,
-                self.store.vectors(scope, "fact", embed_model, fact_shas),
+                self.store.vectors(
+                    scope,
+                    "fact",
+                    embed_model,
+                    [s for row, s in enumerate(fact_shas) if row not in skip],
+                ),
                 fact_shas,
                 dims,
             )
-            synonym: set[tuple[int, int]] = set()
-            synonym_weight: dict[tuple[int, int], float] = {}
-            for start in range(0, n_entities, 1024):
-                sims = entity_vectors[start : start + 1024] @ entity_vectors.T
-                for offset in range(sims.shape[0]):
-                    sims[offset, start + offset] = -1.0
+            if base is not None:
+                passage_vectors[p_here] = base.passage_vectors[p_there]
+                entity_vectors[e_here] = base.entity_vectors[e_there]
+                fact_vectors[f_here] = base.fact_vectors[f_there]
+            # Above-threshold neighbours: carried over among reused entities, computed (new x
+            # all, in the same blocks as a full build) only for the rest.
+            neighbours: dict[int, dict[int, float]] = defaultdict(dict)
+            if base is not None:
+                for row in reused_entities:
+                    for phrase, sim in base.synonyms.get(entity_list[row], {}).items():
+                        other = entities.get(phrase)
+                        if other is not None and other in reused_entities:
+                            neighbours[row][other] = sim
+            fresh = [row for row in range(n_entities) if row not in reused_entities]
+            for start in range(0, len(fresh), 1024):
+                block = fresh[start : start + 1024]
+                sims = entity_vectors[block] @ entity_vectors.T
+                sims[np.arange(len(block)), block] = -1.0
                 # Row-max prefilter: nonzero over the few rows with any synonym, not the block.
                 hot = np.flatnonzero(sims.max(axis=1) >= self.synonym_threshold)
                 hot_rows, cols = np.nonzero(sims[hot] >= self.synonym_threshold)
-                per_row: dict[int, list[int]] = defaultdict(list)
                 for r, c in zip(hot[hot_rows].tolist(), cols.tolist()):
-                    per_row[r].append(c)
-                for r, cols_of_row in per_row.items():
-                    if len(cols_of_row) > self.synonym_top_k:
-                        cols_of_row = sorted(cols_of_row, key=lambda c: -sims[r, c])[
-                            : self.synonym_top_k
-                        ]
-                    for c in cols_of_row:
-                        pair = (min(start + r, c), max(start + r, c))
-                        if pair not in synonym:
-                            synonym.add(pair)
-                            synonym_weight[pair] = float(sims[r, c])
+                    sim = float(sims[r, c])
+                    neighbours[block[r]][c] = sim
+                    if c in reused_entities:
+                        neighbours[c][block[r]] = sim
+            synonym: set[tuple[int, int]] = set()
+            synonym_weight: dict[tuple[int, int], float] = {}
+            for r in sorted(neighbours):
+                near = neighbours[r]
+                cols_of_row = sorted(near)
+                if len(cols_of_row) > self.synonym_top_k:
+                    cols_of_row = sorted(cols_of_row, key=lambda c: -near[c])[
+                        : self.synonym_top_k
+                    ]
+                for c in cols_of_row:
+                    pair = (min(r, c), max(r, c))
+                    if pair not in synonym:
+                        synonym.add(pair)
+                        synonym_weight[pair] = near[c]
             src: list[int] = []
             dst: list[int] = []
             weight: list[float] = []
@@ -3172,7 +3247,22 @@ class PassageGraphIndex:
                     "synonym_edges": len(synonym),
                     "temporal_edges": len(temporal_pairs),
                     "causal_edges": len(causal_pairs),
+                    "reused_vectors": len(p_here) + len(e_here) + len(f_here),
+                    "fresh_entities": len(fresh),
                     "build_seconds": round(time.perf_counter() - started, 3),
+                },
+                base_id=base_id,
+                passage_rows={
+                    (cid, sha): row
+                    for row, (cid, sha, allowed) in enumerate(readable)
+                    if allowed
+                },
+                entity_rows=entities,
+                entity_vectors=entity_vectors,
+                fact_rows=facts,
+                synonyms={
+                    entity_list[r]: {entity_list[c]: sim for c, sim in near.items()}
+                    for r, near in neighbours.items()
                 },
             )
             self._cache[key] = graph
