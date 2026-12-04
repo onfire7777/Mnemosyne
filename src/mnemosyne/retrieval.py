@@ -24612,13 +24612,6 @@ def _attested_wh_subject(question: str, statements: Sequence[str]) -> bool:
                 continue
             if tokens[:len(phrase)] == phrase:
                 return True
-            # A named or numbered member can answer a question about its type,
-            # e.g. "station unit 4 reports ..." for "which station reports ...".
-            for i in range(1, len(phrase) - 1):
-                if (len(tokens) >= len(phrase) + 2 and tokens[:i] == phrase[:i]
-                        and tokens[i + 1].isdigit()
-                        and tokens[i + 2:len(phrase) + 2] == phrase[i:]):
-                    return True
     return False
 
 

@@ -240,3 +240,19 @@ def test_a_song_or_album_is_not_an_artist(query: str, evidence: str) -> None:
 )
 def test_descriptive_terms_are_not_inferred_from_loose_examples(query: str, evidence: str) -> None:
     assert query_support(query, [_hit(evidence)])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("question", "statement", "expected"),
+    [
+        ("Which hikers reached the summit first?", "user: Hikers reached the summit first on the north route.", True),
+        ("What dog barked at the mail carrier?", "Dog barked at the mail carrier again, it was Rex.", True),
+        ("Which station reports the highest rainfall?", "Station reports the highest rainfall in Kew.", True),
+        ("Which station reports the highest rainfall?", "Station unit 4 reports the highest rainfall.", False),
+        ("Which hikers reached the summit first?", "Hikers reached the summit first if the weather held.", False),
+    ],
+)
+def test_attested_wh_subject_needs_a_verbatim_repeat(question: str, statement: str, expected: bool) -> None:
+    from mnemosyne.retrieval import _attested_wh_subject
+
+    assert _attested_wh_subject(question, [statement]) is expected
