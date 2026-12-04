@@ -3041,6 +3041,9 @@ class MemoryTools:
         proposal_branch = branch or self._find_candidate_branch(id, tenant_id)
         report = self._engine_merge(proposal_branch, into, tenant_id=tenant_id)
         confirmed_id = self._resolve_confirmed_id(id, report)
+        # A proposal branch copies the whole store (SQLite/PG); once merged it only adds storage and forget fan-out.
+        if proposal_branch.startswith("proposal-"):
+            self._engine_discard(proposal_branch, tenant_id=tenant_id)
         return {
             # Preserve the submitted id for backward compatibility, and ADD the
             # explicit source/confirmed identity resolved from the merge's
