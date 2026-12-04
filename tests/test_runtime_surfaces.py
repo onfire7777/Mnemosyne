@@ -1550,7 +1550,9 @@ def test_mcp_server_initializes_lists_tools_and_calls_capture_search(tmp_path: P
     assert search_content["hits"][0]["provenance"] == [capture_content["cid"]]
 
 
-def test_mcp_server_calls_profile_graph_source_and_learning_aliases(tmp_path: Path) -> None:
+def test_mcp_server_calls_profile_graph_source_and_learning_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source_repo = tmp_path / "source-repo"
     source_repo.mkdir()
 
@@ -1582,6 +1584,8 @@ valid_from = "2026-06-20T00:00:00Z"
      newline="\n")
     git("add", "memory.md")
     git("commit", "-m", "add mcp source truth")
+    # source_sync apply over MCP only reads owner-listed roots.
+    monkeypatch.setenv("MNEMOSYNE_SOURCE_TRUTH_ROOTS", str(source_repo))
 
     server = MnemosyneMcpServer(store_path=tmp_path / "store.json")
     synced = mcp_call(

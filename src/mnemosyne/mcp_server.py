@@ -651,6 +651,8 @@ class MnemosyneMcpServer:
             raise ValueError(f"Unknown tool: {name}")
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be a JSON object")
+        if name == "source_sync" and arguments.get("apply"):
+            _require_source_truth_root(arguments.get("root"))
         if self.lean_reads_default and name in _LEAN_READ_TOOLS:
             arguments = {"lean": True, **arguments}
         if self.stateless:
@@ -961,6 +963,22 @@ def _schema_for_type(annotation: Any) -> dict[str, Any]:
     if annotation is bytes:
         return {"type": "string", "contentEncoding": "base64"}
     return {}
+
+
+def _require_source_truth_root(root: Any) -> None:
+    """source_sync apply writes tier-0 actor='user' facts, so over MCP only owner-listed roots may be read."""
+    allowed = [
+        Path(item).expanduser().resolve()
+        for item in os.environ.get("MNEMOSYNE_SOURCE_TRUTH_ROOTS", "").split(os.pathsep)
+        if item.strip()
+    ]
+    target = Path(str(root or "")).expanduser().resolve()
+    if not any(target == item or item in target.parents for item in allowed):
+        raise PermissionError(
+            "source_sync apply over MCP imports tier-0 user-authored facts, so it only reads roots listed in "
+            "MNEMOSYNE_SOURCE_TRUTH_ROOTS (os.pathsep-separated). Add this root there, or run "
+            "`mnemosyne source-sync` from the CLI."
+        )
 
 
 def _validate_tool_arguments(name: str, arguments: dict[str, Any], schemas_by_name: dict[str, dict[str, Any]]) -> None:
