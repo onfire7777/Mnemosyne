@@ -3030,6 +3030,8 @@ def run_retrieval_pipeline(
                     break
             bridge_lists: list[list[Hit]] = []
             bridge_seeds: list[Hit] = []
+            # Best two per entity, ties by direct BM25 rank (it stems; raw token overlap does not).
+            direct_rank = {s.id: i for i, s in enumerate(sources)}
             for entity, seed in list(bridges.values()):
                 terms = set(tokenize(entity))
                 uncovered_for_seed = salient - set(tokenize(seed.text))
@@ -3041,12 +3043,11 @@ def run_retrieval_pipeline(
                     and hit.trust_tier <= max_trust and hit.sensitivity <= max_sensitivity
                     and (include_quarantined or not hit.metadata.get("quarantine_reason"))
                 ]
-                if uncovered_for_seed and len(hits) > 1:
-                    hits.sort(
-                        key=lambda h: -len(uncovered_for_seed & set(tokenize(h.text)))
-                    )
+                hits.sort(key=lambda h: (
+                    -len(uncovered_for_seed & set(tokenize(h.text))), direct_rank.get(h.id, len(direct_rank))
+                ))
                 if hits:
-                    bridge_lists.append(hits)
+                    bridge_lists.append(hits[:2])
                     bridge_seeds.append(seed)
             if len(bridges) < 2 and bridge_lists and bridge_lists[0]:
                 hop2_seed = bridge_lists[0][0]
@@ -3068,8 +3069,12 @@ def run_retrieval_pipeline(
                             and hit.trust_tier <= max_trust and hit.sensitivity <= max_sensitivity
                             and (include_quarantined or not hit.metadata.get("quarantine_reason"))
                         ]
+                        u2 = salient - set(tokenize(bridge_seeds[0].text)) - set(tokenize(hop2_seed.text))
+                        hits.sort(key=lambda h: (
+                            -len(u2 & set(tokenize(h.text))), direct_rank.get(h.id, len(direct_rank))
+                        ))
                         if hits:
-                            bridge_lists.append(hits)
+                            bridge_lists.append(hits[:2])
                             bridge_seeds.append(hop2_seed)
                         break
             bridge_report = {"applied": bool(bridge_lists), "entity_count": len(bridges),

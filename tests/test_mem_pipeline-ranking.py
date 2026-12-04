@@ -169,3 +169,19 @@ def test_timed_out_pooled_request_is_not_sent_twice():
     finally:
         server.shutdown()
         clear_network_caches()
+
+
+@pytest.mark.parametrize("hub_size", [12, 60])
+def test_source_only_bridge_caps_hub_neighbours_and_keeps_direct_evidence(hub_size):
+    engine = LocalMemoryEngine(policy=OperatingPolicy(top_k=8))
+    seed = append(engine, "Ilromisa reports to Bemimivul at the firm.")
+    answer = append(engine, "Bemimivul moved to Tarsenko last spring.")
+    direct = {append(engine, f"Ilromisa spent the {season} sorting her stamp collection by colour and year.")
+              for season in ("winter", "summer", "autumn")}
+    for number in range(hub_size):
+        append(engine, f"Tarsenko hosted street market number {number} near the river.")
+    result = retrieve(engine, "Where does Ilromisa's manager live now?")
+    ids = [item.id for item in result.hits]
+    assert ids[:2] == [seed, answer]
+    assert direct <= set(ids[:8])
+    assert result.explain["bridge_expansion"]["candidate_count"] <= 6
