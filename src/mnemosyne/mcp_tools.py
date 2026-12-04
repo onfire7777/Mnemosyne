@@ -3199,7 +3199,7 @@ class MemoryTools:
             for name in registry:
                 add(name)
         try:
-            exported = self.engine.export_tenant(tenant_id)
+            exported = self.engine.export_tenant(tenant_id, {cid})
         except Exception:  # pragma: no cover - a backend without export_tenant
             exported = {}
         for collection in ("evidence", "assertions", "relations"):
@@ -4388,7 +4388,7 @@ class MemoryTools:
                     "retracted_profile_entries": []}
         if engine is not None and any(
             item.get("cid") == cid and item.get("branch", "main") != "main" and not item.get("erased")
-            for item in engine.export_tenant(tenant_id).get("evidence", [])
+            for item in engine.export_tenant(tenant_id, {cid}).get("evidence", [])
         ):
             # Export lists live copies without opening a different branch's
             # source operation inside the active main-branch transaction.

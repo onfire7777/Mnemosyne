@@ -128,3 +128,22 @@ def test_forget_and_document_save_invalidate_only_dependent_models(engine):
             "receipts": [{"operation_id": "op-1", "action": "create", "revision": 1, "request_hash": "1" * 64}],
         })
     assert engine.get_mental_model_record(TENANT, "budget")["version"] == 1
+
+
+def test_mcp_forget_reads_only_the_erased_cid_across_branches(engine, monkeypatch):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    tools = MemoryTools(engine)
+    cid = _evidence(engine, "Vault code is 4471.")
+    tools.branch("side", from_branch="main", tenant_id=TENANT, role="operator", source_trust_tier=0)
+    original = engine.export_tenant
+    calls = []
+
+    def keyed(tenant_id, ids=None):
+        calls.append(ids)
+        return original(tenant_id, ids)
+
+    monkeypatch.setattr(engine, "export_tenant", keyed)
+    result = tools.forget(tenant_id=TENANT, cid=cid, role="operator", source_trust_tier=0)
+    assert result["erased"] is True and set(result["branches_erased"]) == {"main", "side"}
+    assert calls and all(ids == {cid} for ids in calls)
