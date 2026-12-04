@@ -58,3 +58,32 @@ def test_untracked_config_leaves_are_superseded_and_tracked_ones_stay(engine):
         assert rows[withdrawn]["source_evidence_cids"] == [cid]
     edges = {row["predicate"]: row for row in engine.export_tenant("t")["relations"]}
     assert edges["configuration.files.0.glob"]["valid_to"]
+
+
+def _observation(engine, observation_id, subject, topic, content, cid):
+    from mnemosyne.observations import Observation
+
+    engine.observation_upsert("t", Observation(tenant_id="t", observation_id=observation_id, user_id="alice",
+                                               subject=subject, topic=topic, content=content,
+                                               source_evidence_cids=[cid], access_policy=POLICY), "main")
+
+
+def _user_turn(engine, content):
+    return engine.append_evidence(Evidence("t", "alice", "user", "chat", content, trust_tier=1, access_policy=POLICY))
+
+
+def test_pronoun_observations_are_retracted_and_named_or_agent_written_ones_stay(engine):
+    cid = _user_turn(engine, "That's what I meant. Redis is the cache.")
+    _observation(engine, "obs-that", "that", "what", "That what I", cid)  # what the old synthesizer stored
+    _observation(engine, "obs-redis", "redis", "is", "Redis is the cache", cid)
+    _observation(engine, "obs-agent", "i", "editor", "Prefers Vim for quick edits.", cid)  # not synthesizer text
+
+    dry = residue_cleanup(engine)
+    assert dry["counts"]["pronoun_observations"] == 1 and dry["samples"]["pronoun_observations"] == ["obs-that"]
+    assert engine.observation_get("t", "obs-that").status == "active"
+
+    report = residue_cleanup(engine, apply=True, skip_compaction=True)
+    assert report["ok"] and report["after"]["pronoun_observations"] == 0
+    assert engine.observation_get("t", "obs-that").status == "retracted"
+    assert engine.observation_get("t", "obs-that").source_evidence_cids == [cid]
+    assert {engine.observation_get("t", key).status for key in ("obs-redis", "obs-agent")} == {"active"}

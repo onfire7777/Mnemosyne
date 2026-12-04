@@ -20,6 +20,7 @@ from typing import Any, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne._engine_custody import erased_metadata, observation_lost_custody
+from mnemosyne.consolidation import _entity_key, _observation_candidate_grounded
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observations import compute_independent_source_count
@@ -50,6 +51,7 @@ CATEGORIES = (
     "passage_sidecars",
     # configuration.* claims the structural leaf rule no longer tracks (list items, deep or wide-table leaves)
     "untracked_config_leaves",
+    "pronoun_observations",  # synthesized observations about "that", "I", "this": the subject guard rejects them now
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -206,13 +208,28 @@ def _rederive(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict
             return cache[cid]
 
         leaves = [row for row in _scan(engine, tenant_id, branch, "assertions") if _untracked_config_leaf(row, source)]
-        found = {"untracked_config_leaves": [row["id"] for row in leaves]}
+        deictic = [obs for obs in engine.observation_list(tenant_id, branch, limit=2**62)
+                   if (shape := _synthesized(obs)) and not _observation_candidate_grounded(*shape)]
+        found = {"untracked_config_leaves": [row["id"] for row in leaves],
+                 "pronoun_observations": [obs.observation_id for obs in deictic]}
         for category, ids in found.items():
             counts[category] += len(ids)
             if ids:  # ids only, never text
                 samples.setdefault(category, []).extend(ids[:5 - len(samples.get(category, []))])
-        if apply:
-            _withdraw_prose_claims(engine, [(tenant_id, branch, row) for row in leaves], reason="untracked-config-leaf")
+        if not apply:
+            continue
+        _withdraw_prose_claims(engine, [(tenant_id, branch, row) for row in leaves], reason="untracked-config-leaf")
+        for obs in deictic:
+            engine.observation_retract(tenant_id, obs.observation_id, branch, reason="deictic_subject", actor=REQUESTED_BY)
+
+
+def _synthesized(obs: Any) -> tuple[str, str] | None:
+    """(subject label, object) when the row reads as the synthesizer's "<label> <topic> <object>" for its own key.
+
+    Observations an agent wrote directly carry other text and stay out of these categories.
+    """
+    label, found, obj = obs.content.partition(f" {obs.topic.replace('_', ' ')} ")
+    return (label, obj) if found and label and obj and _entity_key(label) == obs.subject else None
 
 
 def _untracked_config_leaf(row: dict[str, Any], source: Any) -> bool:
