@@ -294,3 +294,29 @@ def test_http_reranker_caps_the_sent_query_to_head_and_tail(monkeypatch):
     capped = sent[3]["query"]
     assert len(capped) <= 640 and capped.startswith("opening ") and capped.endswith(" finalask")
     assert sent[1]["documents"] == sent[3]["documents"]
+
+
+def test_activation_recency_reads_ledger_time_for_evidence():
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.retrieval import apply_activation_scores
+
+    now = datetime(2026, 10, 22, tzinfo=UTC)
+
+    def dated(hit_id, kind, **metadata):
+        return Hit(id=hit_id, kind=kind, tenant_id="t", branch="main", text=hit_id, score=1.0,
+                   channel="lexical", provenance=[hit_id], metadata=metadata)
+
+    def at(days):
+        return (now - timedelta(days=days)).isoformat()
+
+    hits = [dated("evidence", "evidence", _candidate_created_at=at(0)),
+            dated("assertion", "assertion", created_at=at(0)),
+            dated("old", "evidence", _candidate_created_at=at(200)),
+            dated("mid", "evidence", _candidate_created_at=at(3)),
+            dated("undated", "evidence", created_at=""),
+            dated("both", "evidence", _candidate_created_at=at(200), created_at=at(0))]
+    scores = {item.id: item.score for item in apply_activation_scores(hits, OperatingPolicy(), now=now)}
+    assert scores["evidence"] == scores["assertion"]
+    assert scores["evidence"] > scores["mid"] > scores["old"] > scores["undated"]
+    assert scores["both"] == scores["old"]

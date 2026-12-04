@@ -50429,7 +50429,9 @@ def apply_activation_scores(
         demand_count = _bounded_int(hit.metadata.get("demand_count", 0))
         outcome_count = _bounded_int(hit.metadata.get("demand_outcome_count", 0))
         demand_count = min(demand_count, outcome_count)
-        demand_time = hit.metadata.get("demand_last_at") if demand_count else hit.metadata.get("created_at")
+        # Ledger time first (evidence carries only that here), as every other reader does.
+        created = hit.metadata.get("_candidate_created_at") or hit.metadata.get("created_at") or None
+        demand_time = hit.metadata.get("demand_last_at") if demand_count else created
         temporal_precision = str(
             hit.metadata.get("temporal_precision")
             or (hit.metadata.get("qualifiers") or {}).get("temporal_precision")
@@ -50445,8 +50447,9 @@ def apply_activation_scores(
                 halflife_days=max(1.0, 30.0 / max(policy.decay, 0.05)),
             )
         else:
+            # Without demand, age is measured on the same 60-day scale as the branch above.
             recency = _recency_score(
-                demand_time, moment, policy.decay
+                demand_time, moment, policy.decay if demand_count else policy.decay / 30.0
             )
         actr_d = max(float(getattr(policy, "actr_decay", 0.0)), 0.0)
         if actr_d > 0.0 and demand_count > 0:
