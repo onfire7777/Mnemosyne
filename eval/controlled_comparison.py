@@ -154,6 +154,7 @@ def mnemosyne_context(row: dict) -> dict:
                     tenant_id=tenant, user_id="benchmark", actor="user", source_type="conversation",
                     source_identity=f"session-{index}/round-{number}", content=content,
                     created_at=benchmark_timestamp(session["date"], "session date"),
+                    metadata={"source_timezone": "UTC"},  # write-side twin of query_timezone below
                     access_policy={"tenant": tenant},
                 ))
                 metadata[cid] = {"session_id": session["session_id"], "date": session["date"], "turns": turns}

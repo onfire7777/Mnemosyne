@@ -233,6 +233,7 @@ def retrieve(row: dict, top_k: int, mode: str) -> list[int]:
                 source_type="longmemeval:session",
                 source_identity=_opaque(session_id),
                 content=text,
+                metadata={"source_timezone": "UTC"},  # write-side twin of _filter's query_timezone
                 access_policy={"tenant": tenant},
                 created_at=created_at,
             )
@@ -284,6 +285,7 @@ def retrieve_rounds(row: dict, mode: str) -> list[tuple[int, list[int]]]:
                     source_type="longmemeval:session",
                     source_identity=f"{_opaque(session_id)}#round-{number}",
                     content=text,
+                    metadata={"source_timezone": "UTC"},  # write-side twin of _filter's query_timezone
                     access_policy={"tenant": tenant},
                     created_at=benchmark_timestamp(
                         row["haystack_dates"][index], f"haystack_dates[{index}]"

@@ -1,9 +1,16 @@
 """On Windows a test that needs something this machine cannot provide is skipped with its reason, not failed."""
 
+import os
 import shutil
 import sys
+import time
 
 import pytest
+
+# Write-time anchors and query windows default to the machine zone; tests assert UTC calendar days.
+os.environ["TZ"] = "UTC"
+if hasattr(time, "tzset"):
+    time.tzset()
 
 if sys.platform == "win32":
     _MODE_BITS = "asserts POSIX permission bits, which NTFS does not keep"

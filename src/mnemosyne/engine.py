@@ -49,6 +49,7 @@ from mnemosyne._temporal_anchors import (
     extract_write_time_temporal_anchors,
     lexical_index_text_for_hit,
     normalize_temporal_anchors,
+    valid_source_timezone,
 )
 from mnemosyne.branch_index import BranchIndexedStore, indexed
 from mnemosyne.canary_overlay import CanaryOverlayMixin, _relation_group_keys
@@ -257,11 +258,14 @@ def _candidate_time_metadata(
     created = canonical(created_at)
     if created is not None:
         result["_candidate_created_at"] = created
+    source_tz = metadata.get("source_timezone")
+    if valid_source_timezone(source_tz) is None:
+        source_tz = None
     if source_type != "learning_tool_result":
         if redacted:
             anchors = (
                 extract_write_time_temporal_anchors(
-                    text, created_at=created_at, actor=actor
+                    text, created_at=created_at, actor=actor, tz=source_tz
                 )
                 if text
                 else []
@@ -270,12 +274,15 @@ def _candidate_time_metadata(
             anchors = normalize_temporal_anchors(precomputed_anchors)
         elif text:
             anchors = extract_write_time_temporal_anchors(
-                text, created_at=created_at, actor=actor
+                text, created_at=created_at, actor=actor, tz=source_tz
             )
         else:
             anchors = []
         if anchors:
             result["temporal_anchors"] = anchors
+            if source_tz is not None:
+                # Lets read-time anchor re-extraction use the writer's calendar day.
+                result["_candidate_source_timezone"] = source_tz
     if not redacted:
         dates: dict[str, str] = {}
         local_dates: dict[str, datetime] = {}
@@ -4375,6 +4382,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             stored.content,
                             created_at=stored.created_at,
                             actor=stored.actor,
+                            tz=stored.metadata.get("source_timezone"),
                         )
                     )
                 else:
@@ -8226,7 +8234,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 if precomputed_anchors is None:
                     precomputed_anchors = (
                         extract_write_time_temporal_anchors(
-                            text, created_at=ev.created_at, actor=ev.actor
+                            text,
+                            created_at=ev.created_at,
+                            actor=ev.actor,
+                            tz=ev.metadata.get("source_timezone"),
                         )
                         if text
                         else []

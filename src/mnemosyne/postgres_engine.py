@@ -3047,6 +3047,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         ev.content,
                         created_at=ev.created_at,
                         actor=ev.actor,
+                        tz=ev.metadata.get("source_timezone"),
                     )
                     temporal_anchor_text = (
                         format_temporal_anchor_index_text(temporal_anchors) or None
@@ -5581,6 +5582,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             "occurred_end",
                             "_candidate_created_at",
                             "_candidate_event_calendar",
+                            "_candidate_source_timezone",
                             "temporal_anchors",
                             "_temporal_anchors",
                         }

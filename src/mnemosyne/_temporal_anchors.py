@@ -6,8 +6,9 @@ import calendar
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo
 
 _NUMBER_WORDS: dict[str, int] = {
     "a": 1,
@@ -83,6 +84,243 @@ _MONTH_MAP: dict[str, int] = {
     "dec": 12,
 }
 
+# Bump when resolution rules change so stores recompute persisted anchor text once.
+TEMPORAL_ANCHOR_VERSION = 3
+
+_IRREGULAR_PAST_TO_BASE: dict[str, str] = {
+    "slept": "sleep",
+    "swam": "swim",
+    "swum": "swim",
+    "flew": "fly",
+    "flown": "fly",
+    "bought": "buy",
+    "taught": "teach",
+    "caught": "catch",
+    "wrote": "write",
+    "written": "write",
+    "ate": "eat",
+    "eaten": "eat",
+    "ran": "run",
+    "sang": "sing",
+    "sung": "sing",
+    "drank": "drink",
+    "drunk": "drink",
+    "woke": "wake",
+    "woken": "wake",
+    "drove": "drive",
+    "driven": "drive",
+    "rode": "ride",
+    "ridden": "ride",
+    "broke": "break",
+    "broken": "break",
+    "chose": "choose",
+    "chosen": "choose",
+    "stole": "steal",
+    "stolen": "steal",
+    "threw": "throw",
+    "thrown": "throw",
+    "drew": "draw",
+    "drawn": "draw",
+    "grew": "grow",
+    "grown": "grow",
+    "knew": "know",
+    "known": "know",
+    "sold": "sell",
+    "built": "build",
+    "sent": "send",
+    "stood": "stand",
+    "kept": "keep",
+    "held": "hold",
+    "began": "begin",
+    "begun": "begin",
+    "heard": "hear",
+    "paid": "pay",
+    "forgave": "forgive",
+    "forgiven": "forgive",
+    "forgot": "forget",
+    "forgotten": "forget",
+    "dug": "dig",
+    "gave": "give",
+    "given": "give",
+    "took": "take",
+    "taken": "take",
+    "spoke": "speak",
+    "spoken": "speak",
+    "wore": "wear",
+    "worn": "wear",
+    "tore": "tear",
+    "torn": "tear",
+    "froze": "freeze",
+    "frozen": "freeze",
+    "shook": "shake",
+    "shaken": "shake",
+    "hid": "hide",
+    "hidden": "hide",
+    "bitten": "bite",
+    "fell": "fall",
+    "fallen": "fall",
+    "blew": "blow",
+    "blown": "blow",
+    "rang": "ring",
+    "rung": "ring",
+    "risen": "rise",
+    "sank": "sink",
+    "sunk": "sink",
+    "swept": "sweep",
+    "swung": "swing",
+    "lent": "lend",
+    "meant": "mean",
+    "struck": "strike",
+    "stuck": "stick",
+    "hung": "hang",
+    "lit": "light",
+    "spent": "spend",
+    "brought": "bring",
+    "won": "win",
+    "lost": "lose",
+    "met": "meet",
+    "sat": "sit",
+    "made": "make",
+    "came": "come",
+    "shone": "shine",
+    "swore": "swear",
+    "sworn": "swear",
+    "fought": "fight",
+    "sought": "seek",
+    "fed": "feed",
+    "bled": "bleed",
+    "fled": "flee",
+    "sped": "speed",
+    "bent": "bend",
+    "crept": "creep",
+    "wept": "weep",
+    "knelt": "kneel",
+    "dealt": "deal",
+    "dreamt": "dream",
+    "leapt": "leap",
+    "burnt": "burn",
+    "learnt": "learn",
+    "spilt": "spill",
+    "spoilt": "spoil",
+    "smelt": "smell",
+    "shrank": "shrink",
+    "shrunk": "shrink",
+    "stank": "stink",
+    "stunk": "stink",
+    "slid": "slide",
+    "spun": "spin",
+    "sprang": "spring",
+    "sprung": "spring",
+    "stung": "sting",
+    "strung": "string",
+    "wove": "weave",
+    "woven": "weave",
+    "trod": "tread",
+    "trodden": "tread",
+    "forbade": "forbid",
+    "forbidden": "forbid",
+    "arose": "arise",
+    "arisen": "arise",
+    "awoke": "awake",
+    "awoken": "awake",
+    "became": "become",
+    "overcame": "overcome",
+    "understood": "understand",
+    "withstood": "withstand",
+    "undertook": "undertake",
+    "undertaken": "undertake",
+    "withdrew": "withdraw",
+    "withdrawn": "withdraw",
+    "mistook": "mistake",
+    "mistaken": "mistake",
+    "clung": "cling",
+    "flung": "fling",
+    "slung": "sling",
+    "wrung": "wring",
+    "strove": "strive",
+    "laid": "lay",
+    "felt": "feel",
+    "wound": "wind",
+}
+_CLAUSE_FINITE_PAST_VERBS = frozenset(
+    {
+        "went",
+        "got",
+        "bought",
+        "sold",
+        "met",
+        "slept",
+        "ran",
+        "swam",
+        "sang",
+        "drank",
+        "taught",
+        "caught",
+        "brought",
+        "won",
+        "broke",
+        "chose",
+        "spoke",
+        "wore",
+        "stole",
+        "threw",
+        "drew",
+        "grew",
+        "knew",
+        "fell",
+        "felt",
+        "kept",
+        "built",
+        "sent",
+        "stood",
+        "sat",
+        "held",
+        "began",
+        "came",
+        "heard",
+        "told",
+        "said",
+        "woke",
+        "forgot",
+        "hid",
+        "shook",
+        "rang",
+        "sank",
+        "tore",
+        "blew",
+        "froze",
+        "lent",
+        "meant",
+        "rose",
+        "swept",
+        "swung",
+        "understood",
+        "flew",
+        "drove",
+        "rode",
+        "paid",
+        "spent",
+        "took",
+        "gave",
+        "saw",
+        "ate",
+        "wrote",
+        "made",
+        "did",
+        "was",
+        "were",
+        "had",
+        "left",
+        "lost",
+        "found",
+        "shot",
+        "ground",
+        "wound",
+        "bore",
+        "bit",
+    }
+)
+
 _WEEKDAY_ABBR = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 _REL_AGO_RE = re.compile(
@@ -103,12 +341,22 @@ _YESTERDAY_TOMORROW_RE = re.compile(
     re.IGNORECASE,
 )
 _LAST_NEXT_WEEKDAY_RE = re.compile(
-    r"\b(?P<mod>this\s+past|last|this\s+coming|next)\s+"
+    r"\b(?P<mod>this\s+past|last|this\s+coming|next|this)\s+"
     r"(?P<wd>Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b",
     re.IGNORECASE,
 )
 _LAST_WEEK_MONTH_RE = re.compile(
     r"\b(?P<mod>last|this\s+past)\s+(?P<unit>week|weekend|month|year)\b",
+    re.IGNORECASE,
+)
+_DAY_DEICTIC_RE = re.compile(
+    r"\b(?P<kw>last\s+night(?!\s+of\b)|tonight|earlier\s+today|this\s+(?:morning|afternoon|evening))\b",
+    re.IGNORECASE,
+)
+# Future orientation in the words before a date; the last branch is a copula governing it ("is on").
+_FUTURE_CUE_RE = re.compile(
+    r"\b(?:will|going\s+to|plan(?:ning)?\s+to|scheduled\s+for|this\s+coming|upcoming|due(?!\s+to\b)|booked\s+for)\b"
+    r"|'ll\b|\b(?:is|are|'s)\s+(?:(?:due|scheduled|set)\s+)?(?:on|for)\s+$",
     re.IGNORECASE,
 )
 _ON_WEEKDAY_RE = re.compile(
@@ -122,6 +370,18 @@ _MONTH_NAME_DATE_RE = re.compile(
     r"(?P<ab_day>\d{1,2})(?P<ab_ord>st|nd|rd|th)?(?:(?:,\s*|\s+(?!(?:19|20)\d{2}\s+(?-i:[a-z])))(?P<ab_year>(?:19|20)\d{2}))?\b)",
     re.IGNORECASE,
 )
+# Day-first twin of _MONTH_NAME_DATE_RE ("3 October", "the 3rd of October, 2026"). Same group names so
+# one loop reads both. Case-sensitive months keep "5 may" (modal) and other lowercase words out.
+_DAY_MONTH_DATE_RE = re.compile(
+    r"\b(?:[Tt]he\s+)?(?:"
+    r"(?P<f_day>\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?"
+    r"(?P<full_month>January|February|March|April|May|June|July|August|September|October|November|December)\b"
+    r"(?:,?\s+(?P<f_year>(?:19|20)\d{2})\b)?"
+    r"|(?P<ab_day>\d{1,2})(?P<ab_ord>st|nd|rd|th)?\s+(?:of\s+)?"
+    r"(?P<ab_month>Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\b\.?"
+    r"(?:,?\s+(?P<ab_year>(?:19|20)\d{2})\b)?"
+    r")"
+)
 _ISO_OR_SLASH_DATE_RE = re.compile(
     r"(?:(?<![\w/-])(?P<iso_y>\d{4})-(?P<iso_m>0[1-9]|1[0-2])-(?P<iso_d>0[1-9]|[12]\d|3[01])\b(?![/-]\d)"
     r"|\b(?P<sl_pre>on\s+|since\s+|from\s+|around\s+|by\s+)(?P<sl_m>0?[1-9]|1[0-2])/(?P<sl_d>0?[1-9]|[12]\d|3[01])(?:/(?P<sl_y>\d{4}|\d{2}))?\b(?![\d/]))",
@@ -130,7 +390,7 @@ _ISO_OR_SLASH_DATE_RE = re.compile(
 
 _TEMPORAL_FAST_PRECHECK_RE = re.compile(
     r"(?:ago|earlier|before|prior|later|after|yesterday|tomorrow|"
-    r"days?|weeks?|months?|years?|"
+    r"days?|weeks?|months?|years?|night|morning|afternoon|evening|"
     r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
     r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d-\d|\d/\d)",
     re.IGNORECASE,
@@ -191,6 +451,51 @@ def _snippet_around(text: str, start: int, end: int, radius: int = 75) -> str:
     if hi < len(text):
         s = s + "..."
     return s
+
+
+_TENSE_PAST_AUX = frozenset({"was", "were", "did", "had", "been"})
+_TENSE_NONPAST = frozenset(
+    {
+        "will", "won't", "shall", "is", "are", "am", "can", "must", "should", "need", "needs",
+        "plan", "plans", "going", "gonna", "due", "have", "has",
+        # Futurate present: "my flight leaves on Saturday".
+        "leaves", "starts", "begins", "opens", "closes", "arrives", "departs", "lands", "ends",
+    }
+)
+_TENSE_PRESENT_BE = frozenset({"is", "are", "am"})
+_TENSE_S_PRONOUNS = frozenset({"he", "she", "it", "that", "there", "what", "who", "here", "where", "let"})
+_TENSE_ED_NON_VERBS = frozenset(
+    {"need", "feed", "speed", "indeed", "hundred", "seed", "breed", "proceed", "succeed", "exceed", "shed"}
+)
+
+
+def _is_present_be(tok: str) -> bool:
+    if tok in _TENSE_PRESENT_BE or tok.endswith(("'re", "'m")):
+        return True
+    return tok.endswith("'s") and tok[:-2] in _TENSE_S_PRONOUNS
+
+
+def _clause_tense(text: str, pos: int) -> str | None:
+    """Tense of the clause before ``pos``: ``"past"``, ``"nonpast"`` or ``None`` (no cue).
+
+    Scans the last 12 words of the clause right to left; the nearest cue wins.
+    """
+    clause = re.split(r"[.!?;:\n]", text[:pos])[-1].lower().replace("’", "'")
+    toks = re.findall(r"[a-z]+(?:'[a-z]+)?", clause)[-12:]
+    for i in range(len(toks) - 1, -1, -1):
+        tok = toks[i]
+        if tok in _TENSE_PAST_AUX:
+            return "past"
+        if tok == "due" and toks[i + 1 : i + 2] == ["to"]:
+            continue  # "due to rain" is causal, not a schedule
+        if tok in _TENSE_NONPAST or tok.endswith(("'ll", "'re", "'m")) or _is_present_be(tok):
+            return "nonpast"
+        if tok in _IRREGULAR_PAST_TO_BASE or tok in _CLAUSE_FINITE_PAST_VERBS or (
+            len(tok) > 3 and tok.endswith("ed") and tok not in _TENSE_ED_NON_VERBS
+        ):
+            # A participle after a present be-form is passive present: "is scheduled".
+            return "nonpast" if i > 0 and _is_present_be(toks[i - 1]) else "past"
+    return None
 
 
 def resolve_inline_temporal_expressions(
@@ -258,6 +563,11 @@ def resolve_inline_temporal_expressions(
             d = anchor_date + timedelta(days=2)
         _add(m.group(0), d, f"relative to {_format_date_with_wd(anchor_date)}", m.span())
 
+    for m in _DAY_DEICTIC_RE.finditer(text):
+        kw = m.group("kw").lower()
+        d = anchor_date - timedelta(days=1) if kw.startswith("last") else anchor_date
+        _add(m.group(0), d, f"relative to {_format_date_with_wd(anchor_date)}", m.span())
+
     for m in _REL_AGO_RE.finditer(text):
         n = _parse_num_word(m.group("num"))
         if n is None or n <= 0 or n > 3650:
@@ -285,6 +595,8 @@ def resolve_inline_temporal_expressions(
         if m.group("lat_num"):
             event_relative.append((m, n, unit))
             continue
+        if _clause_tense(text, m.start()) == "past":
+            continue  # "finished it in 3 days" is a duration, not a future date
         if unit.startswith("day"):
             d = anchor_date + timedelta(days=n)
         elif unit.startswith("week"):
@@ -310,6 +622,13 @@ def resolve_inline_temporal_expressions(
                 f"preceding {wd_name} before {_format_date_with_wd(anchor_date)}",
                 m.span(),
             )
+        elif mod == "this":
+            # Bare "this <weekday>": the one in the current week, ahead unless the clause is past.
+            if _clause_tense(text, m.start()) == "past":
+                d = anchor_date - timedelta(days=(anchor_date.weekday() - target_wd) % 7)
+            else:
+                d = anchor_date + timedelta(days=(target_wd - anchor_date.weekday()) % 7)
+            _add(m.group(0), d, f"{wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
         else:
             days_fwd = (target_wd - anchor_date.weekday()) % 7
             if days_fwd == 0:
@@ -328,9 +647,7 @@ def resolve_inline_temporal_expressions(
         wd_name = m.group("wd")
         target_wd = _WEEKDAY_MAP[wd_name.lower()]
         ctx_before = text[max(0, m.start() - 50) : m.start()].lower()
-        is_future = bool(
-            re.search(r"\b(?:will|going\s+to|plan(?:ning)?\s+to|scheduled\s+for|this\s+coming)\b", ctx_before)
-        )
+        is_future = bool(_FUTURE_CUE_RE.search(ctx_before)) or _clause_tense(text, m.start()) == "nonpast"
         if is_future:
             days_fwd = (target_wd - anchor_date.weekday()) % 7
             d = anchor_date + timedelta(days=days_fwd)
@@ -341,7 +658,13 @@ def resolve_inline_temporal_expressions(
                 d = anchor_date - timedelta(days=days_back)
                 _add(m.group(0), d, f"preceding {wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
 
-    for m in _MONTH_NAME_DATE_RE.finditer(text):
+    month_first = list(_MONTH_NAME_DATE_RE.finditer(text))
+    # "5 October 12 people": a day-first match sharing its month with a month-first one keeps the old reading.
+    day_first = [
+        d for d in _DAY_MONTH_DATE_RE.finditer(text)
+        if not any(d.start() < m.end() and m.start() < d.end() for m in month_first)
+    ]
+    for m in (*month_first, *day_first):
         if m.group("full_month"):
             mon_name = m.group("full_month")
             day_num = int(m.group("f_day"))
@@ -349,7 +672,7 @@ def resolve_inline_temporal_expressions(
         else:
             # Abbreviated month requires a preposition, ordinal suffix, or explicit 4-digit year
             # so OCR chart axis ticks ("Jul 22 Aug 22 Sep 22") are never misparsed as day-of-month.
-            if not (m.group("ab_prep") or m.group("ab_ord") or m.group("ab_year")):
+            if not (m.groupdict().get("ab_prep") or m.group("ab_ord") or m.group("ab_year")):
                 continue
             mon_name = m.group("ab_month")
             day_num = int(m.group("ab_day"))
@@ -361,10 +684,17 @@ def resolve_inline_temporal_expressions(
             yr = int(yr_raw)
         else:
             yr = anchor_date.year
+            month_start = m.start("ab_month") if m.groupdict().get("ab_prep") else m.start()
+            clause = re.split(r"[.!?;:\n]", text[:month_start])[-1].replace("\u2019", "'")
             try:
                 try_curr = date(yr, mon, day_num)
-                if (try_curr - anchor_date).days > 120:
+                if _FUTURE_CUE_RE.search(clause) and not re.search(r"\b(?:was|were|had)\b", clause, re.IGNORECASE):
+                    if try_curr < anchor_date:
+                        yr += 1  # a stated future date already past this year is next year's
+                elif (try_curr - anchor_date).days > 120:
                     yr -= 1
+                elif (anchor_date - try_curr).days > 245 and _clause_tense(text, m.start()) != "past":
+                    yr += 1  # "the trip is on January 5" said in December
             except ValueError:
                 pass
         try:
@@ -430,26 +760,51 @@ def resolve_inline_temporal_expressions(
     return sorted(found, key=lambda a: (a.source_start, a.source_end))
 
 
-def coerce_utc_date(created_at: datetime | date | str | None) -> date | None:
-    """Coerce ``created_at`` to a UTC calendar ``date`` (or ``None`` if invalid)."""
-    if created_at is None:
+def valid_source_timezone(tz: Any) -> tzinfo | None:
+    """Return a usable zone for an IANA name (or ``tzinfo``), else ``None``. Never raises."""
+    if isinstance(tz, tzinfo):
+        return tz
+    if not isinstance(tz, str) or not tz.strip():
         return None
-    if isinstance(created_at, datetime):
-        return (created_at.astimezone(UTC) if created_at.tzinfo is not None else created_at).date()
-    if isinstance(created_at, date):
-        return created_at
+    try:
+        return ZoneInfo(tz.strip())
+    except Exception:
+        return None
+
+
+def coerce_local_date(
+    created_at: datetime | date | str | None, tz: str | tzinfo | None = None
+) -> date | None:
+    """Coerce ``created_at`` to the writer's calendar ``date``.
+
+    An aware instant is read in ``tz`` when that is a valid zone, otherwise in
+    the machine's local zone (the rule ``query_time_window`` applies to an
+    unspecified ``query_timezone``). Naive datetimes, dates and date-only
+    strings are already wall-clock values and pass through unchanged.
+    """
     if isinstance(created_at, str):
         raw = created_at.strip()
         if not raw:
             return None
         try:
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            return (dt.astimezone(UTC) if dt.tzinfo is not None else dt).date()
+            created_at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             try:
                 return date.fromisoformat(raw[:10])
             except ValueError:
                 return None
+    if isinstance(created_at, datetime):
+        if created_at.tzinfo is None:
+            return created_at.date()
+        zone = valid_source_timezone(tz)
+        try:
+            if zone is not None:
+                return created_at.astimezone(zone).date()
+            return datetime.fromtimestamp(created_at.timestamp()).date()
+        except (OverflowError, OSError, ValueError):
+            return created_at.astimezone(UTC).date()
+    if isinstance(created_at, date):
+        return created_at
     return None
 
 
@@ -487,13 +842,22 @@ def extract_write_time_temporal_anchors(
     *,
     created_at: datetime | date | str | None,
     actor: str = "user",
+    tz: str | tzinfo | None = None,
 ) -> list[str]:
-    """Extract deduplicated ordered ISO ``YYYY-MM-DD`` anchors relative to ``created_at``."""
+    """Extract deduplicated ordered ISO ``YYYY-MM-DD`` anchors relative to ``created_at``.
+
+    Relative expressions ("yesterday", "last Friday") are resolved against the
+    writer's calendar day: ``created_at`` read in ``tz`` (IANA name, normally the
+    evidence's ``metadata["source_timezone"]``). When ``tz`` is missing or
+    invalid the machine's local zone is used, the same default the query side
+    applies to an unspecified ``query_timezone``; hosted and multi-user writers
+    must therefore send ``source_timezone``.
+    """
     if not content or not isinstance(content, str):
         return []
     if not _TEMPORAL_FAST_PRECHECK_RE.search(content):
         return []
-    anchor_d = coerce_utc_date(created_at)
+    anchor_d = coerce_local_date(created_at, tz)
     if anchor_d is None:
         return []
     speaker = (actor or "user").strip().lower() or "user"

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Sequence
 
+from mnemosyne._temporal_anchors import resolve_inline_temporal_expressions
 from mnemosyne.models import Assertion, Relation, parse_dt, utc_now
 from mnemosyne.security import TrustTier
 
@@ -1014,8 +1015,17 @@ def parse_relative_or_prose_date(
             datetime(y, 12, 31, 23, 59, 59, tzinfo=UTC),
             "year",
         )
-    if re.search(r"(?i)\byesterday\b", cleaned):
-        dt = ref - timedelta(days=1)
+    # Day-level deictic dates share the write-time anchor resolver so facts and evidence agree.
+    days = {
+        a.resolved_date
+        for a in resolve_inline_temporal_expressions(
+            cleaned, session_index=0, turn_index=0, speaker="user",
+            anchor_date=ref.date(), query_date=ref.date(),
+        )
+        if not a.is_ambiguous
+    }
+    if len(days) == 1:
+        dt = next(iter(days))
         return (
             datetime(dt.year, dt.month, dt.day, 0, 0, 0, tzinfo=UTC),
             datetime(dt.year, dt.month, dt.day, 23, 59, 59, tzinfo=UTC),

@@ -17,7 +17,7 @@ def test_resolve_inline_temporal_expressions_relative_and_explicit():
 
     text = (
         "Synthetic fixture: calibrated spectrometer last Thursday, rotated keys three weeks ago, "
-        "scheduled maintenance on 5/2, and queued benchmark in two weeks."
+        "scheduled maintenance on 5/2, and will run the benchmark in two weeks."
     )
     anchors = resolve_inline_temporal_expressions(
         text,

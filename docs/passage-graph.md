@@ -56,6 +56,11 @@ The MCP/Python `search` arguments are `evaluated_at` and `query_timezone`. Omitt
 transitions; Windows installs include `tzdata`. A minimal Unix image without system timezone
 data also needs `tzdata`. Invalid or unavailable zones produce a validation error.
 
+The write side follows the same rule. Relative dates in stored text ("yesterday", "last
+Friday") are resolved on the calendar day of the evidence's `metadata["source_timezone"]`
+(an IANA name); without it the host-local calendar is used. Hosted and multi-user writers
+must send `source_timezone`, or a write and a later query can disagree by a day.
+
 Conversation questions such as "What did I say yesterday?" use the source's
 creation timestamp. Event questions such as "What happened yesterday?" use
 authorized `event_start` / `event_end` metadata (`occurred_start` / `occurred_end`

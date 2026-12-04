@@ -27,6 +27,8 @@ from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezone
 
 from mnemosyne._temporal_anchors import (
     _MONTH_MAP as _ANCHOR_MONTH_MAP,
+    _CLAUSE_FINITE_PAST_VERBS,
+    _IRREGULAR_PAST_TO_BASE,
     _NUMBER_WORDS,
     extract_write_time_temporal_anchors,
     lexical_index_text_for_hit,
@@ -1122,163 +1124,6 @@ def _normalise_ing_ed_stem(token: str, suffix: str) -> str:
     ):
         return stem + "e"
     return stem
-
-
-_IRREGULAR_PAST_TO_BASE: dict[str, str] = {
-    "slept": "sleep",
-    "swam": "swim",
-    "swum": "swim",
-    "flew": "fly",
-    "flown": "fly",
-    "bought": "buy",
-    "taught": "teach",
-    "caught": "catch",
-    "wrote": "write",
-    "written": "write",
-    "ate": "eat",
-    "eaten": "eat",
-    "ran": "run",
-    "sang": "sing",
-    "sung": "sing",
-    "drank": "drink",
-    "drunk": "drink",
-    "woke": "wake",
-    "woken": "wake",
-    "drove": "drive",
-    "driven": "drive",
-    "rode": "ride",
-    "ridden": "ride",
-    "broke": "break",
-    "broken": "break",
-    "chose": "choose",
-    "chosen": "choose",
-    "stole": "steal",
-    "stolen": "steal",
-    "threw": "throw",
-    "thrown": "throw",
-    "drew": "draw",
-    "drawn": "draw",
-    "grew": "grow",
-    "grown": "grow",
-    "knew": "know",
-    "known": "know",
-    "sold": "sell",
-    "built": "build",
-    "sent": "send",
-    "stood": "stand",
-    "kept": "keep",
-    "held": "hold",
-    "began": "begin",
-    "begun": "begin",
-    "heard": "hear",
-    "paid": "pay",
-    "forgave": "forgive",
-    "forgiven": "forgive",
-    "forgot": "forget",
-    "forgotten": "forget",
-    "dug": "dig",
-    "gave": "give",
-    "given": "give",
-    "took": "take",
-    "taken": "take",
-    "spoke": "speak",
-    "spoken": "speak",
-    "wore": "wear",
-    "worn": "wear",
-    "tore": "tear",
-    "torn": "tear",
-    "froze": "freeze",
-    "frozen": "freeze",
-    "shook": "shake",
-    "shaken": "shake",
-    "hid": "hide",
-    "hidden": "hide",
-    "bitten": "bite",
-    "fell": "fall",
-    "fallen": "fall",
-    "blew": "blow",
-    "blown": "blow",
-    "rang": "ring",
-    "rung": "ring",
-    "risen": "rise",
-    "sank": "sink",
-    "sunk": "sink",
-    "swept": "sweep",
-    "swung": "swing",
-    "lent": "lend",
-    "meant": "mean",
-    "struck": "strike",
-    "stuck": "stick",
-    "hung": "hang",
-    "lit": "light",
-    "spent": "spend",
-    "brought": "bring",
-    "won": "win",
-    "lost": "lose",
-    "met": "meet",
-    "sat": "sit",
-    "made": "make",
-    "came": "come",
-    "shone": "shine",
-    "swore": "swear",
-    "sworn": "swear",
-    "fought": "fight",
-    "sought": "seek",
-    "fed": "feed",
-    "bled": "bleed",
-    "fled": "flee",
-    "sped": "speed",
-    "bent": "bend",
-    "crept": "creep",
-    "wept": "weep",
-    "knelt": "kneel",
-    "dealt": "deal",
-    "dreamt": "dream",
-    "leapt": "leap",
-    "burnt": "burn",
-    "learnt": "learn",
-    "spilt": "spill",
-    "spoilt": "spoil",
-    "smelt": "smell",
-    "shrank": "shrink",
-    "shrunk": "shrink",
-    "stank": "stink",
-    "stunk": "stink",
-    "slid": "slide",
-    "spun": "spin",
-    "sprang": "spring",
-    "sprung": "spring",
-    "stung": "sting",
-    "strung": "string",
-    "wove": "weave",
-    "woven": "weave",
-    "trod": "tread",
-    "trodden": "tread",
-    "forbade": "forbid",
-    "forbidden": "forbid",
-    "arose": "arise",
-    "arisen": "arise",
-    "awoke": "awake",
-    "awoken": "awake",
-    "became": "become",
-    "overcame": "overcome",
-    "understood": "understand",
-    "withstood": "withstand",
-    "undertook": "undertake",
-    "undertaken": "undertake",
-    "withdrew": "withdraw",
-    "withdrawn": "withdraw",
-    "mistook": "mistake",
-    "mistaken": "mistake",
-    "clung": "cling",
-    "flung": "fling",
-    "slung": "sling",
-    "wrung": "wring",
-    "strove": "strive",
-    "laid": "lay",
-    "felt": "feel",
-    "wound": "wind",
-}
 
 
 _SINGULAR_AS_OS_WORDS = frozenset(
@@ -4024,7 +3869,7 @@ def query_time_window(
     """The time span a question names, in the asker's local time, or None.
 
     Deterministic, no model: today, yesterday, the day before yesterday, this morning /
-    afternoon / evening, tonight, last night, (on / last) <weekday> with an optional part of
+    afternoon / evening, tonight, last night, (on / last / next) <weekday> with an optional part of
     the day, this/last week, month or year, N days ago, in <month>/<year>, and ISO days.
     Speech/record questions use source time; other retrospective questions use event time.
     ``now`` is the instant the
@@ -4261,12 +4106,17 @@ def query_time_window(
         except (ValueError, OverflowError):
             return None
     elif found := re.search(
-        r"\b(?:(last|on|this past) )?(" + "|".join(_WEEKDAYS) + r")\b", text
+        r"\b(?:(last|on|this past|next|this coming) )?(" + "|".join(_WEEKDAYS) + r")\b", text
     ):
-        offset = (today.weekday() - _WEEKDAYS.index(found.group(2))) % 7
-        if offset == 0 and found.group(1) in {"last", "this past"}:
-            offset = 7
-        day, label = today - timedelta(days=offset), found.group(2)
+        if found.group(1) in {"next", "this coming"}:
+            # Strictly future, the write-time anchor convention.
+            ahead = (_WEEKDAYS.index(found.group(2)) - today.weekday()) % 7 or 7
+            day, label = today + timedelta(days=ahead), found.group(0)
+        else:
+            offset = (today.weekday() - _WEEKDAYS.index(found.group(2))) % 7
+            if offset == 0 and found.group(1) in {"last", "this past"}:
+                offset = 7
+            day, label = today - timedelta(days=offset), found.group(2)
     elif found := re.search(month_expression, text):
         month = _MONTHS.index(found.group(1)) + 1
         explicit_year = found.group(2)
@@ -5333,7 +5183,10 @@ def _hit_query_anchor_matches(
                 created_val = hit.metadata.get("_candidate_created_at") or hit.metadata.get("created_at")
                 if created_val is not None:
                     raw_anchors = extract_write_time_temporal_anchors(
-                        user_hit_texts[idx], created_at=created_val, actor="user"
+                        user_hit_texts[idx],
+                        created_at=created_val,
+                        actor="user",
+                        tz=hit.metadata.get("_candidate_source_timezone"),
                     )
                 else:
                     # Fail closed when a dialogue-tagged hit lacks created_at: only trust
@@ -5646,84 +5499,6 @@ _CLAUSE_NP_QUANTIFIERS = frozenset(
         "another",
         "other",
         "such",
-    }
-)
-_CLAUSE_FINITE_PAST_VERBS = frozenset(
-    {
-        "went",
-        "got",
-        "bought",
-        "sold",
-        "met",
-        "slept",
-        "ran",
-        "swam",
-        "sang",
-        "drank",
-        "taught",
-        "caught",
-        "brought",
-        "won",
-        "broke",
-        "chose",
-        "spoke",
-        "wore",
-        "stole",
-        "threw",
-        "drew",
-        "grew",
-        "knew",
-        "fell",
-        "felt",
-        "kept",
-        "built",
-        "sent",
-        "stood",
-        "sat",
-        "held",
-        "began",
-        "came",
-        "heard",
-        "told",
-        "said",
-        "woke",
-        "forgot",
-        "hid",
-        "shook",
-        "rang",
-        "sank",
-        "tore",
-        "blew",
-        "froze",
-        "lent",
-        "meant",
-        "rose",
-        "swept",
-        "swung",
-        "understood",
-        "flew",
-        "drove",
-        "rode",
-        "paid",
-        "spent",
-        "took",
-        "gave",
-        "saw",
-        "ate",
-        "wrote",
-        "made",
-        "did",
-        "was",
-        "were",
-        "had",
-        "left",
-        "lost",
-        "found",
-        "shot",
-        "ground",
-        "wound",
-        "bore",
-        "bit",
     }
 )
 _CLAUSE_PAST_PARTICIPLES = frozenset(
