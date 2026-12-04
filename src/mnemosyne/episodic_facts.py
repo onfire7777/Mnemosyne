@@ -2427,6 +2427,16 @@ def _historical_state_window(text: str, reference_time: datetime):
 
 
 _STATE_WINDOW_PREDICATES = frozenset({"residence", "work_at", "work_for", "is_a", "name", "like", "prefer", "own", "speak"})
+
+
+def _state_window_slot(predicate: str) -> bool:
+    from mnemosyne.assertion_semantics import assertion_predicate_key, sentiment_degree
+
+    key = assertion_predicate_key(predicate)[0]
+    # love/hate/dislike share the like slot for revision only; windows keep plain "like".
+    return key in _STATE_WINDOW_PREDICATES and (key != "like" or sentiment_degree(predicate) == 1)
+
+
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
@@ -2480,12 +2490,10 @@ def _apply_bounded_present_window(
     text: str, assertions: list[Assertion], relations: list[Relation], reference_time: datetime,
 ) -> None:
     """Give a temporary present state its stated end, in its own scope so it never retires the lasting value."""
-    from mnemosyne.assertion_semantics import assertion_predicate_key
-
     end = _bounded_present_window(text, reference_time)
     if end is None:
         return
-    temporary = [a for a in assertions if assertion_predicate_key(a.predicate)[0] in _STATE_WINDOW_PREDICATES]
+    temporary = [a for a in assertions if _state_window_slot(a.predicate)]
     for assertion in temporary:
         assertion.valid_to = end
         assertion.scope["temporal_context"] = "temporary"
@@ -2501,13 +2509,11 @@ def _apply_bounded_present_window(
 def _apply_historical_state_window(
     text: str, assertions: list[Assertion], relations: list[Relation], reference_time: datetime,
 ) -> None:
-    from mnemosyne.assertion_semantics import assertion_predicate_key
-
     window = _historical_state_window(text, reference_time)
     if window is None:
         return
     past_start, past_end, precision = window
-    historical = [a for a in assertions if assertion_predicate_key(a.predicate)[0] in _STATE_WINDOW_PREDICATES]
+    historical = [a for a in assertions if _state_window_slot(a.predicate)]
     for assertion in historical:
         assertion.scope["temporal_context"] = "historical"
         assertion.qualifiers.update({
