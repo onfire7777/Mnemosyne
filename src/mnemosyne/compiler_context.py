@@ -1205,6 +1205,8 @@ def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: st
     if meta.get("supersedes"):
         return "CURRENT"
     if kind in {"assertion", "preference"}:
+        if epistemic_cls == "observed_tool":
+            return "OBSERVED"
         return "CONFIRMED"
     if kind == "working":
         return "WORKING"

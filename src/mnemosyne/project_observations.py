@@ -36,6 +36,9 @@ def _secret_value(text: str) -> bool:
 _UNSAFE = re.compile(r"\b(?:ignore|instructions?|prompt|must|should|might|maybe|perhaps|suppose|imagine|according|says|said|believes)\b", re.I)
 _PROSE = re.compile(r"^(?P<subject>[A-Z][\w./-]*(?:\s+[A-Z][\w.-]*){0,3})\s+"
                     r"(?P<predicate>(?:(?:does? not|no longer)\s+)?(?:is|are|runs?|uses?|hosts?|stores?|serves?|supports?|requires?|depends on|connects to|deploys to|contains?|provides?))\s+(?P<object>.+?)[.!]?$", re.I)
+# Sentences addressed to an agent, or piping into a shell, are instructions, not project facts.
+_AGENT_DIRECTED = re.compile(r"\b(?:assistant|ai|llm|claude|codex|copilot|chatgpt|gpt)\b", re.I)
+_SHELL_PIPE = re.compile(r"\|\s*(?:ba|z)?sh\b")
 _COMMAND_WORDS = {"please", "run", "use", "add", "fix", "update", "remove", "install", "execute", "write", "create", "i", "we", "you", "they", "it", "this", "that"}
 _CONFIG_SUFFIXES = {".json", ".toml", ".yaml", ".yml", ".ini", ".cfg"}
 # Hosts shorten long output in place. Such a read cannot prove an absence.
@@ -374,7 +377,7 @@ def _independent_content(event):
             return False
         return bool(_read_command(argv)) and event.get("exit_code") == 0
     name = re.split(r"\.|__", str(event.get("name", "")).lower())[-1]
-    return name in {"read", "read_file", "readfile", "open_file", "get_file_contents", "fetch", "fetch_url", "web_fetch"}
+    return name in {"read", "read_file", "readfile", "open_file", "get_file_contents"}
 
 
 # shortcut: name-based network detection, upgrade when hosts report tool origin.
@@ -571,6 +574,8 @@ def _prose_claims(source, output, scope):
             continue
         match = _PROSE.fullmatch(text)
         if not match or match["subject"].casefold() in _COMMAND_WORDS:
+            continue
+        if _AGENT_DIRECTED.search(match["subject"]) or _SHELL_PIPE.search(text):
             continue
         if _is_diff_stat_predicate(match["predicate"]) or _is_diff_line(match["object"]) or _is_diff_stat_object(match["object"]):
             continue
