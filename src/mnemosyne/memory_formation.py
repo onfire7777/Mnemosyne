@@ -103,6 +103,7 @@ _PROGRESSIVE_STATE = re.compile(r"^I (?:am|have been) (not |no longer )?(working
 _ASPECTUAL = re.compile(
     r"^I (?:have )?(?:(?P<stop>stopped|quit|gave up|ceased)|started|began) (?P<gerund>(?!being\b)[a-z]{2,}ing)\b"
 )
+_ROLE_TAIL = re.compile(r"^(?:(?P<head>I (?:work|study) (?:at|for) .+?) as|I work as) (?:an?|the) (?P<role>[^,;]+?)[.!]?$")
 _LEFT_JOB = re.compile(r"^I (?:have )?(?:quit|left) my (?:job|position|role) (?:at|with) ")
 _TRANSITION = re.compile(
     r"^I (?:have )?(?:(?:switched|changed|migrated) from (?P<old>.+?) to |replaced (?P<replaced>.+?) with "
@@ -126,7 +127,11 @@ def _state_change_texts(text: str, prior_slot) -> list[tuple[str, str | None]]:
     """
     if match := _PROGRESSIVE_STATE.match(text):
         negation = {"not ": "do not ", "no longer ": "no longer "}.get(match[1] or "", "")
-        return [(f"I {negation}{_base_verb(match[2])}{text[match.end():]}", None)]
+        text = f"I {negation}{_base_verb(match[2])}{text[match.end():]}"
+    if match := _ROLE_TAIL.match(text):
+        # The role is the user's occupation, not part of the employer's name.
+        role = [(f"My occupation is {match['role']}.", None)]
+        return [(f"{match['head']}.", None), *role] if match["head"] else role
     if match := _ASPECTUAL.match(text):
         return [(f"I {'no longer ' if match['stop'] else ''}{_base_verb(match['gerund'])}{text[match.end():]}", None)]
     if match := _LEFT_JOB.match(text):

@@ -123,3 +123,16 @@ def test_base_verb_of_gerunds():
     forms = {"using": "use", "running": "run", "drinking": "drink", "eating": "eat", "selling": "sell", "living": "live",
              "studying": "study", "playing": "play", "visiting": "visit", "fixing": "fix", "smoking": "smoke", "going": "go"}
     assert {gerund: _base_verb(gerund) for gerund in forms} == forms
+
+
+@pytest.mark.parametrize("statements,expected", [
+    (["I work at Acme as a data engineer."], {("work_at", "Acme"), ("occupation", "data engineer")}),
+    (["I work as a data engineer."], {("occupation", "data engineer")}),
+    (["I work at Initech.", "I'm working at Acme as an intern now."], {("work_at", "Acme"), ("occupation", "intern")}),
+    (["I work at Acme as a data engineer.", "I work at Acme as a product manager."],
+     {("work_at", "Acme"), ("occupation", "product manager")}),
+    (["I work for Acme as needed."], {("work_for", "Acme as needed")}),  # no article: not a role
+])
+def test_role_tail_is_the_occupation_not_part_of_the_employer(engine, statements, expected):
+    say(engine, *statements)
+    assert active(engine) == expected
