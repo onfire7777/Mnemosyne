@@ -25,6 +25,7 @@ _FIELDS = {
     "deep_search": ("query", "token_budget", "lean", "multi_hop"),
     "get": ("id",),
     "reflect": ("question",),
+    "list_intentions": (),
 }
 _ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
 
@@ -134,6 +135,9 @@ def build_owner_sdk_server(
             try:
                 _validate_tool_arguments(name, args, schemas)
                 identity = identity_provider(ctx, name)
+                if name == "search" and facade.source_timezone:
+                    # "Yesterday" is on the owner's calendar, not the server's.
+                    args.setdefault("query_timezone", facade.source_timezone)
                 if name == "fetch":
                     return types.CallToolResult.model_validate(
                         _tool_result(fetch_source(identity, args["id"]))

@@ -25,6 +25,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     init.add_argument("--tenant", help="Memory tenant ID (default: personal)")
     init.add_argument("--user", help="Memory owner ID (default: owner)")
     init.add_argument("--store", type=Path, dest="profile_store", help="Absolute or relative SQLite directory")
+    init.add_argument("--timezone", help="Owner's IANA timezone for dated reminders (default: this machine's zone)")
     show = sub.add_parser("show", help="Show the owner and absolute store location")
     clients = sub.add_parser("clients", help="List available client integrations")
     connect = sub.add_parser("connect", help="Register the local MCP server in a client's settings")
@@ -131,7 +132,8 @@ def _run(args: argparse.Namespace) -> dict | None:
             return recipe
         return install_remote_client(args.client, args.url, name=args.name, path=args.config)
     if command == "init":
-        profile = initialize_profile(path, tenant=args.tenant, user=args.user, store=args.profile_store)
+        profile = initialize_profile(path, tenant=args.tenant, user=args.user, store=args.profile_store,
+                                     timezone=args.timezone)
         return {"profile": str(path), **profile.as_dict()}
     if command == "connect" and args.client not in CLIENTS:
         raise ValueError("Choose a local client from 'mneme profile clients' or use --url for a remote client")
@@ -186,15 +188,20 @@ def _run(args: argparse.Namespace) -> dict | None:
             raise ValueError("Every authorized subject must map to this profile's tenant_id and user_id")
         serve_sdk_streamable_http(hosted_oauth=auth, backend="sqlite", store_path=profile.store,
                                   streamable_http_path=auth.resource_url.path, port=args.port,
-                                  after_capture=_maintenance_trigger(profile))
+                                  after_capture=_maintenance_trigger(profile),
+                                  # A cloud host's own zone is usually UTC, never the owner's: no fallback here.
+                                  source_timezone=profile.timezone)
         return None
+    from mnemosyne.commitment_memory import default_source_timezone
     from mnemosyne.mcp_server import _serve_sdk_stdio
     from mnemosyne.owner_mcp import build_owner_sdk_server
 
     identity = profile.session(args.agent)
     bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
     server = build_owner_sdk_server(lambda _ctx, _name: identity, backend="sqlite", store_path=profile.store,
-                                    after_capture=_maintenance_trigger(profile) if command == "serve" else None)
+                                    after_capture=_maintenance_trigger(profile) if command == "serve" else None,
+                                    # Local stdio runs on the owner's machine, so its zone is the owner's.
+                                    source_timezone=profile.timezone or default_source_timezone())
     try:
         if command == "serve":
             asyncio.run(_serve_sdk_stdio(server))

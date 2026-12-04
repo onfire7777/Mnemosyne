@@ -1,0 +1,74 @@
+"""Reminders and commitments reach every client of a shared owner, on the owner's calendar."""
+
+import asyncio
+import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from mnemosyne.commitment_memory import default_source_timezone
+from mnemosyne.shared_profile import SharedProfile, bind_sqlite_owner, initialize_profile
+
+
+def _owner_call(server, name, arguments):
+    from mcp_types import CallToolRequestParams
+
+    result = asyncio.run(server.mnemosyne_call_tool(None, CallToolRequestParams(name=name, arguments=arguments)))
+    assert not result.is_error, result.content[0].text
+    return result.structured_content
+
+
+def _owner_server(tmp_path, agent="claude-code", **kwargs):
+    pytest.importorskip("mcp")
+    from mnemosyne.owner_mcp import build_owner_sdk_server
+
+    profile = SharedProfile("personal", "lee", tmp_path / "store")
+    bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
+    identity = profile.session(agent)
+    return build_owner_sdk_server(lambda _ctx, _name: identity, backend="sqlite", store_path=profile.store, **kwargs)
+
+
+def test_profile_timezone_round_trips_validates_and_updates(tmp_path):
+    path = tmp_path / "profile.json"
+    plain = initialize_profile(path)
+    assert plain.timezone is None and "timezone" not in json.loads(path.read_text())
+    assert SharedProfile.load(path) == plain
+    moved = initialize_profile(path, timezone="Europe/Lisbon")
+    assert moved.timezone == "Europe/Lisbon" and SharedProfile.load(path) == moved
+    assert initialize_profile(path) == moved  # reuse keeps the stored zone
+    with pytest.raises(ValueError, match="different owner"):
+        initialize_profile(path, tenant="other", timezone="Asia/Tokyo")
+    with pytest.raises(ValueError, match="timezone"):
+        initialize_profile(path, timezone="Not/AZone")
+    data = json.loads(path.read_text())
+    path.write_text(json.dumps({**data, "timezone": "Mars/Base"}))
+    with pytest.raises(ValueError, match="timezone"):
+        SharedProfile.load(path)
+
+
+def test_default_source_timezone_never_guesses(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    monkeypatch.setenv("MNEMOSYNE_TIMEZONE", "Europe/London")
+    assert default_source_timezone() == "Europe/London"
+    monkeypatch.setenv("MNEMOSYNE_TIMEZONE", "Not/AZone")
+    with pytest.raises(ValueError):
+        default_source_timezone()
+    monkeypatch.delenv("MNEMOSYNE_TIMEZONE")
+    assert default_source_timezone() == "America/New_York"
+    for unknown in ("UTC", ":Etc/UTC", "Not/AZone", ""):
+        monkeypatch.setenv("TZ", unknown)
+        assert default_source_timezone() is None
+
+
+def test_owner_capture_schedules_a_dated_reminder_in_the_profile_zone(tmp_path):
+    server = _owner_server(tmp_path, source_timezone="Asia/Tokyo")
+    try:
+        captured = _owner_call(server, "capture", {"content": "Remind me to call the bank on 2030-12-23.", "actor": "user"})
+        assert len(captured["memory_formation"]["intention_ids"]) == 1
+        listed = _owner_call(server, "list_intentions", {})["intentions"]
+        assert len(listed) == 1
+        start = datetime.fromisoformat(listed[0]["trigger_expression"]["start"])
+        assert start == datetime(2030, 12, 23, tzinfo=ZoneInfo("Asia/Tokyo"))
+    finally:
+        server.mnemosyne_mcp_facade.close()

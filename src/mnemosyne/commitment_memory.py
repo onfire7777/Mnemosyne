@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, time, timedelta
 import calendar
 import hashlib
 import json
+import os
 import re
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -29,6 +30,29 @@ _DAY_WORD = (r"(?:the day after tomorrow|tomorrow|today|yesterday|in " + _NUMBER
              + _MONTH + r"\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+" + _MONTH + r"(?:\s+\d{4})?)")
 _TEMPORAL = re.compile(r"(?:\b(?:by|until|to|on)\s+)?\b" + _DAY_WORD + r"\b(?:\s+at\s+(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?", re.I)
 _UNCERTAIN = re.compile(r"\b(?:if|maybe|perhaps|might|could|would|may|probably|think|guess|suppose|imagine)\b", re.I)
+_UTC_ZONES = {"UTC", "Etc/UTC", "Etc/Universal", "Universal", "Etc/Zulu", "Zulu", "GMT", "Etc/GMT"}
+
+
+def default_source_timezone() -> str | None:
+    """The owner's IANA zone on this machine: MNEMOSYNE_TIMEZONE, else TZ, else /etc/localtime.
+
+    Never a fixed offset (it would be wrong across DST), and None when unknown.
+    """
+    configured = os.environ.get("MNEMOSYNE_TIMEZONE")
+    if configured:
+        from mnemosyne.retrieval import resolve_query_timezone
+        resolve_query_timezone(configured)  # an explicit but invalid zone fails loudly
+        return configured
+    tz = os.environ.get("TZ")
+    name = tz.lstrip(":") if tz is not None else os.path.realpath("/etc/localtime").partition("zoneinfo/")[2]
+    # shortcut: a UTC machine is assumed to be a server, not the user's zone; upgrade to a per-owner profile timezone setting
+    if not name or name in _UTC_ZONES:
+        return None
+    try:
+        ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+    return name
 
 
 def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | None = None) -> dict:
