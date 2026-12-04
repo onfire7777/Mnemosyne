@@ -6,11 +6,13 @@ import argparse
 import base64
 from datetime import UTC
 import hashlib
+import heapq
 import json
 
 from mnemosyne.memory_formation import (
     _eligible_user_source, preview_direct_user_memory, reproject_direct_user_memory,
 )
+from mnemosyne.models import parse_dt
 
 
 def _cursor(key):
@@ -35,20 +37,26 @@ def run_backfill(facade, tenant_id, user_id, *, cursor=None, limit=20, apply=Fal
     options = {"semantic_proposer": config.get("semantic_proposer"), "semantic_reviewer": config.get("semantic_reviewer"),
                "timezone": config.get("source_timezone"),
                "agent_id": "codex", "session_id": "semantic-backfill"}
-    eligible = []
-    for row in engine.export_tenant(tenant_id).get("evidence", []):
-        if row.get("user_id") != user_id or row.get("branch", "main") != "main":
-            continue
-        source = engine.get_evidence(tenant_id, row["cid"])
-        if source is None or not _eligible_user_source(source):
-            continue
-        key = (source.created_at.astimezone(UTC).isoformat(), source.cid)
-        if key > after:
-            eligible.append((key, source.cid))
-    eligible.sort()
-    batch = eligible[:limit]
+
+    def eligible():
+        # Keyset pages of evidence rows, never the whole tenant export: memory stays bounded on a large store.
+        start = ""
+        while page := engine.knowledge_source_batch(tenant_id, "main", collection="evidence", after=start, limit=512):
+            start = page[-1]["cid"]
+            for row in page:
+                if row.get("user_id") != user_id or row.get("branch", "main") != "main":
+                    continue
+                key = (parse_dt(row["created_at"]).astimezone(UTC).isoformat(), row["cid"])
+                if key <= after:
+                    continue
+                source = engine.get_evidence(tenant_id, row["cid"])
+                if source is not None and _eligible_user_source(source):
+                    yield key, source.cid
+
+    found = heapq.nsmallest(limit + 1, eligible())
+    batch = found[:limit]
     report = {"mode": "apply" if apply else "dry_run", "projection_version": 3,
-              "sources": [], "processed": 0, "has_more": len(eligible) > limit, "next_cursor": cursor}
+              "sources": [], "processed": 0, "has_more": len(found) > limit, "next_cursor": cursor}
     for key, cid in batch:
         outcome = reproject_direct_user_memory(engine, tenant_id, cid, **options) if apply else None
         preview = outcome["preview"] if outcome else preview_direct_user_memory(engine, tenant_id, cid, **options)
