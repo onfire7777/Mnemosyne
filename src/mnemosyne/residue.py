@@ -13,15 +13,17 @@ import json
 import re
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
+from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne._engine_custody import observation_lost_custody
 from mnemosyne.memory_formation import is_host_envelope
-from mnemosyne.models import Assertion, Preference, utc_now
+from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observations import compute_independent_source_count
 from mnemosyne.pipeline import is_low_information_turn
+from mnemosyne.project_observations import _named_subject
 from mnemosyne.retrieval import is_retired_summary_metadata
 from mnemosyne.sqlite_schema import configure_connection, json_text
 
@@ -37,6 +39,7 @@ CATEGORIES = (
     "single_source_gists",  # active summary of exactly one memory: retired like a superseded summary
     "cadence_killed_jobs",  # consolidation jobs the old 5-step cadence rail drove to 'dead': queued again
     "sqlite_free_pages",  # may still hold erased text; apply also rebuilds FTS, VACUUMs and truncates the WAL
+    "unnamed_prose_claims",  # tool-prose "facts" whose subject is no name ("if the cache", "Do not"): superseded
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -197,6 +200,32 @@ def _erasure_ids(propagated_rows: Iterable[Any]) -> dict[str, set[str]]:
     return ids
 
 
+def _unnamed_prose_claim(row: dict[str, Any]) -> bool:
+    calibration = row.get("calibration") or {}
+    return (row.get("status") in {"active", "contested"} and calibration.get("projection_kind") == "project_observation"
+            and calibration.get("observation_kind") == "reported_fact" and not _named_subject(row.get("subject") or ""))
+
+
+def _scan_prose_claims(engine: Any, tenant_id: str, branch: str, ids: list[str]) -> list[tuple[str, str, dict[str, Any]]]:
+    rows = [row for start in range(0, len(ids), 4096)
+            for row in engine.knowledge_source_batch(tenant_id, branch, ids=ids[start:start + 4096], limit=4096)]
+    return [(tenant_id, branch, row) for row in rows if _unnamed_prose_claim(row)]
+
+
+def _withdraw_prose_claims(engine: Any, rows: Iterable[tuple[str, str, dict[str, Any]]]) -> None:
+    """Supersede the claim and close its edge, as project observation reconciliation does; history stays."""
+    now = datetime.now(UTC)
+    for tenant_id, branch, row in rows:
+        valid_from = parse_dt(row["valid_from"])
+        valid_to = max(now, valid_from + timedelta(microseconds=1))
+        engine.upsert_assertion(Assertion.from_dict({**row, "status": "superseded", "valid_to": valid_to.isoformat(),
+                                                     "superseded_by": f"{REQUESTED_BY}:prose-subject"}), branch=branch)
+        engine.add_relation(Relation(tenant_id, row["subject"], row["predicate"], row["object"], branch=branch,
+            valid_from=valid_from, valid_to=valid_to, source_evidence_cids=row["source_evidence_cids"],
+            access_policy=row["access_policy"], id=str(uuid5(NAMESPACE_URL, "project-observation-relation:" + row["id"]))),
+            branch=branch)
+
+
 def _forget_again(engine: Any, rows: Iterable[tuple[str, str, str]]) -> None:
     for tenant_id, branch, cid in rows:
         engine.forget(tenant_id, cid, branch, requested_by=REQUESTED_BY)
@@ -281,6 +310,16 @@ def _sqlite_file(
     killed = [row["id"] for row in conn.execute(
         "SELECT id, kind, status, last_error FROM runtime_jobs WHERE status = 'dead'").fetchall()
         if _cadence_killed(row["kind"], row["status"], row["last_error"])]
+    candidates: dict[tuple[str, str], list[str]] = {}
+    for row in conn.execute(
+            "SELECT tenant_id, branch, id, subject FROM assertions WHERE status IN ('active', 'contested') "
+            "AND json_extract(calibration, '$.projection_kind') = 'project_observation' "
+            "AND json_extract(calibration, '$.observation_kind') = 'reported_fact'"):
+        if not _named_subject(row["subject"]):
+            candidates.setdefault((row["tenant_id"], row["branch"]), []).append(row["id"])
+    prose = [item for (tenant_id, branch), ids in candidates.items()
+             for item in _scan_prose_claims(engine, tenant_id, branch, ids)]
+    counts["unnamed_prose_claims"] += len(prose)
     counts["erased_rows"] += len(erased)
     counts["single_source_gists"] += len(gists)
     counts["unscrubbed_erasures"] += sum(map(len, unscrubbed.values())) + len(preferences)
@@ -294,6 +333,7 @@ def _sqlite_file(
         return
     _forget_again(engine, erased)
     _retire_gists(engine, gists)
+    _withdraw_prose_claims(engine, prose)
     conn.execute("BEGIN IMMEDIATE")
     try:
         for table, rowids in unscrubbed.items():
@@ -355,10 +395,14 @@ def _local(engine: Any, counts: dict[str, int], apply: bool) -> None:
     counts["erased_rows"] += len(erased)
     counts["single_source_gists"] += len(gists)
     counts["unscrubbed_erasures"] += len(assertions) + len(relations) + len(preferences)
+    prose = [(item.tenant_id, item.branch, row) for item in list(engine.assertions.values())
+             if _unnamed_prose_claim(row := item.to_dict())]
+    counts["unnamed_prose_claims"] += len(prose)
     if not apply:
         return
     _forget_again(engine, erased)
     _retire_gists(engine, gists)
+    _withdraw_prose_claims(engine, prose)
     if not (assertions or relations or preferences):
         return
     with engine._lock:
@@ -435,6 +479,14 @@ def _postgres(engine: Any, counts: dict[str, int], apply: bool) -> None:
             cur.execute("SELECT id, kind, status, last_error FROM runtime_jobs WHERE tenant_id = %s AND status = 'dead'",
                         (db_tenant_id,))
             killed = [row[0] for row in cur.fetchall() if _cadence_killed(*row[1:])]
+            cur.execute(
+                "SELECT branch, id::text, subject FROM assertions WHERE tenant_id = %s AND status IN ('active', 'contested') "
+                "AND calibration->>'projection_kind' = 'project_observation' "
+                "AND calibration->>'observation_kind' = 'reported_fact'", (db_tenant_id,))
+            candidates: dict[str, list[str]] = {}
+            for branch, assertion_id, subject in cur.fetchall():
+                if not _named_subject(subject):
+                    candidates.setdefault(branch, []).append(assertion_id)
             if apply:
                 cur.execute("DELETE FROM runtime_jobs WHERE tenant_id = %s AND status = 'complete'", (db_tenant_id,))
                 cur.execute("UPDATE runtime_jobs SET result = NULL WHERE tenant_id = %s AND result IS NOT NULL",
@@ -444,6 +496,9 @@ def _postgres(engine: Any, counts: dict[str, int], apply: bool) -> None:
         counts["erased_rows"] += len(erased)
         counts["single_source_gists"] += len(gists)
         counts["cadence_killed_jobs"] += len(killed)
+        prose = [item for branch, ids in candidates.items() for item in _scan_prose_claims(engine, tenant_id, branch, ids)]
+        counts["unnamed_prose_claims"] += len(prose)
         if apply:
             _forget_again(engine, erased)
             _retire_gists(engine, gists)
+            _withdraw_prose_claims(engine, prose)

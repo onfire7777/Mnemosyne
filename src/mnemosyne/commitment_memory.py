@@ -375,21 +375,21 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
                                     expected_revision=intention_revision(old),
                                     idempotency_key="commitment:" + identifier)
 
+    # One scan per capture; each write refreshes only the rows it can touch (same commitment scope).
+    by_id = {row["id"]: row for row in _scoped_main_assertions(engine, source.tenant_id)} if changes else {}
     for change in changes:
         span = change["span"]
         identifier = str(uuid5(NAMESPACE_URL, json.dumps(["commitment-state-v1", source.tenant_id, source.user_id, source.cid, span.start, change["state"]])))
-        assertions = _scoped_main_assertions(engine, source.tenant_id)
-        prior = next((row for row in assertions if row["id"] == identifier), None)
+        prior = by_id.get(identifier)
         if prior is not None:
-            previous_id = prior.get("calibration", {}).get("previous_assertion_id")
-            previous = next((row for row in assertions if row["id"] == previous_id), None)
+            previous = by_id.get(prior.get("calibration", {}).get("previous_assertion_id"))
             # A retry completes an interrupted state-write/cancel sequence.
             cancel_predecessor(previous, identifier)
             report["assertion_ids"].append(identifier)
             if prior.get("calibration", {}).get("intention_id"):
                 report["intention_ids"].append(prior["calibration"]["intention_id"])
             continue
-        candidates = [row for row in assertions if row.get("user_id") == source.user_id
+        candidates = [row for row in by_id.values() if row.get("user_id") == source.user_id
                       and row.get("branch", "main") == "main" and row["status"] == "active"
                       and row["predicate"] == "commitment_state"
                       and row.get("calibration", {}).get("commitment_state") == "pending"
@@ -442,6 +442,11 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
                          valid_from=source.created_at, source_evidence_cids=[source.cid],
                          status="active", trust_tier=source.trust_tier, access_policy=dict(policy), id=identifier)
         engine.upsert_assertion(fact)
+        batch_fn = getattr(engine, "knowledge_source_batch", None)
+        touched = [identifier] + [rid for rid, row in by_id.items() if row.get("scope", {}).get("commitment_id") == commitment_id]
+        by_id.update((row["id"], row) for row in (
+            batch_fn(source.tenant_id, "main", collection="assertions", ids=touched, limit=4096) if callable(batch_fn)
+            else _scoped_main_assertions(engine, source.tenant_id)))
         report["created_count"] += 1
         report["assertion_ids"].append(identifier)
         cancel_predecessor(previous, identifier)

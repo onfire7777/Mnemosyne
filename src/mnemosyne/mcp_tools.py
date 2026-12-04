@@ -256,7 +256,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "capture",
-        "description": "Save something worth remembering beyond this session; set actor honestly (user for what the user said, assistant for your inference). Append verbatim evidence to the content-addressed ledger. created=true only when this call inserted a live row; idempotent=true only when that live row was already present. A blocked erased replay or a deferred write sets both to false. tenant_id must not be empty.",
+        "description": "Save something worth remembering beyond this session; set actor honestly (user for what the user said, assistant for your inference). With actor=user, record the user's own words in the first person. Append verbatim evidence to the content-addressed ledger. created=true only when this call inserted a live row; idempotent=true only when that live row was already present. A blocked erased replay or a deferred write sets both to false. tenant_id must not be empty.",
         "arguments": ["tenant_id", "user_id", "actor", "source_type", "content"],
     },
     {
@@ -4524,11 +4524,14 @@ class MemoryTools:
         durable_pref_re = re.compile(
             r"(?:i (?:would )?prefer|from now on|always\b|never\b|"
             r"i (?:really )?(?:like|love|hate|dislike)\b|"
-            r"my preferred\b|default to\b|i switched to\b)",
+            r"my preferred\b|default to\b|i switched to\b|"
+            r"i(?:['’]d| would) rather\s+(?:you|use|have|see|get|keep|write|work)\b|"
+            r"(?:please\s+)?stop\s+(?:asking|adding|apologi[sz]ing|summari[sz]ing|repeating|including)\b)",
             re.IGNORECASE,
         )
         session_pref_re = re.compile(
             r"(?:please (?:use|keep|respond|avoid|format)\b|"
+            r"keep\s+(?:your|the)\s+(?:answers?|replies|responses|summaries|explanations|messages|output)\b|"
             r"(?:use|write|respond)\b.{0,100}\binstead\b|"
             r"(?:don't|do not|avoid)\s+(?:use|include|add|write|put|modify|touch)\b)",
             re.IGNORECASE,
