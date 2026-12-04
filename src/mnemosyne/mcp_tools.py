@@ -3255,6 +3255,14 @@ class MemoryTools:
         # profile callback so it neither retracts a still-supported entry nor
         # consumes the changed IDs before the final report is assembled.
         token = _DEFERRED_PROFILE_ERASURE.set(self.engine)
+        from mnemosyne.memory_formation import antecedent_dependent_sources, reproject_direct_user_memory
+
+        # A fact naming its subject in the user's own words cites an erased
+        # introduction or rename only as identity proof; it is rebuilt below.
+        user_sourced = any((ev := self.engine.get_evidence(tenant_id, cid, target)) is not None and ev.actor == "user"
+                           for target in targets)
+        snapshot = self.engine.export_tenant(tenant_id)["assertions"] if user_sourced else []
+        dependents = {target: antecedent_dependent_sources(snapshot, cid, target, named_only=True) for target in targets}
         try:
             for target in targets:
                 evidence = self.engine.get_evidence(tenant_id, cid, target)
@@ -3272,6 +3280,12 @@ class MemoryTools:
                 per_branch[target] = outcome
         finally:
             _DEFERRED_PROFILE_ERASURE.reset(token)
+        reprojected_sources = []
+        for target in erased_branches:
+            for source_cid in dependents[target]:
+                if self.engine.get_evidence(tenant_id, source_cid, target) is not None:
+                    reproject_direct_user_memory(self.engine, tenant_id, source_cid, target)
+                    reprojected_sources.append(source_cid)
         passage_graph = getattr(getattr(self.engine, "adapters", None), "passage_graph", None)
         if passage_graph is not None and erased_branches:
             # The passage index holds triples and vectors derived from this passage's text.
@@ -3327,6 +3341,7 @@ class MemoryTools:
         result["branch"] = branch
         result["branches_searched"] = list(targets)
         result["branches_erased"] = erased_branches
+        result["reprojected_sources"] = reprojected_sources
         result["branch_results"] = per_branch
         result["security"] = decision
         return result

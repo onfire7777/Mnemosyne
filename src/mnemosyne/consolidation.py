@@ -7846,7 +7846,22 @@ def engine_unmerge_entity(
 
     persisted_row = _load_persisted_entity(engine, tenant_id, target_id)
     if persisted_row is None:
-        raise _MergeNotFoundError(f"Merged entity {target_id!r} not found for tenant {tenant_id!r}")
+        # Capture-time renames and nicknames live as entity_alias assertions.
+        from mnemosyne.memory_formation import withdraw_alias_identity
+
+        alias_rows = [
+            row for row in engine.export_tenant(tenant_id)["assertions"]
+            if row.get("predicate") == "entity_alias" and row.get("status") == "active"
+            and row.get("branch", "main") == branch
+            and _entity_key(target_id) in {_entity_key(row["subject"]), _entity_key(row["object"])}
+            and (split_canonical_key is None or _entity_key(row["object"]) == _entity_key(split_canonical_key))
+        ]
+        if not alias_rows:
+            raise _MergeNotFoundError(f"Merged entity {target_id!r} not found for tenant {tenant_id!r}")
+        reprojected = [cid for row in alias_rows
+                       for cid in withdraw_alias_identity(engine, tenant_id, row, branch, reason="entity_unmerge")]
+        return {"merged_entity_id": target_id, "withdrawn_alias_ids": [row["id"] for row in alias_rows],
+                "reprojected_cids": reprojected, "tenant_id": tenant_id, "branch": branch}
 
     aliases = [str(a) for a in (persisted_row.get("aliases") or []) if str(a).strip()]
     cids = [str(c) for c in (persisted_row.get("source_evidence_cids") or []) if str(c).strip()]

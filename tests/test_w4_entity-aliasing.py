@@ -122,3 +122,31 @@ def test_case_variants_of_a_known_name_update_one_entity(engine):
     capture(engine, "ATLAS runs Ubuntu.", hour=2)
     capture(engine, "atlas runs Fedora.", hour=3)
     assert {(row["subject"], row["object"]) for row in active(engine) if row["predicate"] == "runs"} == {("Atlas", "Fedora")}
+
+
+def test_entity_unmerge_withdraws_a_capture_time_rename_and_rehomes_its_facts(engine):
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.memory_formation import reproject_direct_user_memory
+
+    capture(engine, "My project is Hermes.")
+    rename, _ = capture(engine, "We renamed Hermes to Iris.", hour=1)
+    later, _ = capture(engine, "Iris uses Postgres.", hour=2)
+    result = MemoryTools(engine).entity_unmerge("t", "iris")
+    assert result["reprojected_cids"] == [later]
+    reproject_direct_user_memory(engine, "t", rename)  # a replay must not bring the link back
+    assert not [row for row in active(engine) if row["predicate"] == "entity_alias"]
+    [fact] = [row for row in active(engine) if row["predicate"] == "uses"]
+    assert (fact["subject"], fact["source_evidence_cids"]) == ("Iris", [later])
+
+
+def test_forgetting_a_rename_keeps_the_users_own_later_statement(engine):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    capture(engine, "My project is Hermes.")
+    rename, _ = capture(engine, "We renamed Hermes to Iris.", hour=1)
+    later, _ = capture(engine, "Iris uses Postgres.", hour=2)
+    result = MemoryTools(engine).forget("t", rename)
+    assert result["reprojected_sources"] == [later]
+    [fact] = [row for row in active(engine) if row["predicate"] == "uses"]
+    assert (fact["subject"], fact["source_evidence_cids"]) == ("Iris", [later])
+    assert "renamed" not in str(engine.export_tenant("t")["assertions"])
