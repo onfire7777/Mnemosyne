@@ -2473,7 +2473,7 @@ class ConsolidationWorker:
         incoming_norm = " ".join(str(incoming_obs.content).split()).casefold()
         if existing_norm == incoming_norm:
             return "corroborate"
-        neg_re = re.compile(r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b", re.I)
+        neg_re = _NEGATION_CUE_RE
         neg_existing = bool(neg_re.search(str(existing_obs.content)))
         neg_incoming = bool(neg_re.search(str(incoming_obs.content)))
         topic_phrase = str(getattr(existing_obs, "topic", "") or "").replace("_", " ").strip().casefold()
@@ -2689,10 +2689,7 @@ class ConsolidationWorker:
             for idx, cid in enumerate(payload.get("source_evidence_cids") or [])
             if cid
         }
-        neg_re = re.compile(
-            r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b",
-            re.I,
-        )
+        neg_re = _NEGATION_CUE_RE
         grouped_items: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
 
         for cand_idx, cand in enumerate(working_candidates):
@@ -4772,6 +4769,13 @@ class ConsolidationWorker:
     def _content_tokens(text: str) -> set[str]:
         return {tok.lower() for tok in re.findall(r"[A-Za-z0-9]{3,}", text or "")}
 
+    @staticmethod
+    def _row_asserts_claim(content: str, needle: set[str]) -> bool:
+        """A row supports a claim only where it states it: not as a question or a retraction."""
+        sentences = [part for part in re.split(r"(?<=[.!?])\s+|\n+", content or "") if part.strip()]
+        covering = [s for s in sentences if needle <= ConsolidationWorker._content_tokens(s)] or [content or ""]
+        return any(not s.rstrip().endswith("?") and not _NEGATION_CUE_RE.search(s) for s in covering)
+
     def _local_corroboration_index(self, tenant_id: str) -> dict[str, Any] | None:
         """Lookups ``_corroboration_cids_for_job`` repeats for every candidate, built once.
 
@@ -4913,6 +4917,9 @@ class ConsolidationWorker:
         needle = self._content_tokens(f"{job.candidate_subject} {job.candidate_object}")
         if len(needle) < 2:
             return base
+        # A negative claim is corroborated by negative rows, so only positive claims screen.
+        screen = not _NEGATION_CUE_RE.search(
+            f"{job.candidate_subject} {job.candidate_predicate} {job.candidate_object}")
         found = list(base)
         seen = set(found)
 
@@ -4927,6 +4934,8 @@ class ConsolidationWorker:
             if record is None and self._cid_is_derived_for_job(job, key):
                 return
             if not needle <= self._content_tokens(content):
+                return
+            if screen and not self._row_asserts_claim(content, needle):
                 return
             seen.add(key)
             found.append(key)
@@ -5008,6 +5017,8 @@ class ConsolidationWorker:
         # few rows rather than a walk over every row that says 'born' or 'located'.
         extra: list[str] = []
         extra_seen: set[str] = set()
+        screen = not _NEGATION_CUE_RE.search(
+            f"{job.candidate_subject} {job.candidate_predicate} {job.candidate_object}")
         postings = cache["postings"]
         sets = [postings.get(token) for token in needle]
         if any(members is None for members in sets):
@@ -5025,6 +5036,8 @@ class ConsolidationWorker:
                 continue
             key = str(cid)
             if key in base_members or key in extra_seen:
+                continue
+            if screen and not self._row_asserts_claim(cache["tokens"].get(cid, ("",))[0], needle):
                 continue
             extra_seen.add(key)
             extra.append(key)
@@ -5330,6 +5343,9 @@ class ConsolidationWorker:
             unit_signals=unit_signals,
         )
         return _PreparedFact(job=job, candidate=candidate, access_policy=validated_access_policy)
+
+
+_NEGATION_CUE_RE = re.compile(r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b", re.I)
 
 
 _SALIENT_ENTITY = re.compile(

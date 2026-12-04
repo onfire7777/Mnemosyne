@@ -377,3 +377,47 @@ def test_maintenance_trigger_runs_at_most_once_per_interval(tmp_path, monkeypatc
     trigger()
     assert ran.acquire(timeout=5)
     assert not ran.acquire(timeout=0.2)
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+@pytest.mark.parametrize("second, counted", [
+    ("Actually the preferred database is not Postgres anymore.", False),
+    ("Is the preferred database Postgres?", False),
+    ("Independent confirmation: preferred database remains Postgres.", True),
+])
+def test_retractions_and_questions_do_not_corroborate(monkeypatch, indexed, second, counted):
+    from mnemosyne.consolidation import ConsolidationJob, ConsolidationWorker
+
+    engine = LocalMemoryEngine()
+
+    def ev(text, source_type):
+        return engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type=source_type,
+                                               content=text, trust_tier=0, access_policy={"tenant": "t"}))
+
+    base = ev("The preferred database is Postgres.", "episode")
+    other = ev(second, "chat")
+    worker = ConsolidationWorker(engine, [])
+    if not indexed:
+        monkeypatch.setattr(worker, "_local_corroboration_index", lambda tenant_id: None)
+    job = ConsolidationJob(tenant_id="t", signature="s", query="preferred database",
+                           candidate_subject="preferred database", candidate_predicate="is",
+                           candidate_object="Postgres", source_evidence_cids=[base])
+    assert (other in worker._corroboration_cids_for_job(job)) is counted
+    negative = ConsolidationJob(tenant_id="t", signature="n", query="preferred database",
+                                candidate_subject="preferred database", candidate_predicate="is",
+                                candidate_object="not Postgres anymore", source_evidence_cids=[base])
+    if "not" in second:
+        assert other in worker._corroboration_cids_for_job(negative)
+
+
+def test_gate_with_no_relevant_cases_names_the_reason():
+    from mnemosyne.gate import Candidate, PromotionGate
+
+    engine = LocalMemoryEngine()
+    candidate = Candidate(id="c", kind="lesson", signature="sig", description="d", branch="b",
+                          source_evidence_cids=[])
+    result = PromotionGate(engine, []).evaluate("t", candidate, lambda _engine, _branch: None)
+    assert result.promoted is False and result.failed_cases == ["no_relevant_gate_cases"]
+    assert result.protected_regressions == []
+    permissive = PromotionGate(engine, [], noise_margin=-1.0).evaluate("t", candidate, lambda _e, _b: None)
+    assert permissive.failed_cases == []
