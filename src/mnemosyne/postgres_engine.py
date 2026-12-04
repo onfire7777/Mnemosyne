@@ -52,6 +52,7 @@ from mnemosyne._temporal_anchors import (
 from mnemosyne.engine import _candidate_time_metadata, trimmed_calibration
 from mnemosyne._engine_common import (
     _EngineCommonMixin,
+    assertion_epistemic_metadata,
     _to_utc_opt,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
@@ -5792,7 +5793,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     """
         as_first_sql = """
                     WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query)
-                    SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.status,
+                    SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.scope, a.status,
                       a.source_evidence_cids, a.trust_tier, a.sensitivity, a.access_policy, a.last_accessed, a.access_count,
                       a.transaction_time,
                       ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query)::float8 AS score,
@@ -5810,7 +5811,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         as_next_sql = """
                     WITH q AS (SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query),
                     ranked AS (
-                      SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.status,
+                      SELECT a.id, a.branch, a.subject, a.predicate, a.object, a.confidence, a.calibration, a.scope, a.status,
                         a.source_evidence_cids, a.trust_tier, a.sensitivity, a.access_policy, a.last_accessed, a.access_count,
                         a.transaction_time,
                         ts_rank_cd(coalesce(a.lexeme, to_tsvector('english', concat_ws(' ', a.subject, a.predicate, a.object))), q.query)::float8 AS score,
@@ -6094,6 +6095,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                     "confidence": float(row["confidence"]),
                                     "reality_class": reality_monitoring["reality_class"],
                                     "reality_monitoring": reality_monitoring,
+                                    **assertion_epistemic_metadata(row.get("scope"), row["calibration"]),
                                     "created_at": iso_utc(row.get("transaction_time")),
                                     "backend": self.adapters.lexical_backend,
                                     "last_accessed": row["last_accessed"].isoformat()
@@ -6165,7 +6167,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._execute_hot_query(
                     cur,
                     """
-                    SELECT id, branch, subject, predicate, object, confidence, calibration, status,
+                    SELECT id, branch, subject, predicate, object, confidence, calibration, scope, status,
                       source_evidence_cids, trust_tier, sensitivity, access_policy, last_accessed, access_count,
                       transaction_time, embedding_partition, 1.0 - (embedding <=> %s::vector) AS score
                     FROM assertions
@@ -6244,6 +6246,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 "confidence": float(row["confidence"]),
                                 "reality_class": reality_monitoring["reality_class"],
                                 "reality_monitoring": reality_monitoring,
+                                **assertion_epistemic_metadata(row.get("scope"), row["calibration"]),
                                 "created_at": iso_utc(row.get("transaction_time")),
                                 "backend": self.adapters.embedding.name,
                                 "embedding_dims": self.adapters.embedding.dims,
@@ -9706,7 +9709,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         )
                 cur.execute(
                     """
-                    SELECT id, tenant_id, branch, subject, predicate, object, confidence, calibration, status,
+                    SELECT id, tenant_id, branch, subject, predicate, object, confidence, calibration, scope, status,
                       source_evidence_cids, trust_tier, sensitivity, access_policy, last_accessed, access_count,
                       transaction_time
                     FROM assertions
@@ -9772,6 +9775,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                         "reality_class"
                                     ],
                                     "reality_monitoring": reality_monitoring,
+                                    **assertion_epistemic_metadata(row.get("scope"), row["calibration"]),
                                     "created_at": iso_utc(row.get("transaction_time")),
                                     "last_accessed": row["last_accessed"].isoformat()
                                     if row["last_accessed"]

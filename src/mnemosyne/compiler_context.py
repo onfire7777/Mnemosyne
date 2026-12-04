@@ -77,6 +77,7 @@ from mnemosyne.retrieval import (
     compute_calendar_delta,
     embed_query,
 )
+from mnemosyne.security import TrustTier
 from mnemosyne.text import TAXONOMIC_EXPANSIONS, tokenize
 
 _REPORTED_STATE_CHANGE = re.compile(
@@ -1205,7 +1206,19 @@ def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: st
     if meta.get("supersedes"):
         return "CURRENT"
     if kind in {"assertion", "preference"}:
-        return "CONFIRMED"
+        if epistemic_cls == "observed_tool":
+            return "OBSERVED"
+        reality = str(meta.get("reality_class") or "unknown").strip().lower()
+        if reality == "self_generated" or epistemic_cls in {"agent_experience", "inferred_proposal"}:
+            return "INFERRED"
+        try:
+            tier = int(row.get("trust_tier", meta.get("trust_tier", 0)))
+        except (TypeError, ValueError):
+            tier = int(TrustTier.UNTRUSTED)
+        # Only user-grounded (or legacy unlabelled) facts at verified trust are confirmed.
+        if reality in {"grounded", "unknown"} and tier <= int(TrustTier.VERIFIED):
+            return "CONFIRMED"
+        return "UNVERIFIED"
     if kind == "working":
         return "WORKING"
     if kind == "intention":
@@ -1215,6 +1228,8 @@ def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: st
         return "USER"
     if actor == "assistant":
         return "ASSISTANT"
+    if actor in {"tool", "external", "system"}:
+        return f"{actor.upper()} {str(meta.get('source_type') or row.get('source_type') or '').strip()}".strip()
     return "EVIDENCE"
 
 

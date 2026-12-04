@@ -1091,7 +1091,7 @@ def _compact(row, section):
         metadata = row.get("metadata")
         if isinstance(metadata, dict):
             result["metadata"] = {k: metadata[k] for k in (
-                "memory_type", "memory_role", "created_at", "valid_from", "valid_to", "epistemic_class", "due_at", "required", "source_spans", "reality_class") if k in metadata}
+                "memory_type", "memory_role", "actor", "source_type", "created_at", "valid_from", "valid_to", "epistemic_class", "due_at", "required", "source_spans", "reality_class") if k in metadata}
             if not result["metadata"]:
                 result.pop("metadata")
     return result
