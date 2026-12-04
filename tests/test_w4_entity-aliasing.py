@@ -1,0 +1,54 @@
+"""Entity identity: homonyms, role references, aliases and undoing wrong links."""
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+
+import pytest
+
+from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.memory_formation import project_direct_user_memory
+from mnemosyne.models import Evidence
+from mnemosyne.sqlite_engine import SqliteEngine
+
+
+@pytest.fixture(params=["local", "sqlite"])
+def engine(request, tmp_path):
+    store = LocalMemoryEngine() if request.param == "local" else SqliteEngine(tmp_path / "store")
+    yield store
+    store.close()
+
+
+def capture(engine, text, *, hour=0, session="one"):
+    cid = engine.append_evidence(Evidence(
+        tenant_id="t", user_id="alice", actor="user", source_type="chat", content=text,
+        created_at=datetime(2026, 11, 9, tzinfo=UTC) + timedelta(hours=hour),
+        document_segment_id=sha256(repr((text, hour, session)).encode()).hexdigest(),
+        session_id=session, trust_tier=1, metadata={"workspace": "/work/project"},
+        access_policy={"tenant": "t", "allow_principals": ["alice"]},
+    ))
+    return cid, project_direct_user_memory(engine, "t", cid)
+
+
+def active(engine):
+    return [row for row in engine.export_tenant("t")["assertions"] if row["status"] == "active"]
+
+
+def test_forgetting_one_homonym_introduction_keeps_the_other_persons_facts(engine):
+    first, _ = capture(engine, "Alex is my coworker.")
+    capture(engine, "Alex works at Google.", hour=1)
+    second, _ = capture(engine, "Alex is my neighbor.", hour=2, session="two")
+    capture(engine, "Alex works at Meta.", hour=3, session="two")
+    capture(engine, "Alex lives in Lisbon.", hour=4, session="two")
+    engine.forget("t", first)
+    facts = {(row["predicate"], row["object"]): row for row in active(engine) if row["subject"] == "Alex"}
+    assert {("works_at", "Meta"), ("lives_in", "Lisbon")} <= set(facts)
+    assert second in facts[("works_at", "Meta")]["source_evidence_cids"]
+    assert first not in facts[("lives_in", "Lisbon")]["source_evidence_cids"]
+
+
+def test_a_person_and_a_server_with_one_name_are_never_merged(engine):
+    capture(engine, "My coworker Atlas lives in Paris.")
+    capture(engine, "My server is Atlas.", hour=1)
+    _, result = capture(engine, "Atlas lives in Berlin.", hour=2)
+    assert result["count"] == 0
+    assert "ambiguous_entity_reference" in {item["reason"] for item in result["rejected_proposals"]}
+    assert ("Atlas", "lives_in", "Paris") in {(row["subject"], row["predicate"], row["object"]) for row in active(engine)}
