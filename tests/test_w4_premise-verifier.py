@@ -101,3 +101,54 @@ def test_unquoted_entity_drops_leading_verbs_and_splits_prepositions(query: str,
     # Called directly: verify() already skips imperative tasks before this detector runs.
     res = PremiseConsistencyVerifier()._check_unquoted_entity(query, UNQUOTED_STORE, UNQUOTED_STORE)
     assert (res.query_premise if res else None) == missing
+
+
+def test_location_check_allows_a_further_trip() -> None:
+    rows = [
+        {"content": "User: I took a trip to Spain last spring."},
+        {"content": "User: I took a trip to France in the autumn."},
+    ]
+    res = PremiseConsistencyVerifier().verify("What should I pack for my trip to Portugal?", evidence_rows=rows)
+    assert res.is_consistent is True
+
+
+def test_single_instance_conflicts_use_neutral_wording() -> None:
+    verifier = PremiseConsistencyVerifier()
+    trip = verifier.verify("What should I pack for my trip to Portugal?", evidence_rows=STORE)
+    kafka = verifier.verify("What did we decide about Kafka on March 3, 2026?", evidence_rows=STORE)
+    for res in (trip, kafka):
+        assert res.is_consistent is False
+        assert ", not " not in res.clean_abstention_text
+        assert "your records refer to" not in res.clean_abstention_text
+
+
+KAFKA_ROWS = [
+    ("At the planning meeting on February 10, 2026 we decided to drop Kafka for Redpanda.", datetime(2026, 2, 10, tzinfo=UTC)),
+    ("We met again about Kafka and chose Pulsar instead.", datetime(2026, 3, 3, tzinfo=UTC)),
+]
+
+
+def test_undated_mention_written_on_the_queried_day_is_compatible() -> None:
+    rows = [{"content": f"User: {text}", "created_at": when} for text, when in KAFKA_ROWS]
+    res = PremiseConsistencyVerifier().verify("What did we decide about Kafka on March 3, 2026?", evidence_rows=rows)
+    assert res.is_consistent is True
+
+
+def test_reflect_without_reader_answers_the_second_meeting() -> None:
+    from mnemosyne.answering import AnswerReadContext, AnswerRequest, GroundedAnswerOrchestrator
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
+
+    engine = LocalMemoryEngine()
+    for text, when in KAFKA_ROWS:
+        engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text, created_at=when,
+            access_policy={"tenant": "t", "allow_principals": ["u"]},
+        ))
+    result = GroundedAnswerOrchestrator(engine, ExtractiveQueryDecomposer()).answer(
+        AnswerRequest("What did we decide about Kafka on March 3, 2026?", AnswerReadContext(tenant_id="t", user_id="u")),
+        None,
+    )
+    assert result.abstained is False
+    assert any("Pulsar" in claim.text for claim in result.claims)

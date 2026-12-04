@@ -957,6 +957,7 @@ class PremiseConsistencyVerifier:
                 continue
             non_person_q_canon = {_LOC_MOTION_IRREG_BASE.get(st, st) for st in non_person_q_stems}
 
+            others: dict[str, tuple[str, str]] = {}
             for sent in sentences:
                 sent_stems = _content_tokens(sent)
                 sent_canon = {_LOC_MOTION_IRREG_BASE.get(st, st) for st in sent_stems}
@@ -996,16 +997,19 @@ class PremiseConsistencyVerifier:
                     if not anchor_aligned:
                         continue
                     if actual_low != q_loc_low:
-                        return PremiseMismatch(
-                            mismatch_type="location_conflict",
-                            query_premise=f"{prep} {q_loc}",
-                            factual_grounding=f"{ev_prep} {actual_loc}",
-                            confidence=0.90,
-                            candidate_unanswerability_signal=(
-                                f"The chat history does not mention {q_loc}; "
-                                f"your records refer to {actual_loc}."
-                            ),
-                        )
+                        others.setdefault(actual_low, (ev_prep, actual_loc))
+            # Two or more other places mean several trips or events, not a contradiction.
+            if len(others) == 1:
+                ev_prep, actual_loc = next(iter(others.values()))
+                return PremiseMismatch(
+                    mismatch_type="location_conflict",
+                    query_premise=f"{prep} {q_loc}",
+                    factual_grounding=f"{ev_prep} {actual_loc}",
+                    confidence=0.90,
+                    candidate_unanswerability_signal=(
+                        f"No record mentions {q_loc}; the related record mentions {actual_loc}."
+                    ),
+                )
         return None
 
     def _check_entity_conflict(
@@ -1563,7 +1567,7 @@ class PremiseConsistencyVerifier:
             return None
 
         any_compatible = False
-        first_conflict: str | None = None
+        conflicts: dict[tuple[int, int | None, int | None], str] = {}
 
         for text, stamp in entries:
             for sent in re.split(r"[.!?;\n]+", text):
@@ -1595,6 +1599,11 @@ class PremiseConsistencyVerifier:
                             continue
                         rd = anchor.resolved_date
                         sent_dates.append(((rd.year, rd.month, rd.day), rd.isoformat()))
+                # An undated mention written on the queried date can be that event.
+                if not sent_dates and stamp is not None:
+                    sd = stamp.date()
+                    if qy == sd.year and qm in (None, sd.month) and qd in (None, sd.day):
+                        any_compatible = True
 
                 for (ey, em, ed), ev_label in sent_dates:
                     compatible = (
@@ -1604,17 +1613,19 @@ class PremiseConsistencyVerifier:
                     )
                     if compatible:
                         any_compatible = True
-                    elif first_conflict is None:
-                        first_conflict = ev_label
+                    else:
+                        conflicts.setdefault((ey, em, ed), ev_label)
 
-        if not any_compatible and first_conflict is not None:
+        # Several dated mentions mean recurring events, not a contradiction.
+        if not any_compatible and len(conflicts) == 1:
+            first_conflict = next(iter(conflicts.values()))
             return PremiseMismatch(
                 mismatch_type="temporal_event_conflict",
                 query_premise=q_date_label,
                 factual_grounding=first_conflict,
                 confidence=0.90,
                 candidate_unanswerability_signal=(
-                    f"The chat history places that event in {first_conflict}, not {q_date_label}."
+                    f"No record of that event on {q_date_label} was found; the related record is dated {first_conflict}."
                 ),
             )
         return None
