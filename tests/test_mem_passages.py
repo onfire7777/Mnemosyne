@@ -183,3 +183,63 @@ def test_incremental_passage_graph_build_equals_a_fresh_build(tmp_path) -> None:
     assert np.allclose(got.passage_vectors, want.passage_vectors)
     reset = np.full(want.size, 1.0 / want.size)
     assert np.allclose(incremental._ppr(got, reset), incremental._ppr(want, reset), atol=1e-5)
+
+
+def _long_item() -> str:
+    filler = [
+        "We compared the garden hoses at the hardware store and argued about lengths and fittings.",
+        "The quarterly budget review moved to Friday because the finance lead was travelling again.",
+        "The cat knocked a plant off the windowsill and the soil went everywhere on the rug.",
+    ]
+    parts = [" ".join([line] * 12) for line in filler]
+    parts.insert(2, "The backup restore key for the photo server is kept in the blue folder.")
+    return "\n\n".join(parts * 4)
+
+
+def test_one_long_hit_is_trimmed_to_its_best_window_under_a_policy_budget() -> None:
+    from mnemosyne import pipeline
+    from mnemosyne.algorithms import fit_budget
+    from mnemosyne.text import approx_tokens
+
+    class Ops:
+        _fit_budget = staticmethod(fit_budget)
+
+    long_hit = _passage("long", _long_item(), "2024-03-01T10:00:00+00:00")
+    short = [_passage(f"s{i}", text, "2024-03-01T10:00:00+00:00") for i, text in enumerate(_UNRELATED[:4])]
+    query = "Where is the backup restore key for the photo server?"
+    assert approx_tokens(long_hit.text) > 1024
+
+    kept, _used = pipeline._fit_budget_packed(Ops(), [long_hit, *short], 4096, query=query, cap_oversized=True)
+    assert [hit.id for hit in kept] == ["long", "s0", "s1", "s2", "s3"]
+    window = kept[0]
+    assert approx_tokens(window.text) <= 1024
+    assert "backup restore key" in window.text
+    marker = window.metadata["text_window"]
+    assert marker["trimmed"] is True and 0 <= marker["char_start"] < marker["char_end"] <= len(long_hit.text)
+    # A large-budget caller (the benchmark runner) and callers without the cap see whole items.
+    whole, _ = pipeline._fit_budget_packed(Ops(), [long_hit, *short], 262_144, query=query, cap_oversized=True)
+    assert whole[0] is long_hit
+    uncapped, _ = pipeline._fit_budget_packed(Ops(), [long_hit, *short], 4096, query=query)
+    assert uncapped[0] is long_hit
+
+
+def test_explicit_token_budget_search_returns_the_window_and_keeps_the_parent_cid() -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    try:
+        content = _long_item()
+        cid = engine.append_evidence(
+            Evidence(tenant_id="t", user_id="u", actor="user", source_type="document", content=content)
+        )
+        query = "Where is the backup restore key for the photo server?"
+        budgeted = engine.retrieve(query, tenant_id="t", filt={"token_budget": 4096}, record_access=False)
+        hit = next(h for h in budgeted.hits if h.id == cid)
+        assert "backup restore key" in hit.text and len(hit.text) < len(content)
+        assert hit.metadata["text_window"]["trimmed"] is True
+        # Without an explicit budget the whole item comes back, as before.
+        default = engine.retrieve(query, tenant_id="t", record_access=False)
+        assert next(h for h in default.hits if h.id == cid).text == content
+    finally:
+        engine.close()

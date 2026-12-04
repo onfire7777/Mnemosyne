@@ -853,7 +853,17 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         target_words = max(40, int((max_tokens - 30) * 0.75))
         trimmed_text = " ".join(words[:target_words]) + "\n\n[... truncated for budget ...]"
 
-    return replace(hit, text=trimmed_text)
+    # Where the window sits in the full text (get/explain still return all of it); a span
+    # is None when a re-joined piece no longer occurs verbatim.
+    first, last = trimmed_parts[0], trimmed_parts[-1]
+    char_start = hit.text.find(first)
+    char_end = hit.text.find(last, max(char_start, 0)) if char_start >= 0 else -1
+    text_window = {
+        "char_start": char_start if char_start >= 0 else None,
+        "char_end": char_end + len(last) if char_end >= 0 else None,
+        "trimmed": True,
+    }
+    return replace(hit, text=trimmed_text, metadata={**hit.metadata, "text_window": text_window})
 
 
 def _fit_budget(hits: Sequence[Hit], budget: int, min_distinct_hits: int = 5, query: str = "") -> list[Hit]:
@@ -884,7 +894,13 @@ def _fit_budget_packed(
     budget: int,
     query: str = "",
     min_distinct_hits: int = 5,
+    cap_oversized: bool = False,
 ) -> tuple[list[Hit], int]:
+    if cap_oversized:
+        # One long item must not spend most of the budget: keep its best window. The cap scales
+        # with the budget, so a large-budget caller sees whole items as before.
+        cap = max(600, budget // 4)
+        hits = [_trim_hit_window(hit, query, max_tokens=cap) for hit in hits]
     kept, used = ops._fit_budget(hits, budget)
     target_distinct = min(len(hits), min_distinct_hits)
     if len(kept) >= target_distinct:
@@ -3591,9 +3607,15 @@ def run_retrieval_pipeline(
             source_expansion_budget_tokens=exp_budget,
             query=query,
         )
-        budgeted, used = _fit_budget_packed(ops, deduped_hits, token_budget, query=query)
+        budgeted, used = _fit_budget_packed(
+            ops, deduped_hits, token_budget, query=query,
+            cap_oversized=TOKEN_BUDGET_FILTER_KEY in effective_filter,
+        )
     else:
-        budgeted, used = _fit_budget_packed(ops, ordered, token_budget, query=query)
+        budgeted, used = _fit_budget_packed(
+            ops, ordered, token_budget, query=query,
+            cap_oversized=TOKEN_BUDGET_FILTER_KEY in effective_filter,
+        )
     if (query.lower().startswith("how ") and _is_default_local_adapters(ops.adapters)
             and not chronological_order and not (window_explain or {}).get("order")
             and workspace_retrieval_advisory.get("status") != "applied"):
