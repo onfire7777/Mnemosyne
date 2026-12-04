@@ -247,7 +247,7 @@ from mnemosyne.standing import (
     standing_erasure_cascade_report,
 )
 from mnemosyne.text import SparseCosine, cosine, tokenize
-from mnemosyne.workspace import self_generation_budget_report, source_backed_summary
+from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 
 
 LEXICAL_BACKEND = "sqlite-fts5"

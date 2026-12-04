@@ -94,6 +94,20 @@ def bytes_cid(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def uuid_or_none(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        return None
+
+
+def stable_uuid(kind: str, value: str) -> str:
+    # canonical form: PostgreSQL hands UUIDs back lowercase-hyphenated
+    return uuid_or_none(value) or str(uuid.uuid5(uuid.NAMESPACE_URL, f"mnemosyne:{kind}:{value}"))
+
+
 def _contains_detected_pii(content: str) -> bool:
     # Local import keeps the generic ID helpers usable by privacy.py itself.
     from mnemosyne.privacy import detect_pii_tags

@@ -24,11 +24,11 @@ from .consciousness import (
 from .dreamer import DreamReport, SandboxedDreamer
 from .models import Evidence
 from .providers import SpecialistModuleRegistry, default_registry
+from .standing import SELF_GENERATION_BUDGET_VERSION, self_generation_budget_report, source_backed_summary  # noqa: F401
 
 WORKSPACE_CONSOLIDATION_ADVISORY_VERSION = "workspace-consolidation-advisory.v1"
 SPECIALIST_PROMOTION_EVIDENCE_VERSION = "specialist-promotion-evidence.v1"
 HEARTBEAT_SAFETY_VERSION = "always-on-heartbeat-safety.v1"
-SELF_GENERATION_BUDGET_VERSION = "self-generation-budget.v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -881,70 +881,6 @@ def _cycle_consistency(
         "cycle_indexes": cycle_indexes,
         "trace_ticks": tick_indexes,
         "focus_chain": [entry.focus_id for entry in trace],
-    }
-
-
-def source_backed_summary(
-    evidence: Evidence, lookup: Any, classify: Any, *, branch: str | None = None,
-) -> bool:
-    """Separate sourced consolidation from autonomous self-generation budgets.
-
-    This only exempts a write from the autonomous-event cap. The summary
-    remains self-generated for authority, corroboration, and answer grounding.
-    Missing, erased, cross-scope, or derived sources never grant the exemption.
-    """
-    if evidence.source_type != "consolidation-summary":
-        return False
-    sources = evidence.metadata.get("source_evidence_cids")
-    if not isinstance(sources, list) or not sources:
-        return False
-    for cid in sources:
-        if not isinstance(cid, str):
-            return False
-        source = lookup(cid)
-        if (
-            source is None or source.erased
-            or source.tenant_id != evidence.tenant_id or source.branch != (branch or evidence.branch)
-            or classify(source) != "grounded"
-        ):
-            return False
-    return True
-
-
-def self_generation_budget_report(
-    *,
-    current_events: int,
-    incoming_events: int = 1,
-    current_bytes: int = 0,
-    incoming_bytes: int = 0,
-    max_events: int = 2,
-    window_ticks: int = 4,
-    duplicate_noop: bool = False,
-) -> dict[str, Any]:
-    """Return a deterministic H4 budget decision for self-generated writes."""
-
-    max_events = max(0, int(max_events))
-    window_ticks = max(1, int(window_ticks))
-    incoming_events = max(0, int(incoming_events))
-    current_events = max(0, int(current_events))
-    current_bytes = max(0, int(current_bytes))
-    incoming_bytes = max(0, int(incoming_bytes))
-    projected_events = current_events if duplicate_noop else current_events + incoming_events
-    allowed = duplicate_noop or projected_events <= max_events
-    reason = "duplicate_noop" if duplicate_noop else ("within_budget" if allowed else "self_generation_budget_exceeded")
-    return {
-        "schema_version": SELF_GENERATION_BUDGET_VERSION,
-        "window_ticks": window_ticks,
-        "max_events": max_events,
-        "current_events": current_events,
-        "incoming_events": incoming_events,
-        "projected_events": projected_events,
-        "current_bytes": current_bytes,
-        "incoming_bytes": incoming_bytes,
-        "allowed": allowed,
-        "deferred": not allowed,
-        "duplicate_noop": duplicate_noop,
-        "reason": reason,
     }
 
 

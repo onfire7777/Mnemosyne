@@ -314,7 +314,6 @@ class MnemosyneMcpServer:
         from mnemosyne.ingestion import IngestionPipeline
         from mnemosyne.mcp_tools import MemoryTools
         from mnemosyne.parametric import ParametricArtifactStore, ParametricTier
-        from mnemosyne.postgres_runtime_state import PostgresRuntimeState
         from mnemosyne.postgres_security import postgres_safe_role_required
         from mnemosyne.queue import InProcessQueue, PostgresQueue, SqliteQueue
         from mnemosyne.runtime_state import RuntimeState
@@ -329,6 +328,7 @@ class MnemosyneMcpServer:
                     raise ValueError("Postgres MCP backend requires postgres_dsn or MNEMOSYNE_POSTGRES_DSN.")
                 try:
                     from mnemosyne.postgres_engine import PostgresEngine
+                    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
                 except ImportError as exc:  # pragma: no cover - defensive for broken installs.
                     raise ValueError("Postgres MCP backend requires mnemosyne-memory[postgres].") from exc
                 runtime_tenant = queue_tenant or self.queue_tenant

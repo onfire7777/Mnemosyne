@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import copy
 import json
 import shutil
 import socket
@@ -11,7 +10,6 @@ import subprocess
 import sys
 import threading
 import time
-from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -5982,177 +5980,21 @@ def test_cli_worker_run_supervises_bounded_queue_cycles(tmp_path: Path) -> None:
     assert after == {"queue": {}, "jobs": []}
 
 
-def test_cli_worker_run_heartbeat_window_end_is_not_a_worker_failure(tmp_path: Path) -> None:
+def test_cli_worker_run_idle_cycles_report_no_shadow_heartbeat(tmp_path: Path) -> None:
     supervised = run_cli(tmp_path / "mnemosyne.json", "worker-run", "--max-cycles", "4", "--idle-exit-after", "0")
 
     assert supervised["ok"] is True
-    assert supervised["workspace_heartbeat"]["failure_code"] == "workspace_heartbeat_hard_stop"
+    assert "workspace_heartbeat" not in supervised
+    assert all("workspace_heartbeat" not in cycle for cycle in supervised["cycles"])
+    assert not [name for name in supervised["metrics"]["counters"] if name.startswith("workspace.heartbeat")]
 
 
-def test_cli_worker_run_workspace_heartbeat_is_bounded_and_additive(tmp_path: Path) -> None:
-    store = tmp_path / "mnemosyne.json"
-    run_cli(store, "queue-enqueue", "--kind", "observability_snapshot", "--payload", "{}")
-
-    supervised = run_cli(store, "worker-run", "--limit", "1", "--max-cycles", "2")
-
-    heartbeats = [cycle["workspace_heartbeat"] for cycle in supervised["cycles"]]
-    assert [row["tick_count"] for row in heartbeats] == [1, 2]
-    assert supervised["workspace_heartbeat"]["schema_version"] == "worker-workspace-heartbeat.v1"
-    assert supervised["workspace_heartbeat"]["lifecycle"] == "stopped"
-    assert supervised["workspace_heartbeat"]["tick_count"] == heartbeats[-1]["tick_count"]
-    assert supervised["workspace_heartbeat"]["shadow_only"] is True
-    assert supervised["workspace_heartbeat"]["critical_path"] is False
-    assert supervised["workspace_heartbeat"]["production_mutation"] is False
-    assert supervised["workspace_heartbeat"]["promotion_gate_required"] is True
-    serialized = json.dumps({"heartbeats": heartbeats, "final": supervised["workspace_heartbeat"]})
-    for forbidden in ("selected_items", "proto_self", "metacognition", "trace", "stream"):
-        assert forbidden not in serialized
-
-
-def test_worker_run_heartbeat_release_evidence_is_required() -> None:
+def test_worker_run_release_evidence_does_not_require_shadow_heartbeat() -> None:
     from mnemosyne.cli import _release_worker_run_evidence_findings
 
     evidence = production_release_stdout("worker-run", production_provider_stdout())
-    evidence.pop("workspace_heartbeat", None)
-    findings = _release_worker_run_evidence_findings(evidence)
-    assert any("workspace heartbeat" in finding["message"] for finding in findings)
-
-
-def test_release_worker_heartbeat_rejects_terminal_state_resurrection() -> None:
-    from mnemosyne.cli import _release_worker_run_evidence_findings
-
-    canonical = production_release_stdout("worker-run", production_provider_stdout())
-    assert _release_worker_run_evidence_findings(canonical) == []
-
-    for failure_code, hard_stop in (
-        ("workspace_heartbeat_hard_stop", True),
-        ("workspace_heartbeat_failure", False),
-    ):
-        evidence = copy.deepcopy(canonical)
-        terminal = evidence["cycles"][0]["workspace_heartbeat"]
-        terminal.update(
-            ok=False,
-            lifecycle="unhealthy",
-            failure_code=failure_code,
-        )
-        terminal["heartbeat_safety"]["hard_stop"] = hard_stop
-
-        findings = _release_worker_run_evidence_findings(evidence)
-
-        assert any("terminal" in finding["message"] for finding in findings), failure_code
-
-    valid_terminal = copy.deepcopy(canonical)
-    valid_terminal["ok"] = False
-    valid_terminal["summary"].update(cycles=1, idle_cycles=0, stopped_reason="max_cycles")
-    valid_terminal["cycles"] = valid_terminal["cycles"][:1]
-    terminal = valid_terminal["cycles"][0]["workspace_heartbeat"]
-    terminal.update(
-        ok=False,
-        lifecycle="unhealthy",
-        failure_code="workspace_heartbeat_hard_stop",
-    )
-    terminal["heartbeat_safety"]["hard_stop"] = True
-    valid_terminal["workspace_heartbeat"] = copy.deepcopy(terminal)
-    assert _release_worker_run_evidence_findings(valid_terminal) == []
-
-
-def test_release_worker_heartbeat_rejects_unbounded_and_inconsistent_attempts() -> None:
-    from mnemosyne.cli import _release_worker_run_evidence_findings
-
-    canonical = production_release_stdout("worker-run", production_provider_stdout())
-    assert _release_worker_run_evidence_findings(canonical) == []
-
-    valid_boundary = copy.deepcopy(canonical)
-    valid_boundary["worker"]["max_cycles"] = 2
-    for heartbeat in (
-        *(cycle["workspace_heartbeat"] for cycle in valid_boundary["cycles"]),
-        valid_boundary["workspace_heartbeat"],
-    ):
-        heartbeat["heartbeat_safety"]["max_cycles"] = 2
-    assert _release_worker_run_evidence_findings(valid_boundary) == []
-
-    mutations: dict[str, Callable[[dict], None]] = {
-        "unbounded": lambda evidence: [
-            heartbeat.update(attempted_ticks=999999)
-            for heartbeat in (
-                *(cycle["workspace_heartbeat"] for cycle in evidence["cycles"]),
-                evidence["workspace_heartbeat"],
-            )
-        ],
-        "greater than worker cycle": lambda evidence: evidence["cycles"][0][
-            "workspace_heartbeat"
-        ].update(attempted_ticks=2),
-        "greater than summary cycles": lambda evidence: evidence["summary"].update(cycles=1),
-        "greater than worker max cycles": lambda evidence: evidence["worker"].update(max_cycles=1),
-        "greater than heartbeat max cycles": lambda evidence: [
-            heartbeat["heartbeat_safety"].update(max_cycles=1)
-            for heartbeat in (
-                *(cycle["workspace_heartbeat"] for cycle in evidence["cycles"]),
-                evidence["workspace_heartbeat"],
-            )
-        ],
-        "attempt and tick disagreement": lambda evidence: evidence["cycles"][1][
-            "workspace_heartbeat"
-        ].update(attempted_ticks=1),
-        "nonmonotonic attempts": lambda evidence: [
-            evidence["cycles"][0]["workspace_heartbeat"].update(attempted_ticks=2),
-            evidence["cycles"][1]["workspace_heartbeat"].update(attempted_ticks=1),
-        ],
-        "more than one attempt per cycle": lambda evidence: evidence["cycles"][1][
-            "workspace_heartbeat"
-        ].update(attempted_ticks=3),
-        "final attempted ticks mismatch": lambda evidence: evidence[
-            "workspace_heartbeat"
-        ].update(attempted_ticks=1),
-        "post-terminal attempt increment": lambda evidence: [
-            evidence["cycles"][0]["workspace_heartbeat"].update(
-                ok=False,
-                lifecycle="unhealthy",
-                failure_code="workspace_heartbeat_failure",
-            ),
-            evidence["cycles"][1]["workspace_heartbeat"].update(attempted_ticks=2),
-        ],
-    }
-    for name, mutate in mutations.items():
-        evidence = copy.deepcopy(canonical)
-        mutate(evidence)
-
-        findings = _release_worker_run_evidence_findings(evidence)
-
-        assert any(
-            keyword in finding["message"]
-            for finding in findings
-            for keyword in ("attempt", "bound", "terminal", "cycle")
-        ), name
-
-
-def test_worker_run_heartbeat_metadata_is_explicitly_allowlisted() -> None:
-    marker = "must-never-enter-heartbeat"
-    jobs = [
-        SimpleNamespace(
-            id="job-1",
-            kind="calibrate",
-            status="complete",
-            payload={"prompt": marker},
-            result={"provider_output": marker},
-            last_error=marker,
-        )
-    ]
-
-    items = cli._worker_workspace_items(jobs, tenant_id="tenant-a", cycle=2, limit=1)
-
-    assert len(items) == 1
-    assert items[0].content == "worker job metadata"
-    assert items[0].source == "worker_cycle"
-    assert set(items[0].metadata) == {
-        "tenant_id",
-        "job_id",
-        "kind",
-        "status",
-        "cycle",
-        "outcome_class",
-    }
-    assert marker not in json.dumps(items[0].to_bottleneck_row())
+    assert "workspace_heartbeat" not in evidence
+    assert _release_worker_run_evidence_findings(evidence) == []
 
 
 def test_cli_worker_run_fail_on_dead_returns_nonzero(tmp_path: Path) -> None:
@@ -7433,35 +7275,6 @@ def production_release_stdout(command: str, provider_stdout: dict) -> dict:
             "max_attempts": 3,
         }
         queue = {"queued": 0, "running": 0, "complete": 1, "dead": 0}
-        def heartbeat(cycle: int, *, lifecycle: str = "running") -> dict:
-            return {
-                "schema_version": "worker-workspace-heartbeat.v1",
-                "ok": True,
-                "lifecycle": lifecycle,
-                "cycle": cycle,
-                "attempted_ticks": cycle,
-                "tick_count": cycle,
-                "stopped_reason": "continue",
-                "failure_code": None,
-                "heartbeat_safety": {
-                    "schema_version": "always-on-heartbeat-safety.v1",
-                    "tick_count": cycle,
-                    "max_cycles": 4,
-                    "max_idle_ticks": 2,
-                    "tick_ms": 250,
-                    "estimated_compute_ms": cycle * 250,
-                    "compute_budget_ms": 1000,
-                    "compute_bounded": True,
-                    "compute_reported": True,
-                    "hard_stop": False,
-                    "used_for_control_flow": False,
-                    "data_not_instructions": True,
-                },
-                "shadow_only": True,
-                "critical_path": False,
-                "production_mutation": False,
-                "promotion_gate_required": True,
-            }
         return {
             "ok": True,
             "worker": {
@@ -7483,7 +7296,6 @@ def production_release_stdout(command: str, provider_stdout: dict) -> dict:
                     "idle": False,
                     "queue": queue,
                     "jobs": [job],
-                    "workspace_heartbeat": heartbeat(1),
                 },
                 {
                     "cycle": 2,
@@ -7491,12 +7303,10 @@ def production_release_stdout(command: str, provider_stdout: dict) -> dict:
                     "idle": True,
                     "queue": queue,
                     "jobs": [],
-                    "workspace_heartbeat": heartbeat(2),
                 },
             ],
             "jobs": [job],
             "metrics": {"worker": {"processed_jobs": 1}},
-            "workspace_heartbeat": heartbeat(2, lifecycle="stopped"),
         }
     if command == "ops-dashboard-check":
         return {
