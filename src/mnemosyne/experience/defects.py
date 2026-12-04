@@ -63,14 +63,25 @@ def replay(bundle: dict) -> dict:
     if not bundle.get("before") or not bundle.get("attempted"):
         raise ValueError("defect predates replayable state capture")
     sources = bundle.get("sources", {})
+
+    def source_lookup(cid):
+        return SimpleNamespace(**sources[cid]) if cid in sources else None
+
+    if bundle["operation"] == "monitor":
+        # Monitors never mutate state; their statistical defects only reproduce through diagnostics.
+        from .monitors import diagnostics
+
+        found = [row["class"] for row in diagnostics(bundle["attempted"], source_lookup=source_lookup)]
+        return {
+            "passed": bundle["class"] in found,
+            "detected_class": bundle["class"] if bundle["class"] in found else next(iter(found), None),
+        }
     try:
         validate(
             bundle["before"],
             bundle["attempted"],
             bundle["operation"],
-            source_lookup=lambda cid: (
-                SimpleNamespace(**sources[cid]) if cid in sources else None
-            ),
+            source_lookup=source_lookup,
         )
     except LearningGuardError as error:
         return {"passed": error.code == bundle["class"], "detected_class": error.code}
