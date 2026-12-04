@@ -38,7 +38,10 @@ from mnemosyne.lifecycle import FidelityTier, LifecycleState, apply_rehearsal_sc
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, Contradiction, Evidence, Hit, Relation, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy, validate_cadence_tier
 from mnemosyne.privacy import detect_pii_tags, redact_pii_text
-from mnemosyne.retrieval import HashingEmbeddingProvider, derived_source_cids, embeddings_writable, is_retired_summary_metadata
+from mnemosyne.retrieval import (
+    HashingEmbeddingProvider, derived_source_cids, embedding_space_id, embeddings_writable,
+    is_retired_summary_metadata,
+)
 from mnemosyne.security import SecurityPolicy, TrustTier
 from mnemosyne.standing import standing_from_authority_state
 from mnemosyne.text import hashing_embedding
@@ -4514,8 +4517,9 @@ class ConsolidationWorker:
         # The canonical per-item function is hashing_embedding(content, dims);
         # HashingEmbeddingProvider.embed is exactly that call, so the chunked
         # batch seam yields byte-identical vectors in evidence order.
+        hashing = HashingEmbeddingProvider(dims=dims)
         vectors = embed_texts_batched(
-            HashingEmbeddingProvider(dims=dims),
+            hashing,
             [item.content for item in pending],
         )
         for item, vector in zip(pending, vectors, strict=True):
@@ -4527,6 +4531,7 @@ class ConsolidationWorker:
                     branch=branch,
                     actor="consolidation",
                     source="embedder",
+                    space=embedding_space_id(hashing),
                 )
             )
             if updated:

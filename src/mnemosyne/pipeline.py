@@ -71,8 +71,10 @@ from mnemosyne.retrieval import (
     RetrievalAdapters,
     WORKING_MEMORY_CHANNEL,
     _extract_user_grounding_text,
+    DENSE_BACKGROUND_KEYS,
     activation_explain,
     answer_grounding_floor_report,
+    dense_floor,
     apply_activation_scores,
     apply_workspace_retrieval_advisory,
     filter_derived_adapter_hits,
@@ -573,6 +575,9 @@ LEAN_HIT_DIAGNOSTIC_KEYS = (
     "rerank_is_neural",
     "rerank_score",
     "dense_score",
+    "dense_bg_p95",
+    "dense_bg_median",
+    "dense_bg_rows",
     "stored_embedding_used",
     "stored_media_embedding",
     "embedding_partition",
@@ -2096,23 +2101,32 @@ def _is_default_local_adapters(adapters: RetrievalAdapters) -> bool:
 
 
 def _source_only_local_routes(adapters: RetrievalAdapters, routes: list[list[Hit]]) -> bool:
-    """Whether ordinary local search has only raw sources to rank.
+    """Whether ordinary search over the native channels has only raw sources to rank.
 
     Hash vectors and the local reranker repeat term overlap without corpus IDF.
-    They must not erase BM25's rare-term signal in source-only search. Keep
-    provider-backed, customized, and mixed-memory rankings on their existing path.
+    They must not erase BM25's rare-term signal in source-only search. Every
+    embedder and reranker gets the BM25 passage route; custom retrievers and
+    mixed-memory rankings keep their existing path.
     """
 
     dense, lexical, graph, prospective, working = routes
+    hashing = is_hashing_embedding_provider(adapters.embedding)
     return (
-        _is_default_local_adapters(adapters)
+        adapters.lexical_retriever is None
+        and adapters.graph_retriever is None
+        and (adapters.lexical_backend, adapters.graph_backend) in {
+            ("local-bm25-lite", "local-ppr"),
+            ("sqlite-fts5", "sqlite-cached-ppr"),
+            ("postgres-fts", "postgres-recursive-ppr"),
+        }
         and not (graph or prospective or working)
         and bool(dense or lexical)
         and all(
             is_passage(hit) and hit.metadata.get("source_type") and hit.id in hit.provenance
             and hit.metadata.get("modality", "text") == "text"
             and not hit.metadata.get("stored_media_embedding")
-            and not hit.metadata.get("stored_embedding_used")
+            # A stored vector is a model's index under a semantic embedder, not a custom ranking.
+            and not (hashing and hit.metadata.get("stored_embedding_used"))
             and "confidence" not in hit.metadata
             for route in (dense, lexical) for hit in route
         )
@@ -3669,6 +3683,12 @@ def run_retrieval_pipeline(
         and (passage_graph is None or window is not None)
         else {}
     )
+    # The engine's dense scan measured this query against a fixed sample of stored rows.
+    dense_bg: dict[str, Any] = next((
+        {key: hit.metadata[key] for key in DENSE_BACKGROUND_KEYS}
+        for hit in (window_dense_aux if window is not None else dense)
+        if all(key in hit.metadata for key in DENSE_BACKGROUND_KEYS)
+    ), {}) if dense_cosines else {}
 
     def _stamp_dense_scores(hits_seq: list[Hit]) -> list[Hit]:
         if not dense_cosines or not hits_seq:
@@ -3687,8 +3707,10 @@ def run_retrieval_pipeline(
                     target = max(cos_val, float(existing))
                 else:
                     target = cos_val
-                if isinstance(existing, bool) or existing != target:
-                    out.append(replace(hit, metadata={**hit.metadata, "dense_score": target}))
+                if isinstance(existing, bool) or existing != target or any(
+                    hit.metadata.get(key) != value for key, value in dense_bg.items()
+                ):
+                    out.append(replace(hit, metadata={**hit.metadata, **dense_bg, "dense_score": target}))
                     changed = True
                     continue
             out.append(hit)
@@ -3701,6 +3723,8 @@ def run_retrieval_pipeline(
             window_dense_aux = _stamp_dense_scores(window_dense_aux)
     ranked_routes = [dense, lexical, graph, prospective, working]
     source_ranked: list[Hit] | None = None
+    semantic_sources = not is_hashing_embedding_provider(ops.adapters.embedding)
+    semantic_fusion = False
     bridge_report: dict[str, Any] | None = None
     empty_local_passage_probe = False
     if not any(ranked_routes) and _is_default_local_adapters(ops.adapters):
@@ -3738,7 +3762,7 @@ def run_retrieval_pipeline(
             relational_query = False
         salient = {t for t in tokenize(query) if t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2}
         uncovered = bool(sources and salient - set(tokenize(sources[0].text)))
-        if sources and k > 1 and (explicit_bridge or (relational_query and uncovered)):
+        if sources and k > 1 and not semantic_sources and (explicit_bridge or (relational_query and uncovered)):
             from mnemosyne.algorithms import interleave_fusion
 
             query_tokens = set(tokenize(query))
@@ -3839,13 +3863,17 @@ def run_retrieval_pipeline(
         # including sources found beyond the original channels' cutoff.
         if empty_local_passage_probe and not sources:
             pass
-        elif (bridge_report and bridge_report["applied"]) or not any("confidence" in hit.metadata for hit in sources):
+        elif not semantic_sources and (
+            (bridge_report and bridge_report["applied"]) or not any("confidence" in hit.metadata for hit in sources)
+        ):
             source_ranked = sources
             for hit in source_ranked:
                 hit.metadata.setdefault("score_scale", "bm25")
         else:
             # Retain newly discovered sources in the lexical route. Fusion and
             # reranking convert their ranks before the confidence gate runs.
+            # A semantic embedder's cosine order is fused with BM25 instead of replaced by it.
+            semantic_fusion = semantic_sources
             wide_ids = {(hit.kind, hit.id) for hit in sources}
             ranked_routes[1] = sources + [
                 hit for hit in lexical if (hit.kind, hit.id) not in wide_ids
@@ -4044,7 +4072,9 @@ def run_retrieval_pipeline(
                     fused = fused + bridge_added
     # Passage and graph-ranked search keep their relevance order: the local hashing
     # reranker and MMR would re-sort it by surface tokens.
-    relevance_order = passage_mode or semantic or window is not None or source_ranked is not None
+    relevance_order = (
+        passage_mode or semantic or window is not None or source_ranked is not None or semantic_fusion
+    )
     seq_order_match = _SEQUENCE_ORDER_RE.search(query)
     chronological_order: str | None = None
     if window_explain and window_explain.get("order"):
@@ -4286,7 +4316,7 @@ def run_retrieval_pipeline(
         reranked, schema_fast_path = schema_fast_path_rerank(query, reranked, policy)
     if semantic:
         diversified = _cap_fact_hits(reranked, slots=max(1, k // 4))[:k]
-    elif window is not None or passage_mode or source_ranked is not None:
+    elif window is not None or passage_mode or source_ranked is not None or semantic_fusion:
         diversified = reranked[:k]
     else:
         is_provider_backed = (
@@ -4653,10 +4683,11 @@ def run_retrieval_pipeline(
                         best_cos = max(top_dense_scores)
                         all_cos = sorted(merged_cosines.values())
                         med_cos = all_cos[len(all_cos) // 2]
-                        if best_cos >= 0.65 and (len(all_cos) < 3 or best_cos - med_cos >= 0.10):
+                        cos_floor = dense_floor(dense_bg, 0.65)
+                        if best_cos >= cos_floor and (len(all_cos) < 3 or best_cos - med_cos >= 0.10):
                             sem_source = "dense_cosine"
                             sem_top = best_cos
-                            sem_floor = 0.65
+                            sem_floor = cos_floor
             if sem_source is not None:
                 support_report["semantic"] = {
                     "source": sem_source,
@@ -4806,6 +4837,11 @@ def run_retrieval_pipeline(
             "ranker": "bridge_interleave" if bridge_report and bridge_report["applied"] else "scoped_bm25",
             "score_scale": "reciprocal_rank" if bridge_report and bridge_report["applied"] else "bm25",
             "candidate_width": width, "candidate_count": len(source_ranked),
+        }
+    elif semantic_fusion:
+        explain["source_only_local_fallback"] = {
+            "applied": True, "ranker": "rrf_dense_bm25", "score_scale": "reciprocal_rank",
+            "candidate_width": width, "candidate_count": len(ranked_routes[1]),
         }
     if bridge_report is not None:
         explain["bridge_expansion"] = bridge_report

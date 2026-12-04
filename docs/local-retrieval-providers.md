@@ -102,9 +102,15 @@ configuration, or stores. A successful health response is capability metadata,
 not authentication or an embedding-quality benchmark. The client confines its
 own connection; it cannot prevent a local daemon from forwarding content itself.
 
-Use a dedicated store when changing embedding models or widths. Auto selection
-can change between starts when service availability changes; it does not migrate
-or re-embed stored vectors. Pin an explicit provider for reproducible indexing.
+Every stored vector is stamped with the space it was written in (provider,
+model and width). Dense search scores only vectors in the active provider's
+space; a vector from another model of the same width is scored from its text
+instead, and retrieval maintenance re-embeds it in bounded batches. Vectors
+written before stamps are trusted at a matching width until a configured model
+re-embeds them once (a store pinned by `mneme profile embeddings enable` keeps
+them). Use a dedicated store when changing embedding widths. Auto selection can
+change between starts when service availability changes; pin an explicit
+provider for reproducible indexing.
 
 Regression suite (owned ephemeral HTTP servers and fake cached-model loaders;
 no personal services or downloaded models):

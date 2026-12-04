@@ -817,6 +817,11 @@ CREATE TABLE IF NOT EXISTS graph_ppr_cache (
 -- preferences: supersession pointer for revised preferences.
 ALTER TABLE preferences ADD COLUMN IF NOT EXISTS superseded_by UUID;
 
+-- The vector space (provider:model@dims) each item vector was written in; NULL predates stamps.
+-- Evidence keeps it in metadata.embedding_space, knowledge pages in maintenance.embedding_space.
+ALTER TABLE assertions ADD COLUMN IF NOT EXISTS embedding_space TEXT;
+ALTER TABLE preferences ADD COLUMN IF NOT EXISTS embedding_space TEXT;
+
 -- intentions: retain the caller-facing user identifier alongside the stable
 -- UUID used for relational ownership checks. Existing deployments predate the
 -- external identifier; preserve their usable identity with the UUID text.
@@ -1162,8 +1167,8 @@ DECLARE
   new_cmp JSONB;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
-    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
+    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_space', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
+    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_space', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
     -- evidence access counters live in metadata.lifecycle; a recall is not a source change.
     -- object guard: #- with a text key raises on an array lifecycle
     IF jsonb_typeof(old_cmp #> '{metadata,lifecycle}') = 'object' THEN

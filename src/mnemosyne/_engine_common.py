@@ -57,6 +57,7 @@ from mnemosyne.retrieval import (
     HashingEmbeddingProvider,
     _bounded_float,
     derived_evidence_readable,
+    embedding_space_id,
     is_retired_summary_metadata,
     marginal_gain_cutoff,
     query_mode_from_filter,
@@ -492,6 +493,7 @@ def stored_embedding_from_record(
     embedding: Sequence[float] | None,
     embedding_partition: Any = None,
     media_embedding: bool = False,
+    embedding_space: Any = None,
     filt: dict[str, Any] | None,
     policy_max_sensitivity: int,
     embedder: Any,
@@ -520,6 +522,8 @@ def stored_embedding_from_record(
         and not media_embedding
     ):
         return None
+    if embedding_space and embedding_space != embedding_space_id(embedder):
+        return None  # another model's vector space
     return list(embedding)
 
 
