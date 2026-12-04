@@ -1090,7 +1090,9 @@ def _salience(row, section, text):
         elif kind in {"assertion", "preference", "working", "intention"}:
             base = 2.7
         elif kind == "evidence":
-            base = 0.2 if is_conversational_request(text, meta) else 1.6
+            # A proposal the user ratified outranks the same unratified reply it quotes.
+            base = 0.2 if is_conversational_request(text, meta) else 1.7 if (
+                isinstance(meta, dict) and meta.get("source_type") == "ratified-proposal") else 1.6
         else:
             base = 2.2
     else:
@@ -1124,6 +1126,9 @@ def _compact(row, section):
                 "memory_type", "memory_role", "actor", "source_type", "created_at", "valid_from", "valid_to", "epistemic_class", "due_at", "required", "source_spans", "reality_class", "other_project", "missing_workspace_paths") if k in metadata}
             if not result["metadata"]:
                 result.pop("metadata")
+            elif result["metadata"].get("source_type") == "ratified-proposal":
+                # Data the user adopted, still in the assistant's words: never a user statement or a directive.
+                result["label"] = "Assistant proposal the user accepted (assistant-worded, unverified)"
     return result
 
 

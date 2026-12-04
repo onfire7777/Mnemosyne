@@ -56,6 +56,15 @@ ACCEPTANCE_PREFIX = (
     r"(?:[,!;.]\s+|\s*[-—]+\s*|\n+)"
     r"(?!but\b|however\b|except\b|though\b|actually\b|wait\b|still\b|not\b|no\b)"
 )
+# Ratification is a closed grammar: the whole reply adopts the previous proposal and adds nothing.
+RATIFY_FILLER = r"(?:thanks|thank you|great|perfect|awesome|cool|alright|all right|then|please)"
+RATIFY_ADOPT = (
+    r"(?:yes|yeah|yep|yup|sure|ok|okay|agreed|approved|absolutely|definitely|lgtm|ship it|i agree|i approve"
+    r"|(?:that |this )?sounds (?:good|great|right)|(?:that )?works for me"
+    r"|(?:please )?(?:do it|do that|go ahead|proceed)"
+    r"|(?:let's |let us |we'll |i'll )?(?:go with|use|do|take|pick|choose) "
+    r"(?:that|this|it|that one|this one|your (?:suggestion|recommendation|plan|proposal|approach)))"
+)
 
 
 def signal(kind: str, value: float, evidence: str = "") -> dict:
@@ -170,17 +179,45 @@ def _current_checks(signals: list[dict]) -> list[dict]:
     return [item for _, item in sorted([*unkeyed, *latest.values()])]
 
 
-def user_signals(text: str, previous_text: str = "") -> list[dict]:
-    normalized = text.strip().lower().replace("’", "'")
+def _feedback_text(normalized: str) -> str:
     # Fenced blocks, blockquotes and quoted strings are data, not feedback about
     # the prior response. Boundaries preserve apostrophes in contractions.
     unquoted = re.sub(r"```.*?```", "", normalized, flags=re.S)
     unquoted = "\n".join(
         line for line in unquoted.splitlines() if not line.lstrip().startswith(">")
     )
-    feedback = re.sub(
+    return re.sub(
         r""""[^"\n]*"|“[^”\n]*”|(?<!\w)'[^'\n]*'(?!\w)""", "", unquoted
     ).strip()
+
+
+def ratification(text: str) -> bool:
+    """A short reply that only adopts the previous proposal ("Yes, let's go with that.").
+
+    Gratitude alone, questions, contrast and corrections never ratify; neither does
+    a reply that adds its own content, since that content is the user's, not the proposal's.
+    """
+    normalized = text.strip().lower().replace("’", "'")
+    feedback = _feedback_text(normalized)
+    # Quoted or fenced text is content the user added ('Yes: "use MySQL"', '> option B\nyes').
+    if feedback.split() != normalized.split():
+        return False
+    if not feedback or "?" in feedback or len(feedback.split()) > 12:
+        return False
+    if any(re.match(pattern, feedback) for pattern in CORRECTIONS) or any(
+        re.search(pattern, feedback) for pattern in MID_TURN_CORRECTIONS
+    ):
+        return False
+    phrase = rf"(?:{RATIFY_FILLER}|{RATIFY_ADOPT})"
+    return bool(
+        re.fullmatch(rf"(?:{phrase}(?:\s*[,.!;:]+\s*|\s*[-—]+\s*|\s+|$))+", feedback)
+        and re.search(rf"(?:^|[\s,.!;:—-]){RATIFY_ADOPT}(?![\w'])", feedback)
+    )
+
+
+def user_signals(text: str, previous_text: str = "") -> list[dict]:
+    normalized = text.strip().lower().replace("’", "'")
+    feedback = _feedback_text(normalized)
     if any(re.match(pattern, feedback) for pattern in CORRECTIONS) or any(
         re.search(pattern, feedback) for pattern in MID_TURN_CORRECTIONS
     ):

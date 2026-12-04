@@ -119,7 +119,9 @@ def derived_evidence_forget_plan(
             summary = metadata.get("summary")
             # A session digest quotes its turns verbatim: trimming its lineage would keep the erased words.
             verbatim = isinstance(summary, Mapping) and summary.get("kind") == "session_digest"
-            if surviving_sources and not legal_blind and not verbatim:
+            # A ratified proposal quotes one source and is vouched for by the other: losing either erases it.
+            joint = (source_types or {}).get(candidate_cid) == "ratified-proposal"
+            if surviving_sources and not legal_blind and not verbatim and not joint:
                 retained[candidate_cid] = trim_metadata_source_cids(
                     metadata,
                     affected,

@@ -49778,6 +49778,7 @@ def is_derived_evidence(item: Any) -> bool:
     ) in {
         "consolidation-summary",
         "provider-proposal",
+        "ratified-proposal",
     } or (
         isinstance(metadata, Mapping)
         and any(key in metadata for key in ("summary", "provider_proposal"))

@@ -20,7 +20,7 @@ from mnemosyne.retrieval import is_neural_rerank_metadata
 from .guards import require
 from .receipts import ContextReceipt, ROUTE_OF_CHANNEL, ServedItem, digest, reporting_references, source_segment_id
 from .signals import (
-    OUTCOME_VERSION, current_signals, reward, same_tool_event, signal, tool_signals, user_signals,
+    OUTCOME_VERSION, current_signals, ratification, reward, same_tool_event, signal, tool_signals, user_signals,
     verified_target_outcome, receipt_target,
 )
 from .stats import Posterior, contingency_lower_bound, wilson_interval
@@ -850,6 +850,11 @@ class LearningRuntime:
                     if (source := self.engine.get_evidence(tenant_id, cid)) is not None
                     and source.session_id == session_id
                 }
+                # A ratified proposal copies a reply the host already holds.
+                own |= {hit["id"] for hit in hits if hit.get("kind") == "evidence"
+                        and (hit.get("metadata") or {}).get("source_type") == "ratified-proposal"
+                        and (row := self.engine.get_evidence(tenant_id, hit["id"])) is not None
+                        and row.metadata.get("quoted_from_cid") in own}
                 hits = [hit for hit in hits if not (
                     hit["id"] in own if hit.get("kind") == "evidence"
                     else hit.get("kind") == "working"
@@ -1566,6 +1571,50 @@ class LearningRuntime:
                 return sessions
             after = chunk[-1]["cid"]
 
+    def _record_ratified_proposal(self, tenant_id: str, user_id: str, session_id: str,
+                                  user_cid: str, episode: dict, state: dict) -> None:
+        """Store the previous turn's assistant proposal that a short "yes, go with that" adopted.
+
+        The row quotes the assistant verbatim and cites both turns, so forgetting either erases it.
+        """
+        from mnemosyne.security import is_write_tainted
+
+        if not 0 <= (now() - datetime.fromisoformat(episode["created_at"])).total_seconds() <= 900:
+            return
+        # Episode sources also carry cross-session task_match cids; only this turn's reply is the proposal.
+        borrowed = {cid for receipt_id in episode.get("receipt_ids", [])
+                    for cid in ((state["receipts"].get(receipt_id) or {}).get("task_match") or {}).get("source_cids", [])}
+        proposals = [source for cid in episode.get("source_cids", []) if cid not in borrowed
+                     and (source := self.engine.get_evidence(tenant_id, cid)) is not None
+                     and source.actor == "assistant" and source.source_type == "learning_turn"
+                     and source.session_id == session_id and source.user_id == user_id]
+        user = self.engine.get_evidence(tenant_id, user_cid)
+        # A bare "yes" cannot say which part of a long reply it adopted; echoes and chatter propose nothing.
+        if (len(proposals) != 1 or user is None or not 0 < len(proposals[0].content) <= 1200
+                or proposals[0].metadata.get("memory_role") or proposals[0].metadata.get("quarantine_reason")
+                or is_write_tainted(proposals[0].capability_tags)
+                or not self._sources_live(tenant_id, [proposals[0].cid, user_cid], user_id)):
+            return
+        proposal = proposals[0]
+        workspace = proposal.metadata.get("workspace")
+        self.engine.append_evidence(Evidence(
+            tenant_id=tenant_id, user_id=user_id, actor="assistant", source_type="ratified-proposal",
+            content=proposal.content,
+            # One row per (ratifying turn, proposal), so a replay or a repeated "yes" adds nothing.
+            document_segment_id="ratified:" + digest([user_cid, proposal.cid]),
+            session_id=session_id, trust_tier=4,
+            sensitivity=max(int(proposal.sensitivity), int(user.sensitivity)),
+            metadata={
+                "reality_class": "self_generated",
+                "epistemic_class": "user_ratified_proposal",
+                "ratified_by_cid": user_cid,
+                "quoted_from_cid": proposal.cid,
+                "source_evidence_cids": [user_cid, proposal.cid],
+                **({"workspace": workspace} if workspace else {}),
+            },
+            access_policy={"tenant": tenant_id, "allow_principals": [user_id]},
+        ))
+
     def observe_turn(
         self,
         tenant_id: str,
@@ -1792,6 +1841,9 @@ class LearningRuntime:
                 evidence.metadata["reply_to_cid"] = cids[0]
             cids.append(self.engine.append_evidence(evidence))
         correction_source_cid = cids[0] if user_text else None
+        if (correction_source_cid and previous and getattr(self.engine.policy, "learning_ratified_proposals", False)
+                and ratification(user_text) and not direct_user_clauses(user_text, include_directives=True)):
+            self._record_ratified_proposal(tenant_id, user_id, session_id, correction_source_cid, previous[-1], state)
         compact_tool_events = []
         for event in tool_events or []:
             event_cid = None

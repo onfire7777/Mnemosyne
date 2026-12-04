@@ -105,6 +105,8 @@ class OperatingPolicy:
     learning_exploration_floor: float = 0.02
     # Opt-in: randomly withhold lower-ranked hits to gather item-level controls.
     learning_withhold_enabled: bool = False
+    # Opt-in until the owner signs off: a short "yes, go with that" stores the adopted assistant proposal.
+    learning_ratified_proposals: bool = False
     learning_resolution_window_minutes: int = 180
     learning_probation_outcomes: dict[str, int] = field(default_factory=lambda: {"schema": 5, "standalone": 12})
     learning_interleave_fraction: float = 0.3
@@ -263,6 +265,8 @@ class OperatingPolicy:
             raise ValueError("learning_enabled must be a boolean")
         if type(self.learning_withhold_enabled) is not bool:
             raise ValueError("learning_withhold_enabled must be a boolean")
+        if type(self.learning_ratified_proposals) is not bool:
+            raise ValueError("learning_ratified_proposals must be a boolean")
         if not isinstance(self.learning_modes, dict) or set(self.learning_modes) - set(LEARNING_COMPONENTS):
             raise ValueError("unknown learning component")
         if any(not isinstance(value, str) or value not in {"off", "shadow", "active"} for value in self.learning_modes.values()):
