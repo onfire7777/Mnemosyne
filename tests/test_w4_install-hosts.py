@@ -1,0 +1,89 @@
+"""Client registration health and repair for shared-profile launchers."""
+
+import argparse
+import json
+import sys
+
+import pytest
+
+from mnemosyne import profile_cli
+from mnemosyne.client_catalog import _entries, install_client, registered_agent, registrations
+from mnemosyne.shared_profile import initialize_profile
+
+CLIENT_ENV = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "HERMES_HOME", "XDG_CONFIG_HOME", "APPDATA",
+              "USERPROFILE", "CLINE_MCP_SETTINGS_PATH", "CLINE_DIR", "CONTINUE_GLOBAL_DIR", "OPENCLAW_CONFIG_PATH",
+              "OPENCLAW_STATE_DIR", "COPILOT_HOME", "OPENCODE_CONFIG")
+
+
+def launcher_args(profile, agent):
+    return ["-P", "-m", "mnemosyne.profile_cli", "serve", "--profile", str(profile), "--agent", agent]
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    for name in CLIENT_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    return tmp_path / "home"
+
+
+def test_doctor_reports_dead_and_mismatched_registrations(tmp_path, home, monkeypatch, capsys):
+    profile = tmp_path / "profile.json"
+    initialize_profile(profile, user="lee")
+    other = tmp_path / "other.json"
+    initialize_profile(other, user="lee", store=tmp_path / "other-store")
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text(
+        "[mcp_servers.mnemosyne]\ncommand = \"/nonexistent/python\"\n"
+        f"args = {json.dumps(launcher_args(profile, 'codex'))}\n")
+    (home / ".gemini").mkdir()
+    (home / ".gemini" / "settings.json").write_text(json.dumps({"mcpServers": {"mnemosyne": {
+        "command": sys.executable, "args": launcher_args(tmp_path / "missing.json", "gemini-cli")}}}))
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {
+        "mnemosyne": {"command": sys.executable, "args": launcher_args(profile, "claude-code")},
+        "mnemosyne-personal": {"command": sys.executable, "args": launcher_args(other, "claude-personal")},
+        "unrelated": {"command": sys.executable, "args": ["-m", "other_server"]}}}))
+    assert {entry["name"] for entry in registrations()} == {"mnemosyne", "mnemosyne-personal"}
+
+    async def connected(path):
+        return {"status": "connected"}
+
+    monkeypatch.setattr(profile_cli, "_doctor", connected)
+    with pytest.raises(SystemExit) as stopped:
+        profile_cli.run(argparse.Namespace(profile=profile, profile_command="doctor"))
+    assert stopped.value.code == 1
+    statuses = {(entry["client"], entry["name"]): entry["status"]
+                for entry in json.loads(capsys.readouterr().out)["registrations"]}
+    assert statuses == {("codex", "mnemosyne"): "dead-command", ("gemini-cli", "mnemosyne"): "missing-profile",
+                        ("claude-code", "mnemosyne"): "ok", ("claude-code", "mnemosyne-personal"): "other-profile"}
+
+
+@pytest.mark.parametrize("client,content", [
+    ("claude-code", lambda old: json.dumps({"theme": "dark", "mcpServers": {"mnemosyne": {
+        "type": "stdio", "command": "/old/venv/bin/python", "args": old, "env": {"X": "1"}, "disabled": False}}},
+        indent=2)),
+    ("codex", lambda old: f"model = \"trial\"\n\n[mcp_servers.mnemosyne]\ncommand = \"/old/venv/bin/python\"\n"
+                          f"args = {json.dumps(old)}\nenv = {{ X = \"1\" }}\n"),
+    ("hermes", lambda old: f"model: local\nmcp_servers:\n  mnemosyne:  # keep\n    command: /old/venv/bin/python\n"
+                           f"    args: {json.dumps(old)}\n    env:\n      X: '1'\n"),
+])
+def test_connect_updates_its_own_moved_launcher_and_keeps_policy_and_agent(tmp_path, client, content):
+    profile = tmp_path / "profile.json"
+    initialize_profile(profile, user="lee")
+    cfg = tmp_path / "settings"
+    old = ["-m", "mnemosyne.profile_cli", "serve", "--profile", str(profile), "--agent", "claude-work"]
+    cfg.write_text(content(old))
+    agent = registered_agent(client, profile, path=cfg)
+    assert agent == "claude-work"
+    executable, argv = profile_cli.launcher(profile, agent)
+    assert install_client(client, executable, argv, path=cfg)["status"] == "updated"
+    entry = _entries(client, cfg.read_text())["mnemosyne"]
+    assert (entry["command"], entry["args"], entry["env"]) == (executable, argv, {"X": "1"})
+    assert install_client(client, executable, argv, path=cfg)["status"] == "already-configured"
+    # A launcher for another profile, or a foreign binding, is still never replaced.
+    before = cfg.read_bytes()
+    for args in (launcher_args(tmp_path / "other.json", agent), ["--other-owner"]):
+        with pytest.raises(ValueError, match="already has a different configuration"):
+            install_client(client, executable, args, path=cfg)
+    assert cfg.read_bytes() == before

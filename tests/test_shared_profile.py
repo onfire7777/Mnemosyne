@@ -22,7 +22,7 @@ def profile_cli(*args, cwd=None):
     return json.loads(run.stdout)
 
 
-def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_path):
+def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_path, monkeypatch):
     mcp = pytest.importorskip("mcp")
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
@@ -75,6 +75,10 @@ def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_p
             assert repeated.structured_content["idempotent"]
 
     asyncio.run(exercise())
+    # doctor also reads client registrations; keep it away from the real home's settings files.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "HERMES_HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(name, raising=False)
     assert profile_cli("doctor", "--profile", profile)["status"] == "connected"
 
 
