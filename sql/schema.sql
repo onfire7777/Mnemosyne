@@ -4,6 +4,16 @@
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE EXTENSION IF NOT EXISTS vector;
 
+-- Store-wide schema version: only moves upward; an older release refuses a newer
+-- store (postgres_engine.POSTGRES_SCHEMA_VERSION).
+CREATE TABLE IF NOT EXISTS mnemosyne_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+INSERT INTO mnemosyne_meta(key, value) VALUES ('schema_version', '1')
+  ON CONFLICT (key) DO UPDATE SET value = excluded.value
+  WHERE (CASE WHEN mnemosyne_meta.value ~ '^[0-9]+$' THEN mnemosyne_meta.value::int END) < excluded.value::int;
+
 CREATE TABLE IF NOT EXISTS tenants (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   name TEXT NOT NULL UNIQUE,
@@ -44,6 +54,7 @@ CREATE TABLE IF NOT EXISTS evidence (
   embedding_partition TEXT NOT NULL DEFAULT 'none' CHECK (embedding_partition IN ('public', 'private', 'none')),
   lexeme TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', left(coalesce(content, ''), 300000))) STORED,
   temporal_lexeme TSVECTOR,
+  anchor_version INTEGER NOT NULL DEFAULT 0,
   erased BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, branch, cid),
@@ -857,6 +868,9 @@ ALTER TABLE evidence ADD COLUMN IF NOT EXISTS lexeme TSVECTOR
 CREATE INDEX IF NOT EXISTS evidence_lexeme_gin ON evidence USING gin (lexeme);
 ALTER TABLE evidence ADD COLUMN IF NOT EXISTS temporal_lexeme TSVECTOR;
 CREATE INDEX IF NOT EXISTS evidence_temporal_lexeme_gin ON evidence USING gin (temporal_lexeme);
+-- Per-row temporal resolver version; rows an older release wrote stay 0 and are re-derived.
+ALTER TABLE evidence ADD COLUMN IF NOT EXISTS anchor_version INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS evidence_anchor_version_idx ON evidence (tenant_id, anchor_version);
 
 -- working_memory: salience, access_count, last_accessed_at, superseded_by
 ALTER TABLE working_memory ADD COLUMN IF NOT EXISTS salience REAL NOT NULL DEFAULT 0.5;
@@ -934,8 +948,11 @@ CREATE TABLE IF NOT EXISTS knowledge_pages (
   FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_path_unique
-  ON knowledge_pages (tenant_id, branch, path) WHERE status != 'retired' AND status != 'archived';
+ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS maintenance JSONB NOT NULL DEFAULT '{}'::jsonb;
+-- Hand-made page paths are unique per owner, not tenant-wide.
+CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_user_path_unique
+  ON knowledge_pages (tenant_id, branch, user_id, path) WHERE status != 'retired' AND status != 'archived';
+DROP INDEX IF EXISTS knowledge_pages_tenant_branch_path_unique;
 CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_page_id_unique
   ON knowledge_pages (tenant_id, branch, page_id);
 
@@ -1167,8 +1184,8 @@ DECLARE
   new_cmp JSONB;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_space', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
-    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_space', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
+    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_space', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'anchor_version', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
+    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_space', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'anchor_version', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
     -- evidence access counters live in metadata.lifecycle; a recall is not a source change.
     -- object guard: #- with a text key raises on an array lifecycle
     IF jsonb_typeof(old_cmp #> '{metadata,lifecycle}') = 'object' THEN
@@ -1232,14 +1249,17 @@ BEGIN
     GRANT SELECT, INSERT, DELETE ON memory_source_changes TO mnemosyne_app;
     GRANT SELECT, INSERT, UPDATE ON learning_revisions, learning_changes TO mnemosyne_app;
     GRANT SELECT, INSERT, UPDATE, DELETE ON isotonic_calibrators TO mnemosyne_app;
+    GRANT SELECT ON mnemosyne_meta TO mnemosyne_app;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_consolidator') THEN
     GRANT SELECT, INSERT, UPDATE, DELETE ON memory_source_revisions, memory_source_changes, isotonic_calibrators TO mnemosyne_consolidator;
     GRANT SELECT, INSERT, UPDATE, DELETE ON learning_revisions, learning_changes TO mnemosyne_consolidator;
+    GRANT SELECT ON mnemosyne_meta TO mnemosyne_consolidator;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_readonly') THEN
     GRANT SELECT ON memory_source_revisions, memory_source_changes, isotonic_calibrators TO mnemosyne_readonly;
     GRANT SELECT ON learning_revisions, learning_changes TO mnemosyne_readonly;
+    GRANT SELECT ON mnemosyne_meta TO mnemosyne_readonly;
   END IF;
 END;
 $$;

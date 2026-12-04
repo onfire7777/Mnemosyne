@@ -9,6 +9,7 @@ import math
 import os
 import re
 import threading
+import time
 import weakref
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -48,6 +49,7 @@ from mnemosyne.calibration import (
     copy_confidence_metadata,
 )
 from mnemosyne._temporal_anchors import (
+    TEMPORAL_ANCHOR_VERSION,
     append_temporal_anchor_index_text,
     anchor_reference_time,
     extract_write_time_temporal_anchors,
@@ -183,6 +185,7 @@ from mnemosyne.postgres_security import (
     postgres_safe_role_required,
 )
 from mnemosyne.privacy import ErasureMode
+from mnemosyne.retrieval_maintenance import embed_missing
 from mnemosyne.retrieval import (
     stored_vector_stale,
     embedding_space_id,
@@ -294,6 +297,55 @@ _PGVECTOR_HNSW_ITERATIVE_SCAN = "strict_order"
 # mnemosyne_current_tenant()'s nullif(), i.e. the deny-all posture a fresh
 # connection starts with. Doubles as the acquire-time health check.
 _TENANT_CLEAR_SQL = "SELECT set_config('mnemosyne.tenant_id', '', false)"
+
+# Bump when sql/schema.sql changes in a way an older release could misread or drop
+# (erasure, trust, history fields); older binaries then refuse the store.
+POSTGRES_SCHEMA_VERSION = 1
+# (dsn, tenant) pairs whose stale temporal anchors this process already re-derived.
+_ANCHOR_BACKFILLED: set[tuple[str, str]] = set()
+
+
+def _check_schema_version(conn: Any) -> None:
+    """Refuse a store a newer release stamped; stamp older ones upward (best effort)."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('mnemosyne_meta') IS NOT NULL")
+            stored = None
+            if cur.fetchone()[0]:
+                cur.execute("SELECT value FROM mnemosyne_meta WHERE key = 'schema_version'")
+                row = cur.fetchone()
+                stored = None if row is None else str(row[0])
+    except Exception as exc:
+        # A role without SELECT on an engine-created meta table (no grant until
+        # sql/schema.sql is re-applied) keeps working, as before the gate existed.
+        if not _is_insufficient_privilege(exc):
+            raise
+        conn.rollback()
+        return
+    if stored is not None and not (stored.isdigit() and int(stored) <= POSTGRES_SCHEMA_VERSION):
+        conn.rollback()
+        raise RuntimeError(
+            f"postgres store was written by a newer Mnemosyne (schema {stored!r} > "
+            f"{POSTGRES_SCHEMA_VERSION}); upgrade or restore a backup"
+        )
+    if stored is None or int(stored) < POSTGRES_SCHEMA_VERSION:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS mnemosyne_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
+                cur.execute(
+                    "INSERT INTO mnemosyne_meta(key, value) VALUES ('schema_version', %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value "
+                    "WHERE (CASE WHEN mnemosyne_meta.value ~ '^[0-9]+$' "
+                    "THEN mnemosyne_meta.value::int END) < excluded.value::int",
+                    (str(POSTGRES_SCHEMA_VERSION),),
+                )
+        except Exception:
+            # A least-privilege role cannot stamp; applying sql/schema.sql does.
+            conn.rollback()
+            return
+    conn.commit()
 
 
 def _null_embedding_fallback_limit(k: int) -> int:
@@ -541,6 +593,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         conn = self._psycopg.connect(self.dsn)
         if self.require_safe_role:
             assert_postgres_safe_role(conn, surface="PostgresEngine")
+        try:
+            _check_schema_version(conn)
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def close_connections(self) -> None:
@@ -1500,6 +1557,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 cur,
                 "CREATE INDEX IF NOT EXISTS evidence_temporal_lexeme_gin ON evidence USING gin (temporal_lexeme)",
                 description="index evidence_temporal_lexeme_gin (write-time temporal anchor acceleration)",
+            )
+        # Per-row resolver version: rows an older release wrote stay 0 and are re-derived.
+        cls._ensure_required_column(
+            cur,
+            table="evidence",
+            column="anchor_version",
+            ddl="ALTER TABLE evidence ADD COLUMN IF NOT EXISTS anchor_version INTEGER NOT NULL DEFAULT 0",
+        )
+        if not cls._index_exists(cur, "evidence_anchor_version_idx"):
+            cls._apply_optional_ddl(
+                cur,
+                "CREATE INDEX IF NOT EXISTS evidence_anchor_version_idx ON evidence (tenant_id, anchor_version)",
+                description="index evidence_anchor_version_idx (stale temporal anchor probe)",
             )
 
     @classmethod
@@ -2982,7 +3052,16 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     def append_evidence(self, ev: Evidence, branch: str = "main") -> str:
         with self._source_operation_scope(ev.tenant_id, branch):
-            return self._append_evidence(ev, branch)
+            cid = self._append_evidence(ev, branch)
+        done_key = (self.dsn, ev.tenant_id)
+        if done_key not in _ANCHOR_BACKFILLED and self._source_transaction_state() is None:
+            # Once per tenant and process (not per engine: stateless MCP builds one per call).
+            try:
+                self.backfill_temporal_anchors(ev.tenant_id)
+                _ANCHOR_BACKFILLED.add(done_key)
+            except Exception:  # the write already committed; maintenance retries
+                logger.warning("postgres_engine: temporal anchor backfill failed", exc_info=True)
+        return cid
 
     def _append_evidence(self, ev: Evidence, branch: str) -> str:
         if ev.retired_at is not None:
@@ -3159,11 +3238,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                       cid, branch, tenant_id, user_id, session_id, actor, source_type,
                       source_identity, document_segment_id, content, content_pointer, modality, metadata,
                       trust_tier, capability_tags, sensitivity, signed_provenance,
-                      access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at
+                      access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at
                     )
                     VALUES (
                       %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s,
-                      to_tsvector('english', NULLIF(%s, '')), false, %s
+                      to_tsvector('english', NULLIF(%s, '')), %s, false, %s
                     )
                     ON CONFLICT (tenant_id, branch, cid) DO NOTHING
                     """,
@@ -3191,6 +3270,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         embedding,
                         embedding_partition,
                         temporal_anchor_text,
+                        TEMPORAL_ANCHOR_VERSION,
                         ev.created_at,
                     ),
                 )
@@ -3219,6 +3299,80 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             (tenant_id, branch, cid_bytes),
         )
         return cur.fetchone() is not None
+
+    def backfill_temporal_anchors(
+        self, tenant_id: str, *, budget_s: float = 0.5, batch: int = 500
+    ) -> int:
+        """Re-derive ``temporal_lexeme`` of rows an older resolver wrote; returns rows stamped.
+
+        Freshness is per row (``anchor_version``), as on SQLite: rows a newer
+        release stamped are never touched, each batch commits on its own, and
+        the UPDATE re-checks ``NOT erased`` so a concurrent forget always wins.
+        """
+        if self._source_transaction_state() is not None:
+            return 0
+        version = TEMPORAL_ANCHOR_VERSION
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        deadline = time.monotonic() + budget_s
+        stamped = 0
+        while True:
+            try:
+                with self.connect() as conn:
+                    with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                        self._set_tenant(cur, db_tenant_id)
+                        self._ensure_evidence_temporal_lexeme_schema(cur)
+                        # A source-change trigger from before anchor_version would log every
+                        # stamped row as a source change; wait for sql/schema.sql instead.
+                        cur.execute(
+                            "SELECT count(*) AS stale FROM pg_proc WHERE proname = 'mnemosyne_record_source_change' "
+                            "AND position('anchor_version' in prosrc) = 0"
+                        )
+                        if cur.fetchone()["stale"]:
+                            return stamped
+                        cur.execute(
+                            "SELECT cid, branch, content, created_at, actor, source_type, erased, "
+                            "metadata->>'source_timezone' AS source_timezone FROM evidence "
+                            "WHERE tenant_id = %s AND anchor_version < %s LIMIT %s",
+                            (db_tenant_id, version, batch),
+                        )
+                        rows = cur.fetchall()
+                        updates = [
+                            (
+                                format_temporal_anchor_index_text(
+                                    extract_write_time_temporal_anchors(
+                                        row["content"],
+                                        created_at=row["created_at"],
+                                        actor=row["actor"] or "user",
+                                        tz=row["source_timezone"],
+                                    )
+                                ),
+                                version, db_tenant_id, row["branch"], row["cid"], version,
+                            )
+                            for row in rows
+                            if not row["erased"] and row["content"]
+                            and row["source_type"] not in OPERATIONAL_SOURCE_TYPES
+                        ]
+                        if updates:
+                            cur.executemany(
+                                "UPDATE evidence SET temporal_lexeme = to_tsvector('english', NULLIF(%s, '')), "
+                                "anchor_version = %s WHERE tenant_id = %s AND branch = %s AND cid = %s "
+                                "AND NOT erased AND anchor_version < %s",
+                                updates,
+                            )
+                        # Erased, operational and empty rows only get the stamp.
+                        cur.executemany(
+                            "UPDATE evidence SET anchor_version = %s "
+                            "WHERE tenant_id = %s AND branch = %s AND cid = %s AND anchor_version < %s",
+                            [(version, db_tenant_id, row["branch"], row["cid"], version) for row in rows],
+                        )
+            except Exception as exc:
+                # A read-only role keeps serving; a writer's next maintenance tick resumes.
+                if _is_insufficient_privilege(exc):
+                    return stamped
+                raise
+            stamped += len(rows)
+            if len(rows) < batch or time.monotonic() >= deadline:
+                return stamped
 
     def _erased_replay_cid(
         self,
@@ -3733,6 +3887,32 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
         row = cur.fetchone()
         return _row_to_evidence(row, cid) if row else None
+
+    def evidence_metadata_many(
+        self, tenant_id: str, cids: Sequence[str], branch: str = "main"
+    ) -> dict[str, dict[str, Any]]:
+        """Metadata of live evidence rows in one query, like SqliteEngine.evidence_metadata_many."""
+        wanted: dict[bytes, str] = {}
+        for cid in dict.fromkeys(cids):
+            cid_bytes = _cid_bytes_or_none(cid)
+            if cid_bytes is not None:
+                wanted[cid_bytes] = cid
+        if not wanted:
+            return {}
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._source_operation_scope(tenant_id, branch):
+            with self._source_connection(tenant_id, branch, read=True) as conn:
+                with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                    self._set_tenant(cur, db_tenant_id)
+                    cur.execute(
+                        "SELECT cid, metadata FROM evidence "
+                        "WHERE tenant_id = %s AND branch = %s AND erased = false AND cid = ANY(%s)",
+                        (db_tenant_id, branch, list(wanted)),
+                    )
+                    return {
+                        wanted[bytes(row["cid"])]: dict(row["metadata"] or {})
+                        for row in cur.fetchall()
+                    }
 
     def evidence_created_at(
         self, tenant_id: str, cid: str, branch: str = "main"
@@ -6989,6 +7169,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     null_embedding_rows = null_embedding_rows[
                         :null_embedding_fallback_limit
                     ]
+                # On-read misses are scored after ONE batched embed (embed_missing).
+                pending: list[tuple[Hit, str, str]] = []
                 for row in null_embedding_rows:
                     text = evidence_hit_text(
                         row["content"], row["content_pointer"], row["modality"], row["metadata"] or {}
@@ -7043,16 +7225,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         fallback_text = text
                     else:
                         fallback_text = text
-                    score = cosine(
-                        query_vec,
-                        _partition_embed(
-                            self.adapters.embedding,
-                            fallback_text,
-                            str(row["embedding_partition"] or ""),
-                        ),
-                    )
-                    if score <= 0:
-                        continue
                     hit_metadata = {
                         "source_type": row["source_type"],
                         "actor": row["actor"],
@@ -7099,7 +7271,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             tenant_id=tenant_id,
                             branch=row["branch"],
                             text=text,
-                            score=score,
+                            score=0.0,
                             channel="postgres_dense_fallback",
                             provenance=[cid],
                             trust_tier=row["trust_tier"],
@@ -7107,6 +7279,17 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             metadata=hit_metadata,
                         )
                     )
+                    pending.append((hits[-1], fallback_text, str(row["embedding_partition"] or "")))
+                if pending:
+                    vectors = embed_missing(
+                        self.adapters.embedding, [(text, part) for _, text, part in pending]
+                    )
+                    unscored = set()
+                    for (hit, _, _), vec in zip(pending, vectors, strict=True):
+                        hit.score = cosine(query_vec, vec) if vec is not None else 0.0
+                        if hit.score <= 0:
+                            unscored.add(id(hit))
+                    hits = [hit for hit in hits if id(hit) not in unscored]
                 if bool(filt.get("include_synthesized", False)):
                     hits.extend(
                         self._synthesized_vector_hits(
@@ -7422,6 +7605,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         filt: dict[str, Any],
     ) -> list[Hit]:
         hits: list[Hit] = []
+        # On-read misses are scored after ONE batched embed (embed_missing).
+        pending: list[tuple[Hit, str, str]] = []
         if self._table_exists(cur, "observations"):
             has_obs_emb = self._column_exists(cur, "observations", "embedding")
             emb_expr = (
@@ -7498,14 +7683,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ):
                     vec = stored_vec
                     used_stored = True
-                elif self.adapters.embed_missing_on_read and may_embed_item(
+                deferred = bool(self.adapters.embed_missing_on_read) and may_embed_item(
                     sensitivity=obs_sens, access_policy=obs_policy, status=status
-                ):
-                    vec = _partition_embed(self.adapters.embedding, text, partition)
-                if vec is None:
+                ) and not used_stored
+                if vec is None and not deferred:
                     continue
-                score = cosine(query_vec, vec)
-                if score <= 0:
+                score = cosine(query_vec, vec) if vec is not None else 0.0
+                if score <= 0 and not deferred:
                     continue
                 contradiction_history = row.get("contradiction_history") or []
                 if isinstance(contradiction_history, str):
@@ -7544,6 +7728,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         },
                     )
                 )
+                if deferred:
+                    pending.append((hits[-1], text, partition))
         if self._table_exists(cur, "knowledge_pages"):
             has_kp_emb = self._column_exists(cur, "knowledge_pages", "embedding")
             emb_expr = (
@@ -7630,14 +7816,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ):
                     vec = stored_vec
                     used_stored = True
-                elif self.adapters.embed_missing_on_read and may_embed_item(
+                deferred = bool(self.adapters.embed_missing_on_read) and may_embed_item(
                     sensitivity=kp_sens, access_policy=kp_policy, status=status
-                ):
-                    vec = _partition_embed(self.adapters.embedding, text, partition)
-                if vec is None:
+                ) and not used_stored
+                if vec is None and not deferred:
                     continue
-                score = cosine(query_vec, vec)
-                if score <= 0:
+                score = cosine(query_vec, vec) if vec is not None else 0.0
+                if score <= 0 and not deferred:
                     continue
                 tags = row.get("tags") or []
                 if isinstance(tags, str):
@@ -7676,6 +7861,16 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         },
                     )
                 )
+                if deferred:
+                    pending.append((hits[-1], text, partition))
+        if pending:
+            vectors = embed_missing(self.adapters.embedding, [(text, part) for _, text, part in pending])
+            unscored = set()
+            for (hit, _, _), vec in zip(pending, vectors, strict=True):
+                hit.score = cosine(query_vec, vec) if vec is not None else 0.0
+                if hit.score <= 0:
+                    unscored.add(id(hit))
+            hits = [hit for hit in hits if id(hit) not in unscored]
         return hits
 
     def graph_ppr(
@@ -10020,12 +10215,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           cid, branch, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at, retired_at
                         )
                         SELECT cid, %s, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at, retired_at
                         FROM evidence
                         WHERE tenant_id = %s AND branch = %s
                         ON CONFLICT (tenant_id, branch, cid) DO NOTHING
@@ -10105,12 +10300,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           cid, branch, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at, retired_at
                         )
                         SELECT cid, %s, tenant_id, user_id, session_id, actor, source_type,
                           source_identity, document_segment_id, content, content_pointer, modality, metadata,
                           trust_tier, capability_tags, sensitivity, signed_provenance,
-                          access_policy, embedding, embedding_partition, temporal_lexeme, erased, created_at, retired_at
+                          access_policy, embedding, embedding_partition, temporal_lexeme, anchor_version, erased, created_at, retired_at
                         FROM evidence
                         WHERE tenant_id = %s AND branch = %s
                         ON CONFLICT (tenant_id, branch, cid) DO NOTHING
@@ -11572,6 +11767,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         if cls._column_exists(cur, "knowledge_pages", "maintenance") and cls._index_exists(
             cur, "knowledge_pages_tenant_branch_page_id_unique"
         ):
+            cls._ensure_knowledge_page_owner_paths(cur)
             return
         cur.execute(
             """
@@ -11602,18 +11798,33 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
         cur.execute(
             """
-            CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_path_unique
-              ON knowledge_pages (tenant_id, branch, path) WHERE status != 'retired' AND status != 'archived'
-            """
-        )
-        cur.execute(
-            """
             CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_page_id_unique
               ON knowledge_pages (tenant_id, branch, page_id)
             """
         )
 
         cur.execute("ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS maintenance JSONB NOT NULL DEFAULT '{}'::jsonb")
+        cls._ensure_knowledge_page_owner_paths(cur)
+
+    @classmethod
+    def _ensure_knowledge_page_owner_paths(cls, cur: Any) -> None:
+        """Hand-made page paths are unique per owner, not tenant-wide.
+
+        The new key is looser, so building it cannot fail on existing rows; the
+        tenant-wide index goes only once the per-owner one exists.
+        """
+        new, old = "knowledge_pages_tenant_branch_user_path_unique", "knowledge_pages_tenant_branch_path_unique"
+        if not cls._index_exists(cur, new):
+            cls._apply_optional_ddl(
+                cur,
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {new} ON knowledge_pages (tenant_id, branch, user_id, path) "
+                "WHERE status != 'retired' AND status != 'archived'",
+                description=f"index {new} (per-owner knowledge page paths)",
+            )
+        if cls._index_exists(cur, old) and cls._index_exists(cur, new):
+            cls._apply_optional_ddl(
+                cur, f"DROP INDEX IF EXISTS {old}", description=f"drop index {old} (tenant-wide page paths)"
+            )
 
     def _observation_upsert_with_cursor(
         self,
@@ -12154,8 +12365,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     self._ensure_knowledge_pages_schema(cur)
                 cur.execute(
                     "SELECT page_id FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND path = %s "
-                    "AND status NOT IN ('retired', 'archived')",
-                    (db_tenant_id, branch, kp.path),
+                    "AND user_id = %s AND status NOT IN ('retired', 'archived')",
+                    (db_tenant_id, branch, kp.path, kp.user_id),
                 )
                 if cur.fetchone() is not None:
                     raise KnowledgePageConflict(
@@ -12251,11 +12462,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     raise KnowledgePageConflict(
                         f"Version conflict: expected {expected_version}, got {current.version}"
                     )
-                if kp.path != current.path:
+                if (kp.path, kp.user_id) != (current.path, current.user_id):
                     cur.execute(
                         "SELECT page_id FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND path = %s "
-                        "AND page_id != %s AND status NOT IN ('retired', 'archived')",
-                        (db_tenant_id, branch, kp.path, kp.page_id),
+                        "AND user_id = %s AND page_id != %s AND status NOT IN ('retired', 'archived')",
+                        (db_tenant_id, branch, kp.path, kp.user_id, kp.page_id),
                     )
                     if cur.fetchone() is not None:
                         raise KnowledgePageConflict(
@@ -12323,6 +12534,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         page_id: str | None = None,
         path: str | None = None,
         validate_custody: bool = True,
+        user_id: str | None = None,
     ) -> KnowledgePage | None:
         actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
             page_id_or_path_or_branch,
@@ -12347,10 +12559,15 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     row = cur.fetchone()
                 elif actual_path is not None:
                     norm = validate_knowledge_page_path(actual_path)
+                    # With an owner: their own page first, else the tenant-shared one.
+                    owner_sql, owner_args = (
+                        ("", ()) if user_id is None
+                        else (" AND user_id IN (%s, '') ORDER BY user_id = '' LIMIT 1", (user_id,))
+                    )
                     cur.execute(
                         "SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND path = %s "
-                        "AND status NOT IN ('retired', 'archived')",
-                        (db_tenant_id, actual_branch, norm),
+                        "AND status NOT IN ('retired', 'archived')" + owner_sql,
+                        (db_tenant_id, actual_branch, norm, *owner_args),
                     )
                     row = cur.fetchone()
                 if row is None:
@@ -12441,6 +12658,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         path: str | None = None,
         reason: str = "archived",
         actor: str = "system",
+        user_id: str | None = None,
     ) -> bool:
         page = self.knowledge_page_get(
             tenant_id,
@@ -12449,6 +12667,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             page_id=page_id,
             path=path,
             validate_custody=False,
+            user_id=user_id,
         )
         if page is None:
             return False

@@ -190,6 +190,7 @@ required_tables = [
   "intentions",
   "intention_firing_receipts",
   "intention_firing_receipts_v2",
+  "mnemosyne_meta",
 ]
 
 [learning.defaults]

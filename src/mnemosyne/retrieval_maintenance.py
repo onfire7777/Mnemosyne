@@ -73,6 +73,27 @@ def _embed_text_for_partition(provider: Any, text: str, partition: str, *, force
     return list(embed_sensitive(text)) if callable(embed_sensitive) else None
 
 
+def embed_missing(provider: Any, items: list[tuple[str, str]]) -> list[list[float] | None]:
+    """On-read vectors for rows without a stored one, as ``(text, partition)`` pairs, in order.
+
+    Public texts go to the provider in one batched call; other partitions take the
+    same cache-bypassing path as maintenance (``embed_sensitive``, or uncached
+    hashing) and stay unembedded (None) when the provider has none, so private
+    text never enters a shared embedding cache. ``none`` partitions are never embedded.
+    """
+    vectors: list[list[float] | None] = [None] * len(items)
+    public = [i for i, (_, partition) in enumerate(items) if partition == VECTOR_PARTITION_PUBLIC]
+    if public:
+        from mnemosyne.consolidation import embed_texts_batched  # consolidation imports the engines
+
+        for i, vec in zip(public, embed_texts_batched(provider, [items[i][0] for i in public]), strict=True):
+            vectors[i] = list(vec)
+    for i, (text, partition) in enumerate(items):
+        if partition not in (VECTOR_PARTITION_PUBLIC, "none"):
+            vectors[i] = _embed_text_for_partition(provider, text, partition)
+    return vectors
+
+
 def _embedding_input_chars(provider: Any) -> int | None:
     # Neural encoders truncate at ~512 tokens (~2000 chars); hashing reads the whole text.
     if is_hashing_embedding_provider(provider):  # unwraps host/cache wrappers around hashing
@@ -448,6 +469,13 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         "deduplicated_assertions": 0,
         "segments_indexed": 0,
     }
+    backfill_anchors = getattr(engine, "backfill_temporal_anchors", None)
+    if callable(backfill_anchors):
+        # Rows a still-running older release wrote get today's temporal anchors.
+        try:
+            backfill_anchors(tenant_id)
+        except Exception as exc:
+            report["errors"].append({"error": type(exc).__name__, "stage": "temporal_anchors"})
     clock = datetime.now(UTC)
     if not embeddings_writable(engine, engine.adapters.embedding):
         # The store was re-embedded into another space; this provider's vectors would mix with it.

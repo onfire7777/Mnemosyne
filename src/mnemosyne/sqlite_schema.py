@@ -42,6 +42,7 @@ ranking authority.
 from __future__ import annotations
 
 import array
+import os
 import json
 import sqlite3
 import struct
@@ -542,9 +543,11 @@ ENSURE_STATEMENTS: list[str] = [
         FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
     )
     """,
+    # Hand-made page paths are unique per owner, not tenant-wide.
+    "DROP INDEX IF EXISTS knowledge_pages_tenant_branch_path_idx",
     """
-    CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_path_idx
-        ON knowledge_pages(tenant_id, branch, path) WHERE status != 'retired' AND status != 'archived'
+    CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_user_path_idx
+        ON knowledge_pages(tenant_id, branch, user_id, path) WHERE status != 'retired' AND status != 'archived'
     """,
     # evidence_fts (Task 4) — FTS5 candidate-recall index over evidence.content.
     #
@@ -664,6 +667,13 @@ _EMBEDDING_MAGIC_F32 = b"MNEMF32\x00"
 _EMBEDDING_MAGIC_F16 = b"MNEMF16\x00"
 
 
+def stored_embedding_dtype() -> str:
+    """Width the SQLite engine writes vectors in: f64 (default, byte parity with Local)
+    or opt-in f32 (``MNEMOSYNE_SQLITE_EMBEDDING_DTYPE=f32``: half the disk and hydrate
+    I/O, f32-rounded values). Reads always widen to f64, so scans keep one kernel."""
+    return "f32" if os.environ.get("MNEMOSYNE_SQLITE_EMBEDDING_DTYPE", "").strip().lower() == "f32" else "f64"
+
+
 def pack_embedding(
     embedding: list[float] | None, *, dtype: str = "f64"
 ) -> bytes | None:
@@ -700,6 +710,8 @@ def unpack_embedding(blob: bytes | None) -> list[float] | None:
     """Inverse of :func:`pack_embedding`; supports raw f64 and tagged f32/f16 BLOBs."""
     if blob is None:
         return None
+    if isinstance(blob, memoryview):  # a row of a shared packed f64 buffer
+        return list(blob.cast("d"))
     if blob.startswith(_EMBEDDING_MAGIC_F32):
         payload = blob[len(_EMBEDDING_MAGIC_F32) :]
         unpacked_f32 = array.array("f")
@@ -725,7 +737,14 @@ def embedding_blob_to_f64_bytes(blob: bytes | None) -> bytes | None:
     """Return raw little-endian f64 bytes for ``dense_scan_packed`` without copying f64 blobs."""
     if blob is None:
         return None
-    if blob.startswith(_EMBEDDING_MAGIC_F32) or blob.startswith(_EMBEDDING_MAGIC_F16):
+    if isinstance(blob, memoryview):  # already a row of a shared packed f64 buffer
+        return blob
+    if blob.startswith(_EMBEDDING_MAGIC_F32):
+        widened = array.array("d", array.array("f", blob[len(_EMBEDDING_MAGIC_F32) :]))
+        if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target
+            widened.byteswap()
+        return widened.tobytes()
+    if blob.startswith(_EMBEDDING_MAGIC_F16):
         values = unpack_embedding(blob)
         return pack_embedding(values, dtype="f64")
     return bytes(blob)

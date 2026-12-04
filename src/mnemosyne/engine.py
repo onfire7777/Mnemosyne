@@ -118,6 +118,7 @@ from mnemosyne.knowledge_pages import (
 from mnemosyne.passages import SEGMENT_MIN_CHARS
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
+from mnemosyne.retrieval_maintenance import _embed_text_for_partition, embed_missing
 from mnemosyne.retrieval import (
     DENSE_BACKGROUND_ROWS,
     embedding_space_id,
@@ -1395,6 +1396,7 @@ class MemoryEngine(Protocol):
         page_id: str | None = None,
         path: str | None = None,
         validate_custody: bool = True,
+        user_id: str | None = None,
     ) -> Any | None:
         raise NotImplementedError
 
@@ -1421,6 +1423,7 @@ class MemoryEngine(Protocol):
         path: str | None = None,
         include_frontmatter: bool = True,
         include_citations_ledger: bool = True,
+        user_id: str | None = None,
     ) -> str:
         raise NotImplementedError
 
@@ -1434,6 +1437,7 @@ class MemoryEngine(Protocol):
         path: str | None = None,
         reason: str = "archived",
         actor: str = "system",
+        user_id: str | None = None,
     ) -> bool:
         raise NotImplementedError
 
@@ -1445,6 +1449,7 @@ class MemoryEngine(Protocol):
         *,
         page_id: str | None = None,
         path: str | None = None,
+        user_id: str | None = None,
     ) -> Any:
         raise NotImplementedError
 
@@ -4091,6 +4096,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     t == tenant_id
                     and b == branch
                     and existing.get("path") == norm_path
+                    and existing.get("user_id", "") == kp.user_id
                     and existing.get("status") not in ("retired", "archived")
                 ):
                     raise KnowledgePageConflict(
@@ -4168,6 +4174,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     and b == branch
                     and pid != kp.page_id
                     and existing.get("path") == norm_path
+                    and existing.get("user_id", "") == kp.user_id
                     and existing.get("status") not in ("retired", "archived")
                 ):
                     raise KnowledgePageConflict(
@@ -4227,6 +4234,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         page_id: str | None = None,
         path: str | None = None,
         validate_custody: bool = True,
+        user_id: str | None = None,
     ) -> KnowledgePage | None:
         actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
             page_id_or_path_or_branch, branch=branch, page_id=page_id, path=path
@@ -4246,9 +4254,12 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         and b == actual_branch
                         and r.get("path") == norm
                         and r.get("status") not in ("retired", "archived")
+                        and (user_id is None or r.get("user_id", "") in (user_id, ""))
                     ):
                         row = r
-                        break
+                        # With an owner: their own page first, else the tenant-shared one.
+                        if user_id is None or r.get("user_id", "") == user_id:
+                            break
             if row is None:
                 return None
             kp = KnowledgePage.from_dict(row)
@@ -4316,6 +4327,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         path: str | None = None,
         reason: str = "archived",
         actor: str = "system",
+        user_id: str | None = None,
     ) -> bool:
         kp = self.knowledge_page_get(
             tenant_id,
@@ -4324,6 +4336,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             page_id=page_id,
             path=path,
             validate_custody=False,
+            user_id=user_id,
         )
         if kp is None:
             return False
@@ -4672,6 +4685,18 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             return None
 
     _get_evidence_orig = get_evidence
+
+    def evidence_metadata_many(
+        self, tenant_id: str, cids: Sequence[str], branch: str = "main"
+    ) -> dict[str, dict[str, Any]]:
+        """Metadata of live evidence rows by cid, like SqliteEngine.evidence_metadata_many."""
+        found: dict[str, dict[str, Any]] = {}
+        with self._source_operation(tenant_id, branch):
+            for cid in dict.fromkeys(cids):
+                ev = self._evidence_row(tenant_id, branch, cid) if cid else None
+                if ev is not None and not ev.erased:
+                    found[cid] = copy.deepcopy(ev.metadata)
+        return found
 
     def _get_evidence_readonly(
         self, tenant_id: str, cid: str, branch: str = "main"
@@ -5941,11 +5966,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 row_keys: list[str] = []
                 row_vecs: list[list[float]] = []
                 non_null_count = 0
-                for idx, template in enumerate(templates):
-                    probe = _clone_candidate_hit(template)
-                    if finish is not None:
-                        probe = finish(probe, template)
-                    vec = self._embedding_for_hit(probe, filt)
+                probes = [
+                    finish(_clone_candidate_hit(template), template)
+                    if finish is not None
+                    else _clone_candidate_hit(template)
+                    for template in templates
+                ]
+                for idx, (template, probe, vec) in enumerate(
+                    zip(templates, probes, self._embeddings_for_hits(probes, filt))
+                ):
                     if vec is not None:
                         non_null_count += 1
                         if len(vec) == q_dims:
@@ -6016,7 +6045,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             # costs more than the list FFI path end-to-end (see the seam-choice
             # comment in tests/benchmarks/test_retrieval_baselines.py).
             candidates = self._candidate_hits(filt)
-            vectors = [self._embedding_for_hit(hit, filt) for hit in candidates]
+            vectors = self._embeddings_for_hits(candidates, filt)
             scores = text_kernels.NATIVE.dense_scan(query_vec, vectors)
             background.extend(
                 (hit.id, score) for hit, hit_vec, score in zip(candidates, vectors, scores, strict=True)
@@ -6087,8 +6116,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 return self._mark_retrieved_text_as_data(
                     sorted(hits, key=lambda item: item.score, reverse=True)[:k]
                 )
-            for hit in self._candidate_hits(filt):
-                hit_vec = self._embedding_for_hit(hit, filt)
+            candidates = self._candidate_hits(filt)
+            for hit, hit_vec in zip(candidates, self._embeddings_for_hits(candidates, filt)):
                 if hit_vec is None:
                     continue
                 score = cosine(query_vec, hit_vec)
@@ -9180,7 +9209,28 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         if partition == "none":
             return None
         hit.metadata["stored_embedding_used"] = False
+        if partition != VECTOR_PARTITION_PUBLIC:
+            # Private text never enters the provider's shared caches (Postgres parity).
+            return _embed_text_for_partition(self.adapters.embedding, hit.text, partition)
         return self._embed_text(hit.text)
+
+    def _embeddings_for_hits(
+        self, hits: Sequence[Hit], filt: dict[str, Any] | None = None
+    ) -> list[list[float] | None]:
+        """``_embedding_for_hit`` for each hit, with every on-read miss embedded in one batch."""
+        vectors = [self._stored_embedding_for_hit(hit, filt) for hit in hits]
+        if not self.adapters.embed_missing_on_read:
+            return vectors
+        missing: list[tuple[int, str, str]] = []
+        for index, (hit, vec) in enumerate(zip(hits, vectors)):
+            partition = str(hit.metadata.get("embedding_partition") or VECTOR_PARTITION_PUBLIC)
+            if vec is None and partition != "none":
+                hit.metadata["stored_embedding_used"] = False
+                missing.append((index, hit.text, partition))
+        embedded = embed_missing(self.adapters.embedding, [(text, part) for _, text, part in missing])
+        for (index, _, _), vec in zip(missing, embedded, strict=True):
+            vectors[index] = vec
+        return vectors
 
     def _stored_embedding_for_hit(
         self, hit: Hit, filt: dict[str, Any] | None = None

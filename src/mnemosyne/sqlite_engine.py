@@ -231,6 +231,7 @@ from mnemosyne.passages import SEGMENT_MIN_CHARS
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.projections import ProjectionRegistry, ProjectionSpec
+from mnemosyne.retrieval_maintenance import _embed_text_for_partition, embed_missing
 from mnemosyne.retrieval import (
     embedding_space_id,
     stored_vector_in_space,
@@ -251,6 +252,7 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.security import TrustTier
 from mnemosyne.sqlite_schema import (
+    stored_embedding_dtype,
     BUSY_TIMEOUT_MS,
     ENSURE_STATEMENTS,
     SCHEMA_VERSION,
@@ -506,7 +508,7 @@ def _evidence_insert_values(ev: Evidence) -> tuple[Any, ...]:
         json_text(ev.metadata),
         ev.content_pointer,
         ev.modality,
-        pack_embedding(ev.embedding),
+        pack_embedding(ev.embedding, dtype=stored_embedding_dtype()),
         None if ev.signed_provenance is None else json_text(ev.signed_provenance),
         int(ev.trust_tier),
         json_text(ev.capability_tags),
@@ -539,7 +541,8 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261208
+_PENDING_EMBEDDING: Any = object()  # sentinel: queued for one batched on-read embed
+_SCHEMA_FAST_STAMP = 20261209
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -733,7 +736,7 @@ def _split_kp_embedding(
     emb = maintenance.get("embedding")
     clean = {k: v for k, v in maintenance.items() if k != "embedding"}
     if isinstance(emb, list) and emb:
-        return clean, pack_embedding([float(v) for v in emb]), True
+        return clean, pack_embedding([float(v) for v in emb], dtype=stored_embedding_dtype()), True
     return clean, None, True
 
 
@@ -1391,6 +1394,12 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 (f"{_SCHEMA_FAST_STAMP}:{schema_ver}",),
             )
 
+    def backfill_temporal_anchors(self, tenant_id: str) -> None:
+        """Re-derive stale anchors now; opening the store already ran this once."""
+        conn = self._connect(tenant_id)
+        with self._lock:
+            self._backfill_temporal_anchors(conn, tenant_id)
+
     @staticmethod
     def _backfill_temporal_anchors(
         conn: sqlite3.Connection, tenant_id: str, budget_s: float = 0.5, batch: int = 500
@@ -1525,7 +1534,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             "WHERE tenant_id = ? AND branch = ? AND cid = ? AND erased = 0",
             (
                 json_text(ev.metadata),
-                pack_embedding(ev.embedding),
+                pack_embedding(ev.embedding, dtype=stored_embedding_dtype()),
                 int(ev.sensitivity),
                 json_text(ev.access_policy),
                 ev.tenant_id,
@@ -3781,7 +3790,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         trust_tier=int(row["trust_tier"]),
                     )
                 return False
-            blob = pack_embedding([float(v) for v in embedding])
+            blob = pack_embedding([float(v) for v in embedding], dtype=stored_embedding_dtype())
             with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE assertions SET embedding = ?, embedding_space = ? "
@@ -3849,7 +3858,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         source=source,
                     )
                 return False
-            blob = pack_embedding([float(v) for v in embedding])
+            blob = pack_embedding([float(v) for v in embedding], dtype=stored_embedding_dtype())
             with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE observations SET embedding = ?, embedding_space = ? "
@@ -3909,7 +3918,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         source=source,
                     )
                 return False
-            blob = pack_embedding([float(v) for v in embedding])
+            blob = pack_embedding([float(v) for v in embedding], dtype=stored_embedding_dtype())
             with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE preferences SET embedding = ?, embedding_space = ? WHERE tenant_id = ? AND id = ?",
@@ -3979,7 +3988,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         source=source,
                     )
                 return False
-            blob = pack_embedding([float(v) for v in embedding])
+            blob = pack_embedding([float(v) for v in embedding], dtype=stored_embedding_dtype())
             with self._embedding_write(conn):
                 conn.execute(
                     "UPDATE knowledge_pages SET embedding = ?, embedding_space = ? "
@@ -4977,6 +4986,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         # Only in that strict case may we carry forward the packed dense buffer
         # and candidate memo; any other mutation invalidates them fail-closed.
         lifecycle_only = not p_rows_to_apply
+        # An embedding backfill of a text row (custody unchanged) also keeps every
+        # template; only the packed dense buffers, which hold the vectors, are rebuilt.
+        embedding_changed = False
         touched_ev_lifecycle: dict[str, dict[str, Any] | None] = {}
         touched_a_lifecycle: dict[str, tuple[str | None, int]] = {}
         if lifecycle_only:
@@ -4986,10 +4998,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     ev is None
                     or old_ev is None
                     or not self._evidence_graph_custody_equal(old_ev, ev)
-                    or raw_blobs.get(key) != blob
+                    or (raw_blobs.get(key) != blob and ev.modality != "text")
                 ):
                     lifecycle_only = False
                     break
+                embedding_changed = embedding_changed or raw_blobs.get(key) != blob
                 if ev.cid:
                     lc = ev.metadata.get("lifecycle")
                     touched_ev_lifecycle[ev.cid] = dict(lc) if isinstance(lc, dict) else None
@@ -5145,8 +5158,20 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             new_oracle._bm25_stats_stale = stale
             new_oracle._temporal_anchors_cache().update(next_temporal_anchors)
             new_oracle._temporal_intervals_cache().update(next_temporal_intervals)
-            new_oracle.evidence.update(next_ev)
-            new_oracle.assertions.update(next_assertions)
+            # Bulk structural clone, then only the touched rows (next_ev's order exactly):
+            # re-inserting every row one by one was most of the patch's cost.
+            new_oracle.evidence = oracle.evidence.copy()
+            for key, ev, _blob, _rowid in ev_rows_to_apply:
+                if ev is None:
+                    new_oracle.evidence.pop(key, None)
+                else:
+                    new_oracle.evidence[key] = ev
+            new_oracle.assertions = oracle.assertions.copy()
+            for item_id, assertion, _blob, _rowid in a_rows_to_apply:
+                if assertion is None:
+                    new_oracle.assertions.pop(item_id, None)
+                else:
+                    new_oracle.assertions[item_id] = assertion
             new_oracle.preferences.update(next_prefs)
             if oracle.observations:
                 new_oracle.observations.update(oracle.observations)
@@ -5186,7 +5211,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     if memo_key in oracle._candidate_memo_filts:
                         new_oracle._candidate_memo_filts[memo_key] = oracle._candidate_memo_filts[memo_key]
                     id_remap[id(old_templates)] = id(updated_templates)
-                for p_key, p_val in old_packed.items():
+                for p_key, p_val in old_packed.items() if not embedding_changed else ():
                     new_tid = id_remap.get(p_key[0])
                     if new_tid is not None:
                         new_oracle._packed_dense_cache[(new_tid, *p_key[1:])] = p_val
@@ -5797,8 +5822,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         *,
         oracle: LocalMemoryEngine,
         raw_blobs: dict[str, bytes | None],
+        pending: list[tuple[str, str]] | None = None,
     ) -> tuple[bytes | None, bool]:
-        """Like :meth:`_packed_embedding_for_hit` without mutating ``template``."""
+        """Like :meth:`_packed_embedding_for_hit` without mutating ``template``.
+
+        With ``pending``, an on-read miss is queued there as ``(text, partition)`` for
+        one batched :func:`embed_missing` call and ``_PENDING_EMBEDDING`` is returned.
+        """
         embedder = self.adapters.embedding
         is_hashing = type(embedder) is HashingEmbeddingProvider
         item_blobs = getattr(oracle, "_item_raw_blobs", None) or {}
@@ -5951,7 +5981,48 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
         if partition == "none" or not self.adapters.embed_missing_on_read:
             return None, False
+        if pending is not None:
+            pending.append((template.text, partition))
+            return _PENDING_EMBEDDING, False
+        if partition != VECTOR_PARTITION_PUBLIC:
+            # Private text never enters the provider's shared caches (Postgres parity).
+            vec = _embed_text_for_partition(self.adapters.embedding, template.text, partition)
+            return (None, False) if vec is None else (array.array("d", vec).tobytes(), False)
         return array.array("d", self._embed_text(template.text)).tobytes(), False
+
+    def _share_packed_rows(
+        self,
+        oracle: LocalMemoryEngine,
+        raw_blobs: dict[str, Any],
+        cache_dict: dict[Any, Any] | None,
+        chunks: list[Any],
+        rows_bytes: bytes,
+        step: int,
+    ) -> list[memoryview]:
+        """Rows of a fresh packed buffer as views, so the buffer is the only copy.
+
+        The returned views are what the cache entry retains (never the chunk objects).
+        On the oracle's first such buffer, every raw blob that IS one of its rows
+        (raw f64, packed as is) is replaced by its view, freeing the per-row copy; a
+        view left over from a previous oracle's buffer is materialized so that buffer
+        can go. Views compare equal to the bytes they replace, so patch comparisons hold.
+        """
+        whole = memoryview(rows_bytes)
+        views = [whole[pos * step : (pos + 1) * step] for pos in range(len(chunks))]
+        with self._lock:
+            if cache_dict is None or any(
+                other[0] == "packed" and other[5] is not None for other in cache_dict.values()
+            ):
+                return views
+            owner = {id(chunk): pos for pos, chunk in enumerate(chunks)}
+            for store in (raw_blobs, getattr(oracle, "_item_raw_blobs", None) or {}):
+                for key, blob in store.items():
+                    pos = owner.get(id(blob)) if blob is not None else None
+                    if pos is not None:
+                        store[key] = views[pos]
+                    elif isinstance(blob, memoryview):
+                        store[key] = blob.tobytes()
+        return views
 
     def _packed_embedding_for_hit(
         self,
@@ -6083,18 +6154,36 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 active_stored: list[bool] = []
                 heterogeneous = False
                 expected_bytes = dims * 8
+                pending: list[tuple[str, str]] = []
                 for idx, template in enumerate(templates):
                     chunk, stored_used = self._packed_embedding_for_template(
-                        template, filt, oracle=oracle, raw_blobs=raw_blobs
+                        template, filt, oracle=oracle, raw_blobs=raw_blobs, pending=pending
                     )
                     if chunk is None:
                         continue
-                    if len(chunk) != expected_bytes:
+                    if chunk is not _PENDING_EMBEDDING and len(chunk) != expected_bytes:
                         heterogeneous = True
                         break
                     active_indices.append(idx)
                     active_chunks.append(chunk)
                     active_stored.append(stored_used)
+                if pending and not heterogeneous:
+                    # Every on-read miss of this query in one provider batch, in template order.
+                    embedded = iter(embed_missing(self.adapters.embedding, pending))
+                    kept = []
+                    for idx, chunk, stored_used in zip(active_indices, active_chunks, active_stored):
+                        if chunk is _PENDING_EMBEDDING:
+                            vec = next(embedded)
+                            if vec is None:
+                                continue
+                            chunk = array.array("d", vec).tobytes()
+                            if len(chunk) != expected_bytes:
+                                heterogeneous = True
+                                break
+                        kept.append((idx, chunk, stored_used))
+                    active_indices = [idx for idx, _, _ in kept]
+                    active_chunks = [chunk for _, chunk, _ in kept]
+                    active_stored = [stored_used for _, _, stored_used in kept]
                 if heterogeneous:
                     packed_entry = ("heterogeneous",)
                 else:
@@ -6119,6 +6208,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     else:
                         rows_bytes = b"".join(active_chunks)
                         row_mask = b"\x01" * len(active_chunks)
+                        if all(active_stored):
+                            active_chunks = self._share_packed_rows(
+                                oracle, raw_blobs, cache_dict, active_chunks, rows_bytes, expected_bytes
+                            )
                     packed_entry = (
                         "packed",
                         active_indices,
@@ -6136,7 +6229,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if packed_entry[0] == "heterogeneous":
                 self._ensure_oracle_embeddings_unpacked(oracle, raw_blobs)
                 candidates = oracle._candidate_hits(filt)
-                vectors = [oracle._embedding_for_hit(hit, filt) for hit in candidates]
+                vectors = oracle._embeddings_for_hits(candidates, filt)
                 scores = text_kernels.NATIVE.dense_scan(query_vec, vectors)
                 for hit, hit_vec, score in zip(
                     candidates, vectors, scores, strict=True
@@ -6177,8 +6270,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         else:
             self._ensure_oracle_embeddings_unpacked(oracle, raw_blobs)
             candidates = oracle._candidate_hits(filt)
-            for hit in candidates:
-                hit_vec = oracle._embedding_for_hit(hit, filt)
+            for hit, hit_vec in zip(candidates, oracle._embeddings_for_hits(candidates, filt)):
                 if hit_vec is None:
                     continue
                 score = cosine(query_vec, hit_vec)
@@ -6477,7 +6569,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             try:
                 # The newest vectors show the writer's width; a full scan cost ~200 ms per open at 20k rows.
                 for dims, count in conn.execute(
-                    "SELECT dims, COUNT(*) FROM (SELECT length(embedding) / 8 AS dims FROM evidence "
+                    # Opt-in f32 blobs carry an 8-byte tag and 4 bytes per value.
+                    "SELECT dims, COUNT(*) FROM (SELECT CASE WHEN substr(embedding, 1, 8) = X'4D4E454D46333200' "
+                    "THEN (length(embedding) - 8) / 4 WHEN substr(embedding, 1, 8) = X'4D4E454D46313600' "
+                    "THEN (length(embedding) - 8) / 2 ELSE length(embedding) / 8 END AS dims FROM evidence "
                     "WHERE embedding IS NOT NULL AND json_extract(metadata, '$.media_embedding') IS NULL "
                     "ORDER BY rowid DESC LIMIT 256) GROUP BY 1"
                 ):
@@ -10277,8 +10372,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             )
             row = conn.execute(
                 "SELECT page_id FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND path = ? "
-                "AND status NOT IN ('retired', 'archived')",
-                (tenant_id, branch, kp.path),
+                "AND user_id = ? AND status NOT IN ('retired', 'archived')",
+                (tenant_id, branch, kp.path, kp.user_id),
             ).fetchone()
             if row is not None:
                 raise KnowledgePageConflict(
@@ -10377,11 +10472,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 raise KnowledgePageConflict(
                     f"Version conflict: expected {expected_version}, got {current.version}"
                 )
-            if kp.path != current.path:
+            if (kp.path, kp.user_id) != (current.path, current.user_id):
                 conflict_row = conn.execute(
                     "SELECT page_id FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND path = ? "
-                    "AND page_id != ? AND status NOT IN ('retired', 'archived')",
-                    (tenant_id, branch, kp.path, kp.page_id),
+                    "AND user_id = ? AND page_id != ? AND status NOT IN ('retired', 'archived')",
+                    (tenant_id, branch, kp.path, kp.user_id, kp.page_id),
                 ).fetchone()
                 if conflict_row is not None:
                     raise KnowledgePageConflict(
@@ -10467,6 +10562,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         page_id: str | None = None,
         path: str | None = None,
         validate_custody: bool = True,
+        user_id: str | None = None,
     ) -> KnowledgePage | None:
         actual_branch, actual_page_id, actual_path = resolve_knowledge_page_lookup(
             page_id_or_path_or_branch,
@@ -10485,10 +10581,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ).fetchone()
             elif actual_path is not None:
                 norm = validate_knowledge_page_path(actual_path)
+                # With an owner: their own page first, else the tenant-shared one.
+                owner_sql, owner_args = (
+                    ("", ()) if user_id is None else (" AND user_id IN (?, '') ORDER BY user_id = '' LIMIT 1", (user_id,))
+                )
                 row = conn.execute(
                     "SELECT * FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND path = ? "
-                    "AND status NOT IN ('retired', 'archived')",
-                    (tenant_id, actual_branch, norm),
+                    "AND status NOT IN ('retired', 'archived')" + owner_sql,
+                    (tenant_id, actual_branch, norm, *owner_args),
                 ).fetchone()
             if row is None:
                 return None
@@ -10570,6 +10670,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         path: str | None = None,
         reason: str = "archived",
         actor: str = "system",
+        user_id: str | None = None,
     ) -> bool:
         page = self.knowledge_page_get(
             tenant_id,
@@ -10578,6 +10679,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             page_id=page_id,
             path=path,
             validate_custody=False,
+            user_id=user_id,
         )
         if page is None:
             return False
