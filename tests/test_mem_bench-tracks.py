@@ -179,3 +179,33 @@ def test_pipeline_dry_run_with_distractors_reports_both_packing_stages(runner, m
     assert report["distractors"] == 2
     assert set(report["coverage"]["4000"]) >= {"before_packing", "after_packing", "avg_context_tokens_est"}
     assert report["coverage"]["retrieve_ms_p95"] is not None
+
+
+def test_receipt_states_context_top_k_and_prompt_tokens(tmp_path, monkeypatch):
+    import hashlib
+
+    spec = importlib.util.spec_from_file_location(
+        "bench_tracks_audit_results", ROOT / "tools/benchmark_integrity/audit_results.py"
+    )
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+    data = tmp_path / "data.jsonl"
+    data.write_text(json.dumps({"id": "q1", "type": "t", "question": "q"}) + "\n", encoding="utf-8")
+    results = tmp_path / "run.jsonl"
+    results.write_text(json.dumps({"question_id": "q1", "autoeval_label": {"label": True},
+                                   "prompt_tokens_est": 3000}) + "\n", encoding="utf-8")
+    (tmp_path / "run.summary.json").write_text(json.dumps({"context": "sessions", "top_k": 10}), encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "scope": "all", "dataset_sha256": hashlib.sha256(data.read_bytes()).hexdigest(),
+        "frozen_at": "2000-01-01T00:00:00+00:00", "reader": "r", "judge": "j", "dataset": "synthetic",
+        "run_id": "x", "attempt_number_on_this_scope": 1, "repo_commit": "c", "params": {},
+        "hashed_files": {}, "leak_check": "ok", "command": "c",
+    }), encoding="utf-8")
+    out = tmp_path / "RECEIPT.md"
+    monkeypatch.setattr(sys, "argv", ["audit", "--manifest", str(manifest), "--results", str(results),
+                                      "--data", str(data), "--format", "jsonl", "--out", str(out)])
+    with pytest.raises(SystemExit) as exit_code:
+        audit.main()
+    assert exit_code.value.code == 0
+    assert "| Context / top_k / prompt tokens per item (est.) | sessions / 10 / 3000 |" in out.read_text()
