@@ -686,6 +686,8 @@ def summarize(rows: list[dict], args: argparse.Namespace) -> dict:
         if args.mode in {"dense", "compiler"}
         else None,
         "context": "compiled" if args.mode == "dense" else args.context,
+        "context_requested": getattr(args, "context_requested", args.context),
+        "context_effective": "compiled" if args.mode == "dense" else args.context,
         "top_k": args.top_k if args.context in {"sessions", "compiled"} else None,
         "budget": args.budgets[0] if args.mode == "dense" or args.context == "rounds" else None,
         "cot": not args.no_cot,
@@ -723,6 +725,8 @@ def _codex_manifest(
             "timeout_seconds": 180,
             "mode": args.mode,
             "context": "compiled" if args.mode == "dense" else args.context,
+            "context_requested": getattr(args, "context_requested", args.context),
+            "context_effective": "compiled" if args.mode == "dense" else args.context,
             "top_k": args.top_k,
             "budgets": args.budgets,
             "cot": not args.no_cot,
@@ -927,6 +931,7 @@ def main() -> None:
         help="retrieve and build prompts only, call no model (default/passages modes only)",
     )
     args = ap.parse_args()
+    args.context_requested = args.context
     if args.mode == "dense" and args.context == "sessions":
         args.context = "compiled"
     if args.reader_rules:
@@ -1208,6 +1213,8 @@ def main() -> None:
         report = {
             "questions": len(new),
             "context": "compiled" if args.mode == "dense" else args.context,
+            "context_requested": args.context_requested,
+            "context_effective": "compiled" if args.mode == "dense" else args.context,
             "mode": args.mode,
             "seconds": round(time.perf_counter() - started, 1),
             "coverage": report,
