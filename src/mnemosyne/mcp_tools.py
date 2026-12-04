@@ -3251,10 +3251,6 @@ class MemoryTools:
         # been approved; shredding on the first success would delete bytes a
         # later branch can still refuse to erase (min_corroboration_for_delete).
         live_pointers: dict[str, str | None] = {}
-        # The facade owns the branch-wide decision. Defer this call's native
-        # profile callback so it neither retracts a still-supported entry nor
-        # consumes the changed IDs before the final report is assembled.
-        token = _DEFERRED_PROFILE_ERASURE.set(self.engine)
         from mnemosyne.memory_formation import antecedent_dependent_sources, reproject_direct_user_memory
 
         # A fact naming its subject in the user's own words cites an erased
@@ -3263,6 +3259,10 @@ class MemoryTools:
                            for target in targets)
         snapshot = self.engine.export_tenant(tenant_id)["assertions"] if user_sourced else []
         dependents = {target: antecedent_dependent_sources(snapshot, cid, target, named_only=True) for target in targets}
+        # The facade owns the branch-wide decision. Defer this call's native
+        # profile callback so it neither retracts a still-supported entry nor
+        # consumes the changed IDs before the final report is assembled.
+        token = _DEFERRED_PROFILE_ERASURE.set(self.engine)
         try:
             for target in targets:
                 evidence = self.engine.get_evidence(tenant_id, cid, target)
