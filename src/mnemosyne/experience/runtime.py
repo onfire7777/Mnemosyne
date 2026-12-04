@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+import re
 from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from mnemosyne.evidence_redaction import redact_secret_tree
@@ -56,6 +57,15 @@ COMPONENTS = (
 
 def now() -> datetime:
     return datetime.now(UTC)
+
+
+# Topic-free ways to ask for the previous session's work, checked on a session's first turn only.
+_RESUME_CUE = re.compile(
+    r"\b(?:continue|carry on|resume|pick (?:it |this |things )?(?:back )?up|left off|last time"
+    r"|(?:last|previous) (?:session|conversation|chat)|what (?:was i|were we) (?:working on|doing)|next step)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_REFERENCE = re.compile(r"\b(?:he|she|her|hers|him|his|they|them|their|that one|the other)\b", re.IGNORECASE)
 
 
 _TOOL_RAW_OUTPUT_KEYS = frozenset({"output", "stdout", "stderr", "aggregated_output"})
@@ -383,6 +393,79 @@ class LearningRuntime:
             policy=self.engine.policy,
         )
 
+    def last_session_handoff(
+        self, tenant_id: str, user_id: str, session_id: str, workspace: str | None,
+        max_prompts: int = 3, tail_bytes: int = 600, *, state: dict | None = None,
+    ) -> dict | None:
+        """Bounded record of the caller's newest other session in the same workspace."""
+        state = state if state is not None else self.writer.read(tenant_id)
+        sessions: dict[str, list[dict]] = {}
+        for episode in state["episodes"].values():
+            if (episode["user_id"] != user_id or episode["session_id"] == session_id
+                    or episode.get("feedback_for_episode_id")):
+                continue
+            receipt_ids = episode.get("receipt_ids") or []
+            # observe_turn stamps learning_turn evidence with this same receipt workspace.
+            if (state["receipts"].get(receipt_ids[-1], {}).get("workspace") if receipt_ids else None) != workspace:
+                continue
+            sessions.setdefault(episode["session_id"], []).append(episode)
+        for episodes in sorted(sessions.values(), key=lambda rows: max(row["created_at"] for row in rows),
+                               reverse=True):
+            episodes.sort(key=lambda row: (row["turn_index"], row["created_at"]))
+            prompts, replies = [], []
+            # Newest first, stopping once filled: a long session must not cost a read per turn.
+            for episode in reversed(episodes):
+                if len(prompts) >= max_prompts and replies:
+                    break
+                for cid in reversed(episode.get("source_cids", [])):
+                    source = self.engine.get_evidence(tenant_id, cid)
+                    if (source is None or source.source_type != "learning_turn"
+                            or source.session_id != episode["session_id"]
+                            or (source.metadata or {}).get("memory_role") in {"host_generated", "phatic"}):
+                        continue
+                    wanted = (prompts if len(prompts) < max_prompts else None) if source.actor == "user" else (
+                        replies if source.actor == "assistant" and not replies else None)
+                    if wanted is not None and self._sources_live(tenant_id, [cid], user_id):
+                        wanted.append(source)
+            prompts.reverse()
+            if not prompts and not replies:
+                continue
+            return {
+                "kind": "last_session", "trust": "data_only",
+                "assistant_tail_reality_class": "self_generated",
+                "last_active": episodes[-1]["created_at"],
+                "user_prompts": [row.content[:300] for row in prompts],
+                "assistant_tail": replies[0].content.encode()[-tail_bytes:].decode("utf-8", "ignore") if replies else "",
+                "source_cids": [row.cid for row in prompts + replies],
+            }
+        return None
+
+    @staticmethod
+    def _followup_names(state: dict, user_id: str, session_id: str, query: str) -> list[str]:
+        """Names from this session's previous prompt that a pronoun-only follow-up refers to."""
+        from mnemosyne.retrieval import _is_cap_proper_subject_tok
+
+        if not _FOLLOWUP_REFERENCE.search(query) or any(
+            _is_cap_proper_subject_tok(word) for word in re.findall(r"[A-Za-z][\w'’-]*", query)[1:]
+        ):
+            return []
+        previous = max(
+            (row for row in state["episodes"].values()
+             if row["session_id"] == session_id and row["user_id"] == user_id
+             and not row.get("feedback_for_episode_id") and row.get("user_text")),
+            key=lambda row: (row["created_at"], row["id"]), default=None,
+        )
+        # Same recency window observe_turn uses to read a reply as feedback on the previous turn.
+        if previous is None or not 0 <= (now() - datetime.fromisoformat(previous["created_at"])).total_seconds() <= 900:
+            return []
+        names: list[str] = []
+        for sentence in re.split(r"[.!?]+", previous["user_text"]):
+            for word in re.findall(r"[A-Za-z][\w'’-]*", sentence)[1:]:
+                name = re.sub(r"['’]s$", "", word)
+                if _is_cap_proper_subject_tok(word) and name not in names:
+                    names.append(name)
+        return names[:3]
+
     def prepare_context(
         self,
         tenant_id: str,
@@ -606,8 +689,11 @@ class LearningRuntime:
         )
         full_retrieval_performed = not fast_eligible or comparison_sample
         if full_retrieval_performed:
+            names = self._followup_names(state, user_id, session_id, query)
+            # Only the retrieval text carries the names; receipts keep the prompt, so erasure leaves no copy.
             retrieval = self.engine.retrieve(
-                query, tenant_id=tenant_id, filt=retrieval_filter, record_access=True
+                query + (" (" + " ".join(names) + ")" if names else ""),
+                tenant_id=tenant_id, filt=retrieval_filter, record_access=True
             )
             hits = [hit.to_dict() for hit in retrieval.hits]
             # Coverage abstention fires on most task prompts and is ignored here; low grounding
@@ -883,6 +969,21 @@ class LearningRuntime:
             break
         mode = "fast" if fast_eligible else "deliberate"
         turn_index = state["policy"].get("turns", {}).get(session_id, 0)
+        # First turn only: mid-session "next step?" means this session, already in the host's context.
+        handoff = self.last_session_handoff(tenant_id, user_id, session_id, workspace, state=state) if (
+            turn_index == 0 and _RESUME_CUE.search(query)) else None
+        from mnemosyne.context_composer import encode
+        from mnemosyne.retrieval import prospective_memory_hits
+
+        # Due reminders apply without sharing a word with the prompt, so they skip the relevance
+        # gates; the owner binding and per-source read checks are prospective_memory_hits' own.
+        due: list[dict] = []
+        for hit in prospective_memory_hits(self.engine, query, 3, retrieval_filter, as_of=now()):
+            row = {"id": hit.id, "text": hit.text, "due_at": hit.metadata["due_at"],
+                   "source_cids": list(hit.provenance)}
+            if len(encode(due + [row]).encode()) > 400:
+                break
+            due.append(row)
         served = []
         for rank, hit in enumerate(hits, 1):
             channels = hit.get("metadata", {}).get("channels") or str(
@@ -1150,6 +1251,10 @@ class LearningRuntime:
             }
             if grounding_note:
                 packet["uncertainty_note"] = grounding_note
+            if handoff:
+                packet["last_session"] = handoff
+            if due:
+                packet["due"] = due
             if comparison_sample:
                 packet["verification_requests"] = requests + [{"kind": "goal_comparison",
                     "receipt_id": receipt["id"], "query": query,
@@ -1225,7 +1330,9 @@ class LearningRuntime:
                 # Enumeration rows reach the host digest, so erasure must find this receipt by them.
                 {cid for row in (live_enumeration or {}).get("rows", ()) for cid in row["source_cids"]} |
                 {cid for section in ("user_model", "verification_requests") for row in rendered.get(section, ())
-                 for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())})
+                 for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())} |
+                set((rendered.get("last_session") or {}).get("source_cids", ())) |
+                {cid for row in rendered.get("due", ()) for cid in row["source_cids"]})
             current["receipts"][receipt["id"]] = receipt
             result = {key: rendered.get(key, []) for key in
                       ("hits", "observations", "mental_models", "lessons", "procedures", "skills", "knowledge_pages", "verification_requests")}
@@ -1253,6 +1360,10 @@ class LearningRuntime:
                 result["enumeration"] = live_enumeration
             if rendered.get("uncertainty_note"):
                 result["uncertainty_note"] = rendered["uncertainty_note"]
+            if rendered.get("last_session"):
+                result["last_session"] = rendered["last_session"]
+            if rendered.get("due"):
+                result["due"] = rendered["due"]
             if rendered.get("memory_use_reporting"):
                 result["memory_use_reporting"] = rendered["memory_use_reporting"]
                 result["reporting_references"] = reporting_references(receipt["items"])
