@@ -4537,6 +4537,15 @@ class ConsolidationWorker:
             ),
             branch=branch,
         )
+        if summary_metadata["kind"] == "session_digest":
+            # A session back at an earlier turn set hashes to that set's retired digest: make it current again.
+            existing = getattr(self.engine, "get_evidence", lambda *_: None)(tenant_id, summary_cid, branch)
+            update_metadata = getattr(self.engine, "update_evidence_metadata", None)
+            if existing is not None and is_retired_summary_metadata(existing.metadata) and callable(update_metadata):
+                update_metadata(
+                    tenant_id, summary_cid, {"summary": summary_metadata}, branch=branch,
+                    actor="consolidation", source="summary_refresh",
+                )
         retired_summary_cids = self._retire_superseded_summaries(
             tenant_id,
             branch,
@@ -4642,10 +4651,12 @@ class ConsolidationWorker:
             existing_level = _positive_int(summary_meta.get("raptor_level"), default=1)
             existing_sources = summary_meta.get("source_evidence_cids") or metadata.get("source_evidence_cids") or []
             existing_fingerprint = str(summary_meta.get("source_fingerprint") or "")
-            if session_digest_of is not None and summary_meta.get("kind") == "session_digest" and (
-                str(row.get("user_id") or ""), str(summary_meta.get("session_id") or "")
-            ) == session_digest_of:
-                pass  # A session's new digest replaces its old one even though the session grew.
+            if summary_meta.get("kind") == "session_digest":
+                # A digest is replaced only by its session's next digest, never by a gist over the same turns.
+                if session_digest_of is None or (
+                    str(row.get("user_id") or ""), str(summary_meta.get("session_id") or "")
+                ) != session_digest_of:
+                    continue
             elif existing_fingerprint:
                 if existing_fingerprint != source_fingerprint:
                     continue

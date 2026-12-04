@@ -296,3 +296,63 @@ def test_digest_step_stops_at_the_sleep_deadline(tmp_path):
         assert _digests(engine) == []
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_session_back_at_an_earlier_turn_set_reactivates_that_digest(tmp_path, backend):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    engine = _engine(backend, tmp_path / backend)
+    try:
+        runtime = LearningRuntime(engine)
+        for text in SESSION_TURNS[:4]:
+            runtime.observe_turn(TENANT, USER, "s1", text, "Noted.")
+        first_cids = _user_turn_cids(engine, "s1")
+        _sleep(engine, first_cids, T0)
+        [first] = _digests(engine)
+        runtime.observe_turn(TENANT, USER, "s1", SESSION_TURNS[4], "Noted.")
+        [fifth] = [cid for cid in _user_turn_cids(engine, "s1") if cid not in first_cids]
+        _sleep(engine, [fifth], T0 + timedelta(hours=1))
+        [grown] = _digests(engine)
+
+        # The fifth turn's only fact is superseded from another session: s1 is back at its first four turns,
+        # whose words and sources hash to the retired first digest.
+        runtime.observe_turn(TENANT, USER, "s2", MORE_TURNS[0], "Noted.")
+        _supersede_source(engine, fifth)
+        _sleep(engine, _user_turn_cids(engine, "s2"), T0 + timedelta(hours=2))
+
+        [current] = _digests(engine)
+        assert current["cid"] == first["cid"]
+        retired = next(row for row in _digests(engine, active_only=False) if row["cid"] == grown["cid"])
+        assert retired["metadata"]["summary"]["superseded_by"] == first["cid"]
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_gist_over_the_same_turns_does_not_retire_the_session_digest(tmp_path, backend):
+    from mnemosyne.consolidation import ConsolidationWorker, build_sleep_payload
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    engine = _engine(backend, tmp_path / backend)
+    try:
+        runtime = LearningRuntime(engine)
+        for text in SESSION_TURNS[:4]:
+            runtime.observe_turn(TENANT, USER, "s1", text, "Noted.")
+        cids = _user_turn_cids(engine, "s1")
+        for hour in range(2):
+            at = T0 + timedelta(hours=hour)
+            # The fast tier runs the summarizer pass over exactly the session's turns.
+            payload = build_sleep_payload(
+                tenant_id=TENANT, source_evidence_cids=cids, requested_tier="fast", enqueued_at=at,
+                not_after=at + timedelta(hours=6), item_limit=16, pass_limit=8, runtime_limit_seconds=15.0,
+            )
+            payload["user_id"] = USER
+            worker = ConsolidationWorker(
+                engine, gate_cases=[], consolidation_min_steps=0, clock=lambda at=at: at + timedelta(seconds=5)
+            )
+            worker.run_sleep_payload(payload)
+            [digest] = _digests(engine)
+            assert digest["metadata"]["summary"]["session_id"] == "s1"
+    finally:
+        engine.close()
