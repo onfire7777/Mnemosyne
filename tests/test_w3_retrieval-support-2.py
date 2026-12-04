@@ -101,3 +101,32 @@ def test_numerals_keep_different_values_missing(query: str, hit_text: str) -> No
     report = query_support(query, _hits(hit_text))
     assert not report["anchor_grounding"]["satisfied"]
     assert report["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text"),
+    [
+        ("What is my work email?", "My e-mail for work is jb@example.com."),
+        ("What is my work e-mail?", "My email for work is jb@example.com."),
+        ("When is hotel check-in?", "Hotel checkin is at 4pm on Friday."),
+        ("When is hotel checkin?", "Hotel check-in is at 4pm on Friday."),
+        ("Who is on-call this week?", "Sam is oncall this week."),
+        ("Who is oncall this week?", "Sam is on-call this week."),
+        ("What is the wifi password at the cabin?", "The Wi-Fi password at the cabin is on the fridge."),
+        ("Which database do we use?", "We use a data base called Postgres."),
+    ],
+)
+def test_compound_spellings_ground_each_other(query: str, hit_text: str) -> None:
+    assert query_support(query, _hits(hit_text))["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text"),
+    [
+        ("What is my work email?", "My mail for work is jb@example.com."),
+        ("Who is my therapist?", "He was the rapist."),
+        ("Who is on-call this week?", "Sam will call this week."),
+    ],
+)
+def test_compound_join_needs_exact_parts(query: str, hit_text: str) -> None:
+    assert query_support(query, _hits(hit_text))["score"] < QUERY_SUPPORT_THRESHOLD

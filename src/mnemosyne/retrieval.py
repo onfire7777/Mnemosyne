@@ -25215,6 +25215,14 @@ def _compute_query_support(
             if variants is None:
                 variants = variants_by_token[t] = _normalise_token_variants(t)
             out.extend(variants)
+        # Joined compounds ground either spelling: "e-mail"/"email", "data base"/"database".
+        for idx_t, t in enumerate(toks):
+            if "-" in t and all(part.isalpha() for part in t.split("-")):
+                out.extend(_normalise_token_variants(t.replace("-", "")))
+            elif (idx_t + 1 < len(toks) and t.isalpha() and toks[idx_t + 1].isalpha()
+                    and len(t) >= 3 and len(toks[idx_t + 1]) >= 3
+                    and t not in QUERY_SUPPORT_STOPWORDS and toks[idx_t + 1] not in QUERY_SUPPORT_STOPWORDS):
+                out.extend(_normalise_token_variants(t + toks[idx_t + 1]))
         # Identifier parts ("API_PORT", "retry.maxAttempts") also ground plain words.
         # Alphabetic parts only, so "3.14", "v1.2" or "10:30" never ground a number.
         for raw in re.findall(r"[A-Za-z0-9_./:]+", text):
@@ -30464,6 +30472,13 @@ def _compute_query_support(
         if _term_matches_cands(term, evidence_terms)
     ]
     missing_terms = [term for term in query_terms if term not in matched_terms]
+    for term in list(missing_terms):
+        if ("-" in term and all(part.isalpha() for part in term.split("-"))
+                and _term_matches_cands(term.replace("-", ""), evidence_terms)):
+            # "on-call" grounded by "oncall" also grounds its emitted parts ("call").
+            joined_parts = {term, *(normalise_query_term(p) for p in term.split("-"))}
+            matched_terms = [t for t in query_terms if t in matched_terms or t in joined_parts]
+            missing_terms = [t for t in query_terms if t not in matched_terms]
 
     _matched_act_set = {t.lower() for t in matched_terms}
     _or_satisfied_terms = {
@@ -47046,20 +47061,24 @@ def _compute_query_support(
             and t not in date_spec_norms_pre and not t.isdigit()
         }
         _se_content = _se_attrs - _LOW_WEIGHT_PREDICATES
+
+        def _se_has(term: str, toks: Sequence[str]) -> bool:
+            return _term_matches_cands(term, toks) or ("-" in term and _term_matches_cands(term.replace("-", ""), toks))
+
         for _se_i in range(len(words) - 1):
             _se_mod, _se_head = _se_terms[_se_i], _se_terms[_se_i + 1]
             if (_se_mod == _se_head or _se_mod not in _se_content or _se_head not in _se_content
                     or norm_query_apos[word_matches[_se_i].end():word_matches[_se_i + 1].start()].strip()):
                 continue
             _se_own = [j for j, toks in enumerate(_se_toks)
-                       if _term_matches_cands(_se_mod, toks) and _term_matches_cands(_se_head, toks)]
+                       if _se_has(_se_mod, toks) and _se_has(_se_head, toks)]
             _se_sibling = False
             for _se_t in _se_attrs - {_se_mod, _se_head} if _se_own else ():
-                if any(_term_matches_cands(_se_t, _se_toks[j]) for j in _se_own):
+                if any(_se_has(_se_t, _se_toks[j]) for j in _se_own):
                     continue
-                _se_sup = [j for j, toks in enumerate(_se_toks) if _term_matches_cands(_se_t, toks)]
+                _se_sup = [j for j, toks in enumerate(_se_toks) if _se_has(_se_t, toks)]
                 _se_sibling = bool(_se_sup) and all(
-                    _term_matches_cands(_se_head, _se_toks[j]) and not _term_matches_cands(_se_mod, _se_toks[j])
+                    _se_has(_se_head, _se_toks[j]) and not _se_has(_se_mod, _se_toks[j])
                     for j in _se_sup
                 )
                 if _se_sibling:
