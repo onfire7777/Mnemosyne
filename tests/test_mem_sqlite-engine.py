@@ -217,3 +217,25 @@ def test_sqlite_passage_search_clones_only_the_returned_hits(
         assert _sig(again) == _sig(first)
     finally:
         engine.close()
+
+
+def test_entity_context_skips_rows_that_name_no_entity_before_reading_evidence() -> None:
+    from mnemosyne.entity_context import build_entity_context
+
+    engine = LocalMemoryEngine()
+    cid = engine.append_evidence(_evidence("I like quiet mornings."))
+    source = engine.get_evidence(TENANT, engine.append_evidence(_evidence("Sounds good.")))
+    row = {
+        "id": "a1", "user_id": USER, "branch": "main", "status": "active", "predicate": "likes",
+        "subject": "user", "object": "quiet mornings", "source_evidence_cids": [cid],
+        "access_policy": {"tenant": TENANT}, "sensitivity": 0,
+        "calibration": {"epistemic_class": "direct_user", "entity_mentions": [],
+                        "source_spans": [{"cid": cid, "start": 0, "end": 6, "quote": "I like"}]},
+    }
+    reads = []
+    real = engine.get_evidence
+    engine.get_evidence = lambda *a, **kw: reads.append(a) or real(*a, **kw)
+    context = build_entity_context(
+        engine, source, {"assertions": [row], "evidence": []}, eligible=lambda _ev: True
+    )
+    assert reads == [] and context["entities"] == {} and context["focus"] == []
