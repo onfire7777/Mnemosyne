@@ -702,7 +702,10 @@ def _read_transcript(path, session):
                 turn.setdefault(
                     "assistant_text", _text(payload.get("last_agent_message"))
                 )
+                if turn.get("exchanges") and not turn["exchanges"][-1]["assistant_text"]:
+                    turn["exchanges"][-1]["assistant_text"] = redact(_text(payload.get("last_agent_message")))
                 turn["complete"] = True
+                turn["task_complete"] = True
                 turn["completed_at"] = row.get("timestamp") or payload.get("completed_at")
             if (
                 payload.get("type") != "item_completed"
@@ -712,8 +715,14 @@ def _read_transcript(path, session):
             item = payload.get("item", {})
             if item.get("type") == "UserMessage":
                 turn["prompt"] = redact(_text(item.get("content")))
+                # Mid-turn steering messages share the turn id; keep each one.
+                turn.setdefault("exchanges", []).append({"prompt": turn["prompt"], "assistant_text": ""})
             elif item.get("type") == "AgentMessage" and item.get("phase") in {"final", "final_answer"}:
                 turn["assistant_text"] = redact(_text(item.get("content")))
+                if turn.get("exchanges"):
+                    current = turn["exchanges"][-1]
+                    current["assistant_text"] = "\n\n".join(
+                        text for text in (current["assistant_text"], turn["assistant_text"]) if text)
                 turn["complete"] = True
                 turn["completed_at"] = row.get("timestamp")
             elif item.get("type") == "CommandExecution":
@@ -1302,6 +1311,8 @@ class CodexAdapter:
                 "observation_id": "codex:" + turn_id,
             }, session)
         observed[turn_id] = result.get("episode_id", result.get("id"))
+        if record.get("exchanges"):
+            state.setdefault("observed_exchange_index", {})[turn_id] = len(record["exchanges"]) - 1
         state["observed_turn"] = turn_id
         pending.pop(turn_id, None)
         state.get("pending_tool_events", {}).pop(turn_id, None)
@@ -1311,6 +1322,31 @@ class CodexAdapter:
         if state.get("turn_id") == turn_id:
             state["tool_events"] = []
         self._save(path, state)
+
+    def _observe_exchanges(self, facade, state, path, session, turns):
+        """Store the earlier messages of observed turns under their own observation ids."""
+        for turn in turns:
+            turn_id, exchanges = turn["turn_id"], turn.get("exchanges") or []
+            if turn_id not in state.get("observed_turns", {}) or len(exchanges) < 2:
+                continue
+            # Turns observed before exchange capture carried their last message.
+            main = state.get("observed_exchange_index", {}).get(turn_id, len(exchanges) - 1)
+            done = state.setdefault("observed_exchanges", {}).setdefault(turn_id, [])
+            for index, exchange in enumerate(exchanges):
+                if index == main or index in done or not exchange["prompt"]:
+                    continue
+                if not exchange["assistant_text"] and not turn.get("task_complete") and index == len(exchanges) - 1:
+                    continue  # its answer may still arrive
+                self._stage("observe_turn", session, turn_id)
+                # shortcut: transcript tool events stay on the main episode, split by span if needed.
+                self.invoke(facade, "observe_turn", {
+                    "session_id": session, "user_text": exchange["prompt"],
+                    "assistant_text": exchange["assistant_text"], "tool_events": [],
+                    "receipt_ids": [], "used_skills": [], "used_lessons": [],
+                    "observation_id": f"codex:{turn_id}#{index}",
+                }, session)
+                done.append(index)
+                self._save(path, state)
 
     @staticmethod
     def _can_gc_session(path: Path, state: dict, now_ts: float, max_age_seconds: float) -> bool:
@@ -1784,6 +1820,7 @@ class CodexAdapter:
                        and turn["turn_id"] not in state.get("skipped_legacy_turns", {})]
             for turn in waiting[:8]:
                 self._observe_completed(facade, state, path, session, turn)
+            self._observe_exchanges(facade, state, path, session, recovered)
             if event == "SessionEnd":
                 state["end_requested"] = True
             self._save(path, state)
