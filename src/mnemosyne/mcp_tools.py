@@ -1386,9 +1386,10 @@ class MemoryTools:
         )
         from mnemosyne.memory_formation import direct_user_clauses, restated_segment_id
         previous = self.engine.get_evidence(tenant_id, expected_cid, branch)
-        # Identical words from another person get that person's own source, never a reference to the first row.
+        # Identical words from another person get that person's own source, never a reference to the first row;
+        # a user restating another writer's words must not collapse into that writer's lower-trust row.
         if (actor == "user" and direct_user_clauses(content, include_directives=True)) or (
-            previous is not None and previous.user_id != user_id
+            previous is not None and (previous.user_id != user_id or (actor == "user" and previous.actor != actor))
         ):
             # Preserve a compatible legacy capture, but never deduplicate one
             # person's first-person statement into another person's source.

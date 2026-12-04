@@ -199,3 +199,21 @@ def test_capture_never_files_one_users_words_under_another_user(tmp_path, engine
         assert capture("bob", text)["idempotent"] and capture("alice", text)["idempotent"]
         tools.forget("t", alice["cid"], role="operator", source_trust_tier=0)
         assert engine.get_evidence("t", bob["cid"]) is not None
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+def test_user_restating_an_assistant_note_gets_a_user_tier_source(tmp_path, engine_kind):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine() if engine_kind == "local" else SqliteEngine(tmp_path / "s")
+    with closing(engine):
+        tools = MemoryTools(engine)
+        text = "The fictional bakery on Elm Street opens at 7am."
+        inferred = tools.capture("t", "u", "assistant", "chat", text, trust_tier=2)
+        stated = tools.capture("t", "u", "user", "chat", text, trust_tier=1)
+        assert stated["created"] and stated["cid"] != inferred["cid"]
+        row = engine.get_evidence("t", stated["cid"])
+        assert (row.actor, row.trust_tier) == ("user", 1)
+        assert tools.capture("t", "u", "user", "chat", text, trust_tier=1)["cid"] == stated["cid"]
+        again = tools.capture("t", "u", "assistant", "chat", text, trust_tier=2)
+        assert again["idempotent"] and again["cid"] == inferred["cid"]
