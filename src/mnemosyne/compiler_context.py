@@ -1231,6 +1231,8 @@ def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: st
     actor = str(meta.get("actor") or row.get("actor") or "").strip().lower()
     if actor == "user":
         return "USER"
+    if str(meta.get("source_type") or row.get("source_type") or "") == "ratified-proposal":
+        return "ASSISTANT PROPOSAL, USER ACCEPTED"
     if actor == "assistant":
         return "ASSISTANT"
     if actor in {"tool", "external", "system"}:

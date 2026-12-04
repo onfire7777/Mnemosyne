@@ -191,6 +191,7 @@ required_tables = [
 
 [learning.defaults]
 learning_enabled = true
+learning_ratified_proposals = false
 learning_distill_mode = "deterministic"
 learning_trace_lambda = 0.7
 learning_trace_tau_minutes = 30

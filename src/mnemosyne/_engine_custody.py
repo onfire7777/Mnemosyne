@@ -116,7 +116,9 @@ def derived_evidence_forget_plan(
             if not affected.intersection(sources):
                 continue
             surviving_sources = sources - affected
-            if surviving_sources and not legal_blind:
+            # A ratified proposal quotes one source and is vouched for by the other: losing either erases it.
+            joint = (source_types or {}).get(candidate_cid) == "ratified-proposal"
+            if surviving_sources and not legal_blind and not joint:
                 retained[candidate_cid] = trim_metadata_source_cids(
                     metadata,
                     affected,
