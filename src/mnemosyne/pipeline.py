@@ -816,20 +816,29 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
     best_score = -1.0
     target_tokens = max(80, max_tokens - 20)
 
-    for i in range(len(paragraphs)):
-        window_text = ""
-        current_score = 0.0
-        j = i
-        while j < len(paragraphs):
-            cand_p = paragraphs[j]
-            cand_tokens = tokenize(cand_p)
-            overlap = sum(1 for t in cand_tokens if t in q_terms)
-            test_text = (window_text + "\n\n" + cand_p).strip() if window_text else cand_p
-            if approx_tokens(test_text) > target_tokens and window_text:
-                break
-            window_text = test_text
-            current_score += overlap
-            j += 1
+    # Sliding window over prefix sums (linear: the cap can be budget // 4, so windows are long).
+    # Same lengths as the incremental `(window + "\n\n" + p).strip()` build: a window of 2+
+    # paragraphs loses the first one's leading and every later one's trailing whitespace.
+    n_par = len(paragraphs)
+    len_sum, trail_sum, overlap_sum = [0], [0], [0]
+    for p in paragraphs:
+        len_sum.append(len_sum[-1] + len(p))
+        trail_sum.append(trail_sum[-1] + len(p) - len(p.rstrip()))
+        overlap_sum.append(overlap_sum[-1] + sum(1 for t in tokenize(p) if t in q_terms))
+
+    def _fits(i: int, e: int) -> bool:  # paragraphs[i:e], e - i >= 2
+        chars = len_sum[e] - len_sum[i] + 2 * (e - i - 1)
+        chars -= len(paragraphs[i]) - len(paragraphs[i].lstrip()) + trail_sum[e] - trail_sum[i + 1]
+        return math.ceil(chars / 4) <= target_tokens
+
+    end = 0
+    for i in range(n_par):
+        end = max(end, i + 1)
+        while end > i + 1 and not _fits(i, end):
+            end -= 1
+        while end < n_par and _fits(i, end + 1):
+            end += 1
+        current_score = overlap_sum[end] - overlap_sum[i]
         if current_score > best_score:
             best_score = current_score
             best_start = i
@@ -853,14 +862,16 @@ def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
         target_words = max(40, int((max_tokens - 30) * 0.75))
         trimmed_text = " ".join(words[:target_words]) + "\n\n[... truncated for budget ...]"
 
-    # Where the window sits in the full text (get/explain still return all of it); a span
-    # is None when a re-joined piece no longer occurs verbatim.
-    first, last = trimmed_parts[0], trimmed_parts[-1]
-    char_start = hit.text.find(first)
-    char_end = hit.text.find(last, max(char_start, 0)) if char_start >= 0 else -1
+    # Where the window sits in the full text (get/explain still return all of it). Pieces split
+    # only at whitespace, so the window's words are the same-numbered words of the text: this
+    # stays exact for repeated paragraphs and re-joined word chunks.
+    word_spans = [m.span() for m in re.finditer(r"\S+", hit.text)]
+    first_word = sum(len(p.split()) for p in paragraphs[:best_start])
+    last_word = first_word + sum(len(p.split()) for p in trimmed_parts) - 1
+    in_range = 0 <= first_word <= last_word < len(word_spans)
     text_window = {
-        "char_start": char_start if char_start >= 0 else None,
-        "char_end": char_end + len(last) if char_end >= 0 else None,
+        "char_start": word_spans[first_word][0] if in_range else None,
+        "char_end": word_spans[last_word][1] if in_range else None,
         "trimmed": True,
     }
     return replace(hit, text=trimmed_text, metadata={**hit.metadata, "text_window": text_window})
