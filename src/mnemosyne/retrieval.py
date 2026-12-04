@@ -323,13 +323,11 @@ QUERY_SUPPORT_STOPWORDS = {
     "been",
     "being",
     "by",
-    "capital",
     "did",
     "do",
     "does",
     "drink",
     "during",
-    "fast",
     "for",
     "from",
     "happened",
@@ -341,11 +339,8 @@ QUERY_SUPPORT_STOPWORDS = {
     "it",
     "its",
     "kind",
-    "language",
-    "level",
     "manually",
     "me",
-    "memory",
     "my",
     "now",
     "of",
@@ -353,15 +348,9 @@ QUERY_SUPPORT_STOPWORDS = {
     "or",
     "our",
     "over",
-    "own",
-    "owned",
-    "owns",
     "please",
-    "procedure",
-    "produce",
     "relation",
     "should",
-    "style",
     "tell",
     "that",
     "the",
@@ -372,7 +361,6 @@ QUERY_SUPPORT_STOPWORDS = {
     "through",
     "till",
     "to",
-    "travel",
     "type",
     "until",
     "use",
@@ -424,8 +412,6 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
     "even",
     "everyth",
     "everything",
-    "film",
-    "films",
     "find",
     "first",
     "four",
@@ -450,9 +436,6 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
     "mention",
     "month",
     "months",
-    "movi",
-    "movie",
-    "movies",
     "much",
     "name",
     "number",
@@ -474,9 +457,6 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
     "show",
     "since",
     "six",
-    "song",
-    "songs",
-    "spent",
     "than",
     "there",
     "three",
@@ -497,19 +477,6 @@ QUERY_SUPPORT_QUESTION_STOPWORDS = {
 
 QUERY_SUPPORT_STOPWORDS = (
     set(QUERY_SUPPORT_STOPWORDS) | QUERY_SUPPORT_QUESTION_STOPWORDS
-)
-
-# Content words on the lists above. Query-support scoring counts them as terms,
-# so evidence about a different thing cannot fully support the question.
-# shortcut: only the support term loop un-stops them; the other readers of the
-# list are unchanged. Delete the entries outright once the full suite covers it.
-# "drink" keeps its own factual-verb rule and "user" stays deictic for the owner.
-_QUERY_SUPPORT_CONTENT_STOPWORDS = frozenset(
-    {
-        "capital", "fast", "film", "films", "movie", "movies", "movi", "song", "songs",
-        "language", "travel", "level", "style", "procedure", "memory",
-        "own", "owned", "owns", "spent", "produce",
-    }
 )
 
 _SCHEMA_NAME_RE = r"([A-Z][A-Za-z0-9_-]*)"
@@ -30314,7 +30281,7 @@ def _compute_query_support(
             for t in _slot_rest
             if len(t) > 2
             and t not in _slot_norms
-            and (t not in QUERY_SUPPORT_STOPWORDS or t in _QUERY_SUPPORT_CONTENT_STOPWORDS)
+            and t not in QUERY_SUPPORT_STOPWORDS
         } or {
             # A slot-only question ("What editor do I use?") is tied to its verb.
             t
@@ -30357,7 +30324,6 @@ def _compute_query_support(
             len(term) <= 2
             or (
                 term in QUERY_SUPPORT_STOPWORDS
-                and term not in _QUERY_SUPPORT_CONTENT_STOPWORDS
                 and not (term in {"tell", "told"} and _has_factual_tell)
                 and not (term == "drink" and _has_factual_drink)
                 and not (term == "find" and _has_factual_find)
