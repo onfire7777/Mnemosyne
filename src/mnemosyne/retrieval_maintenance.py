@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 from mnemosyne.access_policy import (
     VECTOR_PARTITION_PUBLIC, may_embed_item, may_read_item, vector_partition_for_item,
 )
-from mnemosyne.models import Assertion, parse_dt
+from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, parse_dt
 from mnemosyne.retrieval import (
     HashingEmbeddingProvider, evidence_current_for_context, projection_sources_readable,
 )
@@ -358,7 +358,7 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         source = engine.get_evidence(tenant_id, cid, branch)
         if source is None or source.user_id != user_id or source.embedding or source.modality != "text" or not source.content:
             continue
-        if source.source_type == "learning_tool_result" or source.metadata.get("quarantine_reason"):
+        if source.source_type in OPERATIONAL_SOURCE_TYPES or source.metadata.get("quarantine_reason"):
             continue
         if not evidence_current_for_context(source, filt) or not may_embed_item(
             sensitivity=source.sensitivity, access_policy=source.access_policy, erased=source.erased,

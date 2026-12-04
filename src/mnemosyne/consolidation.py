@@ -34,7 +34,7 @@ from mnemosyne.gate import (
 )
 from mnemosyne.learning import Lesson, Procedure
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, apply_rehearsal_schedule, demotion_decision
-from mnemosyne.models import Assertion, Contradiction, Evidence, Hit, Relation, parse_dt, utc_now
+from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, Contradiction, Evidence, Hit, Relation, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy, validate_cadence_tier
 from mnemosyne.privacy import detect_pii_tags, redact_pii_text
 from mnemosyne.retrieval import HashingEmbeddingProvider, derived_source_cids, is_retired_summary_metadata
@@ -2578,7 +2578,7 @@ class ConsolidationWorker:
         def _is_eligible_obs_evidence(ev: Evidence | None) -> bool:
             if ev is None or not ev.cid or ev.erased or ev.retired_at is not None:
                 return False
-            if self._is_derived_evidence_record(ev) or ev.source_type == "learning_tool_result":
+            if self._is_derived_evidence_record(ev) or ev.source_type in OPERATIONAL_SOURCE_TYPES:
                 return False
             if ev.actor == "assistant" or int(ev.trust_tier) > 3:
                 return False
@@ -3745,7 +3745,7 @@ class ConsolidationWorker:
                         continue
                     if int(getattr(ev, "trust_tier", 0)) > 3 or str(getattr(ev, "actor", "") or "") == "assistant":
                         continue
-                    if self._is_derived_evidence_record(ev) or getattr(ev, "source_type", "") == "learning_tool_result":
+                    if self._is_derived_evidence_record(ev) or getattr(ev, "source_type", "") in OPERATIONAL_SOURCE_TYPES:
                         continue
                     ev_meta = ev.metadata if isinstance(getattr(ev, "metadata", None), Mapping) else {}
                     if ev_meta.get("quarantine_reason"):

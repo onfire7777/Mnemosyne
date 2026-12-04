@@ -55,7 +55,7 @@ from mnemosyne.calibration import (
     should_abstain,
 )
 from mnemosyne.cid_lists import shared_or_copy
-from mnemosyne.models import Hit, RetrievalResult, is_passage, parse_dt, utc_now
+from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Hit, RetrievalResult, is_passage, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
 from mnemosyne.retrieval import (
@@ -1605,7 +1605,7 @@ def _relevant_memory_hits(hits: list[Hit], include_operational: bool) -> list[Hi
     if include_operational:
         return hits
     return [hit for hit in hits if not (
-        hit.kind == "evidence" and hit.metadata.get("source_type") == "learning_tool_result"
+        hit.kind == "evidence" and hit.metadata.get("source_type") in OPERATIONAL_SOURCE_TYPES
     )]
 
 

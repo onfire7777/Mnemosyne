@@ -27,7 +27,7 @@ from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.access_policy import may_read_item, merge_access_policies, vector_partition_for_item
 from mnemosyne.answering import AnswerReadContext
 from mnemosyne.knowledge_pages import KnowledgePage, KnowledgePageConflict, scrub_automatic_pages
-from mnemosyne.models import parse_dt, utc_now
+from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, parse_dt, utc_now
 from mnemosyne.retrieval import HashingEmbeddingProvider, projection_sources_readable
 from mnemosyne.security import SecurityPolicy
 
@@ -721,7 +721,7 @@ class KnowledgeMaintenanceWorker:
                         if found:
                             self._discovering[row["id"]] = {_digest(key): "" for key in found}
                     elif (self._collection == "evidence" and row.get("actor") == "user"
-                          and row.get("source_type") != "learning_tool_result"
+                          and row.get("source_type") not in OPERATIONAL_SOURCE_TYPES
                           and int(row.get("trust_tier", 5)) <= 1 and not row.get("erased")
                           and "?" in str(row.get("content", "")) and projection_sources_readable(
                               self.engine, [row["cid"]], tenant_id=self.context.tenant_id,

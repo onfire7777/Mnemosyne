@@ -130,6 +130,8 @@ from mnemosyne.models import (
     Hit,
     Justification,
     MergeReport,
+    OPERATIONAL_SOURCE_TYPES,
+    OPERATIONAL_SOURCE_TYPES_SQL,
     Preference,
     Relation,
     dt_to_json,
@@ -3039,7 +3041,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     embedding = None
                 temporal_anchor_text: str | None = None
                 if (
-                    ev.source_type != "learning_tool_result"
+                    ev.source_type not in OPERATIONAL_SOURCE_TYPES
                     and not ev.erased
                     and ev.content
                 ):
@@ -4296,13 +4298,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
                 cur.execute(
-                    """
+                    f"""
                     SELECT cid, metadata->>'_external_user_id' AS user_id, content,
                            source_type, sensitivity, access_policy, metadata
                     FROM evidence
                     WHERE tenant_id = %s AND branch = %s AND erased = false
                       AND retired_at IS NULL AND embedding IS NULL
-                      AND source_type <> 'learning_tool_result'
+                      AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
                     ORDER BY cid ASC
                     LIMIT %s
                     """,

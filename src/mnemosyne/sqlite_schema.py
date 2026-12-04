@@ -49,6 +49,8 @@ import sys
 import time
 from typing import Any
 
+from mnemosyne.models import OPERATIONAL_SOURCE_TYPES_SQL
+
 SCHEMA_VERSION = 1
 
 # Applied on every connect (spec §4.2): durable WAL writes, enforced FKs, and
@@ -563,9 +565,9 @@ ENSURE_STATEMENTS: list[str] = [
     # external trigger pattern). Operational learning_tool_result rows are skipped
     # so raw tool stdout never bloats the lexical index; include_operational reads
     # scan evidence directly.
-    """
+    f"""
     CREATE TRIGGER IF NOT EXISTS evidence_fts_ai AFTER INSERT ON evidence
-    WHEN new.source_type != 'learning_tool_result' AND new.erased = 0
+    WHEN new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND new.erased = 0
     BEGIN
         INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
         VALUES (
@@ -581,14 +583,14 @@ ENSURE_STATEMENTS: list[str] = [
         );
     END
     """,
-    """
+    f"""
     CREATE TRIGGER IF NOT EXISTS evidence_fts_ad AFTER DELETE ON evidence
-    WHEN old.source_type != 'learning_tool_result'
+    WHEN old.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
     BEGIN
         DELETE FROM evidence_fts WHERE rowid = old.rowid;
     END
     """,
-    """
+    f"""
     CREATE TRIGGER IF NOT EXISTS evidence_fts_au
     AFTER UPDATE OF cid, tenant_id, branch, content, source_type, erased, temporal_anchors ON evidence
     BEGIN
@@ -604,7 +606,7 @@ ENSURE_STATEMENTS: list[str] = [
                     THEN new.content || char(10) || new.temporal_anchors
                 ELSE new.content
             END
-        WHERE new.source_type != 'learning_tool_result' AND new.erased = 0;
+        WHERE new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND new.erased = 0;
     END
     """,
 ]
