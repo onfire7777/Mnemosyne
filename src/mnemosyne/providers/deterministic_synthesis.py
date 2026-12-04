@@ -10,7 +10,8 @@ from functools import reduce
 from operator import add, mul, sub
 
 _ARITHMETIC = {"add", "subtract", "multiply", "divide"}
-_OPERATIONS = _ARITHMETIC | {"compose_date"}
+_OPERATIONS = _ARITHMETIC | {"compose_date", "count", "date_diff"}
+_ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.([0-9]+))?")
 _YEAR = re.compile(r"[0-9]{4}")
 _MONTH = re.compile(r"[0-9]{2}")
@@ -146,6 +147,16 @@ def _compose_date(spans: list[dict[str, str]]) -> str:
         raise _fail() from None
 
 
+def _date_diff(spans: list[dict[str, str]]) -> str:
+    if len(spans) != 2 or any(_ISO_DAY.fullmatch(span["quote"]) is None for span in spans):
+        raise _fail()
+    try:
+        first, second = (date.fromisoformat(span["quote"]) for span in spans)
+    except ValueError:
+        raise _fail() from None
+    return str(abs((second - first).days))
+
+
 class DeterministicSynthesizer:
     """Resolve allowlisted operations without models, I/O, or code execution."""
 
@@ -156,10 +167,17 @@ class DeterministicSynthesizer:
         if not isinstance(operation, str) or operation not in _OPERATIONS:
             raise _fail()
         spans = _validate_spans(payload["spans"])
+        if operation in _ARITHMETIC:
+            answer = _arithmetic(operation, spans)
+        elif operation == "count":
+            # Spans are already distinct (cid, quote) pairs: one per counted instance.
+            answer = str(len(spans))
+        elif operation == "date_diff":
+            answer = _date_diff(spans)
+        else:
+            answer = _compose_date(spans)
         return {
-            "answer": _arithmetic(operation, spans)
-            if operation in _ARITHMETIC
-            else _compose_date(spans),
+            "answer": answer,
             "operation": operation,
             "provenance": spans,
             "unresolved": False,

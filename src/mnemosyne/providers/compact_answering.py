@@ -667,13 +667,14 @@ class CompactAnsweringProvider:
         evidence: list[dict[str, str]] = []
         contents: dict[str, str] = {}
         for row in raw_evidence:
-            fields = _require_keys(
+            # The compact wire carries cid/content only; reader-row metadata stays here.
+            fields = _optional_keys(
                 row,
-                frozenset({"cid", "content"}),
+                frozenset({"cid", "content", "date", "superseded"}),
                 label="grounded reader evidence row",
             )
-            cid = _string(fields["cid"], label="grounded evidence cid")
-            content = _string(fields["content"], label="grounded evidence content")
+            cid = _string(fields.get("cid"), label="grounded evidence cid")
+            content = _string(fields.get("content"), label="grounded evidence content")
             if cid in contents:
                 raise CompactProtocolError("grounded reader evidence contains duplicate cid")
             contents[cid] = content

@@ -9,7 +9,7 @@ import re
 import unicodedata
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from mnemosyne.algorithms import cosine
@@ -932,6 +932,7 @@ class GroundedAnswerOrchestrator:
                             ),
                             {row.cid: row.content for row in h_evidence},
                             partial=True,
+                            dates=_record_days(h_evidence),
                         )
                     except Exception:
                         h_claims = ()
@@ -988,13 +989,7 @@ class GroundedAnswerOrchestrator:
         if reader is not None:
             try:
                 proposal = reader.read(
-                    {
-                        "question": request.question,
-                        "evidence": [
-                            {"cid": row.cid, "content": row.content}
-                            for row in assembled.evidence
-                        ],
-                    }
+                    {"question": request.question, "evidence": _reader_rows(assembled.evidence)}
                 )
             except Exception:
                 return self._abstain("reader_error")
@@ -1021,7 +1016,9 @@ class GroundedAnswerOrchestrator:
             return self._abstain("replay_drift")
         try:
             replayed_map = {row.cid: row.content for row in replayed.evidence}
-            claims = self._claims(proposal, replayed_map, partial=True) if proposal is not None else ()
+            claims = self._claims(
+                proposal, replayed_map, partial=True, dates=_record_days(replayed.evidence)
+            ) if proposal is not None else ()
             dropped = len(proposal["claims"]) - len(claims) if claims else 0
             if not claims and use_adaptive_intent and adaptive_synthesis:
                 synth_fallback = adaptive_synthesize(
@@ -1570,9 +1567,14 @@ class GroundedAnswerOrchestrator:
 
     @staticmethod
     def _claims(
-        value: object, evidence: dict[str, str], *, partial: bool = False
+        value: object, evidence: dict[str, str], *, partial: bool = False,
+        dates: Mapping[str, date] | None = None,
     ) -> tuple[AnswerClaim, ...]:
-        """Validate reader claims; partial=True drops ungrounded claims instead of all."""
+        """Validate reader claims; partial=True drops ungrounded claims instead of all.
+
+        dates (each CID's recorded day) enables the record-date operations; without
+        it they fail closed.
+        """
         if not evidence or any(
             not isinstance(cid, str)
             or not cid
@@ -1650,7 +1652,11 @@ class GroundedAnswerOrchestrator:
                             ).hexdigest(),
                         )
                     )
-                if synthesis is not None:
+                if synthesis is not None and isinstance(synthesis["operation"], str) and (
+                    synthesis["operation"] in _RECORD_DATE_OPERATIONS
+                ):
+                    rendered = _record_date_answer(synthesis["operation"], spans, dates)
+                elif synthesis is not None:
                     try:
                         result = DeterministicSynthesizer().synthesize(synthesis)
                     except Exception as exc:
@@ -1858,6 +1864,51 @@ def _fingerprint(rows: Mapping[str, Mapping[str, Any]]) -> str:
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
+
+
+def _record_days(evidence: Sequence[AnswerEvidence]) -> dict[str, date]:
+    """Each row's recorded day (valid_from, else created_at), as UTC."""
+    from mnemosyne.compiler_context import _coerce_utc_datetime
+
+    days = {}
+    for row in evidence:
+        when = _coerce_utc_datetime(row.valid_from or row.created_at)
+        if when is not None:
+            days[row.cid] = when.date()
+    return days
+
+
+def _reader_rows(evidence: Sequence[AnswerEvidence]) -> list[dict[str, object]]:
+    """Reader payload rows, oldest first: date and superseded are metadata, never quotable."""
+    days = _record_days(evidence)
+    # Stable sort: rows of one day keep the assembly's episode order.
+    ordered = sorted(evidence, key=lambda row: (row.cid not in days, days.get(row.cid, date.min)))
+    return [
+        {
+            "cid": row.cid,
+            "content": row.content,
+            "date": days[row.cid].isoformat() if row.cid in days else None,
+            "superseded": bool(row.superseded_by),
+        }
+        for row in ordered
+    ]
+
+
+_RECORD_DATE_OPERATIONS = frozenset({"recorded_date", "days_between_records"})
+
+
+def _record_date_answer(
+    operation: str, spans: Sequence[AnswerSpan], dates: Mapping[str, date] | None
+) -> str:
+    """Compute over the quoted rows' recorded days: one row's date, or days between two rows."""
+    cids = list(dict.fromkeys(span.cid for span in spans))
+    if dates is None or len(cids) != len(spans) or any(cid not in dates for cid in cids):
+        raise ValueError("record dates are unavailable for this claim")
+    if operation == "recorded_date" and len(cids) == 1:
+        return dates[cids[0]].isoformat()
+    if operation == "days_between_records" and len(cids) == 2:
+        return str(abs((dates[cids[1]] - dates[cids[0]]).days))
+    raise ValueError("record-date operation has the wrong number of rows")
 
 
 def _episode_key(row: Mapping[str, Any], cid: str) -> tuple[str, str, int, str]:
@@ -2912,9 +2963,7 @@ def resolve_hierarchical_evidence(
         "observations": matched_observations,
         "knowledge_pages": matched_pages,
         "evidence_cids": [row.cid for row in answer_evidence],
-        "evidence_rows": [
-            {"cid": row.cid, "content": row.content} for row in answer_evidence
-        ],
+        "evidence_rows": _reader_rows(answer_evidence),
         "answer_evidence": answer_evidence,
         "evidence_fingerprint": fingerprint,
         "claims": claims,
@@ -3973,13 +4022,7 @@ class AgenticReflectController:
             if proposal is None and self.reader is not None:
                 try:
                     proposal = self.reader.read(
-                        {
-                            "question": request.question,
-                            "evidence": [
-                                {"cid": row.cid, "content": row.content}
-                                for row in evidence_tuple
-                            ],
-                        }
+                        {"question": request.question, "evidence": _reader_rows(evidence_tuple)}
                     )
                 except Exception:
                     return self._fail_closed(
@@ -3992,7 +4035,7 @@ class AgenticReflectController:
             if proposal is not None:
                 try:
                     candidate_claims = GroundedAnswerOrchestrator._claims(
-                        proposal, evidence_map, partial=True
+                        proposal, evidence_map, partial=True, dates=_record_days(evidence_tuple)
                     )
                 except Exception:
                     return self._fail_closed(

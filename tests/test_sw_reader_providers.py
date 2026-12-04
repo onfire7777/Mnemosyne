@@ -166,3 +166,134 @@ def test_role_llm_extractor_sees_whole_dated_rows_and_cites_its_source_row(monke
         {"subject": "Bo", "predicate": "likes", "object": "tea"}]})
     [single] = role_llm.candidate_extractor({"evidence": evidence[1:]})["candidates"]
     assert "source_evidence_cids" not in single  # the engine attributes a one-row batch itself
+
+
+@pytest.mark.parametrize(
+    ("operation", "quotes", "answer"),
+    [("count", ["a", "b", "c"], "3"), ("date_diff", ["2026-03-01", "2026-02-20"], "9")],
+)
+def test_synthesizer_counts_spans_and_diffs_iso_days(operation: str, quotes: list[str], answer: str) -> None:
+    from mnemosyne.providers.deterministic_synthesis import DeterministicSynthesizer
+
+    spans = [{"cid": f"c{index}", "quote": quote} for index, quote in enumerate(quotes)]
+    assert DeterministicSynthesizer().synthesize({"operation": operation, "spans": spans})["answer"] == answer
+
+
+@pytest.mark.parametrize(
+    "quotes", [["2026-03-01"], ["2026-03-01", "2026-03-02", "2026-03-03"], ["2026-3-01", "2026-03-02"], ["2026-02-30", "2026-03-01"]]
+)
+def test_date_diff_needs_exactly_two_strict_iso_days(quotes: list[str]) -> None:
+    from mnemosyne.providers.deterministic_synthesis import DeterministicSynthesisError, DeterministicSynthesizer
+
+    spans = [{"cid": f"c{index}", "quote": quote} for index, quote in enumerate(quotes)]
+    with pytest.raises(DeterministicSynthesisError):
+        DeterministicSynthesizer().synthesize({"operation": "date_diff", "spans": spans})
+
+
+def _dated_store(rows: list[tuple[str, int, str]], *, project: bool = False):
+    from datetime import UTC, datetime
+    from hashlib import sha256
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    cids = []
+    for text, day, session in rows:
+        cid = engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text,
+            created_at=datetime(2026, 3, day, 9, tzinfo=UTC), trust_tier=1, session_id=session,
+            document_segment_id=sha256(text.encode()).hexdigest(),
+            access_policy={"tenant": "t", "allow_principals": ["u"]},
+        ))
+        if project:
+            project_direct_user_memory(engine, "t", cid)
+        cids.append(cid)
+    return engine, cids
+
+
+def _answer(engine, question: str, reader):
+    from mnemosyne.answering import AnswerReadContext
+    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
+
+    return GroundedAnswerOrchestrator(engine, ExtractiveQueryDecomposer()).answer(
+        AnswerRequest(question, AnswerReadContext(tenant_id="t", user_id="u")), reader
+    )
+
+
+class ScriptedReader:
+    def __init__(self, claim) -> None:
+        self.claim = claim
+        self.payloads: list[dict[str, object]] = []
+
+    def read(self, payload):
+        self.payloads.append(payload)
+        return {"claims": [self.claim(payload["evidence"])], "unresolved": False}
+
+
+@pytest.mark.parametrize("sessions", [("a", "z"), ("z", "a")])
+def test_reader_rows_are_dated_flag_supersession_and_run_oldest_first(sessions: tuple[str, str]) -> None:
+    engine, (old, new) = _dated_store(
+        [("I live in Paris.", 1, sessions[0]), ("I moved to Berlin.", 9, sessions[1])], project=True
+    )
+    reader = ScriptedReader(lambda rows: {"spans": [{"cid": rows[-1]["cid"], "quote": "Berlin"}]})
+    result = _answer(engine, "Where do I live?", reader)
+    rows = reader.payloads[0]["evidence"]
+    assert all(set(row) == {"cid", "content", "date", "superseded"} for row in rows)
+    assert [(row["cid"], row["date"], row["superseded"]) for row in rows] == [
+        (old, "2026-03-01", True), (new, "2026-03-09", False)
+    ]
+    assert result.answer == "Berlin"
+
+
+def test_record_date_operations_answer_when_and_how_long_between_rows() -> None:
+    engine, (flight, dentist) = _dated_store(
+        [("I flew to Lisbon today.", 20, "s2"), ("I had my dentist appointment today.", 2, "s1")]
+    )
+
+    def between(rows):
+        spans = [{"cid": row["cid"], "quote": "today"} for row in rows if row["cid"] in (dentist, flight)]
+        return {"synthesis": {"operation": "days_between_records", "spans": spans}}
+
+    result = _answer(engine, "How many days between my dentist appointment and my Lisbon flight?", ScriptedReader(between))
+    assert result.answer == "18" and result.claims[0].synthesis_operation == "days_between_records"
+    result = _answer(engine, "When did I fly to Lisbon?", ScriptedReader(
+        lambda rows: {"synthesis": {"operation": "recorded_date", "spans": [{"cid": flight, "quote": "Lisbon"}]}}
+    ))
+    assert result.answer == "2026-03-20"
+    # Without recorded days (e.g. persisted mental-model answers) the operations fail closed.
+    with pytest.raises(ValueError):
+        GroundedAnswerOrchestrator._claims(
+            {"claims": [{"synthesis": {"operation": "recorded_date", "spans": [{"cid": "a", "quote": "x"}]}}],
+             "unresolved": False},
+            {"a": "x"},
+        )
+
+
+def test_role_llm_maps_flat_reader_claims_and_compact_reader_accepts_dated_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_compact_answering_provider import _FixtureTransport, _provider
+    from tests.test_phase3_provider_profiles import _load_role_llm
+
+    role_llm = _load_role_llm()
+    monkeypatch.setattr(role_llm, "_model_content_digest", lambda: "a" * 64)
+    evidence = [
+        {"cid": "c1", "content": "I went to the aquarium.", "date": "2026-03-01", "superseded": False},
+        {"cid": "c2", "content": "Aquarium again today.", "date": "2026-03-04", "superseded": False},
+    ]
+    monkeypatch.setattr(role_llm, "_chat_once", lambda *_a, **_k: {"claims": [
+        {"operation": "count", "spans": [{"cid": "c1", "quote": "aquarium"}, {"cid": "c2", "quote": "Aquarium"}]},
+        {"operation": "quote", "spans": [{"cid": "c2", "quote": "today"}]},
+    ]})
+    claims = role_llm.grounded_reader({"question": "How many?", "evidence": evidence})["claims"]
+    assert claims == [
+        {"synthesis": {"operation": "count", "spans": [{"cid": "c1", "quote": "aquarium"}, {"cid": "c2", "quote": "Aquarium"}]}},
+        {"spans": [{"cid": "c2", "quote": "today"}]},
+    ]
+    monkeypatch.setattr(role_llm, "_chat_once", lambda *_a, **_k: {"claims": [{"operation": "guess", "spans": [{"cid": "c1", "quote": "I"}]}]})
+    with pytest.raises(ValueError, match="schema"):
+        role_llm.grounded_reader({"question": "q", "evidence": evidence})
+
+    transport = _FixtureTransport()
+    _provider(transport).read({"question": "What?", "evidence": [{"cid": "e1", "content": "Paris is sunny.", "date": None, "superseded": False}]})
+    assert transport.requests[-1]["payload"]["evidence"] == [{"cid": "e1", "content": "Paris is sunny."}]

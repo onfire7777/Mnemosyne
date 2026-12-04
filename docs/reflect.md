@@ -157,11 +157,25 @@ replays every hop itself. Retrieval does not record access reinforcement,
 and generated answers are never written to the memory ledger. Existing provider
 caches and service housekeeping retain their normal behavior.
 
-The built-in command reader selects exact quotations. The orchestrator also
-accepts provider proposals for deterministic `add`, `subtract`, `multiply`,
-`divide`, and `compose_date` operations over authorized quoted values. Unsupported
-operations, unknown CIDs, fabricated text, ambiguous synthesis quotes, or
-invalid spans fail closed.
+Each evidence row the reader receives has `cid`, `content`, `date` (the ISO day
+the record was made: its `valid_from`, else `created_at`, else null) and
+`superseded` (true when retrieval named an authorized newer record that replaced
+it), ordered oldest first. `date` and `superseded` are metadata and are never
+quotable; readers injected through `grounded_provider_factory` receive the same
+four keys, and the compact reader still sends only `cid` and `content` on its wire.
+
+The built-in command reader returns flat claims of an `operation` and its
+`spans`: `quote` selects exact quotations, and the other operations are computed
+deterministically over the quoted values: `add`, `subtract`, `multiply`,
+`divide`, `compose_date`, `count` (the number of distinct quoted instances),
+`date_diff` (days between two quoted `YYYY-MM-DD` dates), and the record-date
+operations `recorded_date` (the cited record's day) and `days_between_records`
+(days between two cited records' days), which read the records' own dates rather
+than quoted text. Persisted mental-model answers cannot use the record-date
+operations. Unsupported operations, unknown CIDs, fabricated text, ambiguous
+synthesis quotes, or invalid spans fail closed. This reader protocol
+(`phase12-candidate-v21`) changes the reader's prompt and serializer digests, so
+an installed command runtime must be reinstalled from a matching commit.
 
 This is a grounded reflection surface, not full Hindsight feature parity.
 Freeform advisory synthesis, personality-driven reasoning and automatic reflection

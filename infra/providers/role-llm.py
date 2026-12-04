@@ -41,6 +41,7 @@ from mnemosyne.providers.grounded_protocol import (
     DECODING_OPTIONS,
     GENERATION_SPEC,
     PROMPT_BUNDLES,
+    READER_OPERATIONS,
     REQUEST_ENVELOPE,
     render_prompt,
     role_digests,
@@ -273,7 +274,14 @@ def grounded_reader(request: dict) -> dict:
         },
         "required": ["cid", "quote"], "additionalProperties": False,
     }
-    claim = {"type": "object", "properties": {"spans": {"type": "array", "items": span, "minItems": 1, "maxItems": 3}}, "required": ["spans"], "additionalProperties": False}
+    claim = {
+        "type": "object",
+        "properties": {
+            "operation": {"type": "string", "enum": list(READER_OPERATIONS)},
+            "spans": {"type": "array", "items": span, "minItems": 1, "maxItems": 16},
+        },
+        "required": ["operation", "spans"], "additionalProperties": False,
+    }
     schema = {
         "type": "object",
         "properties": {"claims": {"type": "array", "items": claim, "maxItems": 20}},
@@ -292,17 +300,18 @@ def grounded_reader(request: dict) -> dict:
         raise ValueError("model returned invalid grounded-reader claims")
     kept = []
     for row in claims:
-        if not isinstance(row, dict) or set(row) != {"spans"}:
+        if not isinstance(row, dict) or set(row) != {"operation", "spans"} or row["operation"] not in READER_OPERATIONS:
             raise ValueError("model returned invalid claim schema")
-        spans = row["spans"]
-        if not isinstance(spans, list) or not spans or len(spans) > 3:
+        operation, spans = row["operation"], row["spans"]
+        if not isinstance(spans, list) or not spans or len(spans) > (3 if operation == "quote" else 16):
             raise ValueError("model returned invalid claim spans")
         for item in spans:
             if not isinstance(item, dict) or set(item) != {"cid", "quote"} or item["cid"] not in cids or not isinstance(item["quote"], str) or not item["quote"] or len(item["quote"]) > 2_000:
                 raise ValueError("model returned invalid exact quote")
         # A claim whose quote cannot be placed is dropped; Mnemosyne revalidates the rest.
         if all(locate_quote(content_by_cid[item["cid"]], item["quote"]) is not None for item in spans):
-            kept.append(row)
+            # Map the flat model claim to Mnemosyne's span or synthesis claim shape.
+            kept.append({"spans": spans} if operation == "quote" else {"synthesis": {"operation": operation, "spans": spans}})
     if claims and not kept:
         raise ValueError("model returned invalid exact quote")
     claims = kept
