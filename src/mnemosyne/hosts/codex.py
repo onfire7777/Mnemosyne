@@ -1817,7 +1817,7 @@ class CodexAdapter:
                 recovered = []
             else:
                 try:
-                    recovered = self._transcript(payload, state, session, all_completed=True)
+                    recovered = self._transcript({**payload, "turn_id": None}, state, session, all_completed=True)
                 except FileNotFoundError:
                     if not payload.get("transcript_path") and state.get("transcript_path"):
                         state["transcript_missing"] = True
@@ -1828,6 +1828,10 @@ class CodexAdapter:
             if state.get("unsupported_origin"):
                 return {}
             recovered = recovered or []
+            # Orphan checks need every completed transcript turn; capture stays on the turn this Stop names.
+            transcript_turns = {turn["turn_id"] for turn in recovered}
+            if payload.get("turn_id"):
+                recovered = [turn for turn in recovered if turn["turn_id"] == payload["turn_id"]]
             if state.get("capture_version", 0) < 3:
                 runtime = build_learning_runtime(facade.engine)
                 learning = runtime.writer.read(self.tenant_id)
@@ -1877,7 +1881,7 @@ class CodexAdapter:
                 self._observe_completed(facade, state, path, session, turn)
             self._observe_exchanges(facade, state, path, session, recovered)
             if state.get("transcript_path") or state.get("transcript_missing"):
-                completed, now_ts = {turn["turn_id"] for turn in recovered}, datetime.now(UTC).timestamp()
+                completed, now_ts = transcript_turns | {turn["turn_id"] for turn in recovered}, datetime.now(UTC).timestamp()
                 unclaimed = self._orphan_tool_turns(state, completed, now_ts, loaded_ts, grace=0)
                 # An ended session consumes nothing more; otherwise keep the newest buckets.
                 kept = [] if state.get("end_requested") or event == "SessionEnd" else unclaimed[-_UNCLAIMED_BUCKETS_CAP:]

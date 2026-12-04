@@ -273,3 +273,24 @@ def test_drift_history_is_bounded_and_stays_idempotent():
     model.add_entry(UserModelEntry(id="again", tenant_id="t", user_id="u", kind="explicit_preference",
                                    statement=long, source_evidence_cids=["c1"]))
     assert model.entries["old"].confidence == confidence
+
+
+def test_stop_naming_one_turn_keeps_events_of_other_completed_turns(tmp_path):
+    host = LocalHost(tmp_path)
+    rows = [{"type": "session_meta", "payload": {"id": "session", "session_id": "session"}}]
+    for turn in ("earlier", "turn"):
+        rows.append({"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn}})
+        for kind in ("UserMessage", "AgentMessage"):
+            rows.append({"type": "event_msg", "payload": {
+                "type": "item_completed", "thread_id": "session", "turn_id": turn,
+                "item": {"type": kind, "phase": "final", "content": [{"type": "text", "text": turn}]}}})
+    transcript = tmp_path / "two-turns.jsonl"
+    transcript.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    host.event("UserPromptSubmit", turn_id="turn", prompt="turn")
+    path, state = _session_state(tmp_path)
+    state.update(end_requested=True, pending_tool_events={"earlier": [{"source": "tool", "tool_use_id": "call"}]},
+                 pending_tool_events_at={"earlier": "2020-01-01T00:00:00+00:00"})
+    path.write_text(json.dumps(state))
+    host.event("Stop", turn_id="turn", transcript_path=str(transcript))
+    # "earlier" completed but is not observed yet; recovery still needs its parked events.
+    assert "earlier" in _session_state(tmp_path)[1]["pending_tool_events"]
