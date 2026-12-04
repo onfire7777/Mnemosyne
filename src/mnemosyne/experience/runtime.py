@@ -1962,12 +1962,16 @@ class LearningRuntime:
             # Credit is derived, not new evidence. Retract only affected tasks;
             # unrelated learned utility retains its original audited increments.
             # Pool credit carries the pool label, so match on its episode's class.
+            # Pooled contingencies elsewhere counted these classes' trials, so they go too.
+            touched = {(item["kind"], item["item_id"], item["revision"])
+                       for receipt in state["receipts"].values() if receipt["task_class"] in tasks
+                       for item in [*receipt["items"], *receipt.get("eligible_targets", [])]}
             retracted = {key: row for key, row in state["credit"].items()
-                         if state["episodes"].get(row["episode_id"], {}).get("task_class", row["task_class"]) in tasks}
+                         if state["episodes"].get(row["episode_id"], {}).get("task_class", row["task_class"]) in tasks
+                         or row.get("contingency_scope") == "pooled"
+                         and (row["target_kind"], row["target_id"], row["revision"]) in touched}
             state["credit"] = {key: row for key, row in state["credit"].items() if key not in retracted}
             affected_stats = {stat_key("class", task, 1, task) for task in tasks}
-            affected_stats.update(stat_key(row["target_kind"], row["target_id"], row["revision"], row["task_class"])
-                                  for row in retracted.values() if row["task_class"] not in tasks)
             for receipt in state["receipts"].values():
                 if receipt["task_class"] in tasks:
                     affected_stats.update(
@@ -1979,6 +1983,11 @@ class LearningRuntime:
                 for row in state["artifacts"].values() if row["task_class"] in tasks
             )
             state["stats"] = {key: row for key, row in state["stats"].items() if key not in affected_stats}
+            for row in retracted.values():
+                # Rows outside the rebuilt classes keep their counts; only the retracted utility resets.
+                kept = state["stats"].get(stat_key(row["target_kind"], row["target_id"], row["revision"], row["task_class"]))
+                if kept is not None and row["task_class"] not in tasks:
+                    kept["utility"] = 1.0
             for episode in sorted(state["episodes"].values(), key=lambda row: (row["created_at"], row["id"])):
                 if (episode["task_class"] in tasks and episode["status"] == "resolved"
                         and episode.get("learning_collected", True)):

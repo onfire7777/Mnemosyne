@@ -100,7 +100,8 @@ def test_acceptance_only_history_does_not_freeze_learning_through_the_user_pool(
     assert not runtime.writer.read("t")["policy"].get("frozen")
 
 
-def test_erasing_a_contributing_turn_rebuilds_pooled_credit():
+def _pooled_runtime():
+    """Real runtime where 48 differently worded verified turns earn pooled item credit."""
     from mnemosyne.hosts.codex import _bound_verifications, _tool_event
     from mnemosyne.models import Evidence
 
@@ -128,6 +129,11 @@ def test_erasing_a_contributing_turn_rebuilds_pooled_credit():
     assert len({row["task_class"] for row in episodes}) == 48
     pool = [row for row in state["credit"].values() if row["task_class"] == pool_task_class("u")]
     assert pool and selection_utility(state, "item", cid, 1, "a wording never used", user_id="u") > 1
+    return engine, runtime, cid, state, pool
+
+
+def test_erasing_a_contributing_turn_rebuilds_pooled_credit():
+    engine, runtime, cid, state, pool = _pooled_runtime()
     erased = pool[-1]["episode_id"]
     runtime.erase("t", state["episodes"][erased]["source_cids"][0])
     state = runtime.writer.read("t")
@@ -136,6 +142,28 @@ def test_erasing_a_contributing_turn_rebuilds_pooled_credit():
     assert any(row["task_class"] == pool_task_class("u") for row in state["credit"].values())
     engine.close()
 
+
+
+def test_reprocessing_a_contributing_class_retracts_pooled_credit_elsewhere(monkeypatch):
+    from mnemosyne.experience import guards, signals
+
+    engine, runtime, cid, state, _ = _pooled_runtime()
+    credited = {row["episode_id"] for row in state["credit"].values()}
+    # A withheld (control) turn with no credit of its own still fed every pooled contingency.
+    control = next(key for key, row in state["episodes"].items() if key not in credited
+                   and not row.get("cited_cids") and row["status"] == "resolved")
+    original = signals.reprocessed_episode
+    repaired = lambda episode, *args, **kwargs: (  # noqa: E731
+        {**episode, "reprocess_note": 1} if episode["id"] == control else original(episode, *args, **kwargs))
+    monkeypatch.setattr(signals, "reprocessed_episode", repaired)
+    monkeypatch.setattr(guards, "reprocessed_episode", repaired)
+    assert runtime.reprocess_outcomes("t")["episode_ids"] == [control]
+    state = runtime.writer.read("t")
+    assert not state["policy"].get("frozen") and not state["defects"]
+    assert not any(row.get("contingency_scope") == "pooled" and row["target_id"] == cid
+                   for row in state["credit"].values())
+    assert selection_utility(state, "item", cid, 1, "a wording never used", user_id="u") == 1
+    engine.close()
 
 def _first_credit(rng, served_rate, control_rate, opportunities, *, classes=1, pooled=True):
     """Opportunity at which the unchanged Wilson gate first grants beneficial credit."""
