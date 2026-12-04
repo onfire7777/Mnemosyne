@@ -1,6 +1,7 @@
 """Wave-3 belief-semantics regressions (Local and SQLite parity)."""
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -191,3 +192,65 @@ def test_schema_fast_path_rechecks_corroboration_on_reinforce(engine):
     row = _rows(engine)["a"]
     assert row["status"] == "active"
     assert row["calibration"]["schema_fast_path"]["corroboration_count"] == 2
+
+
+# --- [deeper-consolidation-belief:5 / working-prospective:6] working consolidation -----
+
+
+def _working(engine):
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.security import SessionIdentity, TrustTier
+
+    tools = MemoryTools(engine)
+    cid = engine.append_evidence(Evidence(
+        tenant_id=TENANT, user_id="u", actor="user", source_type="chat", content="Working memory ground truth.",
+        session_id="s1", access_policy={"tenant": TENANT}, created_at=T1,
+    ))
+    common = dict(
+        tenant_id=TENANT, session_id="s1", user_id="u", agent_id="agent", task_id="release-42", branch="main",
+        session_identity=SessionIdentity(tenant_id=TENANT, user_id="u", role="agent", agent_id="agent",
+                                         source_trust_tier=int(TrustTier.NORMAL), session_id="s1"),
+    )
+
+    def seed(kind, content, seconds, *, replace=None, **extra):
+        write = tools.working_replace if replace else tools.working_seed
+        if replace:
+            extra["supersedes_item_id"] = replace
+        return write(**common, kind=kind, content=content, evidence_ids=[cid], ttl_seconds=15,
+                     created_at=(T1 + timedelta(seconds=seconds)).isoformat(), **extra)["item"]["item_id"]
+
+    def call(name, **extra):
+        if name == "working_expire":
+            extra.update(role="consolidator", source_trust_tier=0, session_identity=SessionIdentity(
+                tenant_id=TENANT, user_id="u", role="consolidator", agent_id="agent",
+                source_trust_tier=0, session_id="s1"))
+        return getattr(tools, name)(**{**common, **extra})
+
+    return seed, call
+
+
+def test_working_conclusions_coexist_and_constraints_stay_task_bound(engine):
+    seed, call = _working(engine)
+    seed("intermediate_conclusion", "The cache is cold on startup", 0)
+    seed("intermediate_conclusion", "The index rebuild is slow", 1)
+    seed("active_constraint", "Do not modify tests in this PR", 2)
+    seed("active_goal", "Ship release 42", 3)
+    call("working_consolidate", as_of=(T1 + timedelta(seconds=10)).isoformat())
+    closed = call("working_expire", expired_at=(T1 + timedelta(seconds=30)).isoformat(), consolidate=True)
+    assert len(closed["items"]) == 4
+    rows = engine.export_tenant(TENANT)
+    conclusions = [row for row in rows["assertions"] if row["predicate"] == "conclusion"]
+    assert len(conclusions) == 2 and {row["status"] for row in conclusions} == {"active"}
+    assert not any(pref["category"] == "constraint" for pref in rows["preferences"])
+    for predicate in ("constraint", "active_goal"):
+        row = next(row for row in rows["assertions"] if row["predicate"] == predicate)
+        assert row["subject"] == "release-42" and row["valid_to"] is not None
+        assert row["scope"] == {"task_id": "release-42", "session_id": "s1"}
+
+
+def test_durable_working_constraint_still_becomes_a_preference(engine):
+    seed, call = _working(engine)
+    first = seed("active_constraint", "Never log raw session tokens", 0)
+    seed("active_constraint", "Never log raw session tokens anywhere", 1, replace=first, metadata={"durable": True})
+    res = call("working_consolidate", as_of=(T1 + timedelta(seconds=10)).isoformat())
+    assert [pref["statement"] for pref in res["preferences"]] == ["Never log raw session tokens anywhere"]

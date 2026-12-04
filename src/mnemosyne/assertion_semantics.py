@@ -18,7 +18,7 @@ ADDITIVE_PREDICATES = frozenset({
     "has_project", "has_server", "has_repository", "has_service", "has_app",
     "has_application", "depends_on", "hosts", "supports", "requires",
     "plan_to", "intend_to", "committed_to", "promised_to", "decided_to",
-    "believes",
+    "believes", "conclusion",
 })
 
 
