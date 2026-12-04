@@ -1,0 +1,642 @@
+{
+  "asked_at": "2026-06-01T12:00:00+00:00",
+  "background": [
+    {
+      "actor": "user",
+      "at": "2026-01-01T09:00:00+00:00",
+      "id": "bg00",
+      "text": "I started learning Italian on Duolingo in January."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-02T09:00:00+00:00",
+      "id": "bg01",
+      "text": "My favourite coffee is a flat white with oat milk."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-03T09:00:00+00:00",
+      "id": "bg02",
+      "text": "I usually go for a run along the canal on Saturday mornings."
+    },
+    {
+      "actor": "user",
+      "at": "2026-01-04T09:00:00+00:00",
+      "id": "bg03",
+      "text": "My laptop is a ThinkPad X1 that work provided."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-05T09:00:00+00:00",
+      "id": "bg04",
+      "text": "I'm trying to cut down on screen time before bed."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-06T09:00:00+00:00",
+      "id": "bg05",
+      "text": "Our neighbours have a very loud parrot."
+    },
+    {
+      "actor": "user",
+      "at": "2026-01-07T09:00:00+00:00",
+      "id": "bg06",
+      "text": "I volunteer at the food bank once a month."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-08T09:00:00+00:00",
+      "id": "bg07",
+      "text": "I prefer window seats on flights."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-09T09:00:00+00:00",
+      "id": "bg08",
+      "text": "My favourite film is Spirited Away."
+    },
+    {
+      "actor": "user",
+      "at": "2026-01-10T09:00:00+00:00",
+      "id": "bg09",
+      "text": "I keep my tax documents in a blue folder in the study."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-11T09:00:00+00:00",
+      "id": "bg10",
+      "text": "I've been growing tomatoes and basil on the balcony."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-12T09:00:00+00:00",
+      "id": "bg11",
+      "text": "I really don't like cilantro."
+    },
+    {
+      "actor": "user",
+      "at": "2026-01-13T09:00:00+00:00",
+      "id": "bg12",
+      "text": "My best friend from university is called Marcus."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-14T09:00:00+00:00",
+      "id": "bg13",
+      "text": "I'm saving up for a trip to Japan next spring."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-15T09:00:00+00:00",
+      "id": "bg14",
+      "text": "I type on a split ergonomic keyboard."
+    },
+    {
+      "actor": "user",
+      "at": "2026-01-16T09:00:00+00:00",
+      "id": "bg15",
+      "text": "I usually do the weekly grocery shop on Sunday evenings."
+    },
+    {
+      "actor": "user",
+      "at": "2026-02-17T09:00:00+00:00",
+      "id": "bg16",
+      "text": "Our team uses Linear for tickets."
+    },
+    {
+      "actor": "user",
+      "at": "2026-03-18T09:00:00+00:00",
+      "id": "bg17",
+      "text": "I wear glasses for reading."
+    },
+    {
+      "actor": "assistant",
+      "at": "2026-01-19T09:00:00+00:00",
+      "id": "bg18",
+      "text": "I've added the grocery list to your notes."
+    },
+    {
+      "actor": "assistant",
+      "at": "2026-02-20T09:00:00+00:00",
+      "id": "bg19",
+      "text": "Here is a summary of the Italian lesson plan you asked for."
+    }
+  ],
+  "cases": [
+    {
+      "answer": "Lindqvist",
+      "id": "dev-update-dentist",
+      "kind": "update",
+      "must_exclude": [
+        "old"
+      ],
+      "must_include": [
+        "new"
+      ],
+      "query": "Who is my dentist now?",
+      "stale": [
+        "Okafor"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-10T09:00:00+00:00",
+          "id": "old",
+          "text": "My dentist is Dr. Okafor on Pine Street."
+        },
+        {
+          "actor": "user",
+          "at": "2026-04-02T09:00:00+00:00",
+          "id": "new",
+          "text": "I've moved my dental care to a clinic run by Dr. Lindqvist downtown."
+        }
+      ]
+    },
+    {
+      "answer": "Ioniq",
+      "id": "dev-update-car",
+      "kind": "update",
+      "must_exclude": [
+        "old"
+      ],
+      "must_include": [
+        "new"
+      ],
+      "query": "What car do I drive?",
+      "stale": [
+        "Corolla"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-12T09:00:00+00:00",
+          "id": "old",
+          "text": "I drive a silver Corolla."
+        },
+        {
+          "actor": "user",
+          "at": "2026-04-20T09:00:00+00:00",
+          "id": "new",
+          "text": "Sold the old car last month; these days I get around in a blue Ioniq."
+        }
+      ]
+    },
+    {
+      "answer": "Tomasz",
+      "id": "dev-update-manager",
+      "kind": "update",
+      "must_exclude": [
+        "old"
+      ],
+      "must_include": [
+        "new"
+      ],
+      "query": "Who is my manager?",
+      "stale": [
+        "Priya"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-15T09:00:00+00:00",
+          "id": "old",
+          "text": "My manager is Priya."
+        },
+        {
+          "actor": "user",
+          "at": "2026-03-30T09:00:00+00:00",
+          "id": "new",
+          "text": "After the reorg I report to Tomasz."
+        }
+      ]
+    },
+    {
+      "answer": "Harrogate",
+      "id": "dev-update-home",
+      "kind": "update",
+      "must_exclude": [
+        "old"
+      ],
+      "must_include": [
+        "new"
+      ],
+      "query": "Where do I live?",
+      "stale": [
+        "Leeds"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-08T09:00:00+00:00",
+          "id": "old",
+          "text": "I live in a flat in Leeds."
+        },
+        {
+          "actor": "user",
+          "at": "2026-05-02T09:00:00+00:00",
+          "id": "new",
+          "text": "We finally finished the move, home is now a cottage near Harrogate."
+        }
+      ]
+    },
+    {
+      "answer": "Boulder Barn",
+      "id": "dev-update-gym",
+      "kind": "update",
+      "must_exclude": [
+        "old"
+      ],
+      "must_include": [
+        "new"
+      ],
+      "query": "Which gym do I go to?",
+      "stale": [
+        "FitZone"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-20T09:00:00+00:00",
+          "id": "old",
+          "text": "My gym membership is at FitZone."
+        },
+        {
+          "actor": "user",
+          "at": "2026-04-11T09:00:00+00:00",
+          "id": "new",
+          "text": "I switched to the climbing wall at Boulder Barn for my workouts."
+        }
+      ]
+    },
+    {
+      "answer": "Lebara",
+      "id": "dev-update-carrier",
+      "kind": "update",
+      "must_exclude": [
+        "old"
+      ],
+      "must_include": [
+        "new"
+      ],
+      "query": "Which mobile carrier am I with?",
+      "stale": [
+        "Vodafone"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-01T09:00:00+00:00",
+          "id": "old",
+          "text": "My phone plan is with Vodafone."
+        },
+        {
+          "actor": "user",
+          "at": "2026-04-28T09:00:00+00:00",
+          "id": "new",
+          "text": "Ported my number to a cheaper carrier, Lebara."
+        }
+      ]
+    },
+    {
+      "answer": "10:15",
+      "id": "dev-chain-standup",
+      "kind": "update",
+      "must_exclude": [
+        "a",
+        "b"
+      ],
+      "must_include": [
+        "c"
+      ],
+      "query": "When is standup?",
+      "stale": [
+        "9:00",
+        "9:30"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-05T09:00:00+00:00",
+          "id": "a",
+          "text": "Our team standup is at 9:00."
+        },
+        {
+          "actor": "user",
+          "at": "2026-02-16T09:00:00+00:00",
+          "id": "b",
+          "text": "Standup moved to 9:30."
+        },
+        {
+          "actor": "user",
+          "at": "2026-04-07T09:00:00+00:00",
+          "id": "c",
+          "text": "Standup is now at 10:15 on Tuesdays and Thursdays."
+        }
+      ]
+    },
+    {
+      "answer": "Piranesi",
+      "id": "dev-chain-book",
+      "kind": "update",
+      "must_exclude": [
+        "a",
+        "b"
+      ],
+      "must_include": [
+        "c"
+      ],
+      "query": "What book am I reading at the moment?",
+      "stale": [
+        "Left Hand of Darkness"
+      ],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-01-03T09:00:00+00:00",
+          "id": "a",
+          "text": "I'm reading Dune."
+        },
+        {
+          "actor": "user",
+          "at": "2026-02-10T09:00:00+00:00",
+          "id": "b",
+          "text": "Finished Dune, started The Left Hand of Darkness."
+        },
+        {
+          "actor": "user",
+          "at": "2026-04-15T09:00:00+00:00",
+          "id": "c",
+          "text": "Now halfway through Piranesi."
+        }
+      ]
+    },
+    {
+      "answer": "penicillin",
+      "id": "dev-answer-allergy",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "Which medication should doctors avoid giving me?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-03T09:00:00+00:00",
+          "id": "fact",
+          "text": "I'm allergic to penicillin."
+        }
+      ]
+    },
+    {
+      "answer": "Porto",
+      "id": "dev-answer-sister",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "Which city is Ana in?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-05T09:00:00+00:00",
+          "id": "fact",
+          "text": "My sister Ana lives in Porto."
+        }
+      ]
+    },
+    {
+      "answer": "7:40",
+      "id": "dev-answer-commute",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "How do I commute?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-07T09:00:00+00:00",
+          "id": "fact",
+          "text": "I take the 7:40 train into work."
+        }
+      ]
+    },
+    {
+      "answer": "Biscuit",
+      "id": "dev-answer-dog",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "What's my dog called?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-09T09:00:00+00:00",
+          "id": "fact",
+          "text": "Biscuit, my beagle, turns four in July."
+        }
+      ]
+    },
+    {
+      "answer": "vegetarian",
+      "id": "dev-answer-diet",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "Any dietary restrictions I have?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-11T09:00:00+00:00",
+          "id": "fact",
+          "text": "I'm vegetarian but I still eat eggs."
+        }
+      ]
+    },
+    {
+      "answer": "14 September",
+      "id": "dev-answer-anniversary",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "When did I get married?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-13T09:00:00+00:00",
+          "id": "fact",
+          "text": "Our wedding anniversary is on 14 September."
+        }
+      ]
+    },
+    {
+      "answer": "bass",
+      "id": "dev-answer-instrument",
+      "kind": "answerable",
+      "must_exclude": [],
+      "must_include": [
+        "fact"
+      ],
+      "query": "What instrument do I play?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-15T09:00:00+00:00",
+          "id": "fact",
+          "text": "I play bass in a covers band on weekends."
+        }
+      ]
+    },
+    {
+      "answer": null,
+      "id": "dev-none-bloodtype",
+      "kind": "unanswerable",
+      "must_exclude": [],
+      "must_include": [],
+      "query": "What is my blood type?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-17T09:00:00+00:00",
+          "id": "near",
+          "text": "I'm allergic to penicillin."
+        }
+      ]
+    },
+    {
+      "answer": null,
+      "id": "dev-none-sister-job",
+      "kind": "unanswerable",
+      "must_exclude": [],
+      "must_include": [],
+      "query": "What does my sister do for work?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-19T09:00:00+00:00",
+          "id": "near",
+          "text": "My sister Ana lives in Porto."
+        }
+      ]
+    },
+    {
+      "answer": null,
+      "id": "dev-none-cat",
+      "kind": "unanswerable",
+      "must_exclude": [],
+      "must_include": [],
+      "query": "What breed is my cat?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-21T09:00:00+00:00",
+          "id": "near",
+          "text": "Biscuit, my beagle, turns four in July."
+        }
+      ]
+    },
+    {
+      "answer": null,
+      "id": "dev-none-manager-phone",
+      "kind": "unanswerable",
+      "must_exclude": [],
+      "must_include": [],
+      "query": "What's my manager's phone number?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-02-23T09:00:00+00:00",
+          "id": "near",
+          "text": "My manager is Priya."
+        }
+      ]
+    },
+    {
+      "answer": null,
+      "id": "dev-none-passport",
+      "kind": "unanswerable",
+      "must_exclude": [],
+      "must_include": [],
+      "query": "When is my passport due for renewal?",
+      "stale": [],
+      "turns": []
+    },
+    {
+      "answer": "September",
+      "id": "dev-collision-sam",
+      "kind": "collision",
+      "must_exclude": [
+        "other"
+      ],
+      "must_include": [
+        "fact"
+      ],
+      "query": "When does my nephew start school?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-03-02T09:00:00+00:00",
+          "id": "other",
+          "text": "Sam from accounting approved the budget."
+        },
+        {
+          "actor": "user",
+          "at": "2026-03-04T09:00:00+00:00",
+          "id": "fact",
+          "text": "My nephew Sam starts school in September."
+        }
+      ]
+    },
+    {
+      "answer": "Q3",
+      "id": "dev-collision-phoenix",
+      "kind": "collision",
+      "must_exclude": [
+        "other"
+      ],
+      "must_include": [
+        "fact"
+      ],
+      "query": "When does the Phoenix project ship?",
+      "stale": [],
+      "turns": [
+        {
+          "actor": "user",
+          "at": "2026-03-06T09:00:00+00:00",
+          "id": "fact",
+          "text": "The Phoenix project at work ships in Q3."
+        },
+        {
+          "actor": "user",
+          "at": "2026-03-08T09:00:00+00:00",
+          "id": "other",
+          "text": "We're reading Phoenix by Tezuka in book club."
+        }
+      ]
+    }
+  ],
+  "note": "Hand-authored everyday memories for the real-use track. Written without reference to any benchmark item. The development file may be inspected while iterating; the confirmation file is scored only on held-out/all runs and is never consulted while tuning.",
+  "schema_version": "1.0.0",
+  "split": "dev"
+}

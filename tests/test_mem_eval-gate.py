@@ -97,3 +97,50 @@ def test_lane_verdicts_catch_ranking_delivery_and_abstention_regressions():
     assert gate._baseline_lane_targets({"schema_version": "1.0.0"}, "dev") == {}
     with pytest.raises(ValueError):
         gate._baseline_lane_targets({"schema_version": "1.1.0"}, "dev")
+
+
+def test_precision_at_returned_counts_everything_returned():
+    from eval.harness.metrics import irrelevant_token_ratio, precision_at_returned
+
+    assert precision_at_returned([], ["a"]) == 0.0
+    assert precision_at_returned(["a", "b", "c", "d"], ["a"]) == 0.25
+    assert precision_at_returned(["x"], []) == 0.0
+    assert irrelevant_token_ratio(["one two", "three"], [True, False]) == 1 / 3
+    assert irrelevant_token_ratio([], []) == 0.0
+
+
+def test_real_use_track_scores_both_surfaces_and_flags_stale_updates():
+    data = {
+        "asked_at": "2026-06-01T12:00:00+00:00",
+        "background": [{"id": "bg", "actor": "user", "at": "2026-01-02T09:00:00+00:00",
+                        "text": "I go swimming on Wednesday evenings."}],
+        "cases": [
+            {"id": "u", "kind": "update", "query": "Who cuts my hair?", "answer": "Rosa", "stale": ["Ines"],
+             "must_include": ["new"], "must_exclude": ["old"],
+             "turns": [{"id": "old", "actor": "user", "at": "2026-01-05T09:00:00+00:00",
+                        "text": "Ines cuts my hair at the salon on Bridge Street."},
+                       {"id": "new", "actor": "user", "at": "2026-04-05T09:00:00+00:00",
+                        "text": "Rosa cuts my hair now, at the barber by the station."}]},
+            {"id": "n", "kind": "unanswerable", "query": "What is my blood type?", "answer": None, "stale": [],
+             "must_include": [], "must_exclude": [], "turns": []},
+        ],
+    }
+    with gate.QualityGateEngineContext("local", None, 42) as ctx:
+        first = gate._evaluate_real_use([("dev", data)], ctx)
+        second = gate._evaluate_real_use([("dev", data)], ctx)
+    assert first == second
+    summary = first["dev"]
+    assert summary["n_cases"] == 2 and summary["kinds"] == {"unanswerable": 1, "update": 1}
+    update = summary["cases"][0]
+    assert {"returned", "abstained", "exclude_ok", "stale_above_current"} <= update["search"].keys()
+    assert {"injected", "bytes", "answer_delivered", "stale_delivered", "path"} <= update["prepare_context"].keys()
+    assert summary["search"]["stale_returned_rate"] in {0.0, 1.0}
+    json.dumps(first, allow_nan=False)
+
+
+def test_real_use_files_are_registered_in_the_manifest():
+    manifest = json.loads(gate.MANIFEST_FILE.read_text())
+    verified = gate._verify_dataset_manifest("real_use_files")
+    for _, name in gate.REAL_USE_FILES:
+        assert verified[name] == manifest["real_use_files"][name]
+        assert name not in manifest["files"]  # the legacy floor's manifest is unchanged

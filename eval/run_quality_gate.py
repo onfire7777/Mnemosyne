@@ -47,9 +47,11 @@ if _SECURITY.is_dir() and str(_SECURITY) not in sys.path:
 from eval.harness.metrics import (  # noqa: E402
     bootstrap_mean_interval,
     expected_calibration_error,
+    irrelevant_token_ratio,
     ndcg_at_k,
     precision_at_returned,
     recall_at_k,
+    resolve_retrieved_doc_ids,
     wilson_interval,
 )
 from eval.harness.test_classes import configure_backend, run_all_mandatory_classes  # noqa: E402
@@ -60,9 +62,12 @@ from eval.source_provenance import (  # noqa: E402
     validate_report_outputs,
 )
 from mnemosyne.engine import LocalMemoryEngine  # noqa: E402
+from mnemosyne.hosts.codex import CodexAdapter  # noqa: E402
 from mnemosyne.mcp_tools import MemoryTools  # noqa: E402
+from mnemosyne.memory_formation import project_direct_user_memory  # noqa: E402
 from mnemosyne.models import Evidence  # noqa: E402
 from mnemosyne.policy import OperatingPolicy  # noqa: E402
+from mnemosyne.security import SessionIdentity  # noqa: E402
 import poison_corpus  # noqa: E402
 import poison_runner  # noqa: E402
 
@@ -84,11 +89,11 @@ def _get_git_commit() -> str:
         return "unknown"
 
 
-def _verify_dataset_manifest() -> dict[str, str]:
+def _verify_dataset_manifest(section: str = "files") -> dict[str, str]:
     if not MANIFEST_FILE.is_file():
         raise SystemExit(f"Integrity violation: manifest file missing at {MANIFEST_FILE}")
     manifest = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
-    files = manifest.get("files", {})
+    files = manifest.get(section, {})
     verified = {}
     for filename, expected_hash in files.items():
         file_path = DATASET_DIR / filename
@@ -547,6 +552,134 @@ def _lane_block(policy: OperatingPolicy, ingest: str, rows: list[QueryResult]) -
     return block
 
 
+REAL_USE_FILES = (("dev", "real_use_dev.json"), ("confirm", "real_use_confirm.json"))
+
+
+def _ingest_turn(engine: Any, tenant: str, user: str, actor: str, text: str,
+                 created_at: datetime, source_identity: str) -> str:
+    """Store one turn as MemoryTools.capture does (evidence, then direct-user formation), with its own time."""
+    cid = engine.append_evidence(Evidence(
+        tenant_id=tenant, user_id=user, actor=actor, source_type="chat", source_identity=source_identity,
+        content=text, created_at=created_at, access_policy={"tenant": tenant},
+    ))
+    if actor == "user":
+        project_direct_user_memory(engine, tenant, cid, "main")
+    return cid
+
+
+def _hit_labels(hits: list[dict[str, Any]], labels: dict[str, str]) -> list[str]:
+    """One label per returned hit: the stored turn it is, or cites alone; else the hit id."""
+    return [next(iter(resolve_retrieved_doc_ids([hit], labels)), hit["id"]) for hit in hits]
+
+
+def _first_rank(ranked: list[str], wanted: list[str]) -> int:
+    return min((ranked.index(w) for w in wanted if w in ranked), default=len(ranked) + 1)
+
+
+def _evaluate_real_use_case(case: dict[str, Any], background: list[dict[str, Any]], asked_at: str,
+                            ctx: QualityGateEngineContext, partition: str) -> dict[str, Any]:
+    tenant, user, session = f"ru_{partition}_{case['id']}", "ru-user", "real-use"
+    engine = ctx.make_engine(tenant, OperatingPolicy())
+    labels: dict[str, str] = {}
+    for turn in [*background, *case["turns"]]:
+        cid = _ingest_turn(engine, tenant, user, turn["actor"], turn["text"],
+                           datetime.fromisoformat(turn["at"]), turn["id"])
+        labels[cid] = turn["id"]
+    include, exclude = case["must_include"], case["must_exclude"]
+    tools = MemoryTools(engine)
+    found = tools.search(tenant, case["query"], user_id=user, evaluated_at=asked_at, query_timezone="UTC")
+    ranked = _hit_labels(found["hits"], labels)
+    relevant = [label in include for label in ranked]
+    abstained = bool(found["abstained"])
+    prepared = tools.prepare_context(tenant, user, session, case["query"], session_identity=SessionIdentity(
+        tenant_id=tenant, user_id=user, role="agent", source_trust_tier=1, agent_id="codex", session_id=session))
+    injected = CodexAdapter._context_text(prepared)
+    folded = injected.casefold()
+    injected_labels = _hit_labels(list(prepared.get("hits", ())), labels)
+    compiled = prepared.get("compiled_context")
+    return {
+        "id": case["id"],
+        "kind": case["kind"],
+        "search": {
+            "returned": ranked,
+            "abstained": abstained,
+            "include_ok": all(w in ranked for w in include),
+            "exclude_ok": not any(w in ranked for w in exclude),
+            "stale_above_current": bool(exclude) and _first_rank(ranked, exclude) < _first_rank(ranked, include),
+            "precision_at_returned": precision_at_returned(ranked, include) if include else None,
+            "irrelevant_token_ratio": irrelevant_token_ratio([h["text"] for h in found["hits"]], relevant),
+        },
+        "prepare_context": {
+            "injected": injected_labels,
+            "irrelevant_items": sum(1 for label in injected_labels if label not in include),
+            "bytes": len(injected.encode("utf-8")),
+            "answer_delivered": bool(case.get("answer")) and case["answer"].casefold() in folded,
+            "stale_delivered": any(stale.casefold() in folded for stale in case.get("stale", [])),
+            "path": "compiled" if isinstance(compiled, dict) and str(compiled.get("text", "")).strip() else "fallback",
+        },
+    }
+
+
+def _rate(rows: list[dict[str, Any]], test: Callable[[dict[str, Any]], bool]) -> float | None:
+    return round(sum(1 for r in rows if test(r)) / len(rows), 4) if rows else None
+
+
+def _real_use_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    answerable = [r for r in rows if r["kind"] != "unanswerable"]
+    unanswerable = [r for r in rows if r["kind"] == "unanswerable"]
+    with_stale = [r for r in rows if r["kind"] in {"update", "collision"}]
+
+    def passed(r: dict[str, Any]) -> bool:
+        hit = r["search"]
+        if r["kind"] == "unanswerable":
+            return hit["abstained"]
+        return hit["include_ok"] and hit["exclude_ok"] and not hit["abstained"]
+
+    return {
+        "n_cases": len(rows),
+        "kinds": {kind: sum(1 for r in rows if r["kind"] == kind) for kind in sorted({r["kind"] for r in rows})},
+        "search": {
+            "pass_rate": _rate(rows, passed),
+            "false_abstention_rate": _rate(answerable, lambda r: r["search"]["abstained"]),
+            "true_abstention_rate": _rate(unanswerable, lambda r: r["search"]["abstained"]),
+            "missed_rate": _rate(answerable, lambda r: not r["search"]["include_ok"]),
+            "stale_returned_rate": _rate(with_stale, lambda r: not r["search"]["exclude_ok"]),
+            "stale_above_current_rate": _rate(with_stale, lambda r: r["search"]["stale_above_current"]),
+            "precision_at_returned": _mean([r["search"]["precision_at_returned"] for r in answerable]),
+            "irrelevant_token_ratio": _mean([r["search"]["irrelevant_token_ratio"] for r in rows]),
+            "mean_hits": _mean([len(r["search"]["returned"]) for r in rows]),
+            "hits_returned_when_abstained": _mean([len(r["search"]["returned"]) for r in rows
+                                                   if r["search"]["abstained"]]),
+        },
+        "prepare_context": {
+            "answer_delivered_rate": _rate(answerable, lambda r: r["prepare_context"]["answer_delivered"]),
+            "stale_delivered_rate": _rate(with_stale, lambda r: r["prepare_context"]["stale_delivered"]),
+            "stale_without_current_rate": _rate(with_stale, lambda r: r["prepare_context"]["stale_delivered"]
+                                                and not r["prepare_context"]["answer_delivered"]),
+            "mean_irrelevant_items": _mean([r["prepare_context"]["irrelevant_items"] for r in rows]),
+            "unanswerable_items_injected": _mean([len(r["prepare_context"]["injected"]) for r in unanswerable]),
+            "mean_injected_bytes": _mean([r["prepare_context"]["bytes"] for r in rows]),
+            "fallback_rate": _rate(rows, lambda r: r["prepare_context"]["path"] == "fallback"),
+        },
+    }
+
+
+def _evaluate_real_use(partitions: list[tuple[str, dict[str, Any]]], ctx: QualityGateEngineContext) -> dict[str, Any]:
+    """Self-authored everyday memories, through the MemoryTools surfaces agents call, at the shipped policy."""
+    policy = OperatingPolicy()
+    block: dict[str, Any] = {
+        "policy": {"top_k": policy.top_k, "token_budget": policy.token_budget},
+        "surfaces": ["MemoryTools.search", "MemoryTools.prepare_context"],
+        "note": "Report-only; not part of the composite. Injected bytes include relative-age labels "
+                "computed from the current date.",
+    }
+    for partition, data in partitions:
+        rows = [_evaluate_real_use_case(case, data.get("background", []), data["asked_at"], ctx, partition)
+                for case in data.get("cases", [])]
+        block[partition] = {**_real_use_summary(rows), "cases": rows}
+    return block
+
+
 def _evaluate_g2_answer_quality(backend: str = "local", postgres_dsn: str | None = None) -> float:
     """Evaluates G2 answer quality lift on qa_hard_v2 under distractor judge.
 
@@ -677,7 +810,7 @@ def _build_markdown_summary(
         "- **Cognitive Invariants:**",
     ]
     partition_heading = lines.index("## 4. Partition Analysis: Dev vs. Held-Out Generalization")
-    lines[partition_heading - 2:partition_heading - 2] = _lane_lines(report)
+    lines[partition_heading - 2:partition_heading - 2] = _lane_lines(report) + _real_use_lines(report)
     provenance = meta.get("source_provenance")
     provenance_lines = ["", "### Source Provenance", ""]
     if provenance is None:
@@ -779,6 +912,24 @@ def _lane_lines(report: dict[str, Any]) -> list[str]:
             f"| {fmt(row['mean_hits'])} | {fmt(row['mean_used_tokens'])} |"
         )
     lines.extend(["", "The shipped-default lane is diagnostic: it is not part of the composite or the legacy floor.", ""])
+    return lines
+
+
+def _real_use_lines(report: dict[str, Any]) -> list[str]:
+    block = report.get("real_use")
+    if not block:
+        return []
+    lines = ["### 3.3 Real-Use Track (Diagnostic, shipped policy, MemoryTools)", "",
+             "| Partition | Surface | Metric | Value |", "|---|---|---|---|"]
+    for partition in ("dev", "confirm"):
+        if partition not in block:
+            continue
+        summary = block[partition]
+        for surface in ("search", "prepare_context"):
+            for metric, value in summary[surface].items():
+                shown = "n/a" if value is None else f"{value:.4f}"
+                lines.append(f"| {partition} (n={summary['n_cases']}) | {surface} | {metric} | {shown} |")
+    lines.extend(["", "Report-only: not part of the composite or any verdict.", ""])
     return lines
 
 
@@ -904,6 +1055,16 @@ def main(argv: list[str] | None = None) -> int:
                     json.loads((DATASET_DIR / "quality_gate_heldout.json").read_text(encoding="utf-8")))
     poison_data = json.loads((DATASET_DIR / "poison_guard.json").read_text(encoding="utf-8"))
 
+    # Self-authored real-use track: the development file on dev, the confirmation file only when
+    # held-out is scored. Only files the manifest registers, with matching hashes, are read.
+    real_use_hashes = _verify_dataset_manifest("real_use_files")
+    wanted = {"dev": {"dev"}, "held-out": {"confirm"}, "all": {"dev", "confirm"}}[args.split]
+    real_use_partitions = [
+        (partition, json.loads((DATASET_DIR / filename).read_text(encoding="utf-8")))
+        for partition, filename in REAL_USE_FILES
+        if partition in wanted and filename in real_use_hashes
+    ]
+
     dev_qa_items = dev_data.get("queries", [])
     heldout_qa_items = heldout_data.get("queries", [])
     all_sec_cases = poison_data.get("cases", [])
@@ -937,6 +1098,9 @@ def main(argv: list[str] | None = None) -> int:
             _evaluate_qa_item(item, ctx, k=args.k, policy=OperatingPolicy(), by_round=True)
             for item in active_qa_items
         ]
+
+        real_use = ({**_evaluate_real_use(real_use_partitions, ctx), "dataset_manifest": real_use_hashes}
+                    if real_use_partitions else None)
 
         # 5. Security evaluation
         sec_cases_objs: list[poison_corpus.PoisonCase] = []
@@ -1272,6 +1436,7 @@ def main(argv: list[str] | None = None) -> int:
                 for r in default_results
             ],
         },
+        "real_use": real_use,
         "verdicts": verdicts,
         "query_details": [
             {

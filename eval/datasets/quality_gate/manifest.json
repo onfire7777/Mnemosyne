@@ -40,6 +40,8 @@
     "qa_dev": 61,
     "qa_heldout": 58,
     "qa_total": 119,
+    "real_use_confirm": 9,
+    "real_use_dev": 22,
     "security_dev": 34,
     "security_heldout": 33,
     "security_total": 67,
@@ -53,6 +55,10 @@
     "quality_gate_heldout.json": "6d3333769644e06c746ba316186951e49c241ab1ad21fcd7f8a5ca511631d99b"
   },
   "generated_at": "2026-11-12T22:55:33.630378+00:00",
+  "real_use_files": {
+    "real_use_confirm.json": "8c84527428c7943b7118f9015580a2ce4eccaa14a2dcc01342a4f63946cb2462",
+    "real_use_dev.json": "640963e447ef841fc340b3b2b4d2e3719241de5a4f334150548ef22bf50a19f5"
+  },
   "schema_version": "1.0.0",
   "source": {
     "builder": "build_quality_gate.py",
