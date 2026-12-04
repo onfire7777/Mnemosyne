@@ -276,7 +276,7 @@ def _question_clock(question: str, context: AnswerReadContext) -> str | None:
     now = context.as_of or datetime.now(UTC)
     window = query_time_window(question, now)
     if window is not None:
-        if context.as_of is None and window.end == now:
+        if context.as_of is None and now in (window.start, window.end):
             raise ValueError("moving-window mental model questions require an explicit as_of")
         return _digest([window.start.isoformat(), window.end.isoformat()])
     if re.search(r"\b(today|tonight|yesterday|tomorrow|this week|last week)\b", question, re.I):
