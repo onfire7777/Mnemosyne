@@ -73,7 +73,7 @@ _PREVERBAL_STATE_ADVERB = re.compile(
     r"^((?:I|We)(?:\s+(?:am|are|do|have))?|(?:My|Our)\b[^.!?]*?\s+(?:is|are))\s+(?:now|currently|presently)\s+"
 )
 _FINAL_STATE_ADVERB = re.compile(
-    r"\s+(?:now|currently|presently|anymore|any more|any longer|these days|nowadays|at the moment)([.!]?)$"
+    r"\s+(?:right now|for now|now|currently|presently|anymore|any more|any longer|these days|nowadays|at the moment)([.!]?)$"
 )
 
 

@@ -78,6 +78,8 @@ def test_reprojection_repairs_adverb_polluted_value(engine, monkeypatch):
     (("I use Vim.", "I no longer use vim."), {("user", "not_use", "vim")}),
     (("I work at Initech.", "I now work at Globex."), {("user", "work_at", "Globex")}),
     (("I work at Initech.", "I currently work at Globex."), {("user", "work_at", "Globex")}),
+    (("I work at Initech.", "I work at Globex right now."), {("user", "work_at", "Globex")}),
+    (("I work at Initech.", "I work at Globex for now."), {("user", "work_at", "Globex")}),
     (("I live in Denver.", "I now live in Lisbon."), {("user", "residence", "Lisbon")}),
     (("My favorite editor is Vim.", "My favorite editor is now Zed."), {("user", "favorite_editor", "Zed")}),
     (("I use Vim.", "I use Zed now."), {("user", "use", "Vim"), ("user", "use", "Zed")}),
