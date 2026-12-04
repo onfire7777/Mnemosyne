@@ -54,7 +54,7 @@ sys.path[:0] = [str(REPO), str(REPO / "src")]
 
 from eval.codex_reader import read_with_codex  # noqa: E402
 from eval.harness.metrics import wilson_interval  # noqa: E402
-from eval.longmemeval_recall import benchmark_timestamp, split_of  # noqa: E402
+from eval.longmemeval_recall import _opaque, _percentile, benchmark_timestamp, split_of  # noqa: E402
 from eval.longmemeval_s.lme_embeddings import CachedProvider, open_cache, query_text  # noqa: E402
 from mnemosyne.answering import AnswerReadContext  # noqa: E402
 from mnemosyne.compiler_context import (  # noqa: E402
@@ -189,12 +189,6 @@ def openrouter(
             error = exc
         time.sleep(2**attempt)
     raise RuntimeError(f"OpenRouter kept failing for {model}: {error}")
-
-
-def _opaque(value: str) -> str:
-    """Dataset ids encode labels ("_abs" marks abstention, "answer_" marks evidence sessions);
-    the memory engine only ever sees this hash of them."""
-    return hashlib.sha256(f"longmemeval-id:{value}".encode()).hexdigest()[:16]
 
 
 def _filter(mode: str, row: dict) -> dict:
@@ -868,12 +862,6 @@ def evidence_turns(oracle: list[dict]) -> dict[str, set[tuple[str, int]]]:
 def _mean(values: list) -> float | None:
     values = [value for value in values if value is not None]
     return round(sum(values) / len(values), 4) if values else None
-
-
-def _percentile(values: list[float], percent: int) -> float | None:
-    """Nearest-rank percentile."""
-    ordered = sorted(values)
-    return ordered[max(0, -(-len(ordered) * percent // 100) - 1)] if ordered else None
 
 
 def _sha256(text: str) -> str:

@@ -209,3 +209,86 @@ def test_receipt_states_context_top_k_and_prompt_tokens(tmp_path, monkeypatch):
         audit.main()
     assert exit_code.value.code == 0
     assert "| Context / top_k / prompt tokens per item (est.) | sessions / 10 / 3000 |" in out.read_text()
+
+
+def _pooled_questions():
+    def turn(text, gold=False):
+        return [{"role": "user", "content": text} | ({"has_answer": True} if gold else {})]
+
+    shared = turn("I adopted a grey cat named Pixel.", gold=True)
+    return [
+        {
+            "question_id": "qa", "question_type": "single-session-user", "question": "What is my cat called?",
+            "question_date": "2024/03/10 (Sun) 12:00", "answer": "Pixel", "answer_session_ids": ["answer_cat"],
+            "haystack_session_ids": ["answer_cat", "filler_a"],
+            "haystack_dates": ["2024/03/01 (Fri) 12:00", "2024/03/02 (Sat) 12:00"],
+            "haystack_sessions": [shared, turn("Remind me to buy bread.")],
+        },
+        {
+            "question_id": "qb", "question_type": "single-session-user", "question": "Which pet did I adopt?",
+            "question_date": "2024/05/10 (Fri) 12:00", "answer": "a cat", "answer_session_ids": ["answer_pet"],
+            "haystack_session_ids": ["answer_pet", "filler_b"],
+            "haystack_dates": ["2024/03/05 (Tue) 12:00", "2024/05/01 (Wed) 12:00"],
+            "haystack_sessions": [shared, turn("My bicycle has a flat tyre.")],
+        },
+        {
+            "question_id": "qc_abs", "question_type": "single-session-user", "question": "Unanswerable?",
+            "question_date": "2024/06/10 (Mon) 12:00", "answer": "", "answer_session_ids": [],
+            "haystack_session_ids": [], "haystack_dates": [], "haystack_sessions": [],
+        },
+    ]
+
+
+def _run_recall(tmp_path, monkeypatch, questions, *arguments):
+    from eval import longmemeval_recall
+
+    for name in ("longmemeval_s_cleaned.json", "longmemeval_oracle.json"):
+        (tmp_path / name).write_text(json.dumps(questions), encoding="utf-8")
+    out = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", ["longmemeval_recall", "--data", str(tmp_path), "--out", str(out), *arguments])
+    longmemeval_recall.main()
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_pooled_replay_is_chronological_opaque_deduplicated_and_reproducible(tmp_path, monkeypatch):
+    from eval import longmemeval_recall
+
+    stored = []
+    for engine in (longmemeval_recall.SqliteEngine, longmemeval_recall.LocalMemoryEngine):
+        original = engine.append_evidence
+
+        def spy(self, evidence, *args, _original=original, **kwargs):
+            stored.append(evidence)
+            return _original(self, evidence, *args, **kwargs)
+
+        monkeypatch.setattr(engine, "append_evidence", spy)
+    arguments = ("--split", "dev", "--modes", "passages", "--pooled")
+    first = _run_recall(tmp_path, monkeypatch, _pooled_questions(), *arguments)
+    second = _run_recall(tmp_path, monkeypatch, _pooled_questions(), *arguments)
+
+    pooled = {row["question_id"]: row for row in first["pooled"]["rows"]}
+    # qa is asked before filler_b (2024-05-01) exists; answer_pet repeats answer_cat, so it is stored once
+    assert pooled["qa"]["store_size"] == 2 and pooled["qb"]["store_size"] == 3
+    assert pooled["qa"]["passages_recall_at_5"] == pooled["qb"]["passages_recall_at_5"] == 1.0
+    assert first["pooled"]["summary"]["final_store_size"] == 3
+    for evidence in stored:
+        for value in (evidence.tenant_id, evidence.source_type, evidence.source_identity):
+            assert not any(label in value for label in ("answer_", "_abs", "filler", "qa", "qb"))
+
+    def without_timing(report):
+        report = json.loads(json.dumps(report))
+        report.pop("seconds")
+        for row in report["pooled"]["rows"]:
+            row.pop("passages_latency_ms")
+        for part in report["pooled"]["summary"]["by_store_size"].values():
+            part.pop("passages_latency_ms_p50")
+            part.pop("passages_latency_ms_p95")
+        return report
+
+    assert without_timing(first) == without_timing(second)
+
+
+@pytest.mark.parametrize("split", ["heldout", "all"])
+def test_pooled_replay_refuses_anything_but_the_development_split(tmp_path, monkeypatch, split):
+    with pytest.raises(SystemExit):
+        _run_recall(tmp_path, monkeypatch, _pooled_questions(), "--split", split, "--pooled")
