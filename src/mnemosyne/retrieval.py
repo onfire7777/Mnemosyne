@@ -49131,7 +49131,14 @@ def pinned_embedding_space(engine: Any) -> dict[str, Any] | None:
 def embeddings_writable(engine: Any, provider: Any) -> bool:
     """Writers may store ``provider`` vectors only in an unpinned store or its own pinned space."""
     pinned = pinned_embedding_space(engine)
-    return pinned is None or pinned["space_id"] == embedding_space_id(provider)
+    if pinned is not None:
+        return pinned["space_id"] == embedding_space_id(provider)
+    if is_hashing_embedding_provider(provider):
+        return True  # default path unchanged: adopt_stored_embedding_dims aligns hashing widths
+    # Unpinned store: a model must not add vectors beside another width (e.g. hashing 1024).
+    probe = getattr(engine, "stored_embedding_dims", None)
+    stored = probe() if callable(probe) else None
+    return not stored or stored == getattr(provider, "dims", None)
 
 
 def _adopt_pinned_embedding(providers: RetrievalAdapters, pinned: dict[str, Any]) -> RetrievalAdapters:
