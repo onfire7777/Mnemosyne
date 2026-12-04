@@ -1393,9 +1393,13 @@ class MemoryTools:
         ):
             # Preserve a compatible legacy capture, but never deduplicate one
             # person's first-person statement into another person's source.
-            if previous is None or previous.user_id != user_id or previous.actor != actor:
+            if (previous is None or previous.user_id != user_id or previous.actor != actor
+                    or (session_id and previous.session_id != session_id)):
                 from mnemosyne.experience.receipts import digest
-                evidence.document_segment_id = "capture:" + digest([tenant_id, user_id, source_type])
+                # One row per session like the hook path, so a restatement keeps its own time and session.
+                evidence.document_segment_id = "capture:" + digest(
+                    [tenant_id, user_id, source_type, *([session_id] if session_id else [])]
+                )
                 evidence.document_segment_id = restated_segment_id(self.engine, evidence, branch)
                 expected_cid = evidence_cid(
                     evidence.content, tenant_id=tenant_id, user_id=user_id,
