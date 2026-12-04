@@ -4279,7 +4279,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         branch: str = "main",
         *,
         limit: int = 128,
+        start: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
+        # Rows keyed >= start come first, then the scan wraps around: a rotating start lets
+        # every row reach the window even behind rows the worker keeps skipping.
+        # shortcut: prefixed ids (kp-...) all sort after a hex start, so pages do not rotate.
         cap = max(0, int(limit))
         empty: dict[str, list[dict[str, Any]]] = {
             "evidence": [],
@@ -4307,10 +4311,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = %s AND branch = %s AND erased = false
                       AND retired_at IS NULL AND embedding IS NULL
                       AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
-                    ORDER BY cid ASC
+                    ORDER BY encode(cid, 'hex') < %s, cid ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, cap * 2),
+                    (db_tenant_id, branch, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(ev_targets) >= cap:
@@ -4346,10 +4350,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = %s AND branch = %s
                       AND status IN ('active', 'contested')
                       AND embedding IS NULL
-                    ORDER BY id ASC
+                    ORDER BY id::text < %s, id ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, branch, cap * 2),
+                    (db_tenant_id, branch, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(as_targets) >= cap:
@@ -4390,10 +4394,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         FROM observations
                         WHERE tenant_id = %s AND branch = %s AND status = 'active'
                           {obs_emb_cond}
-                        ORDER BY observation_id ASC
+                        ORDER BY observation_id::text < %s, observation_id ASC
                         LIMIT %s
                         """,
-                        (db_tenant_id, branch, cap * 2),
+                        (db_tenant_id, branch, start, cap * 2),
                     )
                     for row in cur.fetchall():
                         if len(obs_targets) >= cap:
@@ -4432,10 +4436,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                            status, source_evidence_cids, access_policy
                     FROM preferences
                     WHERE tenant_id = %s AND status = 'active' {pref_emb_cond}
-                    ORDER BY id ASC
+                    ORDER BY id::text < %s, id ASC
                     LIMIT %s
                     """,
-                    (db_tenant_id, cap * 2),
+                    (db_tenant_id, start, cap * 2),
                 )
                 for row in cur.fetchall():
                     if len(pref_targets) >= cap:
@@ -4473,10 +4477,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         FROM knowledge_pages
                         WHERE tenant_id = %s AND branch = %s AND status = 'active'
                           {kp_emb_cond}
-                        ORDER BY page_id ASC
+                        ORDER BY page_id::text < %s, page_id ASC
                         LIMIT %s
                         """,
-                        (db_tenant_id, branch, cap * 2),
+                        (db_tenant_id, branch, start, cap * 2),
                     )
                     for row in cur.fetchall():
                         if len(kp_targets) >= cap:

@@ -1501,7 +1501,7 @@ class MemoryEngine(Protocol):
         raise NotImplementedError
 
     def list_unembedded_targets(
-        self, tenant_id: str, branch: str = "main", *, limit: int = 128
+        self, tenant_id: str, branch: str = "main", *, limit: int = 128, start: str = ""
     ) -> dict[str, list[dict[str, Any]]]:
         raise NotImplementedError
 
@@ -4923,13 +4923,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         branch: str = "main",
         *,
         limit: int = 128,
+        start: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
+        # Same rotation as the SQL engines: keys >= start first, then wrap around.
         cap = max(0, int(limit))
         with self._lock:
             ev_targets: list[dict[str, Any]] = []
             for ev in sorted(
                 self.evidence.in_branch(tenant_id, branch).values(),
-                key=lambda item: item.cid or "",
+                key=lambda item: ((item.cid or "") < start, item.cid or ""),
             ):
                 if len(ev_targets) >= cap:
                     break
@@ -4965,7 +4967,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             as_targets: list[dict[str, Any]] = []
             for assertion in sorted(
                 self.assertions.in_branch(tenant_id, branch).values(),
-                key=lambda item: item.id,
+                key=lambda item: (item.id < start, item.id),
             ):
                 if len(as_targets) >= cap:
                     break
@@ -5000,7 +5002,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
 
             obs_targets: list[dict[str, Any]] = []
-            for (t, oid, b), row in sorted(self.observations.items()):
+            for (t, oid, b), row in sorted(self.observations.items(), key=lambda kv: (kv[0][1] < start, kv[0])):
                 if len(obs_targets) >= cap:
                     break
                 if t != tenant_id or b != branch:
@@ -5021,7 +5023,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
 
             pref_targets: list[dict[str, Any]] = []
-            for pref in sorted(self.preferences.values(), key=lambda item: item.id):
+            for pref in sorted(self.preferences.values(), key=lambda item: (item.id < start, item.id)):
                 if len(pref_targets) >= cap:
                     break
                 if (
@@ -5050,7 +5052,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
 
             kp_targets: list[dict[str, Any]] = []
-            for (t, pid, b), row in sorted(self.knowledge_pages.items()):
+            for (t, pid, b), row in sorted(self.knowledge_pages.items(), key=lambda kv: (kv[0][1] < start, kv[0])):
                 if len(kp_targets) >= cap:
                     break
                 if t != tenant_id or b != branch:

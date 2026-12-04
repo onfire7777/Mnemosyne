@@ -185,3 +185,36 @@ def test_in_place_text_edit_drops_the_stale_vector_but_metadata_edit_keeps_it(tm
     for _ in range(3):
         maintain_retrieval_index(engine, tenant, "u")
     assert _pending(engine, tenant)["observations"] == set()
+
+
+@pytest.mark.parametrize("mode", ["quarantine", "fail"])
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_rows_the_worker_always_skips_do_not_starve_later_rows(tmp_path, backend, mode) -> None:
+    from dataclasses import replace
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.retrieval_maintenance import maintain_retrieval_index
+
+    engine = _engine(tmp_path, backend)
+
+    class Provider:
+        def embed(self, text):
+            if text.startswith("Bad"):
+                raise ValueError("Input is too large")
+            return [1.0, 0.0]
+
+    engine.adapters = replace(engine.adapters, embedding=Provider())
+    meta = {"quarantine_reason": "poison"} if mode == "quarantine" else {}
+    bad = [engine.append_evidence(Evidence("t", "u", "user", "chat", f"Bad row {i}.", metadata=dict(meta))) for i in range(140)]
+    good = [engine.append_evidence(Evidence("t", "u", "user", "chat", f"Good row {i}.")) for i in range(50)]
+    for cid in bad + good:  # writes may embed inline; start from an empty index
+        if isinstance(engine, LocalMemoryEngine):
+            engine.evidence[engine._evidence_key("t", "main", cid)].embedding = None
+        else:
+            with engine._connect("t") as conn:
+                conn.execute("UPDATE evidence SET embedding = NULL WHERE cid = ?", (cid,))
+    for _ in range(40):
+        maintain_retrieval_index(engine, "t", "u", limit=16)
+    assert all(engine.get_evidence("t", cid).embedding for cid in good)
+    if mode == "quarantine":
+        assert not any(engine.get_evidence("t", cid).embedding for cid in bad)

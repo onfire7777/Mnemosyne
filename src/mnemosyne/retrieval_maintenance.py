@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import json
 import math
+import secrets
 from typing import Any
 from urllib.error import HTTPError, URLError
 
@@ -395,7 +396,8 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
 
     list_targets = getattr(engine, "list_unembedded_targets", None)
     targets = (
-        list_targets(tenant_id, branch=branch, limit=max(limit * 4, 128))
+        # A random start each tick: rows the worker always skips cannot pin the window.
+        list_targets(tenant_id, branch=branch, limit=max(limit * 4, 128), start=secrets.token_hex(4))
         if callable(list_targets)
         else None
     )

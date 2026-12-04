@@ -3702,7 +3702,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         branch: str = "main",
         *,
         limit: int = 128,
+        start: str = "",
     ) -> dict[str, list[dict[str, Any]]]:
+        # Rows keyed >= start come first, then the scan wraps around: a rotating start lets
+        # every row reach the window even behind rows the worker keeps skipping.
+        # shortcut: prefixed ids (kp-...) all sort after a hex start, so pages do not rotate.
         cap = max(0, int(limit))
         if cap == 0:
             return {
@@ -3719,8 +3723,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT cid, user_id, content, source_type, sensitivity, access_policy, metadata "
                 "FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
                 "AND retired_at IS NULL AND embedding IS NULL "
-                f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} ORDER BY cid",
-                (tenant_id, branch),
+                f"AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} ORDER BY cid < ?, cid",
+                (tenant_id, branch, start),
             ):
                 if len(ev_targets) >= cap:
                     break
@@ -3750,8 +3754,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT id, user_id, subject, predicate, object, status, sensitivity, "
                 "access_policy, source_evidence_cids "
                 "FROM assertions WHERE tenant_id = ? AND branch = ? "
-                "AND status IN ('active', 'contested') AND embedding IS NULL ORDER BY id",
-                (tenant_id, branch),
+                "AND status IN ('active', 'contested') AND embedding IS NULL ORDER BY id < ?, id",
+                (tenant_id, branch, start),
             ):
                 if len(as_targets) >= cap:
                     break
@@ -3784,8 +3788,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT observation_id, user_id, subject, topic, content, status, "
                 "sensitivity, access_policy, source_evidence_cids "
                 "FROM observations WHERE tenant_id = ? AND branch = ? "
-                "AND status = 'active' AND embedding IS NULL ORDER BY observation_id",
-                (tenant_id, branch),
+                "AND status = 'active' AND embedding IS NULL ORDER BY observation_id < ?, observation_id",
+                (tenant_id, branch, start),
             ):
                 if len(obs_targets) >= cap:
                     break
@@ -3817,8 +3821,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             pref_targets: list[dict[str, Any]] = []
             for row in conn.execute(
                 "SELECT id, record FROM preferences WHERE tenant_id = ? "
-                "AND embedding IS NULL ORDER BY id",
-                (tenant_id,),
+                "AND embedding IS NULL ORDER BY id < ?, id",
+                (tenant_id, start),
             ):
                 if len(pref_targets) >= cap:
                     break
@@ -3846,8 +3850,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT page_id, user_id, path, title, content_markdown, status, "
                 "sensitivity, access_policy, source_evidence_cids, maintenance "
                 "FROM knowledge_pages WHERE tenant_id = ? AND branch = ? "
-                "AND status = 'active' AND embedding IS NULL ORDER BY page_id",
-                (tenant_id, branch),
+                "AND status = 'active' AND embedding IS NULL ORDER BY page_id < ?, page_id",
+                (tenant_id, branch, start),
             ):
                 if len(kp_targets) >= cap:
                     break
