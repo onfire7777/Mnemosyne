@@ -46,6 +46,9 @@ def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
     records, mentioned_by_source = [], {}
     for row in snapshot["assertions"]:
         meta = row.get("calibration", {})
+        # Rows naming no entity add nothing below; skip them before their evidence reads.
+        if row.get("predicate") != "entity_alias" and not meta.get("entity_mentions"):
+            continue
         if (row.get("user_id") != source.user_id or row.get("branch", "main") != source.branch
                 or row.get("status") not in {"active", "superseded"}
                 or meta.get("epistemic_class") != "direct_user"

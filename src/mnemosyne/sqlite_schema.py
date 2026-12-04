@@ -53,11 +53,12 @@ SCHEMA_VERSION = 1
 
 # Applied on every connect (spec §4.2): durable WAL writes, enforced FKs, and
 # a bounded busy wait so concurrent per-tenant access degrades loudly.
+BUSY_TIMEOUT_MS = 5000
 PRAGMA_STATEMENTS: tuple[str, ...] = (
     "PRAGMA journal_mode=WAL",
     "PRAGMA synchronous=FULL",
     "PRAGMA foreign_keys=ON",
-    "PRAGMA busy_timeout=5000",
+    f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}",
     # Zero freed cells so forgotten text does not stay readable in free pages.
     "PRAGMA secure_delete=ON",
     # Safe read/memory performance tuning (64 MiB page cache, 256 MiB mmap, RAM temps).
@@ -133,6 +134,8 @@ ENSURE_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS evidence_erased_idx ON evidence(tenant_id, branch) WHERE erased = 1",
     "CREATE INDEX IF NOT EXISTS evidence_scope_source_idx ON evidence(tenant_id, branch, erased, source_type, trust_tier, sensitivity)",
     "CREATE INDEX IF NOT EXISTS evidence_scope_created_idx ON evidence(tenant_id, branch, erased, source_type, created_at)",
+    # Cross-branch "any live copy of this cid" probe (journal publish and forget).
+    "CREATE INDEX IF NOT EXISTS evidence_tenant_cid_live_idx ON evidence(tenant_id, cid) WHERE erased = 0",
     # assertions — UNIQUE(tenant_id, branch, id); columns mirror the Assertion
     # model (datetimes as dt_to_json TEXT for lexicographic as-of windows).
     """
@@ -727,6 +730,44 @@ _RELATION_UPDATE_WHEN = (
     "OR OLD.source_evidence_cids IS NOT NEW.source_evidence_cids "
     "OR OLD.access_policy IS NOT NEW.access_policy "
 )
+
+
+def _ddl_columns(table: str) -> list[str]:
+    """Column names of ``table`` as declared above, so a new column counts as a change."""
+    ddl = next(st for st in ENSURE_STATEMENTS if f"CREATE TABLE IF NOT EXISTS {table} (" in st)
+    probe = sqlite3.connect(":memory:")
+    try:
+        probe.execute(ddl)
+        return [row[1] for row in probe.execute(f"PRAGMA table_info({table})")]
+    finally:
+        probe.close()
+
+
+# Access marks (read bookkeeping) are not source changes: they must not bump the
+# revision, grow the change log, or invalidate other processes' caches. Fail
+# closed: any other column, or metadata beyond the two counters, still fires.
+_ACCESS_PATHS = "'$.lifecycle.access_count', '$.lifecycle.last_accessed'"
+_EVIDENCE_UPDATE_WHEN = (
+    "WHEN "
+    + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _ddl_columns("evidence") if c != "metadata")
+    + " OR CASE WHEN json_valid(OLD.metadata) AND json_valid(NEW.metadata) "
+    f"THEN json_remove(OLD.metadata, {_ACCESS_PATHS}) IS NOT json_remove(NEW.metadata, {_ACCESS_PATHS}) "
+    "ELSE OLD.metadata IS NOT NEW.metadata END "
+)
+_ASSERTION_UPDATE_WHEN = (
+    "WHEN "
+    + " OR ".join(
+        f"OLD.{c} IS NOT NEW.{c}"
+        for c in _ddl_columns("assertions")
+        if c not in {"last_accessed", "access_count"}
+    )
+    + " "
+)
+_UPDATE_WHEN = {
+    "relations": _RELATION_UPDATE_WHEN,
+    "evidence": _EVIDENCE_UPDATE_WHEN,
+    "assertions": _ASSERTION_UPDATE_WHEN,
+}
 for _source_table in ("evidence", "assertions", "relations", "preferences", "observations"):
     for _operation in ("INSERT", "UPDATE", "DELETE"):
         _sides = ("OLD", "NEW") if _operation == "UPDATE" else (("OLD",) if _operation == "DELETE" else ("NEW",))
@@ -748,7 +789,7 @@ for _source_table in ("evidence", "assertions", "relations", "preferences", "obs
                 f"INSERT INTO memory_source_revisions VALUES ({_side}.tenant_id, 1) ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1;",
                 f"INSERT INTO memory_source_changes SELECT {_side}.tenant_id, revision, '{_collection}', {_branch}, {_id} FROM memory_source_revisions WHERE tenant_id = {_side}.tenant_id;",
             ])
-        _when = _RELATION_UPDATE_WHEN if (_source_table == "relations" and _operation == "UPDATE") else ""
+        _when = _UPDATE_WHEN.get(_source_table, "") if _operation == "UPDATE" else ""
         ENSURE_STATEMENTS.append(
             f"CREATE TRIGGER IF NOT EXISTS memory_source_{_source_table}_{_operation.lower()} AFTER {_operation} ON {_source_table} {_when}BEGIN {' '.join(_body)} END"
         )

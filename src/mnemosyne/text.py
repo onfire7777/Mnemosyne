@@ -401,12 +401,31 @@ def bm25_fts_match_clauses(query: str) -> list[str]:
     return clauses
 
 
-def bm25_corpus_avg_doc_len(texts: Sequence[str]) -> float:
+def bm25_corpus_avg_doc_len(
+    texts: Sequence[str],
+    *,
+    stats_cache: dict[str, tuple[dict[str, int], int]] | None = None,
+) -> float:
     """Average tokenized document length across ``texts`` (uses cached doc stats)."""
     if not texts:
         return 1.0
-    total = sum(_bm25_doc_stats(text)[1] for text in texts)
+    total = sum(dl for _, dl in _bm25_stats_for(texts, stats_cache))
     return (total / len(texts)) if total > 0 else 1.0
+
+
+def _bm25_stats_for(
+    texts: Sequence[str], stats_cache: dict[str, tuple[dict[str, int], int]] | None
+) -> list[tuple[dict[str, int], int]]:
+    """Doc stats from the caller's text-keyed cache (no size cliff), else the global LRU."""
+    if stats_cache is None:
+        return [_bm25_doc_stats(text) for text in texts]
+    out = []
+    for text in texts:
+        stats = stats_cache.get(text)
+        if stats is None:
+            stats = stats_cache[text] = _bm25_doc_stats.__wrapped__(text)
+        out.append(stats)
+    return out
 
 
 @lru_cache(maxsize=131_072)
@@ -442,6 +461,7 @@ def bm25_lexical_scan(
     b: float = 0.75,
     corpus_size: int | None = None,
     avg_doc_len: float | None = None,
+    stats_cache: dict[str, tuple[dict[str, int], int]] | None = None,
 ) -> list[float]:
     """Corpus-IDF Okapi BM25 over stemmed tokens with conversational stopword filtering.
 
@@ -453,7 +473,7 @@ def bm25_lexical_scan(
     q_terms = bm25_query_terms(query)
     if not q_terms:
         return [0.0] * n_texts
-    doc_stats = [_bm25_doc_stats(text) for text in texts]
+    doc_stats = _bm25_stats_for(texts, stats_cache)
     n_corpus = max(int(corpus_size) if corpus_size is not None else n_texts, n_texts, 1)
     if avg_doc_len is not None and avg_doc_len > 0.0:
         avgdl = float(avg_doc_len)

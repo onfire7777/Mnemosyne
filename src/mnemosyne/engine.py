@@ -372,6 +372,26 @@ _ROW_MISSING = _RowSecurity()  # a CID that resolves to no row: never readable
 # Retrieval-filter keys the access predicate never reads (verified against access_policy.py):
 # they must not split the relation-security memo, or no canary could reuse another's result.
 _SECURITY_CONTEXT_IGNORED = frozenset({"branch", "_retrieval_deep"})
+# Filter keys that steer ranking, budgeting or the working-memory route but are never
+# read by the candidate projection: they must not split the candidate/packed/quantized memos.
+_CANDIDATE_CONTEXT_IGNORED = frozenset(
+    {
+        "evaluated_at",
+        "working_evaluated_at",
+        "token_budget",
+        "query_timezone",
+        "assembly",
+        "_retrieval_deep",
+        "working_session_id",
+        "working_user_id",
+        "working_agent_id",
+        "_learning_policy_overrides",
+    }
+)
+
+
+def _candidate_context_key(filt: Mapping[str, Any]) -> str:
+    return repr(sorted((k, v) for k, v in filt.items() if k not in _CANDIDATE_CONTEXT_IGNORED))
 
 
 def _no_json(value: Any) -> Any:
@@ -1836,6 +1856,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self._candidate_memo_inflight: dict[
             tuple[Any, ...], tuple[threading.Event, int]
         ] = {}
+        # The filter behind each memo key, so SqliteEngine can project only new rows.
+        self._candidate_memo_filts: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._claim_store_writer()
         try:
             if self.store_path and self.store_path.exists():
@@ -3426,6 +3448,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 ) = persistence
                 self._passage_bm25_index = None
                 self._candidate_memo.clear()
+                self._candidate_memo_filts.clear()
                 self._relation_security_memo.clear()
                 self._relation_verdict_memo.clear()
                 self._security_row_memo.clear()
@@ -5548,7 +5571,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 len(item_embs) if item_embs is not None else 0,
                 q_dims,
                 id(self.adapters.embedding),
-                repr(sorted(filt.items())),
+                _candidate_context_key(filt),
             )
             now_q = utc_now()
             cached_q = q_memo.get(q_memo_key) if q_memo is not None else None
@@ -8012,6 +8035,27 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         """Local CPU channels need no worker handoff for a single candidate batch."""
         return len(self._evidence_items) + len(self._assertion_items) + len(self._relation_items) <= width
 
+    def _candidate_memo_key(self, filt: dict[str, Any]) -> tuple[Any, ...]:
+        obs_store = getattr(self, "observations", None)
+        kp_store = getattr(self, "knowledge_pages", None)
+        return (
+            filt.get("tenant_id"),
+            filt.get("branch", "main"),
+            self._store_version,
+            len(self.evidence),
+            len(self.assertions),
+            len(self.preferences),
+            len(obs_store) if obs_store is not None else 0,
+            len(kp_store) if kp_store is not None else 0,
+            int(self.policy.max_trust_tier),
+            int(self.policy.max_sensitivity),
+            # Access-context fingerprint: may_read_item / redactions read
+            # arbitrary filt keys, so the whole mapping (minus the ranking-only
+            # _CANDIDATE_CONTEXT_IGNORED keys) participates. Distinct
+            # reprs of equal contexts only cost a miss, never a wrong hit.
+            _candidate_context_key(filt),
+        )
+
     def _candidate_templates(self, filt: dict[str, Any]) -> list[Hit]:
         """``_candidate_hits`` without the per-hit clones - the memoized candidates themselves.
 
@@ -8027,24 +8071,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     return templates
         if not _candidate_memo_enabled():
             return self._candidate_hits_uncached(filt)
-        obs_store = getattr(self, "observations", None)
-        kp_store = getattr(self, "knowledge_pages", None)
-        key = (
-            filt.get("tenant_id"),
-            filt.get("branch", "main"),
-            self._store_version,
-            len(self.evidence),
-            len(self.assertions),
-            len(self.preferences),
-            len(obs_store) if obs_store is not None else 0,
-            len(kp_store) if kp_store is not None else 0,
-            int(self.policy.max_trust_tier),
-            int(self.policy.max_sensitivity),
-            # Access-context fingerprint: may_read_item / redactions read
-            # arbitrary filt keys, so the whole mapping participates. Distinct
-            # reprs of equal contexts only cost a miss, never a wrong hit.
-            repr(sorted(filt.items())),
-        )
+        key = self._candidate_memo_key(filt)
         now = utc_now()
         cached: list[Hit] | None = None
         tid = threading.get_ident()
@@ -8060,6 +8087,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         # the scan's read decisions changed with NO write, so
                         # the entry is stale despite the unchanged version key.
                         del self._candidate_memo[key]
+                        self._candidate_memo_filts.pop(key, None)
                         cached = None
                     else:
                         self._candidate_memo.move_to_end(key)
@@ -8086,9 +8114,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
                 with self._candidate_memo_lock:
                     self._candidate_memo[key] = (deadline, cached)
+                    self._candidate_memo_filts[key] = dict(filt)
                     self._candidate_memo.move_to_end(key)
                     while len(self._candidate_memo) > _CANDIDATE_MEMO_SIZE:
-                        self._candidate_memo.popitem(last=False)
+                        evicted, _ = self._candidate_memo.popitem(last=False)
+                        self._candidate_memo_filts.pop(evicted, None)
             finally:
                 if owner_event is not None:
                     with self._candidate_memo_lock:

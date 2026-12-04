@@ -102,6 +102,7 @@ from mnemosyne.engine import (
     _CANDIDATE_MEMO_SIZE,
     _clone_candidate_hit,
     LocalMemoryEngine,
+    _candidate_context_key,
     _candidate_memo_enabled,
     _merge_relation_overlap_component,
     reality_monitoring_report,
@@ -230,6 +231,7 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.security import TrustTier
 from mnemosyne.sqlite_schema import (
+    BUSY_TIMEOUT_MS,
     ENSURE_STATEMENTS,
     SCHEMA_VERSION,
     _RELATION_UPDATE_WHEN,
@@ -249,6 +251,11 @@ from mnemosyne.workspace import self_generation_budget_report, source_backed_sum
 LEXICAL_BACKEND = "sqlite-fts5"
 GRAPH_BACKEND = "sqlite-cached-ppr"
 _LOCAL_RECORD_RETRIEVAL_ACCESS = LocalMemoryEngine._record_retrieval_access
+
+
+def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 # A query token is FTS5-safe when it is a bare word under the unicode61
 # tokenizer (which we configure with ``tokenchars '_'`` so ``_`` counts too).
@@ -502,7 +509,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261122
+_SCHEMA_FAST_STAMP = 20261205
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -1228,6 +1235,17 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     END
                     """
                 )
+            # Replace older evidence/assertion update triggers so access marks stop counting as source changes.
+            for statement in ENSURE_STATEMENTS:
+                for trigger in ("memory_source_evidence_update", "memory_source_assertions_update"):
+                    if statement.startswith(f"CREATE TRIGGER IF NOT EXISTS {trigger} "):
+                        stored = conn.execute(
+                            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                            (trigger,),
+                        ).fetchone()
+                        if stored is None or stored[0] != statement.replace(" IF NOT EXISTS", "", 1):
+                            conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+                            conn.execute(statement)
             # FTS5 only marks deleted terms; secure-delete removes them, so a forgotten token leaves the index.
             # shortcut: needs SQLite 3.42, older builds keep erased terms until segments merge; a store that
             # has this option set can no longer be opened by SQLite older than 3.42.
@@ -1365,6 +1383,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ev.branch,
                 ev.cid,
             ),
+        )
+
+    @staticmethod
+    def _write_evidence_metadata(conn: sqlite3.Connection, ev: Evidence) -> None:
+        """Access marks change metadata only: leave the embedding blob (and its
+        stored dtype) alone. Same erased guard as ``_write_evidence_mutable``."""
+        conn.execute(
+            "UPDATE evidence SET metadata = ? "
+            "WHERE tenant_id = ? AND branch = ? AND cid = ? AND erased = 0",
+            (json_text(ev.metadata), ev.tenant_id, ev.branch, ev.cid),
         )
 
     def _require_branch(
@@ -2654,13 +2682,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             def committed_effects():
                 # A later operation in the same batch may already have erased
                 # this source. Never publish that plaintext after commit.
-                live_copy = conn.execute(
-                    "SELECT 1 FROM evidence WHERE tenant_id = ? AND cid = ? "
-                    "AND erased = 0 LIMIT 1",
-                    (stored.tenant_id, stored.cid),
-                ).fetchone()
-                if live_copy is not None:
-                    self._append_source_journal(stored, journal_append)
+                if self._journal_dir is not None:
+                    live_copy = conn.execute(
+                        "SELECT 1 FROM evidence WHERE tenant_id = ? AND cid = ? "
+                        "AND erased = 0 LIMIT 1",
+                        (stored.tenant_id, stored.cid),
+                    ).fetchone()
+                    if live_copy is not None:
+                        self._append_source_journal(stored, journal_append)
                 self.metrics.increment("sqlite.evidence.durability.appends")
                 self.metrics.increment("sqlite.evidence.durability.loss", 0)
 
@@ -4439,7 +4468,35 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             entry["source_rev"] = current_rev
             entry["fp"] = fp
             return True
+        return self._apply_scan_oracle_changes(
+            conn,
+            entry,
+            relevant,
+            tenant_id=tenant_id,
+            branch=branch,
+            max_trust=max_trust,
+            max_sensitivity=max_sensitivity,
+            exclude_operational=exclude_operational,
+            current_rev=current_rev,
+            fp=fp,
+        )
 
+    def _apply_scan_oracle_changes(
+        self,
+        conn: sqlite3.Connection,
+        entry: dict[str, Any],
+        relevant: list[tuple[str, str]],
+        *,
+        tenant_id: str,
+        branch: str,
+        max_trust: int,
+        max_sensitivity: int,
+        exclude_operational: bool,
+        current_rev: int,
+        fp: tuple[int, int],
+    ) -> bool:
+        """Re-read the ``(collection, item_id)`` rows in ``relevant`` into ``entry``'s
+        oracle; False means the entry cannot be patched and must be rehydrated."""
         oracle: LocalMemoryEngine = entry["oracle"]
         raw_blobs: dict[str, bytes | None] = entry["raw_blobs"]
         old_item_blobs: dict[tuple[str, str, str, str], bytes | None] = dict(
@@ -4451,6 +4508,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         a_rows_to_apply: list[tuple[str, Assertion | None, bytes | None, int | None]] = []
         p_rows_to_apply: list[tuple[str, Preference | None, bytes | None, int | None]] = []
         extra_cited_cids: set[str] = set()
+        # Erased or hard-deleted text must not linger as a BM25 stats-cache key.
+        purge_bm25_stats = False
 
         for collection, item_id in relevant:
             if collection == "evidence":
@@ -4459,6 +4518,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (tenant_id, branch, item_id),
                 ).fetchone()
                 key = oracle._evidence_key(tenant_id, branch, item_id)
+                if (row is None or row["erased"] != 0) and key in oracle.evidence:
+                    purge_bm25_stats = True
                 if (
                     row is None
                     or row["erased"] != 0
@@ -4495,6 +4556,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     "SELECT rowid, * FROM assertions WHERE tenant_id = ? AND branch = ? AND id = ?",
                     (tenant_id, branch, item_id),
                 ).fetchone()
+                if (row is None or row["status"] == "retracted") and item_id in oracle.assertions:
+                    purge_bm25_stats = True
                 if (
                     row is None
                     or row["status"] not in ("active", "contested")
@@ -4519,21 +4582,26 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (tenant_id, item_id),
                 ).fetchone()
                 if row is None:
+                    purge_bm25_stats = True
                     p_rows_to_apply.append((item_id, None, None, None))
                 else:
                     rowid = int(row["rowid"])
                     if item_id not in oracle.preferences and rowid <= entry["max_p_rowid"]:
                         return False
                     pref = Preference.from_dict(json.loads(row["record"]))
+                    if pref.status == "retracted":
+                        purge_bm25_stats = True
                     if isinstance(pref.source_evidence_cids, list):
                         pref.source_evidence_cids = intern_cids(pref.source_evidence_cids)
                     p_rows_to_apply.append((item_id, pref, row["embedding"], rowid))
 
         if exclude_operational and extra_cited_cids:
+            applied = {key for key, ev, _blob, _rowid in ev_rows_to_apply if ev is not None}
             missing_cited = [
                 cid
                 for cid in extra_cited_cids
                 if oracle._evidence_key(tenant_id, branch, cid) not in oracle.evidence
+                and oracle._evidence_key(tenant_id, branch, cid) not in applied
             ]
             if missing_cited:
                 # A newly inserted/updated assertion cites an operational row we
@@ -4578,6 +4646,37 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     int(assertion.access_count),
                 )
 
+        # Insert-only deltas (the common captured turn) carry the templates and
+        # packed buffer too, projecting only the new rows. Fail closed: any update,
+        # delete or preference change, or a new cid an existing row already cites
+        # (its custody could flip deny -> allow), takes the full rebuild.
+        new_ev_items: list[Evidence] = []
+        new_a_items: list[Assertion] = []
+        insert_only = not lifecycle_only and not p_rows_to_apply
+        if insert_only:
+            for key, ev, _blob, rowid in ev_rows_to_apply:
+                if ev is None:
+                    insert_only = key not in oracle.evidence
+                elif key in oracle.evidence or rowid is None or rowid <= entry["max_ev_rowid"]:
+                    insert_only = False
+                else:
+                    new_ev_items.append(ev)
+                if not insert_only:
+                    break
+        if insert_only:
+            for item_id, assertion, _blob, rowid in a_rows_to_apply:
+                if assertion is None:
+                    insert_only = item_id not in oracle.assertions
+                elif item_id in oracle.assertions or rowid is None or rowid <= entry["max_a_rowid"]:
+                    insert_only = False
+                else:
+                    new_a_items.append(assertion)
+                if not insert_only:
+                    break
+        if insert_only:
+            cited = self._oracle_cited_cids(oracle)
+            insert_only = not any(ev.cid in cited for ev in new_ev_items)
+
         # Copy into a fresh LocalMemoryEngine shell when rows actually change so
         # concurrent readers and identity-based invalidation tests never observe
         # in-place mutation of a previously returned oracle.
@@ -4590,6 +4689,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         next_item_embs = dict(getattr(oracle, "_item_embeddings", None) or {})
         unpacked = getattr(oracle, "_embeddings_unpacked", False)
         mutated = False
+        bm25_stale = 0
         for key, ev, blob, rowid in ev_rows_to_apply:
             if ev is None:
                 if key in next_ev:
@@ -4597,7 +4697,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     next_blobs.pop(key, None)
                     next_temporal_anchors.pop(key, None)
                     mutated = True
+                    bm25_stale += 1
             else:
+                old_ev = next_ev.get(key)
+                if old_ev is not None and old_ev.content != ev.content:
+                    bm25_stale += 1
                 next_ev[key] = ev
                 next_blobs[key] = blob
                 if key in ev_anchors_to_apply:
@@ -4613,7 +4717,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     next_item_blobs.pop(emb_key, None)
                     next_item_embs.pop(emb_key, None)
                     mutated = True
+                    bm25_stale += 1
             else:
+                old_a = next_assertions.get(item_id)
+                if old_a is not None and not self._assertion_lifecycle_only_equal(
+                    old_a, assertion
+                ):
+                    bm25_stale += 1
                 next_assertions[item_id] = assertion
                 if a_blob is not None:
                     next_item_blobs[emb_key] = a_blob
@@ -4655,6 +4765,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             new_oracle._embeddings_unpacked = unpacked
             new_oracle._packed_dense_cache = {}
             new_oracle._bm25_avgdl_cache = {}
+            # Doc stats are a pure function of the text, so the dict carries across
+            # every patch; drop it once stale keys pile up, or on erasure.
+            stats = getattr(oracle, "_bm25_stats_cache", None)
+            stale = getattr(oracle, "_bm25_stats_stale", 0) + bm25_stale
+            if stats is None or purge_bm25_stats or stale > max(1024, len(stats) // 8):
+                stats, stale = {}, 0
+            new_oracle._bm25_stats_cache = stats
+            new_oracle._bm25_stats_stale = stale
             new_oracle._temporal_anchors_cache().update(next_temporal_anchors)
             new_oracle.evidence.update(next_ev)
             new_oracle.assertions.update(next_assertions)
@@ -4694,6 +4812,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         else:
                             updated_templates.append(tpl)
                     new_oracle._candidate_memo[memo_key] = (deadline, updated_templates)
+                    if memo_key in oracle._candidate_memo_filts:
+                        new_oracle._candidate_memo_filts[memo_key] = oracle._candidate_memo_filts[memo_key]
                     id_remap[id(old_templates)] = id(updated_templates)
                 for p_key, p_val in old_packed.items():
                     new_tid = id_remap.get(p_key[0])
@@ -4703,11 +4823,156 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     new_tid = id_remap.get(old_tid)
                     if new_tid is not None:
                         new_oracle._bm25_avgdl_cache[new_tid] = avgdl_val
+                if getattr(oracle, "_cited_cids", None) is not None:
+                    new_oracle._cited_cids = oracle._cited_cids
+            elif insert_only:
+                self._carry_inserted_templates(
+                    oracle, new_oracle, new_ev_items, new_a_items, next_blobs
+                )
             entry["oracle"] = new_oracle
             entry["raw_blobs"] = next_blobs
         entry["source_rev"] = current_rev
         entry["fp"] = fp
         return True
+
+    @staticmethod
+    def _oracle_cited_cids(oracle: LocalMemoryEngine) -> set[str]:
+        """Every evidence cid an oracle row cites (lazily built, carried on carries)."""
+        cited = getattr(oracle, "_cited_cids", None)
+        if cited is None:
+            from mnemosyne.retrieval import derived_source_cids
+
+            cited = set()
+            for item in (*oracle.assertions.values(), *oracle.preferences.values()):
+                cited.update(item.source_evidence_cids or ())
+            for ev in oracle.evidence.values():
+                cited.update(derived_source_cids(ev)[0])
+            for store in (oracle.observations, oracle.knowledge_pages):
+                for row in (store or {}).values():
+                    cited.update(row.get("source_evidence_cids") or ())
+            oracle._cited_cids = cited
+        return cited
+
+    def _carry_inserted_templates(
+        self,
+        oracle: LocalMemoryEngine,
+        new_oracle: LocalMemoryEngine,
+        new_ev: list[Evidence],
+        new_a: list[Assertion],
+        raw_blobs: dict[str, bytes | None],
+    ) -> None:
+        """Splice the projected new rows into each memoized template list and packed
+        buffer at the positions a full scan would give them (evidence, then
+        assertions, then the rest), so results stay byte-identical."""
+        from bisect import bisect_left
+
+        from mnemosyne.retrieval import derived_source_cids, evidence_expiry_deadline
+
+        cited = set(self._oracle_cited_cids(oracle))
+        for item in new_a:
+            cited.update(item.source_evidence_cids or ())
+        for ev in new_ev:
+            cited.update(derived_source_cids(ev)[0])
+        new_oracle._cited_cids = cited
+        now = utc_now()
+        new_deadline: datetime | None = None
+        for record in (*new_ev, *new_a):
+            candidate = evidence_expiry_deadline(record.access_policy, getattr(record, "metadata", None))
+            if candidate is not None and candidate > now and (new_deadline is None or candidate < new_deadline):
+                new_deadline = candidate
+        embed_on_read = bool(self.adapters.embed_missing_on_read)
+        embedder_id = id(self.adapters.embedding) if embed_on_read else 0
+        old_packed = getattr(oracle, "_packed_dense_cache", None) or {}
+        with oracle._candidate_memo_lock:
+            old_memo_items = list(oracle._candidate_memo.items())
+        built: list[tuple[Any, ...]] = []
+        for memo_key, (deadline, old_templates) in old_memo_items:
+            filt = oracle._candidate_memo_filts.get(memo_key)
+            if filt is None or (deadline is not None and now >= deadline):
+                continue
+            projected = new_oracle._candidate_hits_uncached(
+                filt, evidence_items=new_ev, assertion_items=new_a, include_preferences=False
+            )
+            ev_hits = [hit for hit in projected if hit.kind == "evidence"]
+            a_hits = [hit for hit in projected if hit.kind == "assertion"]
+            n_ev = sum(1 for tpl in old_templates if tpl.kind == "evidence")
+            a_end = n_ev + sum(1 for tpl in old_templates if tpl.kind == "assertion")
+            templates = [
+                *old_templates[:n_ev], *ev_hits, *old_templates[n_ev:a_end], *a_hits,
+                *old_templates[a_end:],
+            ]
+            if new_deadline is not None and (deadline is None or new_deadline < deadline):
+                deadline = new_deadline
+            new_key = new_oracle._candidate_memo_key(filt)
+            new_oracle._candidate_memo[new_key] = (deadline, templates)
+            new_oracle._candidate_memo_filts[new_key] = filt
+            # shortcut: one copy of the whole packed buffer per carried entry; a segmented
+            # buffer is the upgrade if this shows up at 100k+ rows.
+            for p_key, p_val in old_packed.items():
+                if (
+                    p_key[0] != id(old_templates)
+                    or p_val[0] != "packed"
+                    or p_key[2] != embed_on_read
+                    or p_key[3] != embedder_id
+                ):
+                    continue
+                step = p_key[1] * 8
+                inserted: list[list[tuple[int, bytes, bool]]] = [[], []]
+                ok = True
+                for part, (offset, hits) in enumerate(((n_ev, ev_hits), (a_end + len(ev_hits), a_hits))):
+                    for pos, hit in enumerate(hits):
+                        chunk, stored = self._packed_embedding_for_template(
+                            hit, filt, oracle=new_oracle, raw_blobs=raw_blobs
+                        )
+                        if chunk is None:
+                            continue
+                        if len(chunk) != step:
+                            ok = False
+                            break
+                        inserted[part].append((offset + pos, chunk, stored))
+                if not ok:
+                    continue
+                _, indices, stored_flags, rows_bytes, _mask, chunks = p_val
+                cut_ev = bisect_left(indices, n_ev)
+                cut_a = bisect_left(indices, a_end)
+                shift_a, shift_rest = len(ev_hits), len(ev_hits) + len(a_hits)
+                ins_ev, ins_a = inserted
+                new_indices = [
+                    *indices[:cut_ev],
+                    *(i for i, _, _ in ins_ev),
+                    *(i + shift_a for i in indices[cut_ev:cut_a]),
+                    *(i for i, _, _ in ins_a),
+                    *(i + shift_rest for i in indices[cut_a:]),
+                ]
+                new_stored = [
+                    *stored_flags[:cut_ev], *(s for _, _, s in ins_ev),
+                    *stored_flags[cut_ev:cut_a], *(s for _, _, s in ins_a), *stored_flags[cut_a:],
+                ]
+                new_chunks = None
+                if chunks is not None and all(s for _, _, s in (*ins_ev, *ins_a)):
+                    new_chunks = [
+                        *chunks[:cut_ev], *(c for _, c, _ in ins_ev),
+                        *chunks[cut_ev:cut_a], *(c for _, c, _ in ins_a), *chunks[cut_a:],
+                    ]
+                shared = next(
+                    (b for b in built if new_chunks is not None and b[5] == new_chunks), None
+                )
+                if shared is not None:
+                    new_rows, new_mask = shared[3], shared[4]
+                else:
+                    new_rows = b"".join(
+                        (
+                            rows_bytes[: cut_ev * step],
+                            *(c for _, c, _ in ins_ev),
+                            rows_bytes[cut_ev * step : cut_a * step],
+                            *(c for _, c, _ in ins_a),
+                            rows_bytes[cut_a * step :],
+                        )
+                    )
+                    new_mask = b"\x01" * len(new_indices)
+                packed = ("packed", new_indices, new_stored, new_rows, new_mask, new_chunks)
+                built.append(packed)
+                new_oracle._packed_dense_cache[(id(templates), *p_key[1:])] = packed
 
     def _hydrate_scan_oracle(
         self, filt: dict[str, Any]
@@ -4731,6 +4996,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         oracle._embeddings_unpacked = False
         oracle._packed_dense_cache = {}
         oracle._bm25_avgdl_cache = {}
+        oracle._bm25_stats_cache = {}
+        oracle._bm25_stats_stale = 0
         raw_blobs: dict[str, bytes | None] = {}
         item_blobs: dict[tuple[str, str, str, str], bytes | None] = {}
         oracle._item_raw_blobs = item_blobs
@@ -5374,7 +5641,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 dims,
                 embed_on_read,
                 id(self.adapters.embedding) if embed_on_read else 0,
-                repr(sorted(filt.items())),
+                _candidate_context_key(filt),
             )
             packed_entry = None
             if cache_dict is not None and _candidate_memo_enabled():
@@ -5401,14 +5668,34 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if heterogeneous:
                     packed_entry = ("heterogeneous",)
                 else:
-                    rows_bytes = b"".join(active_chunks)
-                    row_mask = b"\x01" * len(active_chunks)
+                    # Filter variants that read the same rows (session, agent, ...)
+                    # share one buffer instead of another N x dims x 8 copy. Only
+                    # stored chunks are retained: they are raw_blobs' own objects.
+                    shared = None
+                    if cache_dict is not None and _candidate_memo_enabled():
+                        with self._lock:
+                            shared = next(
+                                (
+                                    other
+                                    for other in cache_dict.values()
+                                    if other[0] == "packed"
+                                    and other[5] is not None
+                                    and other[5] == active_chunks
+                                ),
+                                None,
+                            )
+                    if shared is not None:
+                        rows_bytes, row_mask = shared[3], shared[4]
+                    else:
+                        rows_bytes = b"".join(active_chunks)
+                        row_mask = b"\x01" * len(active_chunks)
                     packed_entry = (
                         "packed",
                         active_indices,
                         active_stored,
                         rows_bytes,
                         row_mask,
+                        active_chunks if all(active_stored) else None,
                     )
                 if cache_dict is not None and _candidate_memo_enabled():
                     with self._lock:
@@ -5430,7 +5717,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         self._apply_dense_channel(hit, score)
                         hits.append(hit)
             else:
-                _, active_indices, active_stored, rows_bytes, row_mask = packed_entry
+                _, active_indices, active_stored, rows_bytes, row_mask, _chunks = packed_entry
                 if active_indices:
                     query_bytes = array.array("d", query_vec).tobytes()
                     scores = text_kernels.NATIVE.dense_scan_packed(
@@ -5474,15 +5761,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
-        """Every source passage ``filt`` may read (fresh rows from the scan oracle)."""
-        from mnemosyne.passages import is_passage
-
+        """Every source passage ``filt`` may read, as memoized read-only rows - clone to change."""
         scoped = {**filt, "query_mode": "passages"}
-        return [
-            hit
-            for hit in self._scan_oracle(scoped)._candidate_hits(scoped)
-            if is_passage(hit)
-        ]
+        return self._scan_oracle(scoped).passage_candidates(scoped)
 
     def _get_projection_for_adapter(
         self,
@@ -5540,7 +5821,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             from mnemosyne.passages import rank_passages
 
             return self._mark_retrieved_text_as_data(
-                rank_passages(self, query, self.passage_candidates(filt), k)
+                [
+                    _clone_candidate_hit(hit)
+                    for hit in rank_passages(self, query, self.passage_candidates(filt), k)
+                ]
             )
         oracle = self._scan_oracle(filt)
         templates = oracle._candidate_templates(filt)
@@ -5559,13 +5843,26 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             clauses = text_kernels.bm25_fts_match_clauses(query)
             if clauses:
                 conn = self._connect(tenant_id)
-                allowed_evidence_cids = self._fts_candidate_cids_clauses(
-                    conn, tenant_id, branch, clauses
-                )
+                # Past about a third of rows matched, the prefilter's per-match
+                # content fetch costs more than the full scan it narrows.
+                limit = ev_count // 3
+                with self._lock:
+                    dense = conn.execute(
+                        "SELECT count(*) FROM (SELECT 1 FROM evidence_fts "
+                        "WHERE evidence_fts MATCH ? LIMIT ?)",
+                        (" OR ".join(clauses), limit + 1),
+                    ).fetchone()[0] > limit
+                if not dense:
+                    allowed_evidence_cids = self._fts_candidate_cids_clauses(
+                        conn, tenant_id, branch, clauses
+                    )
+        stats_cache = getattr(oracle, "_bm25_stats_cache", None)
         if allowed_evidence_cids is None:
             scored_templates = templates
             scores = text_kernels.bm25_lexical_scan(
-                query, [lexical_index_text_for_hit(template) for template in templates]
+                query,
+                [lexical_index_text_for_hit(template) for template in templates],
+                stats_cache=stats_cache,
             )
         else:
             scored_templates = [
@@ -5582,7 +5879,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             avg_dl = avgdl_cache.get(id(templates)) if avgdl_cache is not None else None
             if avg_dl is None:
                 avg_dl = text_kernels.bm25_corpus_avg_doc_len(
-                    [lexical_index_text_for_hit(template) for template in templates]
+                    [lexical_index_text_for_hit(template) for template in templates],
+                    stats_cache=stats_cache,
                 )
                 if avgdl_cache is not None:
                     avgdl_cache[id(templates)] = avg_dl
@@ -5591,6 +5889,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 [lexical_index_text_for_hit(template) for template in scored_templates],
                 corpus_size=len(templates),
                 avg_doc_len=avg_dl,
+                stats_cache=stats_cache,
             )
         scored_pairs: list[tuple[float, Hit]] = [
             (score, template)
@@ -7740,7 +8039,20 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         continue
                     merged.extend(nxt)
                     q.task_done()
-                self._record_retrieval_access_sync(merged)
+                # Never wait on another process's write lock while holding the
+                # engine lock: try without waiting, sleep outside the lock.
+                deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+                delay = 0.05
+                while True:
+                    try:
+                        self._record_retrieval_access_sync(merged, wait=False)
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_busy_error(exc) or time.monotonic() >= deadline:
+                            self.metrics.increment("sqlite.access_tracking.dropped")
+                            break
+                    time.sleep(delay)
+                    delay = min(delay * 2, 1.0)
             except Exception:
                 pass
             finally:
@@ -7785,25 +8097,37 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         """
         if not hits:
             return {"assertions": 0, "evidence": 0}
-        if os.environ.get("MNEMOSYNE_ASYNC_ACCESS_TRACKING") == "1":
-            a_seen: set[tuple[str, str, str]] = set()
-            ev_seen: set[tuple[str, str, str]] = set()
-            for hit in hits:
-                if hit.kind == "working":
-                    continue
-                if hit.kind == "assertion" and hit.id and hit.tenant_id:
-                    a_seen.add((hit.tenant_id, hit.branch, hit.id))
-                elif hit.kind == "evidence" and hit.id and hit.tenant_id:
-                    ev_seen.add((hit.tenant_id, hit.branch, hit.id))
-                for cid in hit.provenance:
-                    if cid and hit.tenant_id:
-                        ev_seen.add((hit.tenant_id, hit.branch, str(cid)))
-            self._enqueue_retrieval_access(hits)
-            return {"assertions": len(a_seen), "evidence": len(ev_seen)}
-        return self._record_retrieval_access_sync(hits)
+        if os.environ.get("MNEMOSYNE_ASYNC_ACCESS_TRACKING") != "1":
+            # A read must not stall or fail behind another process's write
+            # transaction: try once without waiting, else defer the marks.
+            try:
+                return self._record_retrieval_access_sync(hits, wait=False)
+            except sqlite3.OperationalError as exc:
+                if not _is_busy_error(exc):
+                    raise
+                self.metrics.increment("sqlite.access_tracking.deferred")
+        a_seen: set[tuple[str, str, str]] = set()
+        ev_seen: set[tuple[str, str, str]] = set()
+        for hit in hits:
+            if hit.kind == "working":
+                continue
+            if hit.kind == "assertion" and hit.id and hit.tenant_id:
+                a_seen.add((hit.tenant_id, hit.branch, hit.id))
+            elif hit.kind == "evidence" and hit.id and hit.tenant_id:
+                ev_seen.add((hit.tenant_id, hit.branch, hit.id))
+            for cid in hit.provenance:
+                if cid and hit.tenant_id:
+                    ev_seen.add((hit.tenant_id, hit.branch, str(cid)))
+        self._enqueue_retrieval_access(hits)
+        return {"assertions": len(a_seen), "evidence": len(ev_seen)}
 
-    def _record_retrieval_access_sync(self, hits: list[Hit]) -> dict[str, int]:
-        """SYNCHRONOUS write-on-read via shared ``apply_retrieval_access_marks``."""
+    def _record_retrieval_access_sync(
+        self, hits: list[Hit], *, wait: bool = True
+    ) -> dict[str, int]:
+        """SYNCHRONOUS write-on-read via shared ``apply_retrieval_access_marks``.
+
+        ``wait=False`` raises the busy ``sqlite3.OperationalError`` at once
+        instead of holding the engine lock for the whole busy timeout."""
         if not hits:
             return {"assertions": 0, "evidence": 0}
         assertions_map: dict[tuple[str, str, str], Assertion] = {}
@@ -7829,12 +8153,26 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 _want(hit.tenant_id, hit.branch, hit.id)
             for cid in hit.provenance:
                 _want(hit.tenant_id, hit.branch, cid)
+        written: dict[str, dict[str, list[tuple[str, str]]]] = {}
         with self._lock, ExitStack() as txns:
-            for tenant_id in sorted({*assertion_refs, *ev_refs}):
-                conn = self._connect(tenant_id)
-                txns.enter_context(conn)
-                if not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
+            conns = [
+                self._connect(tenant_id)
+                for tenant_id in sorted({*assertion_refs, *ev_refs})
+            ]
+            # Inside a caller's transaction, keep the blocking behaviour.
+            nested = any(conn.in_transaction for conn in conns)
+            nowait = not wait and not nested
+            try:
+                for conn in conns:
+                    if nowait:
+                        conn.execute("PRAGMA busy_timeout=0")
+                    txns.enter_context(conn)
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+            finally:
+                if nowait:
+                    for conn in conns:
+                        conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
             for tenant_id, refs in assertion_refs.items():
                 conn = self._connect(tenant_id)
                 for branch, aid in refs:
@@ -7881,12 +8219,47 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         key
                     ):
                         self._update_assertion_row(conn, item)
+                        written.setdefault(tenant_id, {}).setdefault(item.branch, []).append(
+                            ("assertions", item.id)
+                        )
                 for key, item in evidence_map.items():
                     if item.tenant_id == tenant_id and item.to_dict() != ev_before.get(
                         key
                     ):
-                        self._write_evidence_mutable(conn, item)
+                        self._write_evidence_metadata(conn, item)
+                        written.setdefault(tenant_id, {}).setdefault(item.branch, []).append(
+                            ("evidence", item.cid or "")
+                        )
+        if written:
+            self._refresh_scan_oracles_after_access(written, drop=nested)
         return result
+
+    def _refresh_scan_oracles_after_access(
+        self, written: dict[str, dict[str, list[tuple[str, str]]]], *, drop: bool
+    ) -> None:
+        """Lifecycle-only updates emit no source change rows (trigger WHEN), so patch
+        this process's scan oracles from the written rows. Other processes keep
+        slightly old access counters until a row really changes; nothing ranks on
+        them. Inside a caller's transaction (which may roll back) drop instead."""
+        with self._lock:
+            for scope_key, entry in list(self._scan_oracle_memo.items()):
+                tenant_id, branch, max_trust, max_sensitivity, exclude_operational, _ = scope_key
+                relevant = written.get(tenant_id, {}).get(branch)
+                if not relevant:
+                    continue
+                if drop or not self._apply_scan_oracle_changes(
+                    self._connect(tenant_id),
+                    entry,
+                    relevant,
+                    tenant_id=tenant_id,
+                    branch=branch,
+                    max_trust=max_trust,
+                    max_sensitivity=max_sensitivity,
+                    exclude_operational=exclude_operational,
+                    current_rev=entry["source_rev"],
+                    fp=entry["fp"],
+                ):
+                    del self._scan_oracle_memo[scope_key]
 
     @staticmethod
     def _redact_working_digests(value: Any, placeholder_map: dict[str, str]) -> Any:
