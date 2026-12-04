@@ -10,7 +10,7 @@ from runtime import ROOT, STATE, TENANT, USER, open_facade
 from hook import adapter
 from automatic_learning import advance
 from mnemosyne.jobs import RuntimeJobHandlers
-from mnemosyne.media import CommandMediaTextExtractor
+from mnemosyne.media import CommandMediaTextExtractor, EmbeddedMediaTextExtractor
 from mnemosyne.mental_model_refresh import MentalModelRefreshWorker
 from mnemosyne.mental_models import MentalModelService
 from mnemosyne.queue import InProcessQueue, QueueWorker
@@ -62,12 +62,14 @@ def main():
                     persist_queue=local_queue_state.save_queue if local_queue_state is not None else None,
                 )
             report["stage"] = "queued_work"
+            # multimodal.py is an operator-installed OCR wrapper, not shipped by install.py
+            multimodal = ROOT / "codex" / "multimodal.py"
             handlers = RuntimeJobHandlers(
                 facade.engine, facade.queue, metrics=facade.tools.metrics,
                 object_store=facade.tools.ingestion.object_store,
                 media_extractor=CommandMediaTextExtractor(
-                    [sys.executable, str(ROOT / "codex" / "multimodal.py")], timeout_seconds=300,
-                ),
+                    [sys.executable, str(multimodal)], timeout_seconds=300,
+                ) if multimodal.is_file() else EmbeddedMediaTextExtractor(),
                 learning=facade.tools.learning, user_model=facade.tools.user_model,
                 gate_cases=facade.runtime_state.load_gate_cases(),
             )

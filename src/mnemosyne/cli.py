@@ -694,7 +694,7 @@ def load_object_key_manager(args: argparse.Namespace) -> JsonKeyManager | Comman
 
 
 def load_media_extractor(args: argparse.Namespace) -> MediaTextExtractor:
-    from mnemosyne.media import CommandMediaTextExtractor, MetadataMediaTextExtractor
+    from mnemosyne.media import CommandMediaTextExtractor, EmbeddedMediaTextExtractor
 
     if args.media_extractor_command:
         return CommandMediaTextExtractor(
@@ -702,7 +702,7 @@ def load_media_extractor(args: argparse.Namespace) -> MediaTextExtractor:
             timeout_seconds=float(args.media_extractor_timeout),
             max_media_bytes=max_ingest_bytes(args),
         )
-    return MetadataMediaTextExtractor()
+    return EmbeddedMediaTextExtractor()
 
 
 def _role_http_api_key(api_key_env: str | None) -> str | None:
@@ -8878,7 +8878,7 @@ def _multimodal_string_list(value: Any) -> list[str]:
 
 def _multimodal_provider_local(provider: Any) -> bool:
     provider_kind = str(provider or "").strip().lower()
-    return provider_kind in {"", "deterministic", "local", "metadata", "mock", "none", "test"}
+    return provider_kind in {"", "deterministic", "local", "metadata", "embedded", "mock", "none", "test"}
 
 
 def _multimodal_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
@@ -19037,6 +19037,13 @@ def _native_retrieval_probe(args: argparse.Namespace) -> tuple[dict[str, Any] | 
     return lexical_probe, graph_probe, errors
 
 
+# signature + one Description tEXt chunk + IEND, with valid CRCs
+_PROVIDER_HEALTH_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00+tEXtDescription\x00Mnemosyne provider health check\xcf\xe1\xa8`"
+    b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
 def _seed_provider_health_parametric_corpus(args: argparse.Namespace) -> list[str]:
     """Seed (idempotently) a minimal real training corpus for the parametric
     provider-check probe and return its evidence cids.
@@ -19270,16 +19277,18 @@ def cmd_provider_check(args: argparse.Namespace) -> None:
         )
 
     try:
+        # real bytes, no caption: proves the extractor reads media, not caller metadata
         extracted = load_media_extractor(args).extract(
-            b"Mnemosyne provider health check",
-            media_type="text/plain",
-            modality="binary",
-            metadata={"description": "Mnemosyne provider health check"},
+            _PROVIDER_HEALTH_PNG,
+            media_type="image/png",
+            modality="image",
+            metadata={},
         )
         checks["media_extractor"] = {
             "ok": True,
-            "provider": "command" if args.media_extractor_command else "metadata",
+            "provider": "command" if args.media_extractor_command else "embedded",
             "text_length": len(extracted.text),
+            "reads_bytes": bool(extracted.text.strip()),
             "sources": extracted.sources,
         }
     except Exception as exc:  # noqa: BLE001 - health checks return structured failures.

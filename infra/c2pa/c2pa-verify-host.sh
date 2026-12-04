@@ -15,7 +15,8 @@
 # Environment:
 #   C2PATOOL_BIN     host c2patool binary (if installed). Default: unset.
 #   C2PATOOL_IMAGE   docker image carrying c2patool. Default mnemosyne-c2patool:local
-#   C2PA_TRUST_ROOT  root cert PEM whose DER SHA-256 is injected as the root fpr.
+#   C2PA_TRUST_ROOT  root cert PEM: c2patool's trust anchor, and (after that chain
+#                    validation passes) the root fpr injected into the report.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,8 +38,17 @@ ASSET_NAME="$(basename "${ASSET_ABS}")"
 
 # c2patool 0.9.12 prints the JSON report by default; the legacy `--json` flag
 # was removed (it now errors "unexpected argument '--json'"). Invoke without it.
-RAW_REPORT="$(docker run --rm -v "${ASSET_DIR}:/asset:ro" -w /asset "${IMAGE}" \
-  c2patool "/asset/${ASSET_NAME}")"
+# With a trust root, c2patool validates the signing chain against it (mounted
+# read-only); an untrusted chain fails in c2pa-enrich.py's validation_status check.
+TRUST_MOUNT=()
+TRUST_ARGS=()
+if [ -n "${TRUST_ROOT}" ]; then
+  TRUST_ABS="$(cd "$(dirname "${TRUST_ROOT}")" && pwd)/$(basename "${TRUST_ROOT}")"
+  TRUST_MOUNT=(-v "${TRUST_ABS}:/trust/root.pem:ro")
+  TRUST_ARGS=(trust --trust_anchors /trust/root.pem)
+fi
+RAW_REPORT="$(docker run --rm -v "${ASSET_DIR}:/asset:ro" ${TRUST_MOUNT[@]+"${TRUST_MOUNT[@]}"} -w /asset "${IMAGE}" \
+  c2patool "/asset/${ASSET_NAME}" ${TRUST_ARGS[@]+"${TRUST_ARGS[@]}"})"
 RC=$?
 if [ ${RC} -ne 0 ]; then
   echo "${RAW_REPORT}" >&2

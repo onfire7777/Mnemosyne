@@ -51,8 +51,11 @@ from mnemosyne._temporal_anchors import (
 )
 from mnemosyne.engine import _candidate_time_metadata, trimmed_calibration
 from mnemosyne._engine_common import (
+    MEDIA_LINEAGE_KEYS,
     _EngineCommonMixin,
     _to_utc_opt,
+    evidence_hit_text,
+    is_textless_media_without_vector,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
 )
@@ -6291,10 +6294,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     ),
                 )
                 for row in cur.fetchall():
-                    text = (
-                        row["content"]
-                        or row["content_pointer"]
-                        or f"{row['modality']} evidence"
+                    text = evidence_hit_text(
+                        row["content"], row["content_pointer"], row["modality"], row["metadata"] or {}
                     )
                     score = float(row["score"] or 0.0)
                     if score <= 0:
@@ -6302,6 +6303,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     cid = _bytes_to_cid(row["cid"])
                     metadata = dict(row["metadata"] or {})
                     if is_retired_summary_metadata(metadata):
+                        continue
+                    if is_textless_media_without_vector(row["content"], row["modality"], metadata):
                         continue
                     if not derived_evidence_readable(
                         self,
@@ -6365,6 +6368,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     }
                     if isinstance(media_embedding, dict):
                         hit_metadata["media_embedding"] = media_embedding
+                    hit_metadata.update({key: metadata[key] for key in MEDIA_LINEAGE_KEYS if key in metadata})
                     if isinstance(metadata.get("summary"), dict):
                         hit_metadata["summary"] = metadata["summary"]
                     if isinstance(metadata.get("lifecycle"), dict):
@@ -6441,14 +6445,14 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         :null_embedding_fallback_limit
                     ]
                 for row in null_embedding_rows:
-                    text = (
-                        row["content"]
-                        or row["content_pointer"]
-                        or f"{row['modality']} evidence"
+                    text = evidence_hit_text(
+                        row["content"], row["content_pointer"], row["modality"], row["metadata"] or {}
                     )
                     cid = _bytes_to_cid(row["cid"])
                     metadata = dict(row["metadata"] or {})
                     if is_retired_summary_metadata(metadata):
+                        continue
+                    if is_textless_media_without_vector(row["content"], row["modality"], metadata):
                         continue
                     if not derived_evidence_readable(
                         self,
@@ -6514,6 +6518,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         "null_embedding_candidates_observed": null_embedding_candidates_observed,
                         "null_embedding_fallback_limit": null_embedding_fallback_limit,
                         "null_embedding_fallback_truncated": null_embedding_fallback_truncated,
+                        **{key: metadata[key] for key in MEDIA_LINEAGE_KEYS if key in metadata},
                         "source_table": "evidence",
                         "reality_class": self._classify_evidence_row_reality(
                             row, metadata

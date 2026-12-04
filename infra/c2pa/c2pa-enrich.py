@@ -7,8 +7,8 @@ Mnemosyne's ``C2paToolVerifier`` asset-binding and trust-root contract:
 
   * injects the asset SHA-256 (of ASSET_PATH) under asset-named keys, and
   * injects the certificate-root SHA-256 fingerprint (DER of C2PA_TRUST_ROOT)
-    under cert-named keys, and
-  * ensures a signer/issuer is present.
+    under cert-named keys. The caller sets C2PA_TRUST_ROOT only after c2patool
+    validated the signing chain against it (``trust --trust_anchors``).
 
 This does NOT perform verification — the caller (c2pa-verify-host.sh) only pipes
 a report here after c2patool exited 0. Used so Mnemosyne running on the host can
@@ -119,9 +119,6 @@ def main() -> int:
         report["certificate_roots"] = roots
         trust = report.get("trust")
         report["trust"] = {**(trust if isinstance(trust, dict) else {}), "root_sha256": fingerprint}
-
-    if not any(k in json.dumps(report) for k in ("issuer", "signer", "common_name")):
-        report["signer"] = report.get("active_manifest") or "Mnemosyne-Test-Signer"
 
     print(json.dumps(report))
     return 0

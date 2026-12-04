@@ -59,8 +59,8 @@ echo
 echo "==> Asserting the manifest verified, was TRUSTED, and NOT quarantined ..."
 # IngestionResult exposes top-level `quarantined` and a `provenance` decision.
 # `provenance.trusted == true` is load-bearing: the emitted trust policy must
-# accept the signer string Mnemosyne actually surfaces (the report's
-# claim_generator, selected by provenance._find_first) AND must not let the
+# accept the signer string Mnemosyne actually surfaces (the active manifest's
+# signature_info signer, selected by provenance._report_signer) AND must not let the
 # camera-binary-tenant-a rule's defaulted require_trusted_issuer (from_dict
 # defaults missing → true, then OR-merged in for_context) force issuer trust on.
 # If `trusted` is false the asset is quarantined; assert it positively here so a
