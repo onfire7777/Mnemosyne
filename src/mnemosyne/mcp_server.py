@@ -713,9 +713,12 @@ def _argument_schema_patches() -> tuple[dict[str, dict[str, Any]], dict[str, dic
         },
         "lean": {
             "description": (
-                "Leave out the explain block and the per-hit diagnostics (standing, "
+                "Leave out the explain block, the per-hit diagnostics (standing, "
                 "standing_observability, reality_monitoring, retrieved_text, activation, "
-                "privacy, lifecycle)."
+                "privacy, lifecycle) and the ranking and storage internals (rerank, dense "
+                "and embedding details, multi_granularity, access counters, "
+                "source_evidence_security). Hits keep id, kind, text, score, channel, "
+                "trust_tier, sensitivity, provenance and origin metadata."
             )
         },
     }
