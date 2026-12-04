@@ -251,6 +251,8 @@ def _commit(text):
     ("Tomorrow, remind me to water the plants.", "water the plants", "2026-11-11T08:00:00+00:00"),
     ("Remind me to call the bank at 9pm.", "call the bank", "2026-11-11T05:00:00+00:00"),
     ("Remind me to call the bank at 9am.", "call the bank", "2026-11-11T17:00:00+00:00"),  # passed today
+    ("Remind me to call mom at 3pm tomorrow.", "call mom", "2026-11-11T23:00:00+00:00"),  # clock before date
+    ("I will call the bank at 5pm on 2026-12-01.", "call the bank", "2026-12-02T01:00:00+00:00"),
 ])
 def test_everyday_reminder_phrasings_schedule_one_intention(text, action, due):
     intentions, states = _commit(text)

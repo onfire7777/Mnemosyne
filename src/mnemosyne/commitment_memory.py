@@ -281,6 +281,14 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
             continue
         temporal_matches = list(_TEMPORAL.finditer(action))
         temporal_text = action
+        dated = [m for m in temporal_matches if not m[0].lower().startswith("at ")]
+        if dated and len(dated) < len(temporal_matches):
+            # A lone clock ("at 3pm tomorrow") is the time of the date beside it, not a second date.
+            clocks = [m[0] for m in temporal_matches if m[0].lower().startswith("at ")]
+            if len(dated) == 1 and len(clocks) == 1 and " at " not in dated[0][0].lower():
+                temporal_text, temporal_matches = f"{dated[0][0]} {clocks[0]}", dated
+            elif kind == "rescheduled":
+                temporal_matches = dated
         previous_temporal = None
         if kind == "rescheduled" and len(temporal_matches) > 1:
             # "from tomorrow to Friday" describes two dates; never schedule
