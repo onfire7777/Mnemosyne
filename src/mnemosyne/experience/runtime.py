@@ -1330,6 +1330,7 @@ class LearningRuntime:
         used_lessons: list | None = None,
         source_cids: list[str] | None = None,
         observation_id: str | None = None,
+        agent_id: str | None = None,
     ) -> dict:
         # Redact before any other logic so episode state, evidence and source checks agree.
         user_text = redact_secret_tree(user_text)
@@ -1456,6 +1457,7 @@ class LearningRuntime:
                 and not has_direct_clauses
                 and is_conversational_request(text)
             )
+            # Shared across clients: a turn another client already stored keeps its first writer's agent_id.
             dedup_cid = self._find_existing_learning_turn(
                 tenant_id,
                 user_id,
@@ -1488,6 +1490,8 @@ class LearningRuntime:
                                else {"memory_role": "phatic"} if is_low_information_turn(text)
                                else {"memory_role": "conversational_request"} if is_conv_request else {}),
                             **({"workspace": turn_workspace} if turn_workspace else {}),
+                            # The writing client, as metadata only: source_identity is the corroboration root.
+                            **({"agent_id": agent_id} if agent_id else {}),
                             **({"source_timezone": self.engine._learning_configuration["source_timezone"]}
                                if getattr(self.engine, "_learning_configuration", {}).get("source_timezone") else {}),
                         },
@@ -1536,6 +1540,7 @@ class LearningRuntime:
                                 "tool_observation": _compact_tool_observation(event, content),
                                 **({"experiment_environment": copy.deepcopy(event["experiment_environment"])}
                                    if isinstance(event.get("experiment_environment"), dict) else {}),
+                                **({"agent_id": agent_id} if agent_id else {}),
                             },
                             access_policy={
                                 "tenant": tenant_id,
@@ -1609,6 +1614,7 @@ class LearningRuntime:
             "task_scope_query": receipts[-1].get("task_scope_query", user_text)
             if receipts else user_text,
             "cited_cids": cited_cids,
+            **({"agent_id": agent_id} if agent_id else {}),
             "status": "open",
             "created_at": timestamp.isoformat(),
             "expires_at": (

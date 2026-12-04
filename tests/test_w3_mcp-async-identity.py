@@ -92,3 +92,42 @@ def test_owner_server_runs_tools_off_the_loop_one_at_a_time(tmp_path):
     assert gap < 0.2
     assert not state["overlap"] and wall >= 0.6
     assert all(result.is_error for result in results)  # the KeyError still becomes a tool error
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_lifecycle_turns_record_their_writer_as_metadata_only(tmp_path, backend):
+    import json
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.hosts.hermes import HermesAdapter
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.security import SessionIdentity
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path / "db") if backend == "sqlite" else LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    identity = SessionIdentity("t", "u", "operator", 1, agent_id="claude-code", session_id="s")
+    observed = tools.observe_turn("t", "u", "s", "Please keep the Atlas notes short.", "Will do.",
+                                  observation_id="w3:one", session_identity=identity)
+    runtime = tools._learning_runtime()
+    episode = runtime.episode("t", observed["episode_id"])
+    assert episode["agent_id"] == "claude-code"
+    sources = [engine.get_evidence("t", cid) for cid in episode["source_cids"]]
+    assert sources and all(source.metadata.get("agent_id") == "claude-code" for source in sources)
+    assert not any(source.source_identity for source in sources)  # the corroboration root is unchanged
+
+    adapter = HermesAdapter(LearningRuntime(engine), tenant_id="t", user_id="u")
+    adapter.initialize("h")
+    hermes = adapter.sync_turn("Run the Atlas checks.", "Done.", messages=[
+        {"role": "user", "content": "Run the Atlas checks."},
+        {"role": "tool", "name": "pytest", "content": json.dumps({"output": "2 passed", "passed": 2, "failed": 0})},
+    ])
+    rows = [engine.get_evidence("t", cid) for cid in adapter.runtime.episode("t", hermes["episode_id"])["source_cids"]]
+    assert {row.source_type for row in rows} >= {"learning_turn", "learning_tool_result"}
+    assert all(row.metadata.get("agent_id") == "hermes" and not row.source_identity for row in rows)
+    adapter.shutdown()
+
+    # A direct library caller still writes without naming an agent.
+    plain = LearningRuntime(engine).observe_turn("t", "u", "p", "Atlas uses Debian.", "")
+    assert "agent_id" not in LearningRuntime(engine).episode("t", plain["episode_id"])

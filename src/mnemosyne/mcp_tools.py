@@ -4676,6 +4676,7 @@ class MemoryTools:
             tool_events=tool_events, receipt_ids=receipt_ids, used_skills=used_skills,
             used_lessons=used_lessons,
             observation_id=observation_id,
+            agent_id=session_identity.agent_id if session_identity else None,
             feedback=lambda episode_id: self._capture_learning_user_feedback(
                 runtime, tenant_id, user_id, session_id, user_text, episode_id,
                 role, source_trust_tier))
