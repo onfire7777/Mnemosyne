@@ -721,6 +721,10 @@ def _save_passage_sidecar(
 ) -> None:
     try:
         payload = _PASSAGE_SIDECAR_ENVELOPE_MAGIC + struct.pack("<q", int(source_rev)) + native_idx.to_bytes()
+        # Remove copies left by killed writers; fresh ones may belong to a concurrent unlocked save.
+        for stale in sidecar_path.parent.glob(sidecar_path.name + ".*.tmp"):
+            if time.time() - stale.stat().st_mtime > 60:
+                stale.unlink(missing_ok=True)
         tmp_path = sidecar_path.with_name(f"{sidecar_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp_path.write_bytes(payload)
         try:

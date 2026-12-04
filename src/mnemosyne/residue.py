@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -25,6 +26,7 @@ CATEGORIES = (
     "single_source_gists",  # active summary of exactly one memory: retired like a superseded summary
     "cadence_killed_jobs",  # consolidation jobs the old 5-step cadence rail drove to 'dead': queued again
     "sqlite_free_pages",  # may still hold erased text; apply also rebuilds FTS, VACUUMs and truncates the WAL
+    "stale_temp_files",  # runtime-state / passage-index copies a killed save left; forget never reaches them
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -54,7 +56,31 @@ def _run(engine: Any, runtime_state: Any, *, apply: bool) -> tuple[dict[str, int
         _local(engine, counts, apply)
     if runtime_state is not None:
         _runtime_queue(runtime_state, counts, apply)
+    _stale_temp_files(engine, runtime_state, counts, files, apply)
     return counts, files
+
+
+def _stale_temp_files(engine: Any, runtime_state: Any, counts: dict[str, int], files: dict, apply: bool) -> None:
+    """Older than 60 s, so a save in progress is never touched; old runtime saves used mkstemp's 8 random chars."""
+    found: list[Path] = []
+    root = getattr(engine, "root_dir", None) or (Path(engine.store_path).parent if getattr(engine, "store_path", None) else None)
+    if root is not None and Path(root).is_dir():
+        found += Path(root).glob(".passage_bm25_*.mnpb.*.tmp")
+    path = getattr(runtime_state, "path", None)
+    if path is not None and Path(path).parent.is_dir():
+        pattern = re.compile(re.escape(Path(path).name) + r"(\.tmp|[a-z0-9_]{8})")
+        found += [item for item in Path(path).parent.iterdir() if pattern.fullmatch(item.name)]
+    for item in found:
+        try:
+            if time.time() - item.stat().st_mtime <= 60:
+                continue
+            counts["stale_temp_files"] += 1
+            files[item.name] = item.stat().st_size
+            if apply:
+                item.unlink(missing_ok=True)
+                files[item.name] = 0
+        except FileNotFoundError:
+            continue
 
 
 def _single_source_gist(metadata: Any) -> bool:

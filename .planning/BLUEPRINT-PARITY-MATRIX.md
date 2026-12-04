@@ -83,7 +83,7 @@ Phases 0–5 are checked complete in the roadmap; **Phase 6 is the open mileston
 | I7 | Graduated forgetting fidelity tiers | `lifecycle` | `test_blueprint_later_phases` | 🟡 | #14 enforce `must_keep` + pointer-to-original | CC-BC |
 | I8 | Confidence + conformal abstention | `calibration`, `engine` | `test_belief_and_calibration` | 🟡 | #12 per-example nonconformity | CC-BC |
 | I9 | Latent-advisory + explicit-authoritative model | `user_model` | `test_user_model_and_guards` | ✅ | (`latent_never_overrides_explicit` enforced) | CC-UPS |
-| I10 | Speculative anticipatory prefetch | `prefetch` | `test_runtime_parity_extensions` | 🟡 | learned predictor + hit-rate metric | CC-R |
+| I10 | Speculative anticipatory prefetch | `prefetch` | `test_runtime_parity_extensions` | 🟡 | gated retrieval only (no cache); no learned predictor (unwired one removed) | CC-R |
 | I11 | Capability-secured writes + signed provenance | `security`, `provenance` | `test_runtime_parity_extensions`, `test_security_sessions` | 🟡 | #27 taint labels + propagation | CC-SEC |
 | I12 | PGO self-opt + counterfactual replay eval | `self_optimization`, `gate`, `learning`, `eval` | `test_self_optimization` | 🟡 | #19 implement + wire `counterfactual_replay_score()` | CC-LS |
 

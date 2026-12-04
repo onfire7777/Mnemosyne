@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import copy
 import os
-import tempfile
 import logging
 import weakref
 import threading
@@ -155,7 +154,9 @@ class RuntimeState:
 
     def _publish(self, data) -> None:
         """Publish under the caller's file lock, leaving an intact prior file on failure."""
-        descriptor, temporary = tempfile.mkstemp(prefix=self.path.name, dir=self.path.parent)
+        # A fixed name is safe because every caller holds the state's .lock; a kill leaves at most one copy.
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(descriptor, "w") as stream:
                 json.dump(data, stream, indent=2, sort_keys=True)

@@ -63,6 +63,9 @@ PRAGMA_STATEMENTS: tuple[str, ...] = (
     f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}",
     # Zero freed cells so forgotten text does not stay readable in free pages.
     "PRAGMA secure_delete=ON",
+    # Truncate the WAL at the first commit after each reset so stale frames
+    # (pre-forget page images) do not survive past the write position.
+    "PRAGMA journal_size_limit=0",
     # Safe read/memory performance tuning (64 MiB page cache, 256 MiB mmap, RAM temps).
     "PRAGMA cache_size=-65536",
     "PRAGMA mmap_size=268435456",

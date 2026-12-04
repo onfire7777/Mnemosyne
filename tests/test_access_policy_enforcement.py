@@ -730,11 +730,8 @@ def test_prefetch_uses_same_access_context_as_retrieval() -> None:
         [PrefetchCandidate("Prefetch theta sensitive", 0.95, "likely next query")],
         access_context={"role": "reader"},
     )
-    warmed = prefetcher.get_warmed(TENANT, "Prefetch theta sensitive")
 
-    assert result.executed is True
-    assert warmed is not None
-    assert warmed.hits == []
+    assert result.executed is True and result.retrieval is not None and result.retrieval.hits == []
 
 
 def test_derived_access_policy_merge_is_most_restrictive() -> None:

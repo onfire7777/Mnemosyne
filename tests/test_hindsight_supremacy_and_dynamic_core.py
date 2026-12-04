@@ -30,7 +30,6 @@ from mnemosyne.models import Evidence, Hit
 from mnemosyne.observations import Observation, ProofQuote, reconcile_observation
 from mnemosyne.passages import PassageGraph, PassageRecord
 from mnemosyne.pipeline import deduplicate_observation_preferred
-from mnemosyne.prefetch import AnticipatoryPrefetcher, PredictabilityGate
 from mnemosyne.retrieval import precision_aware_recency_score, spread_temporal_buckets
 from mnemosyne.self_optimization import AdaptiveRouteWeighter
 from mnemosyne.storage import LocalObjectStore
@@ -421,17 +420,6 @@ def test_r5_autonomous_prefetch_dreamer_structural_holes_and_user_model_graduati
         engine.get_evidence("t_cog", c_cog_2),
         engine.get_evidence("t_cog", c_cog_3),
     ]
-
-    # R5.1 Autonomous Prefetch
-    gate = PredictabilityGate(min_probability=0.5)
-    assert 0.25 <= gate.adaptive_threshold(context_uncertainty=0.3, cache_hit_rate=0.8) <= 0.95
-    prefetcher = AnticipatoryPrefetcher(engine, gate=PredictabilityGate(min_probability=0.3))
-    prefetcher.record_query_transition("t_cog", "What is Project Chronos?", "How is Project Chronos deployed?")
-    prefetcher.record_query_transition("t_cog", "What is Project Chronos?", "How is Project Chronos deployed?")
-    preds = prefetcher.predict_candidates_from_context("t_cog", "What is Project Chronos?")
-    assert len(preds) >= 1
-    auto_results = prefetcher.autonomous_prefetch("t_cog", "What is Project Chronos?")
-    assert len(auto_results) >= 1
 
     # R5.2 Sandboxed Dreamer structural holes & contradiction detection
     dreamer = SandboxedDreamer()

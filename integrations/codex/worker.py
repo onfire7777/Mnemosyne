@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -40,6 +41,14 @@ def main():
     try:
         report["stage"] = "completed_turns"
         report["completions"] = adapter().recover_completed(max_sessions=8)
+        claude_hook = ROOT / "claude" / "hook.py"
+        if claude_hook.exists():  # a subprocess: this worker already imports the Codex module named `hook`
+            try:
+                report["claude_completions"] = subprocess.run(
+                    [sys.executable, str(claude_hook), "recover"], stdin=subprocess.DEVNULL, capture_output=True,
+                    timeout=120, env={**os.environ, "MNEMOSYNE_AGENT_ID": "claude"}).returncode
+            except subprocess.TimeoutExpired:
+                report["claude_completions"] = "timeout"
         with open_facade() as facade:
             report["stage"] = "working_memory_expiry"
             if hasattr(facade.engine, "expire_working"):
@@ -119,13 +128,17 @@ def main():
             report["maintained_answers"] = MentalModelRefreshWorker(
                 service, context, max_batch=1, check_changes=True,
             ).run_once()
-            report["stage"] = "wal_checkpoint"
-            report["wal_checkpoint"] = _checkpoint_wal(facade.engine, TENANT)
         report["stage"] = "complete"
     except Exception as error:
         report["error"] = type(error).__name__
         raise
     finally:
+        # Runs even when a stage raised, so pre-forget WAL frames never outlive a failed tick.
+        try:
+            with open_facade() as facade:
+                report["wal_checkpoint"] = _checkpoint_wal(facade.engine, TENANT)
+        except Exception as error:
+            report["wal_checkpoint"] = {"error": type(error).__name__}
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
         destination = STATE / "worker-status.json"
         tmp_path: str | None = None

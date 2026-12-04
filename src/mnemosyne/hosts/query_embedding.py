@@ -612,6 +612,10 @@ class ScopedQueryEmbeddingProvider:
                     owner = False
             if not owner:
                 wait_event.wait()
+                # A waiter that joined this call takes its failure instead of paying a second provider timeout.
+                error = getattr(wait_event, "error", None)
+                if error is not None:
+                    raise error
                 continue
             try:
                 # A single-owner authenticated host may opt into its existing
@@ -624,6 +628,9 @@ class ScopedQueryEmbeddingProvider:
                     while len(self._queries) > self._MAX_QUERIES:
                         self._queries.popitem(last=False)
                 return list(vec)
+            except Exception as exc:
+                wait_event.error = exc
+                raise
             finally:
                 with self._lock:
                     self._inflight.pop(cache_key, None)
