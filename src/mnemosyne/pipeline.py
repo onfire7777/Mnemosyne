@@ -2457,8 +2457,10 @@ def _order_restated_statements(
         if not _STATE_CHANGE_CUE.search(lrow.content) or _ADDITIVE_CUE.search(lrow.content):
             continue
         for earlier, erow, eterms in cands:
+            # A less-trusted (higher tier) statement never demotes a more-trusted one.
             if (earlier.id != later.id and erow.created_at < lrow.created_at
-                    and erow.user_id == lrow.user_id and eterms & lterms):
+                    and erow.user_id == lrow.user_id and eterms & lterms
+                    and int(getattr(lrow, "trust_tier", 0) or 0) <= int(getattr(erow, "trust_tier", 0) or 0)):
                 earlier_of.setdefault(earlier.id, []).append(later.id)
                 later_of.setdefault(later.id, []).append(earlier.id)
     if not later_of:
