@@ -12,8 +12,9 @@ and parses stdout JSON. To raise trust, the report must:
      matches; and
   2. expose the signing certificate root fingerprint (a 64-hex SHA-256) under a
      cert/certificate/chain/root/signer/trust-named key, so trust-root policy
-     can match it; and
-  3. expose a signer/issuer/common_name.
+     can match it -- injected only after c2patool validated the signing chain
+     against C2PA_TRUST_ROOT (``trust --trust_anchors``); and
+  3. carry the signer in the active manifest's signature_info (c2patool's own).
 
 Real ``c2patool`` performs the genuine C2PA cryptographic verification (claim
 signature, hard-binding hash, trust chain). This wrapper invokes it for that
@@ -25,8 +26,9 @@ too and Mnemosyne quarantines the asset.
 
 Environment:
     C2PATOOL_BIN        path to the real c2patool (default: c2patool on PATH)
-    C2PA_TRUST_ROOT     path to the signing trust-root cert PEM, used to
-                        compute and inject the root SHA-256 fingerprint.
+    C2PA_TRUST_ROOT     path to the signing trust-root cert PEM: c2patool's trust
+                        anchor, and the root SHA-256 fingerprint injected after
+                        that chain validation passes. Unset: no root is claimed.
 """
 
 from __future__ import annotations
@@ -96,12 +98,17 @@ def main(argv: list[str]) -> int:
     # Mnemosyne always calls: <asset_path> --json
     asset_path = args[0]
     c2patool = os.environ.get("C2PATOOL_BIN", "c2patool")
+    trust_root = os.environ.get("C2PA_TRUST_ROOT", "")
+    command = [c2patool, asset_path]
+    if trust_root:
+        # an untrusted chain then surfaces as signingCredential.untrusted (fails below)
+        command += ["trust", "--trust_anchors", trust_root]
 
     try:
         # c2patool 0.9.12 prints the JSON report by default and rejects the
-        # legacy `--json` flag ("unexpected argument '--json'"). Invoke bare.
+        # legacy `--json` flag ("unexpected argument '--json'").
         completed = subprocess.run(
-            [c2patool, asset_path],
+            command,
             check=False,
             text=True,
             capture_output=True,
@@ -144,9 +151,8 @@ def main(argv: list[str]) -> int:
     }
     report["asset_sha256"] = asset_sha256
 
-    # (2) Inject the certificate root fingerprint under a cert-named key, if the
-    #     trust root is available, so trusted_roots policy can match.
-    trust_root = os.environ.get("C2PA_TRUST_ROOT", "")
+    # (2) Inject the certificate root fingerprint under a cert-named key: the
+    #     chain was validated against this anchor above, so trusted_roots can match.
     fingerprint = _cert_fingerprint(trust_root) if trust_root else None
     if fingerprint and _HEX64.fullmatch(fingerprint):
         existing = report.get("certificate_roots")
@@ -157,10 +163,6 @@ def main(argv: list[str]) -> int:
         report.setdefault("trust", {})
         if isinstance(report["trust"], dict):
             report["trust"]["root_sha256"] = fingerprint
-
-    # (3) Ensure a signer/issuer is discoverable for issuer trust policy.
-    if not any(k in json.dumps(report) for k in ("issuer", "signer", "common_name")):
-        report["signer"] = report.get("active_manifest") or "Mnemosyne-Test-Signer"
 
     print(json.dumps(report))
     return 0

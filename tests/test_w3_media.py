@@ -223,3 +223,108 @@ def test_evidence_hit_text_names_media_type_instead_of_pointer() -> None:
     resource = {"resource": {"metadata": {"media_type": "application/pdf"}}}
     assert evidence_hit_text("", "local-object://sha256/x", "binary", resource) == "[binary application/pdf with no extracted text]"
     assert evidence_hit_text("", "s3://bucket/key", "text", {}) == "s3://bucket/key"
+
+
+def _c2pa_stub(tmp_path, report: dict) -> str:
+    import stat
+    import sys
+
+    script = tmp_path / "report.py"
+    script.write_text(f"import json\nprint(json.dumps({report!r}))\n", encoding="utf-8")
+    tool = tmp_path / "c2patool-stub.sh"
+    tool.write_text(f"#!/usr/bin/env bash\nexec {sys.executable} {script}\n", encoding="utf-8")
+    tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+    return str(tool)
+
+
+def _c2pa_verify(tmp_path, report: dict, policy: dict):
+    import hashlib
+
+    from mnemosyne import provenance as prov
+
+    payload = b"c2pa asset bytes"
+    asset = tmp_path / "asset.jpg"
+    asset.write_bytes(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    verifier = prov.C2paToolVerifier(
+        tool_path=_c2pa_stub(tmp_path, {**report, "asset_sha256": sha}),
+        trust_policy=prov.ProvenanceTrustPolicy.from_dict(policy),
+    )
+    return verifier.verify(payload, {"asset_path": str(asset), "sha256": sha})
+
+
+def test_c2pa_trust_ignores_author_written_claim_generator_and_assertion_roots(tmp_path) -> None:
+    root = "ab" * 32
+    report = {
+        "active_manifest": "m1",
+        "manifests": {
+            "m1": {
+                "claim_generator": "Trusted Newsroom/1.0",
+                "assertions": [{"label": "custom", "data": {"trust": {"root": root}}}],
+                "signature_info": {"issuer": "Self-Signed Attacker"},
+            }
+        },
+    }
+    policy = {
+        "trusted_issuers": ["Trusted Newsroom/1.0"],
+        "trusted_roots": [root],
+        "require_trusted_issuer": True,
+        "require_trusted_root": True,
+    }
+    decision = _c2pa_verify(tmp_path, report, policy)
+    assert decision.trusted is False
+    assert decision.quarantine is True
+
+
+def test_c2pa_real_report_trusts_signature_issuer(tmp_path) -> None:
+    import json
+    from pathlib import Path
+
+    fixture = Path(__file__).parent / "completion" / "artifacts" / "c2patool-report.valid.json"
+    report = json.loads(fixture.read_text(encoding="utf-8"))
+    decision = _c2pa_verify(tmp_path, report, {"trusted_issuers": ["Mnemosyne Test Signer"], "require_trusted_issuer": True})
+    assert decision.trusted is True
+    assert decision.diagnostics["signer"] == "Mnemosyne Test Signer"
+
+
+def test_c2pa_wrapper_injects_root_only_after_trust_anchor_validation(tmp_path) -> None:
+    import base64
+    import json
+    import os
+    import stat
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    wrapper = Path(__file__).resolve().parents[1] / "infra" / "c2pa" / "c2pa-verify.py"
+    pem = tmp_path / "root.pem"
+    pem.write_text(
+        "-----BEGIN CERTIFICATE-----\n" + base64.b64encode(b"root-der").decode() + "\n-----END CERTIFICATE-----\n"
+    )
+    asset = tmp_path / "asset.jpg"
+    asset.write_bytes(b"asset")
+
+    def run(status: list[dict], trust_root: str) -> subprocess.CompletedProcess:
+        stub = tmp_path / "c2patool.py"
+        stub.write_text(
+            "import json, sys\n"
+            f"print(json.dumps({{'argv': sys.argv[1:], 'validation_status': {status!r}}}))\n"
+        )
+        tool = tmp_path / "c2patool"
+        tool.write_text(f"#!/usr/bin/env bash\nexec {sys.executable} {stub} \"$@\"\n")
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        env = {**os.environ, "C2PATOOL_BIN": str(tool), "C2PA_TRUST_ROOT": trust_root}
+        return subprocess.run(
+            [sys.executable, str(wrapper), str(asset), "--json"], env=env, capture_output=True, text=True
+        )
+
+    untrusted = run([{"code": "signingCredential.untrusted"}], str(pem))
+    assert untrusted.returncode != 0
+    assert "certificate_roots" not in untrusted.stdout
+
+    trusted = json.loads(run([], str(pem)).stdout)
+    assert trusted["argv"][-3:] == ["trust", "--trust_anchors", str(pem)]
+    assert trusted["certificate_roots"]
+
+    bare = json.loads(run([], "").stdout)
+    assert "certificate_roots" not in bare and "signer" not in bare

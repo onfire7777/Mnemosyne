@@ -4165,7 +4165,7 @@ def test_cli_ingests_binary_file_with_c2pa_verifier(tmp_path: Path) -> None:
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'asset_sha256': '{asset_hash}'}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a', 'asset_sha256': '{asset_hash}'}}))",
             ]
         ),
         encoding="utf-8",
@@ -4383,7 +4383,7 @@ def test_cli_ingest_c2pa_trust_policy_quarantines_untrusted_signer(tmp_path: Pat
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-b', 'asset_sha256': '{asset_hash}'}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-b', 'signer': 'issuer-b', 'asset_sha256': '{asset_hash}'}}))",
             ]
         ),
         encoding="utf-8",
@@ -4463,7 +4463,7 @@ def test_cli_ingest_c2pa_without_trust_anchor_quarantines(tmp_path: Path) -> Non
             [
                 "#!/usr/bin/env python3",
                 "import json",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'asset_sha256': '{asset_hash}'}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a', 'asset_sha256': '{asset_hash}'}}))",
             ]
         ),
         encoding="utf-8",
@@ -4521,7 +4521,7 @@ def test_cli_c2pa_verifier_uses_actual_file_over_manifest_asset_path(tmp_path: P
                 "#!/usr/bin/env python3",
                 "import hashlib, json, sys",
                 "payload = open(sys.argv[1], 'rb').read()",
-                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'asset_sha256': hashlib.sha256(payload).hexdigest(), 'asset_path': sys.argv[1], 'certificate_chain': [{{'root_fingerprint': '{trusted_root}'}}]}}))",
+                f"print(json.dumps({{'active_manifest': 'manifest-1', 'claim_generator': 'issuer-a', 'signer': 'issuer-a', 'asset_sha256': hashlib.sha256(payload).hexdigest(), 'asset_path': sys.argv[1], 'certificate_chain': [{{'root_fingerprint': '{trusted_root}'}}]}}))",
             ]
         ),
         encoding="utf-8",
@@ -4589,7 +4589,7 @@ def test_cli_provenance_trust_check_validates_c2pa_roots(tmp_path: Path) -> None
                 "import json",
                 "print(json.dumps({",
                 "  'active_manifest': 'manifest-1',",
-                "  'claim_generator': 'issuer-a',",
+                "  'claim_generator': 'issuer-a', 'signer': 'issuer-a',",
                 f"  'asset_sha256': '{asset_hash}',",
                 f"  'certificate_sha256': '{trusted_root}',",
                 "}))",
@@ -4669,7 +4669,7 @@ def test_cli_provenance_trust_check_rejects_untrusted_root(tmp_path: Path) -> No
                 "import json",
                 "print(json.dumps({",
                 "  'active_manifest': 'manifest-1',",
-                "  'claim_generator': 'issuer-a',",
+                "  'claim_generator': 'issuer-a', 'signer': 'issuer-a',",
                 f"  'asset_sha256': '{asset_hash}',",
                 f"  'certificate_sha256': '{actual_root}',",
                 "}))",

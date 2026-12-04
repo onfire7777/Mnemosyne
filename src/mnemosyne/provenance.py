@@ -339,8 +339,8 @@ class C2paToolVerifier:
                 manifest={**public_manifest, "c2pa": _report_summary(report, binding=binding)},
                 diagnostics={"tool": self.tool_path, **dict(binding["diagnostics"])},
             )
-        signer = _find_first(report, {"issuer", "signer", "claim_generator", "claimGenerator", "common_name", "commonName"})
-        certificate_roots = _collect_certificate_fingerprints(report)
+        signer = _report_signer(report)
+        certificate_roots = _report_certificate_roots(report)
         trust_policy = self._effective_trust_policy(
             {
                 **_policy_context(manifest_data),
@@ -451,6 +451,29 @@ def _policy_context(manifest: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(context, dict):
         return {}
     return {str(key): value for key, value in context.items() if key in _POLICY_SCOPE_FIELDS}
+
+
+def _active_signature_info(report: dict[str, Any]) -> dict[str, Any]:
+    manifests = report.get("manifests")
+    active = manifests.get(report.get("active_manifest") or report.get("activeManifest")) if isinstance(manifests, dict) else None
+    info = active.get("signature_info") if isinstance(active, dict) else None
+    return info if isinstance(info, dict) else {}
+
+
+def _report_signer(report: dict[str, Any]) -> Any:
+    """The signer from the signature (or the verifier wrapper's top-level key), never from
+    claim_generator, assertions or ingredients, which the asset author writes."""
+    info = _active_signature_info(report)
+    return (
+        info.get("common_name") or info.get("commonName") or info.get("issuer")
+        or report.get("signer") or report.get("issuer") or None
+    )
+
+
+def _report_certificate_roots(report: dict[str, Any]) -> set[str]:
+    """Root fingerprints only from the verifier wrapper's top-level keys: everything under
+    "manifests" (assertions, and certificate fields the signer chose) is signer-written."""
+    return _collect_certificate_fingerprints({key: value for key, value in report.items() if key != "manifests"})
 
 
 def _find_first(value: Any, keys: set[str]) -> Any:
@@ -646,8 +669,8 @@ def _report_summary(report: dict[str, Any], *, binding: dict[str, Any] | None = 
     return {
         "active_manifest": report.get("active_manifest") or report.get("activeManifest"),
         "claim_generator": _find_first(report, {"claim_generator", "claimGenerator"}),
-        "issuer": _find_first(report, {"issuer", "signer", "common_name", "commonName"}),
-        "certificate_roots": sorted(_collect_certificate_fingerprints(report)),
+        "issuer": _report_signer(report),
+        "certificate_roots": sorted(_report_certificate_roots(report)),
         "asset_binding": dict((binding or {}).get("summary") or {"bound": False, "method": "unchecked"}),
     }
 
