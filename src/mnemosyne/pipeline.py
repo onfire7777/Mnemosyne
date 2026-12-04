@@ -945,7 +945,10 @@ def _boost_same_workspace(
     """
     head = hits[:width]
     sources = {
-        (hit.kind, hit.id): [hit.id] if hit.kind == "evidence" else [cid for cid in hit.provenance if isinstance(cid, str)]
+        # shortcut: a derived hit is judged by its first 8 sources, so a get_evidence fallback stays
+        # bounded per query; read them all once every engine has evidence_metadata_many.
+        (hit.kind, hit.id): [hit.id] if hit.kind == "evidence"
+        else [cid for cid in hit.provenance if isinstance(cid, str)][:8]
         for hit in head
     }
     cids = list(dict.fromkeys(cid for cited in sources.values() for cid in cited))
@@ -4413,7 +4416,8 @@ def run_retrieval_pipeline(
     else:
         reranked, schema_fast_path = schema_fast_path_rerank(query, reranked, policy)
     workspace_affinity: dict[str, Any] | None = None
-    if workspace_scope and window is None and not chronological_window:
+    # Not on an embeddings-only index: its cosine order and score scale are final.
+    if workspace_scope and window is None and not chronological_window and not cosine_ranked:
         reranked, workspace_affinity = _boost_same_workspace(
             ops, reranked, workspace_scope, tenant_id=tenant_id, branch=branch, width=max(k * 2, policy.rerank_width)
         )
@@ -4581,14 +4585,14 @@ def run_retrieval_pipeline(
             ops, ordered, token_budget, query=query,
             cap_oversized=TOKEN_BUDGET_FILTER_KEY in effective_filter,
         )
-    budgeted, score_cliff = _score_cliff(
+    # Shadow here; the cut itself waits for the abstention decision below, made on every hit.
+    cliff_kept, score_cliff = _score_cliff(
         budgeted, policy.relative_score_cutoff,
         "deep" if deep else "passage_mode" if passage_mode else "time_window" if window is not None
         else "chronological_order" if chronological_order else "facet_expansion" if query_facets
         else "temporal_bucket_spread" if temporal_spread_explain else None,
     )
-    if score_cliff["applied"]:
-        used = sum(approx_tokens(hit.text) for hit in budgeted)
+    cliff_keys = {(hit.kind, hit.id) for hit in cliff_kept}
     enumeration = None
     if window is None and not semantic and not passage_mode and diversified and _ENUMERATION_CUE_RE.search(query):
         enumeration = _enumeration_rows(query, budgeted, reranked, 0.55 * float(diversified[-1].score or 0.0),
@@ -4615,7 +4619,9 @@ def run_retrieval_pipeline(
     read_marks = (
         {"assertions": 0, "evidence": 0}
         if not record_access
-        else ops._record_retrieval_access(budgeted)
+        else ops._record_retrieval_access(
+            [hit for hit in budgeted if (hit.kind, hit.id) in cliff_keys] if score_cliff["applied"] else budgeted
+        )
     )
     calibration = ops._calibration_for(tenant_id, "fact")
     threshold = conformal_threshold(calibration) if calibration else policy.abstention_threshold
@@ -4885,6 +4891,14 @@ def run_retrieval_pipeline(
         note = "Retrieved evidence did not cover enough query terms; abstaining until stronger support is available."
     elif abstained:
         note = "Evidence is too thin, low-trust, or conflicting for a confident answer."
+    if score_cliff["applied"] and abstained:
+        score_cliff.update(applied=False, skipped="abstained")  # an abstention shows every hit it weighed
+    elif score_cliff["applied"]:
+        used -= sum(
+            approx_tokens(hit.text) + approx_tokens(str((hit.metadata.get("paired_turn") or {}).get("text") or ""))
+            for hit in budgeted if (hit.kind, hit.id) not in cliff_keys
+        )
+        budgeted = [hit for hit in budgeted if (hit.kind, hit.id) in cliff_keys]
     dense_key, lexical_key, graph_key = ops.retrieval_explain_channel_keys
     channels = {
         dense_key: len(dense),

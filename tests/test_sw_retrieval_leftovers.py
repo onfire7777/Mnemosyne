@@ -382,3 +382,28 @@ def test_degree_adverbs_do_not_count_against_an_instance_named_memory(question, 
     report = query_support(question, [hit])
     assert report["score"] >= QUERY_SUPPORT_THRESHOLD
     assert not {"most", "least"} & set(report["query_terms"])
+
+
+def test_relative_score_cutoff_never_cuts_an_abstained_result() -> None:
+    from dataclasses import replace
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    try:
+        for text in ["My manager is Dana Whitfield.", "My sister lives in Denver.", "I drive a blue Subaru Outback.",
+                     "I am allergic to penicillin.", "My cat is called Miso."]:
+            tools.capture("t", "u", "user", "chat", text)
+        query = "What is my manager allergic to?"  # abstains with four hits of falling score
+        default = tools.search("t", query, user_id="u")
+        engine.policy = replace(engine.policy, relative_score_cutoff=1.0)
+        cut = tools.search("t", query, user_id="u")
+        assert default["abstained"] and cut["abstained"]
+        assert len(default["hits"]) > 1
+        assert [h["id"] for h in cut["hits"]] == [h["id"] for h in default["hits"]]
+        assert cut["explain"]["score_cliff"]["skipped"] == "abstained"
+        assert cut["confidence"] == default["confidence"]
+    finally:
+        engine.close()
