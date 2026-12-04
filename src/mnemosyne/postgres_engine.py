@@ -288,17 +288,27 @@ _TENANT_CLEAR_SQL = "SELECT set_config('mnemosyne.tenant_id', '', false)"
 # Bump when sql/schema.sql changes in a way an older release could misread or drop
 # (erasure, trust, history fields); older binaries then refuse the store.
 POSTGRES_SCHEMA_VERSION = 1
+# (dsn, tenant) pairs whose stale temporal anchors this process already re-derived.
+_ANCHOR_BACKFILLED: set[tuple[str, str]] = set()
 
 
 def _check_schema_version(conn: Any) -> None:
     """Refuse a store a newer release stamped; stamp older ones upward (best effort)."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('mnemosyne_meta') IS NOT NULL")
-        stored = None
-        if cur.fetchone()[0]:
-            cur.execute("SELECT value FROM mnemosyne_meta WHERE key = 'schema_version'")
-            row = cur.fetchone()
-            stored = None if row is None else str(row[0])
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('mnemosyne_meta') IS NOT NULL")
+            stored = None
+            if cur.fetchone()[0]:
+                cur.execute("SELECT value FROM mnemosyne_meta WHERE key = 'schema_version'")
+                row = cur.fetchone()
+                stored = None if row is None else str(row[0])
+    except Exception as exc:
+        # A role without SELECT on an engine-created meta table (no grant until
+        # sql/schema.sql is re-applied) keeps working, as before the gate existed.
+        if not _is_insufficient_privilege(exc):
+            raise
+        conn.rollback()
+        return
     if stored is not None and not (stored.isdigit() and int(stored) <= POSTGRES_SCHEMA_VERSION):
         conn.rollback()
         raise RuntimeError(
@@ -523,7 +533,6 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         self._isotonic_cache_lock = threading.Lock()
         self._mental_model_guard_context = threading.local()
         self._source_transaction_context = threading.local()
-        self._anchor_backfilled: set[str] = set()
 
     def connect(self) -> Any:
         state = self._source_transaction_state()
@@ -2964,11 +2973,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
     def append_evidence(self, ev: Evidence, branch: str = "main") -> str:
         with self._source_operation_scope(ev.tenant_id, branch):
             cid = self._append_evidence(ev, branch)
-        if ev.tenant_id not in self._anchor_backfilled and self._source_transaction_state() is None:
-            # Once per tenant and process, like SQLite's re-derive on open.
+        done_key = (self.dsn, ev.tenant_id)
+        if done_key not in _ANCHOR_BACKFILLED and self._source_transaction_state() is None:
+            # Once per tenant and process (not per engine: stateless MCP builds one per call).
             try:
                 self.backfill_temporal_anchors(ev.tenant_id)
-                self._anchor_backfilled.add(ev.tenant_id)
+                _ANCHOR_BACKFILLED.add(done_key)
             except Exception:  # the write already committed; maintenance retries
                 logger.warning("postgres_engine: temporal anchor backfill failed", exc_info=True)
         return cid
@@ -3231,6 +3241,14 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                         self._set_tenant(cur, db_tenant_id)
                         self._ensure_evidence_temporal_lexeme_schema(cur)
+                        # A source-change trigger from before anchor_version would log every
+                        # stamped row as a source change; wait for sql/schema.sql instead.
+                        cur.execute(
+                            "SELECT count(*) AS stale FROM pg_proc WHERE proname = 'mnemosyne_record_source_change' "
+                            "AND position('anchor_version' in prosrc) = 0"
+                        )
+                        if cur.fetchone()["stale"]:
+                            return stamped
                         cur.execute(
                             "SELECT cid, branch, content, created_at, actor, source_type, erased, "
                             "metadata->>'source_timezone' AS source_timezone FROM evidence "

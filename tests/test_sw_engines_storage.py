@@ -102,6 +102,56 @@ def test_postgres_backfill_rederives_stale_temporal_anchors_per_row() -> None:
         assert cur.fetchone()[0] == revision  # a version bump is not a source change
 
 
+def test_postgres_backfill_waits_for_a_trigger_that_ignores_anchor_version() -> None:
+    import psycopg
+
+    from mnemosyne.postgres_engine import PostgresEngine, _cid_to_bytes, _stable_uuid
+
+    dsn = _pg_dsn()
+    engine = PostgresEngine(dsn)
+    tenant = f"t-sw-es-oldtrigger-{uuid4()}"
+    cid = engine.append_evidence(
+        Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat", content="Yesterday I swam.")
+    )
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        current = conn.execute(
+            "SELECT pg_get_functiondef('mnemosyne_record_source_change'::regproc)"
+        ).fetchone()[0]
+        conn.execute(current.replace("'anchor_version', ", ""))  # an older release's trigger
+        try:
+            engine._set_tenant(conn.cursor(), _stable_uuid("tenant", tenant))
+            conn.execute("UPDATE evidence SET anchor_version = 0 WHERE cid = %s", (_cid_to_bytes(cid),))
+            # Stamping would log a source change per row; the backfill waits for sql/schema.sql.
+            assert engine.backfill_temporal_anchors(tenant) == 0
+            assert conn.execute("SELECT anchor_version FROM evidence WHERE cid = %s",
+                                (_cid_to_bytes(cid),)).fetchone()[0] == 0
+        finally:
+            conn.execute(current)
+    assert engine.backfill_temporal_anchors(tenant) == 1
+
+
+def test_postgres_schema_gate_lets_a_role_without_meta_grant_connect() -> None:
+    import psycopg
+
+    from mnemosyne.postgres_engine import _check_schema_version
+
+    dsn = _pg_dsn()
+    role = "sw_es_no_meta_grant"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        if not conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
+            pytest.skip("needs a superuser DSN to create a role")
+        conn.execute(f"DROP ROLE IF EXISTS {role}")
+        conn.execute(f"CREATE ROLE {role} LOGIN")
+    try:
+        with psycopg.connect(dsn) as conn:
+            conn.execute(f"SET ROLE {role}")
+            _check_schema_version(conn)  # permission denied on mnemosyne_meta: not a refusal
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f"DROP ROLE IF EXISTS {role}")
+
+
 def test_postgres_refuses_a_store_stamped_by_a_newer_release() -> None:
     import psycopg
 
@@ -410,12 +460,10 @@ def test_sqlite_packed_buffer_owns_the_vectors_and_results_stay_identical(tmp_pa
         return [(h.id, struct.pack("<d", h.score)) for h in engine.vector_search("kayak river trip", 6, f)]
 
     engine = open_engine()
-    cids = [
+    for i in range(12):
         engine.append_evidence(Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat",
                                         content=f"Kayak river trip day {i}", access_policy={"tenant": tenant},
                                         embedding=hashing_embedding(f"Kayak river trip day {i}", dims=32)))
-        for i in range(12)
-    ]
     first = sig(engine, filt)
     _oracle, raw_blobs = engine._scan_oracle(dict(filt), with_blobs=True)
     owners = {id(blob.obj) for blob in raw_blobs.values() if isinstance(blob, memoryview)}
