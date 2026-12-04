@@ -793,7 +793,8 @@ def fresh_call(name, arguments):
         # process exit is enough to report failure without disclosing those.
         raise RuntimeError(f'Fresh memory operation failed (exit {result.returncode})')
     response = json.loads(result.stdout)
-    if not isinstance(response, dict):
+    # knowledge_page_list, observation_list and mental_model_list/history return lists.
+    if not isinstance(response, (dict, list)):
         raise ValueError('Fresh memory operation returned an invalid response')
     return response
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from mnemosyne.mcp_server import MnemosyneMcpServer
 from mnemosyne.pipeline import LEAN_HIT_DIAGNOSTIC_KEYS
@@ -88,3 +91,23 @@ def test_agent_hosts_read_lean_by_default_and_lean_false_restores_explain(tmp_pa
         assert "explain" in _rpc(plain, "search", ask)
     finally:
         plain.close()
+
+
+def _runtime() -> Any:
+    path = Path(__file__).parents[1] / "integrations/codex/runtime_template.py"
+    spec = importlib.util.spec_from_file_location("mcp_surface_runtime_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_fresh_call_returns_list_results_and_still_rejects_scalars(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = _runtime()
+    child = tmp_path / "runtime.py"
+    monkeypatch.setattr(runtime, "__file__", str(child))
+    child.write_text('import json,sys\njson.load(sys.stdin)\nprint(json.dumps([{"id": "page-1"}]))\n')
+    assert runtime.fresh_call("knowledge_page_list", {"tenant_id": "t"}) == [{"id": "page-1"}]
+    for scalar in ("null", '"text"'):
+        child.write_text(f"import json,sys\njson.load(sys.stdin)\nprint({scalar!r})\n")
+        with pytest.raises(ValueError, match="invalid response"):
+            runtime.fresh_call("knowledge_page_list", {"tenant_id": "t"})
