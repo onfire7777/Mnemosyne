@@ -1156,7 +1156,9 @@ def compose_context(query, packet, budget, *, envelope=None):
             is_conv_req = (
                 section == "hits"
                 and row.get("kind") == "evidence"
-                and is_conversational_request(text, metadata)
+                and (is_conversational_request(text, metadata)
+                     # The agent restating memory served to it repeats that memory.
+                     or metadata.get("memory_role") == "memory_echo")
             )
             if is_conv_req and not required and not historical:
                 irrelevant += 1

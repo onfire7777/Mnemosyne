@@ -1441,6 +1441,22 @@ class LearningRuntime:
                 )
             if replies or episode.get("signals"):
                 self.resolve(tenant_id, episode["id"])
+        # A reply that only restates memory served this turn is an echo, not new evidence:
+        # every sentence's content words lie within one served source, with no negation.
+        echo_sources = set()
+        if assistant_text and receipts:
+            import re
+            from mnemosyne.context_composer import _words
+            served = {cid: _words(source.content) for receipt in receipts
+                      for cid in receipt.get("source_cids", ())
+                      if (source := self.engine.get_evidence(tenant_id, cid)) is not None
+                      and not source.erased and source.user_id == user_id}
+            sentences = [words for part in re.split(r"(?<=[.!?])\s+|\n+", assistant_text)
+                         if (words := _words(part))]
+            matches = [[cid for cid, words in served.items() if sentence <= words] for sentence in sentences]
+            if (matches and all(matches)
+                    and not re.search(r"\b(?:not|no|never)\b|n't\b", assistant_text, re.I)):
+                echo_sources = {cid for match in matches for cid in match}
         cids = []
         turn_workspace = receipts[-1].get("workspace") if receipts else None
         from mnemosyne.context_composer import is_conversational_request
@@ -1502,7 +1518,9 @@ class LearningRuntime:
                             else "self_generated",
                             **({"memory_role": "host_generated"} if host_generated
                                else {"memory_role": "phatic"} if is_low_information_turn(text)
-                               else {"memory_role": "conversational_request"} if is_conv_request else {}),
+                               else {"memory_role": "conversational_request"} if is_conv_request
+                               else {"memory_role": "memory_echo", "echo_of": sorted(echo_sources)}
+                               if actor == "assistant" and echo_sources else {}),
                             **({"workspace": turn_workspace} if turn_workspace else {}),
                             **({"source_timezone": self.engine._learning_configuration["source_timezone"]}
                                if getattr(self.engine, "_learning_configuration", {}).get("source_timezone") else {}),

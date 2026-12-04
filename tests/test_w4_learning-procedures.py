@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.experience.candidates import bound_to_other_workspace, observed_steps
 from mnemosyne.experience.runtime import LearningRuntime
@@ -69,7 +71,6 @@ def _pip_then_test(cwd):
 
 
 def test_verified_effectful_learned_procedure_is_served_with_effects_and_needs_operator_approval():
-    import pytest
     from mnemosyne.mcp_tools import MemoryTools
 
     tools = MemoryTools(LocalMemoryEngine())
@@ -159,3 +160,42 @@ def test_trajectory_log_redacts_credentials_before_lessons_quote_them():
     found = tools.lesson_search("clone", tenant_id="t", user_id="u")["lessons"]
     assert found and not any(token in row["content"] for row in found)
     assert token not in json.dumps(tools.learning.trajectories[logged["id"]].steps)
+
+
+def _echo_runtime(tmp_path, backend):
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path / "memory") if backend == "sqlite" else LocalMemoryEngine()
+    runtime = LearningRuntime(engine)
+    captured = runtime.observe_turn("t", "u", "s0", "My dentist appointment is on Tuesday at 3pm.", "Noted.")
+    return runtime, runtime.writer.read("t")["episodes"][captured["episode_id"]]["source_cids"][0]
+
+
+def _ask(runtime, session, reply, query="When is my dentist appointment?"):
+    from mnemosyne.hosts.codex import CodexAdapter
+
+    context = runtime.prepare_context("t", "u", session, query, [])
+    text = CodexAdapter._context_text(context)
+    captured = runtime.observe_turn("t", "u", session, query, reply, receipt_ids=[context["receipt_id"]])
+    cids = runtime.writer.read("t")["episodes"][captured["episode_id"]]["source_cids"]
+    rows = [runtime.engine.get_evidence("t", cid) for cid in cids]
+    return text, next((row for row in rows if row is not None and row.actor == "assistant"), None)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_restated_served_memory_is_tagged_as_echo_and_not_reinjected(tmp_path, backend):
+    runtime, user_cid = _echo_runtime(tmp_path, backend)
+    restatement = "Your dentist appointment is on Tuesday at 3pm."
+    _, echo = _ask(runtime, "s1", restatement)
+    assert echo.metadata["memory_role"] == "memory_echo"
+    assert echo.metadata["echo_of"] == [user_cid]
+    for session in ("s2", "s3"):
+        text, _ = _ask(runtime, session, restatement)
+        assert "My dentist appointment is on Tuesday" in text
+        assert restatement not in text
+    for index, reply in enumerate((
+        "Your dentist appointment is on Tuesday at 3pm. I also booked a taxi for 2:30pm.",
+        "Your dentist appointment is not on Tuesday.",
+    )):
+        _, row = _ask(runtime, f"m{index}", reply)
+        assert row.metadata.get("memory_role") != "memory_echo"
