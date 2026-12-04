@@ -718,6 +718,25 @@ for _learning_table in LEARNING_TABLES:
             f"INSERT INTO learning_revisions VALUES ({_learning_side}.tenant_id, 1) "
             f"ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1; END"
         )
+# Per-row change log: a cached learning snapshot patches only the rows other
+# connections changed instead of reloading every row. Keys only, no payloads.
+ENSURE_STATEMENTS.append(
+    "CREATE TABLE IF NOT EXISTS learning_changes (tenant_id TEXT NOT NULL, record_table TEXT NOT NULL, "
+    "record_key TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (tenant_id, record_table, record_key))"
+)
+ENSURE_STATEMENTS.append(
+    "CREATE INDEX IF NOT EXISTS learning_changes_seq_idx ON learning_changes(tenant_id, seq)"
+)
+for _learning_table in LEARNING_TABLES:
+    for _learning_op, _learning_side in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+        ENSURE_STATEMENTS.append(
+            f"CREATE TRIGGER IF NOT EXISTS {_learning_table}_change_{_learning_op.lower()} "
+            f"AFTER {_learning_op} ON {_learning_table} BEGIN "
+            f"INSERT INTO learning_changes VALUES ({_learning_side}.tenant_id, '{_learning_table}', "
+            f"{_learning_side}.record_key, (SELECT COALESCE(MAX(seq), 0) + 1 FROM learning_changes "
+            f"WHERE tenant_id = {_learning_side}.tenant_id)) "
+            f"ON CONFLICT(tenant_id, record_table, record_key) DO UPDATE SET seq = excluded.seq; END"
+        )
 
 # Transaction-coupled source changes let maintained answers revalidate only the
 # affected source dependency closure. These tables contain identifiers only.

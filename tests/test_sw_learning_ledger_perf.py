@@ -139,3 +139,30 @@ def test_unedited_compatibility_view_skips_the_baseline_walk_but_edits_still_per
     episodes = runtime.writer.read("t")["episodes"]
     assert episodes["a"]["user_text"] == "edited by an old client"
     assert episodes["b"]["tool_events"] == [{"name": "lint"}]
+
+
+def test_another_connections_learning_writes_patch_the_cached_snapshot(tmp_path, monkeypatch):
+    from mnemosyne.experience.store import LearningStore
+    from mnemosyne.experience.writer import LearningWriter
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    here, there = LearningWriter(SqliteEngine(tmp_path)), LearningWriter(SqliteEngine(tmp_path))
+    here.apply("t", "observe", lambda state: (
+        state["episodes"].update({f"e{i}": _episode(f"e{i}") for i in range(50)}),
+        state["defects"].update(gone={"id": "gone"})))
+    cached = here.read("t")["episodes"]._origin
+    there.apply("t", "observe", lambda state: (
+        state["episodes"].update(e1={**state["episodes"]["e1"], "user_text": "edited elsewhere"},
+                                 new=_episode("new")),
+        state["defects"].pop("gone")))
+    monkeypatch.setattr(LearningStore, "_load_sqlite_state", staticmethod(
+        lambda *_: (_ for _ in ()).throw(AssertionError("a small foreign write must not reload every row"))))
+    patched = here.read("t")
+    assert patched["episodes"]["e1"]["user_text"] == "edited elsewhere"
+    assert "new" in patched["episodes"] and "gone" not in patched["defects"]
+    assert dict.get(patched["episodes"], "e2") is cached["e2"]  # untouched rows keep their objects
+    here.apply("t", "observe", lambda state: state["episodes"].update(last=_episode("last")))
+    monkeypatch.undo()
+    fresh = LearningWriter(SqliteEngine(tmp_path)).read("t")
+    assert {name: dict(rows) for name, rows in here.read("t").items()} == {
+        name: dict(rows) for name, rows in fresh.items()}

@@ -353,6 +353,56 @@ class LearningStore:
         return int(row[0]) if row is not None else 0
 
     @staticmethod
+    def _sqlite_change_seq(conn, tenant: str) -> int | None:
+        try:
+            row = conn.execute(
+                "SELECT MAX(seq) FROM learning_changes WHERE tenant_id = ?", (tenant,)
+            ).fetchone()
+        except Exception:
+            return None
+        return int(row[0] or 0)
+
+    @staticmethod
+    def _patched_sqlite_state(conn, tenant: str, cached: dict, seq: int | None) -> dict | None:
+        """Apply rows changed since the cached snapshot; None asks for a full reload.
+
+        Unchanged rows keep their objects, so identity-based change detection
+        and compatibility reuse stay valid across writes from other connections.
+        """
+        if seq is None or cached.get("seq") is None or seq < cached["seq"]:
+            return None
+        changed = conn.execute(
+            "SELECT record_table, record_key FROM learning_changes WHERE tenant_id = ? AND seq > ?",
+            (tenant, cached["seq"]),
+        ).fetchall()
+        if len(changed) > 5000:  # shortcut: a bulk rewrite reloads, raise if large patches beat a reload
+            return None
+        snapshot = dict(cached["snapshot"])
+        for key, table in TABLES.items():
+            keys = sorted({record_key for name, record_key in changed if name == table})
+            if not keys:
+                continue
+            rows = dict(snapshot[key])
+            found = {}
+            for start in range(0, len(keys), 500):
+                chunk = keys[start:start + 500]
+                found.update(
+                    (record_key, json.loads(payload))
+                    for record_key, payload in conn.execute(
+                        f"SELECT record_key, payload FROM {table} WHERE tenant_id = ? "
+                        f"AND record_key IN ({','.join('?' * len(chunk))})",
+                        (tenant, *chunk),
+                    )
+                )
+            for record_key in keys:
+                if record_key in found:
+                    rows[record_key] = found[record_key]
+                else:
+                    rows.pop(record_key, None)
+            snapshot[key] = rows
+        return snapshot
+
+    @staticmethod
     def _load_sqlite_state(conn, tenant: str) -> dict:
         state = empty_state()
         for key, table in TABLES.items():
@@ -376,11 +426,18 @@ class LearningStore:
                 dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
                 if cached["fp"] == (conn.total_changes, dv):
                     return cached["snapshot"]
-        snapshot = self._load_sqlite_state(conn, tenant)
+        # Read the counters before the rows: a write in between is fetched again next time.
+        seq = self._sqlite_change_seq(conn, tenant)
+        snapshot = None
+        if cached is not None and cached["conn_id"] == id(conn) and rev:
+            snapshot = self._patched_sqlite_state(conn, tenant, cached, seq)
+        if snapshot is None:
+            snapshot = self._load_sqlite_state(conn, tenant)
         dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
         cache[tenant] = {
             "conn_id": id(conn),
             "rev": rev,
+            "seq": seq,
             "fp": (conn.total_changes, dv),
             "snapshot": snapshot,
         }
@@ -416,13 +473,17 @@ class LearningStore:
                         pending_snapshot = self._pending_save
                         self._pending_save = None
                         if not nested:
-                            conn.commit()
+                            # Label the saved snapshot while this write lock still excludes other writers.
                             if pending_snapshot is not None:
                                 rev = self._sqlite_learning_revision(conn, tenant)
+                                seq = self._sqlite_change_seq(conn, tenant)
+                            conn.commit()
+                            if pending_snapshot is not None:
                                 dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
                                 self._sqlite_cache()[tenant] = {
                                     "conn_id": id(conn),
                                     "rev": rev,
+                                    "seq": seq,
                                     "fp": (conn.total_changes, dv),
                                     "snapshot": pending_snapshot,
                                 }
