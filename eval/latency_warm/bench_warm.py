@@ -417,7 +417,7 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
         try:
-            engine_pool[idx % len(engine_pool)].search(tenant_id=tenant, query=q)
+            engine_pool[idx % len(engine_pool)].search(tenant_id=tenant, query=q, user_id=dataset.get("user", "eval-user"))
         except Exception:  # noqa: BLE001
             pass
 
@@ -446,7 +446,8 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         # TRUE warm fast-path: full in-process MemoryTools.search() (the SLO number).
         g0 = time.perf_counter()
         try:
-            client_tools.search(tenant_id=tenant, query=query)
+            # Captures are owner-scoped: read as the corpus owner, or the search times an empty result.
+            client_tools.search(tenant_id=tenant, query=query, user_id=dataset.get("user", "eval-user"))
             g = (time.perf_counter() - g0) * 1000.0
         except Exception as exc:  # noqa: BLE001
             g = (time.perf_counter() - g0) * 1000.0
