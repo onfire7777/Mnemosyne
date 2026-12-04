@@ -563,6 +563,11 @@ class LearningRuntime:
                             "role": "reader", "user_id": user_id, "principal": user_id}
         # Only the authenticated facade supplies these session selectors.
         retrieval_filter.update(read_scope or {})
+        from mnemosyne.local_paths import normalize_workspace
+
+        # Controller key (never a raw path filter): the pipeline reads it for workspace affinity.
+        if normalize_workspace(workspace):
+            retrieval_filter["workspace_scope"] = normalize_workspace(workspace)
         from mnemosyne.context_composer import _history_request
 
         if not _history_request(query):
