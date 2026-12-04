@@ -277,3 +277,22 @@ def test_stale_or_erased_sources_rederive_or_retire_the_digest(tmp_path, backend
         assert len(rederived["metadata"]["summary"]["source_evidence_cids"]) == len(s1) - 2
     finally:
         engine.close()
+
+
+def test_digest_step_stops_at_the_sleep_deadline(tmp_path):
+    from mnemosyne.consolidation import ConsolidationWorker
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    engine = _engine("local", tmp_path)
+    try:
+        runtime = LearningRuntime(engine)
+        for text in SESSION_TURNS[:4]:
+            runtime.observe_turn(TENANT, USER, "s1", text, "Noted.")
+        worker = ConsolidationWorker(engine, gate_cases=[], clock=lambda: T0)
+        report = worker._refresh_session_digests(
+            TENANT, "main", _user_turn_cids(engine, "s1"), {}, now=T0, user_id=USER, deadline=T0
+        )
+        assert report["skipped"] == "runtime_limit" and report["written"] == []
+        assert _digests(engine) == []
+    finally:
+        engine.close()

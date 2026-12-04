@@ -1503,6 +1503,8 @@ class ConsolidationWorker:
         export_tenant = getattr(self.engine, "export_tenant", None)
         if not callable(export_tenant):
             return {**report, "skipped": "backend_unavailable"}
+        if self._clock() >= deadline:
+            return {**report, "skipped": "runtime_limit"}
 
         def eligible(item: Evidence) -> bool:
             owner = str(item.user_id or "")
