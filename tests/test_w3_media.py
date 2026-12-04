@@ -53,7 +53,7 @@ def test_default_extractor_indexes_embedded_png_description_not_software(tmp_pat
     derived = engine.get_evidence(TENANT, job.result["details"]["derived_cid"])
     assert derived.content == "whiteboard sketch of the kafka retention architecture"
     assert "ImageReady" not in derived.content
-    assert engine.retrieve("kafka retention whiteboard", TENANT)
+    assert engine.retrieve("kafka retention whiteboard", TENANT).hits
 
 
 def test_default_extractor_reads_webvtt_and_bare_png_stays_empty(tmp_path) -> None:
@@ -162,7 +162,7 @@ def test_failing_media_embedder_keeps_the_write_without_a_media_vector(tmp_path)
     assert "media_embedding" not in stored.metadata
     assert stored.metadata["media_embedding_status"] == "unavailable"
     assert "raw-media-embedding-indexed" not in stored.capability_tags
-    assert engine.retrieve("receipt bike", TENANT)
+    assert engine.retrieve("receipt bike", TENANT).hits
 
 
 def test_embedded_text_keeps_xmp_description_and_drops_tool_noise_and_reads_srt() -> None:
@@ -184,3 +184,42 @@ def test_embedded_text_keeps_xmp_description_and_drops_tool_noise_and_reads_srt(
     srt = b"1\n00:00:01,000 --> 00:00:02,500\ndeploy freeze on the fourteenth\n\n2\n00:00:03,000 --> 00:00:04,000\nrollback window\n"
     assert extract_embedded_text(srt) == ("deploy freeze on the fourteenth\nrollback window", ["subtitle"])
     assert extract_embedded_text(b"\xef\xbb\xbfWEBVTT\n\n00:00.000 --> 00:01.000\nhello vtt\n")[0] == "hello vtt"
+
+
+def test_textless_media_is_no_uri_hit_and_derived_hits_cite_their_source(tmp_path) -> None:
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path / "store")
+    queue = InProcessQueue()
+    object_store = LocalObjectStore(tmp_path / "objects")
+    pipeline = IngestionPipeline(engine, object_store, queue=queue)
+    base = {"tenant_id": TENANT, "user_id": USER, "actor": "user"}
+    pdf = pipeline.ingest(
+        IngestRequest(**base, source_type="document", data=b"%PDF-1.4 acme plumbing", modality="binary",
+                      media_type="application/pdf")
+    )
+    image = pipeline.ingest(
+        IngestRequest(**base, source_type="image-capture", data=_png((b"tEXt", b"Title\x00acme plumbing invoice")),
+                      modality="image", media_type="image/png")
+    )
+    handlers = RuntimeJobHandlers(engine, queue, object_store=object_store)
+    worker = QueueWorker(queue, handlers.handlers())
+    while worker.run_once(MEDIA_EXTRACT_JOB) is not None:
+        pass
+
+    hits = engine.retrieve("acme plumbing invoice", TENANT).hits
+    assert hits and not any(hit.text.startswith("local-object://") for hit in hits)
+    assert pdf.cid not in {hit.id for hit in hits}
+    derived = next(hit for hit in hits if hit.text == "acme plumbing invoice")
+    assert derived.metadata["source_evidence_cid"] == image.cid
+    assert derived.metadata["source_modality"] == "image"
+    assert derived.metadata["media_type"] == "image/png"
+    assert image.cid not in derived.provenance
+
+
+def test_evidence_hit_text_names_media_type_instead_of_pointer() -> None:
+    from mnemosyne._engine_common import evidence_hit_text
+
+    resource = {"resource": {"metadata": {"media_type": "application/pdf"}}}
+    assert evidence_hit_text("", "local-object://sha256/x", "binary", resource) == "[binary application/pdf with no extracted text]"
+    assert evidence_hit_text("", "s3://bucket/key", "text", {}) == "s3://bucket/key"

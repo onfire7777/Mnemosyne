@@ -294,6 +294,26 @@ def classify_evidence_reality(ev: Evidence) -> str:
     return explicit or base_class
 
 
+#: Media-extraction lineage a derived-text hit carries, so the agent can fetch the original.
+MEDIA_LINEAGE_KEYS = ("source_evidence_cid", "source_modality", "media_type")
+
+
+def evidence_hit_text(content: str | None, content_pointer: str | None, modality: str, metadata: Mapping[str, Any]) -> str:
+    """Hit text for an evidence row; a textless media row names its type, never its storage URI."""
+    if content:
+        return content
+    if modality == "text":
+        return content_pointer or f"{modality} evidence"
+    resource = metadata.get("resource") if isinstance(metadata.get("resource"), Mapping) else {}
+    media_type = metadata.get("media_type") or (resource.get("metadata") or {}).get("media_type") or "media"
+    return f"[{modality} {media_type} with no extracted text]"
+
+
+def is_textless_media_without_vector(content: str | None, modality: str, metadata: Mapping[str, Any]) -> bool:
+    """A media row with no text and no media vector: only a placeholder could match, so it is no candidate."""
+    return not content and modality != "text" and not isinstance(metadata.get("media_embedding"), dict)
+
+
 def has_self_generated_ancestor(metadata: Mapping[str, Any]) -> bool:
     keys = (
         "self_generated_ancestor_cids",
