@@ -69,6 +69,7 @@ def test_tools_track_captures_dated_turns_and_reads_within_budget(runner, monkey
         ("user", "2024-08-01"), ("assistant", "2024-08-01"),
         ("user", "2024-08-12"), ("assistant", "2024-08-12"),
     ]  # the session dated after the question is never stored
+    assert [e.trust_tier for e in stored] == [0, 2, 0, 2]  # assistant turns never get direct-user trust
     assert {e.session_id for e in stored} == {runner._opaque("session-filler"), runner._opaque("session-gold")}
     assert all("session" not in (e.source_identity or "") for e in stored)
     assert found["policy"] == "default"

@@ -64,6 +64,7 @@ from mnemosyne.compiler_context import (  # noqa: E402
 )
 from mnemosyne.consolidation import DEFAULT_CONSOLIDATION_PASSES, ConsolidationWorker  # noqa: E402
 from mnemosyne.engine import LocalMemoryEngine  # noqa: E402
+from mnemosyne.ingestion import _classify_trust_tier  # noqa: E402
 from mnemosyne.mcp_tools import MemoryTools  # noqa: E402
 from mnemosyne.models import Evidence  # noqa: E402
 from mnemosyne.policy import OperatingPolicy  # noqa: E402
@@ -330,16 +331,18 @@ def retrieve_tools(row: dict, budgets: list[int], mode: str) -> dict[int, dict]:
                     content = str(turn.get("content") or "")
                     if not content.strip():
                         continue
+                    actor = "user" if turn["role"] == "user" else "assistant"
                     cid = tools._capture_evidence(
                         Evidence(
                             tenant_id=tenant,
                             user_id="longmemeval",
-                            actor="user" if turn["role"] == "user" else "assistant",
+                            actor=actor,
                             source_type="chat",
                             source_identity=f"{session_key}#turn-{number}",
                             session_id=session_key,
                             content=content,
-                            trust_tier=0,  # capture's default tier
+                            # production tiers by actor: user 0, assistant AUTHENTICATED (ingestion, owner MCP)
+                            trust_tier=_classify_trust_tier(actor, "chat"),
                             access_policy={"tenant": tenant},
                             created_at=created_at,
                         ),
