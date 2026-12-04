@@ -529,10 +529,12 @@ class LearningRuntime:
         exclude_recent_session_turns: int = 0,
         in_context: list[str] | None = None,
         defer_writes: bool | None = None,
+        record: bool = True,
     ) -> dict:
         """``defer_writes`` (default: the engine's ``defer_receipt_writes``
         learning configuration, set only by the warm recall server) returns
         before the receipt is written; see :meth:`flush_pending_writes`."""
+        # record=False is a read-only preview: no receipt, no trial or exploration draws, no access stats.
         tools = available_tools or []
         task = classify(query, tools, task_type)
         if risk_level not in {None, "low", "normal", "high"}:
@@ -552,7 +554,7 @@ class LearningRuntime:
             source_is_live=lambda cids: self._sources_live(tenant_id, cids, user_id),
             proposer=getattr(self.engine, "_learning_configuration", {}).get("semantic_contract_proposer"),
         )
-        if self.skill_store is not None and self._collects(state, "selective_import"):
+        if record and self.skill_store is not None and self._collects(state, "selective_import"):
             from .candidates import register_import
 
             for candidate in self.skill_store.learning_context(
@@ -568,6 +570,11 @@ class LearningRuntime:
                             "role": "reader", "user_id": user_id, "principal": user_id}
         # Only the authenticated facade supplies these session selectors.
         retrieval_filter.update(read_scope or {})
+        from mnemosyne.local_paths import normalize_workspace
+
+        # Controller key (never a raw path filter): the pipeline reads it for workspace affinity.
+        if normalize_workspace(workspace):
+            retrieval_filter["workspace_scope"] = normalize_workspace(workspace)
         from mnemosyne.context_composer import _history_request
 
         if not _history_request(query):
@@ -715,7 +722,8 @@ class LearningRuntime:
         )
         rng = random.Random(seed)
         exploration = (
-            not high_risk
+            record
+            and not high_risk
             and self._enabled(state, "exploration")
             and rng.random()
             < max(
@@ -741,7 +749,7 @@ class LearningRuntime:
             and best_known["lower_bound"] >= 0.8
             and not state["policy"].get("surprised", {}).get(task)
         )
-        comparison_sample = fast_eligible and rng.random() < getattr(
+        comparison_sample = fast_eligible and record and rng.random() < getattr(
             self.engine.policy, "learning_goal_check_comparison_rate", 0.05
         )
         full_retrieval_performed = not fast_eligible or comparison_sample
@@ -751,7 +759,7 @@ class LearningRuntime:
             # Leading, so question focus does not split them off as a sentence of their own.
             retrieval = self.engine.retrieve(
                 ("(" + " ".join(names) + ") " if names else "") + query,
-                tenant_id=tenant_id, filt=retrieval_filter, record_access=True
+                tenant_id=tenant_id, filt=retrieval_filter, record_access=record
             )
             hits = [hit.to_dict() for hit in retrieval.hits]
             # Coverage abstention fires on most task prompts and is ignored here; low grounding
@@ -895,7 +903,8 @@ class LearningRuntime:
         )
         explicit_trial_rate = configured_rate >= 0.5
         if (
-            not high_risk
+            record
+            and not high_risk
             and self._enabled(state, "exploration")
             and (explicit_withholding or explicit_trial_rate)
         ):
@@ -973,7 +982,8 @@ class LearningRuntime:
             and not item.get("ab_trial")
         ]
         standalone_trial = (
-            not active
+            record
+            and not active
             and bool(probation)
             and not high_risk
             and self._enabled(state, "exploration")
@@ -1001,7 +1011,7 @@ class LearningRuntime:
             active = [{**candidates[0], "exploration": True}] + active
         selected = active[:3]
         revision_trial = None
-        for candidate in sorted(artifacts, key=lambda item: item["id"]):
+        for candidate in sorted(artifacts, key=lambda item: item["id"]) if record else ():
             trial = candidate.get("ab_trial", {})
             if candidate["state"] != "probation" or trial.get("status") != "pending":
                 continue
@@ -1311,7 +1321,7 @@ class LearningRuntime:
                     + [row for row in extra.get("knowledge_pages", []) if current_sources(row)],
                 "user_model": profiles,
                 "verification_requests": requests,
-                "receipt_id": receipt["id"], "task_class": task,
+                "receipt_id": receipt["id"] if record else None, "task_class": task,
                 "prediction": prediction, "mode": mode,
                 "goal_checked": mode == "fast", "exploration": chosen_exploration,
                 "capability_gated": capability_gated,
@@ -1400,7 +1410,8 @@ class LearningRuntime:
                  for field in ("source_cids", "source_evidence_cids") for cid in (row.get(field) or ())} |
                 set((rendered.get("last_session") or {}).get("source_cids", ())) |
                 {cid for row in rendered.get("due", ()) for cid in row["source_cids"]})
-            current["receipts"][receipt["id"]] = receipt
+            if record:
+                current["receipts"][receipt["id"]] = receipt
             result = {key: rendered.get(key, []) for key in
                       ("hits", "observations", "mental_models", "lessons", "procedures", "skills", "knowledge_pages", "verification_requests")}
             # Explicit API consumers retain diagnostic details for admitted
@@ -1431,7 +1442,7 @@ class LearningRuntime:
                 result["last_session"] = rendered["last_session"]
             if rendered.get("due"):
                 result["due"] = rendered["due"]
-            if rendered.get("memory_use_reporting"):
+            if record and rendered.get("memory_use_reporting"):
                 result["memory_use_reporting"] = rendered["memory_use_reporting"]
                 result["reporting_references"] = reporting_references(receipt["items"])
             result["_context_text"] = composed["text"]
@@ -1449,6 +1460,8 @@ class LearningRuntime:
                 result["in_context"] = sorted(held)
             return result
 
+        if not record:
+            return capture(state)
         if defer_writes is None:
             defer_writes = bool(getattr(self.engine, "_learning_configuration", {}).get("defer_receipt_writes"))
         if defer_writes and not probation:
@@ -2085,6 +2098,7 @@ class LearningRuntime:
                     semantic_proposer=config.get("semantic_proposer") if use_provider else None,
                     semantic_reviewer=config.get("semantic_reviewer") if use_provider else None,
                     timezone=source.metadata.get("source_timezone", config.get("source_timezone")),
+                    agent_id=episode.get("agent_id") or "codex",
                     session_id=episode.get("session_id"),
                     provider_cursor=(provider_cursors or {}).get(source.cid)))
                 if not use_provider and config.get("semantic_proposer") is not None:

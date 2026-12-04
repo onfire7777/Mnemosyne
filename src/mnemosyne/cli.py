@@ -20683,6 +20683,7 @@ def cmd_prepare_context(args: argparse.Namespace) -> None:
         exclude_recent_session_turns=args.exclude_recent_session_turns,
         query_timezone=args.query_timezone,
         in_context=args.in_context,
+        record=args.record,
     ))
 
 def cmd_observe_turn(args: argparse.Namespace) -> None:

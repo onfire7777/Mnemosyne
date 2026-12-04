@@ -1249,7 +1249,8 @@ def compose_context(query, packet, budget, *, envelope=None):
             compact = _compact(row, "user_model")
             size = token_bound(compact)
             if (
-                (_DIRECTIVE.match(directive_body(str(statement))) or (row.get("scope") or {}).get("session_id"))
+                (_DIRECTIVE.match(directive_body(str(statement))) or (row.get("scope") or {}).get("session_id")
+                 or (row.get("scope") or {}).get("_standing"))
                 and standing_rows < 6 and standing_bytes + size <= total_budget // 20
             ):
                 # Standing working rules apply without sharing a word with the task; they rank
