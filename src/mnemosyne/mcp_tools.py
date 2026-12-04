@@ -430,7 +430,7 @@ TOOL_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "forget",
-        "description": "Use only when the user asks to erase a memory. Erase evidence content on EVERY branch holding the cid and propagate retraction or provenance trimming. Reports branches_erased; pass all_branches=false to erase only the named branch.",
+        "description": "Use only when the user asks to erase a memory. Erase evidence content on EVERY branch holding the cid and propagate retraction or provenance trimming. Accepts an evidence cid, or the id of an assertion, relation or preference hit; a hit id erases the source memories it came from (other facts from the same source are retracted too). Reports branches_erased; pass all_branches=false to erase only the named branch.",
         "arguments": ["tenant_id", "cid"],
     },
     {
@@ -3251,6 +3251,40 @@ class MemoryTools:
         ]
 
     def forget(
+        self,
+        tenant_id: str,
+        cid: str,
+        branch: str = "main",
+        requested_by: str = "user",
+        role: WriteRole = "operator",
+        source_trust_tier: int = int(TrustTier.USER_AUTHORED),
+        erasure_mode: str = "tombstone_recompute",
+        all_branches: bool = True,
+    ) -> dict[str, Any]:
+        """Erase an evidence cid, or the source evidence of an assertion, relation or preference hit id."""
+        args = (branch, requested_by, role, source_trust_tier, erasure_mode, all_branches)
+        result = self._forget_cid(tenant_id, cid, *args)
+        if result.get("erased") or result.get("reason") != "evidence_not_found":
+            return result
+        # Not evidence: resolve a search/get hit id to the evidence it came from, so a
+        # delete by hit id is not a quiet no-op. An unknown or already-erased id keeps
+        # its not-erased report (retries of a finished erasure rely on it).
+        try:
+            found = self.get(tenant_id, cid, role=role)
+        except KeyError:
+            return result
+        cids = [c for c in found["record"].get("source_evidence_cids") or [] if c]
+        if found["kind"] not in {"assertion", "relation", "preference"} or not cids:
+            raise ValueError(f"{found['kind']} {cid} has no source evidence to erase; use supersede or correct")
+        reports = {c: self._forget_cid(tenant_id, c, *args) for c in cids}
+        return {
+            "erased": any(r.get("erased") for r in reports.values()),
+            "resolved_from": {"kind": found["kind"], "id": cid},
+            "erased_cids": [c for c, r in reports.items() if r.get("erased")],
+            "evidence_results": reports,
+        }
+
+    def _forget_cid(
         self,
         tenant_id: str,
         cid: str,

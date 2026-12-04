@@ -726,7 +726,8 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "evaluated_at": "ISO 8601 instant the question is asked at; relative dates resolve against it.",
     "query_timezone": "IANA timezone for relative dates in the query, e.g. America/New_York.",
     "id": "Id or cid of the memory record.",
-    "cid": "Id or cid of the memory to erase.",
+    "cid": ("Evidence cid, or the id of an assertion, relation or preference hit; a hit id erases the source "
+            "memories it came from (other facts from the same source are retracted too)."),
     "source_type": "Where the content came from: conversation, chat, document, tool, ...",
     "content": "The memory to save, self-contained and in plain language.",
     "trust_tier": "Source trust tier (0 = the user said it, 5 = untrusted external); prefer setting actor.",

@@ -63,3 +63,31 @@ def test_memory_tool_refuses_lower_trust_overwrite_as_tool_error(tools):
     tools.document_create("t1", "alice", "memories/user.md", "said by the user", source_trust_tier=0)
     with pytest.raises(MemoryToolError, match="lower-trust"):
         tools.memory("t1", "alice", command="str_replace", path="/memories/user.md", old_str="said", new_str="x")
+
+
+@pytest.mark.parametrize("kind", ["assertion", "relation", "preference"])
+def test_forget_by_hit_id_erases_its_source_evidence(tools, kind):
+    from mnemosyne.models import Assertion, Preference, Relation
+
+    cid = tools.capture("t1", "alice", "user", "chat", "Alice has a dog named Biscuit.")["cid"]
+    record = {
+        "assertion": lambda: tools.engine.upsert_assertion(Assertion(
+            tenant_id="t1", user_id="alice", subject="alice", predicate="has_pet", object="Biscuit",
+            source_evidence_cids=[cid], status="active")),
+        "relation": lambda: tools.engine.add_relation(Relation(
+            tenant_id="t1", source="alice", predicate="has_pet", target="Biscuit", source_evidence_cids=[cid])),
+        "preference": lambda: tools.engine.add_preference(Preference(
+            tenant_id="t1", user_id="alice", category="domain", statement="Talk about Biscuit",
+            source_evidence_cids=[cid])),
+    }[kind]()
+    assert tools.get("t1", record)["kind"] == kind
+    result = tools.forget("t1", record)
+    assert result["erased"] and result["resolved_from"] == {"kind": kind, "id": record}
+    assert result["erased_cids"] == [cid]
+    with pytest.raises(KeyError):
+        tools.get("t1", cid)
+    try:  # the derived row is retracted, or kept only as a scrubbed, expired tombstone
+        assert "Biscuit" not in str(tools.get("t1", record))
+    except KeyError:
+        pass
+    assert tools.forget("t1", "no-such-memory")["erased"] is False
