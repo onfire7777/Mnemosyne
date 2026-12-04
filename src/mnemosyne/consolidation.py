@@ -2701,6 +2701,8 @@ class ConsolidationWorker:
             obj_label = str(cand.get("candidate_object") or "").strip()
             if not (subj_label and pred_label and obj_label):
                 continue
+            if not _observation_candidate_grounded(subj_label, obj_label):
+                continue
             subject_key = str(cand.get("entity_key") or _entity_key(subj_label)).strip()
             topic_key = re.sub(r"\s+", "_", pred_label.lower()).strip("_")
             if not subject_key or not topic_key:
@@ -7269,6 +7271,21 @@ class HttpEntityResolver(_HttpRoleTransport, CommandEntityResolver):
     """HTTPS entity resolver adapter (same contract as CommandEntityResolver)."""
 
     strategy = "hosted_http_entity_resolver"
+
+
+_DEICTIC_SUBJECT_TOKENS = frozenset(
+    "i we you he she it they me us this that these those here there please".split()
+)
+_POSSESSIVE_DETERMINER_TOKENS = frozenset("my our your his her their its".split())
+
+
+def _observation_candidate_grounded(subject_label: str, object_label: str) -> bool:
+    """A standing observation needs a named subject, not a pronoun, deictic or bare possessive."""
+    tokens = [re.sub(r"['’]s$", "", token) for token in re.findall(r"[\w'’-]+", subject_label.casefold())]
+    if (not tokens or any(token in _DEICTIC_SUBJECT_TOKENS for token in tokens)
+            or all(token in _POSSESSIVE_DETERMINER_TOKENS for token in tokens)):
+        return False
+    return not object_label.rstrip().endswith(":")
 
 
 def _deterministic_candidates(payload: dict[str, Any], evidence: Sequence[Evidence]) -> list[dict[str, Any]]:

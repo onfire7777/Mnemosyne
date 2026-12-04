@@ -109,3 +109,24 @@ def test_configuration_leaves_are_bounded_and_never_durable_roles():
     assert not _tracked_config_leaf(data, ("tool", "lint", "deep", "x"))
     assert not _tracked_config_leaf(data, ("items", "0", "a"))
     assert not _tracked_config_leaf(data, ("wide", "k3"))
+
+
+def test_observation_synthesizer_skips_pronoun_and_deictic_subjects():
+    from mnemosyne.consolidation import ConsolidationWorker
+
+    engine = LocalMemoryEngine()
+    texts = ["It is still failing with the same error.", "Here is the stack trace:\nTraceback", "That was wrong, revert it.",
+             "I think the bug is in the cache layer.", "I live in Seattle.", "Rigel runs on AWS.",
+             "Our release day is Tuesday.", "My favorite editor is Vim."]
+    cids = [engine.append_evidence(Evidence(tenant_id="t", user_id="alice", actor="user", source_type="learning_turn",
+                                            content=text, trust_tier=1,
+                                            access_policy={"tenant": "t", "allow_principals": ["alice"]}))
+            for text in texts]
+    ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0).run_queue_payload(
+        {"tenant_id": "t", "branch": "main", "user_id": "alice", "source_evidence_cids": cids,
+         "passes": ["extractor", "resolver", "observation_synthesizer"]})
+    observations = engine.observation_list("t", user_id="alice", status="all")
+    subjects = {obs.subject for obs in observations}
+    assert {"rigel", "our-release-day", "my-favorite-editor"} <= subjects
+    assert not subjects & {"i", "it", "that", "here", "i-think-the-bug"}
+    assert not any(obs.content.rstrip().endswith(":") for obs in observations)
