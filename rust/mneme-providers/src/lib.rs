@@ -256,9 +256,8 @@ async fn embed(
 ) -> Result<Json<EmbedResponse>, ApiError> {
     authorize(&state, &headers)?;
     let target_dims = resolve_target_dims(request.dimensions, state.dims)?;
-    let model = request
-        .model
-        .unwrap_or_else(|| state.embedding_model.clone());
+    check_model(request.model.as_deref(), &state.embedding_model)?;
+    let model = state.embedding_model.clone();
     match request.input {
         EmbedInput::Single(input) => {
             if input.is_empty() {
@@ -331,9 +330,8 @@ async fn rerank(
     if top_n == 0 {
         return Err(ApiError::bad("top_n must be positive"));
     }
-    let model = request
-        .model
-        .unwrap_or_else(|| state.reranker_model.clone());
+    check_model(request.model.as_deref(), &state.reranker_model)?;
+    let model = state.reranker_model.clone();
     let query = request.query;
     let documents = request.documents;
     // Same blocking-pool rule as /embed: reranker inference must not pin an
@@ -343,6 +341,16 @@ async fn rerank(
             .await
             .map_err(|_| ApiError::unavailable("reranker backend failed"))??;
     Ok(Json(RerankResponse { results, model }))
+}
+
+/// Responses always name the served model; a request for another model is rejected, not echoed.
+fn check_model(requested: Option<&str>, served: &str) -> Result<(), ApiError> {
+    match requested {
+        Some(model) if !model.is_empty() && model != served => Err(ApiError::bad(format!(
+            "model mismatch: service serves {served}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -654,6 +662,47 @@ mod tests {
         .unwrap()
     }
 
+    fn contract_state() -> AppState {
+        let contract = provider_contract();
+        let mut state = AppState::deterministic(8);
+        state.embedding_model = contract["embedding"]["model"].as_str().unwrap().to_string();
+        state.reranker_model = contract["rerank"]["model"].as_str().unwrap().to_string();
+        state
+    }
+
+    #[tokio::test]
+    async fn mismatched_model_is_rejected_not_echoed() {
+        let embed_request: EmbedRequest = serde_json::from_value(
+            serde_json::json!({ "input": "alpha", "model": "some-other-model" }),
+        )
+        .unwrap();
+        let Err(err) = embed(
+            State(contract_state()),
+            HeaderMap::new(),
+            Json(embed_request),
+        )
+        .await
+        else {
+            panic!("expected a mismatched embedding model to be rejected");
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let rerank_request: RerankRequest = serde_json::from_value(serde_json::json!({
+            "query": "q", "documents": ["a"], "model": "some-other-model"
+        }))
+        .unwrap();
+        let Err(err) = rerank(
+            State(contract_state()),
+            HeaderMap::new(),
+            Json(rerank_request),
+        )
+        .await
+        else {
+            panic!("expected a mismatched reranker model to be rejected");
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
     #[test]
     fn deterministic_embedding_is_non_zero_and_dimensioned() {
         let vector = deterministic_embedding("hello", 4);
@@ -821,7 +870,7 @@ mod tests {
             serde_json::from_value(contract["embedding"]["single"]["request"].clone()).unwrap();
 
         let Json(response) = embed(
-            State(AppState::deterministic(8)),
+            State(contract_state()),
             HeaderMap::new(),
             Json(request),
         )
@@ -850,7 +899,7 @@ mod tests {
             serde_json::from_value(contract["embedding"]["batch"]["request"].clone()).unwrap();
 
         let Json(response) = embed(
-            State(AppState::deterministic(8)),
+            State(contract_state()),
             HeaderMap::new(),
             Json(request),
         )
@@ -886,7 +935,7 @@ mod tests {
             serde_json::from_value(contract["rerank"]["request"].clone()).unwrap();
 
         let Json(response) = rerank(
-            State(AppState::deterministic(8)),
+            State(contract_state()),
             HeaderMap::new(),
             Json(request),
         )

@@ -387,12 +387,52 @@ _ISO_OR_SLASH_DATE_RE = re.compile(
     r"|\b(?P<sl_pre>on\s+|since\s+|from\s+|around\s+|by\s+)(?P<sl_m>0?[1-9]|1[0-2])/(?P<sl_d>0?[1-9]|[12]\d|3[01])(?:/(?P<sl_y>\d{4}|\d{2}))?\b(?![\d/]))",
     re.IGNORECASE,
 )
+# Numeric dates that are unambiguous without a language: YYYY/MM/DD, day-first DD.MM.YYYY,
+# D/M/YYYY or M/D/YYYY (decided below), and YYYY年M月D日. No YYYY.MM.DD: CalVer versions use it.
+_NUMERIC_DATE_FORMS_RE = re.compile(
+    r"(?<![\w/])(?P<ys_y>(?:19|20)\d{2})/(?P<ys_m>0?[1-9]|1[0-2])/(?P<ys_d>0?[1-9]|[12]\d|3[01])(?![\w/])"
+    r"|(?<![\w.])(?P<dot_d>0?[1-9]|[12]\d|3[01])\.(?P<dot_m>0?[1-9]|1[0-2])\.(?P<dot_y>(?:19|20)\d{2})(?!\d|\.\d)"
+    r"|(?<![\w/])(?P<sx_a>\d{1,2})/(?P<sx_b>\d{1,2})/(?P<sx_y>(?:19|20)\d{2})(?![\w/])"
+    r"|(?<!\d)(?P<cj_y>(?:19|20)\d{2})年(?P<cj_m>0?[1-9]|1[0-2])月(?P<cj_d>0?[1-9]|[12]\d|3[01])日"
+)
+
+
+def _numeric_date(m: re.Match[str]) -> tuple[date, bool] | None:
+    """``(date, ambiguous)`` for a ``_NUMERIC_DATE_FORMS_RE`` match, or None when invalid."""
+    ambiguous = False
+    if m.group("ys_y"):
+        y, mo, d = m.group("ys_y", "ys_m", "ys_d")
+    elif m.group("dot_y"):
+        y, mo, d = m.group("dot_y", "dot_m", "dot_d")
+    elif m.group("cj_y"):
+        y, mo, d = m.group("cj_y", "cj_m", "cj_d")
+    else:
+        a, b, y = int(m.group("sx_a")), int(m.group("sx_b")), m.group("sx_y")
+        # Day-first when the first field cannot be a month; otherwise month-first (and ambiguous
+        # unless the second field cannot be a month either, or both fields are equal).
+        mo, d = (b, a) if a > 12 else (a, b)
+        ambiguous = a <= 12 and b <= 12 and a != b
+    try:
+        return date(int(y), int(mo), int(d)), ambiguous
+    except ValueError:
+        return None
+
+
+def to_iso_numeric_dates(text: str) -> str:
+    """Rewrite unambiguous numeric dates in ``text`` to ``YYYY-MM-DD``; leave everything else."""
+
+    def _sub(m: re.Match[str]) -> str:
+        parsed = _numeric_date(m)
+        return parsed[0].isoformat() if parsed and not parsed[1] else m.group(0)
+
+    return _NUMERIC_DATE_FORMS_RE.sub(_sub, text)
+
 
 _TEMPORAL_FAST_PRECHECK_RE = re.compile(
     r"(?:ago|earlier|before|prior|later|after|yesterday|tomorrow|"
     r"days?|weeks?|months?|years?|night|morning|afternoon|evening|"
     r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-    r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d-\d|\d/\d)",
+    r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d-\d|\d/\d|\d\.\d|年)",
     re.IGNORECASE,
 )
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -720,6 +760,15 @@ def resolve_inline_temporal_expressions(
             continue
         note = "ambiguous numeric date; month/day candidate, not established" if ambiguous else "explicit date"
         _add(expr, d, note, m.span(), ambiguous=ambiguous)
+
+    for m in _NUMERIC_DATE_FORMS_RE.finditer(text):
+        parsed = _numeric_date(m)
+        # "on 11/20/2026" may already be anchored by the slash branch above.
+        if parsed is None or any(a.source_start <= m.start() and m.end() <= a.source_end for a in found):
+            continue
+        d, ambiguous = parsed
+        note = "ambiguous numeric date; month/day candidate, not established" if ambiguous else "explicit date"
+        _add(m.group(0), d, note, m.span(), ambiguous=ambiguous)
 
     # Event-relative language is not deictic: "later" refers to a preceding
     # event, never implicitly to the session date. Limit antecedents to the

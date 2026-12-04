@@ -4,7 +4,7 @@ A personal profile identifies an absolute SQLite directory, a tenant and its own
 
 ## Start on one computer
 
-Install from this checkout on macOS, Windows or Linux with Python 3.12+ and `uv sync --locked --extra mcp`. In the examples below, run `mneme` from the installed environment or prefix the command with `uv run --locked --extra mcp` in the checkout. All commands below work in PowerShell and POSIX shells.
+Install from this checkout on macOS, Windows or Linux with Python 3.12+ and `uv sync --locked --extra mcp --extra native`. `--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra. In the examples below, run `mneme` from the installed environment or prefix the command with `uv run --locked --extra mcp` in the checkout. All commands below work in PowerShell and POSIX shells.
 
 ```sh
 mneme profile init

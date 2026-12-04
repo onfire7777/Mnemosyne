@@ -65,6 +65,7 @@ def test_hashing_embedding_golden_examples_bit_identical():
         ("alpha beta", 8),
         ("alpha alpha alpha", 16),  # repeated token accumulation order
         ("v1.2.3 data-only token-with/slash instructions.", 16),
+        ("see /srv/app/worker/queue_consumer.py https://github.com/acme/widget/pull/4182 localhost:8443", 64),
         ("The THE the", 256),  # lower() folding into one bucket
     ]
     for text, dims in cases:
@@ -87,6 +88,8 @@ def test_tokenize_golden_examples():
         "http://a.b/c d-e- -f .g. :::",
         "a....b ++c++ -- ../..",  # strip-to-empty and edge punctuation
         "MiXeD_Case:token+one/two.three-",
+        "see /Users/dev/acme/tests/test_invoice_rounding.py and https://github.com/acme/widget/pull/4182",
+        "localhost:8443 at 10:30 on 12/04/2026 ratio 16:9",
     ]
     for text in cases:
         assert dispatched_tokenize(text) == tokenize(text)
@@ -478,3 +481,65 @@ def test_ppr_kernel_rejects_malformed_structures():
         native.ppr_power_iteration([True, False], pack(1, 0), pack(1), 12, 0.85, 0.15)
     with pytest.raises(ValueError):
         native.ppr_power_iteration([True], pack(0)[:-3], pack(1), 12, 0.85, 0.15)
+
+
+# --- Passage BM25: native index vs pure PassageIndex ------------------------
+
+_PASSAGE_WORDS = [
+    "status", "class", "process", "access", "running", "ran", "run", "moved",
+    "move", "pinned", "pin", "embedding", "stopped", "shipping", "jogging",
+    "baking", "cities", "stories", "river", "friday", "notifications", "owned",
+]
+
+
+@st.composite
+def _passage_corpora(draw):
+    word_lists = st.lists(st.sampled_from(_PASSAGE_WORDS), min_size=1, max_size=8)
+    docs = []
+    for _ in range(draw(st.integers(min_value=1, max_value=6))):
+        turns = draw(st.lists(word_lists, min_size=1, max_size=4))
+        docs.append(
+            "\n".join(
+                f"{'user' if i % 2 == 0 else 'assistant'}: {' '.join(words)}"
+                for i, words in enumerate(turns)
+            )
+        )
+    return docs, " ".join(draw(word_lists)), " ".join(draw(word_lists))
+
+
+def _assert_passage_scores_close(got, expected):
+    assert set(got) == set(expected)
+    for k, v in expected.items():
+        assert got[k] == pytest.approx(v, rel=1e-9, abs=1e-12)
+
+
+@given(_passage_corpora())
+@settings(max_examples=60, deadline=None)
+def test_passage_index_native_matches_pure(case):
+    from mnemosyne import text as text_mod
+    from mnemosyne.passages import PassageIndex
+
+    if text_mod.NATIVE is None:
+        pytest.skip("pure mode active (MNEMOSYNE_PURE=1); no native build path")
+    docs, query, extra = case
+    native_idx = PassageIndex(docs)
+    saved = text_mod.NATIVE
+    text_mod.NATIVE = None
+    try:
+        pure_idx = PassageIndex(docs)
+        assert pure_idx._native is None
+        assert native_idx._native is not None
+        _assert_passage_scores_close(native_idx.scores(query), pure_idx.scores(query))
+        got = native_idx.multi_granularity_scores_nonzero(query)
+        expected = pure_idx.multi_granularity_scores_nonzero(query)
+        assert set(got) == set(expected)
+        for k in expected:
+            assert got[k]["fused_score"] == pytest.approx(expected[k]["fused_score"], rel=1e-9)
+        pure_idx.add_text(f"user: {extra}")
+    finally:
+        text_mod.NATIVE = saved
+    native_idx.add_text(f"user: {extra}")
+    restored = type(native_idx._native).from_bytes(native_idx._native.to_bytes())
+    reloaded = PassageIndex(docs + [f"user: {extra}"], _native_override=restored)
+    for idx in (native_idx, reloaded):
+        _assert_passage_scores_close(idx.scores(query), pure_idx.scores(query))
