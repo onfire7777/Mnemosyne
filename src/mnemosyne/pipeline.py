@@ -1588,7 +1588,9 @@ def _diverse_learning_search(
     width = k
     while True:
         hits = search(query, width, filt)
-        distinct = _distinct_learning_turns(_relevant_memory_hits(hits, include_operational), source_scope)
+        distinct = _distinct_learning_turns(
+            _relevant_memory_hits(hits, include_operational, bool(filt.get("_exclude_request_echoes"))),
+            source_scope)
         if len(distinct) >= k or len(hits) < width or width >= 4096:
             return distinct[:k]
         if len(distinct) == len(hits):
@@ -1596,12 +1598,23 @@ def _diverse_learning_search(
         width = min(4096, width * 2)
 
 
-def _relevant_memory_hits(hits: list[Hit], include_operational: bool) -> list[Hit]:
+def _relevant_memory_hits(
+    hits: list[Hit], include_operational: bool, drop_requests: bool = False,
+) -> list[Hit]:
     """Keep audit traces in the ledger and explicit history, outside ordinary recall.
 
     This is relevance selection, not source authorization: learned artifacts can
     still prove their provenance against the retained original tool output.
     """
+    if drop_requests:
+        # Context composition discards past request echoes after top-k; dropping
+        # them here lets the refill loop give their slots to answering memory.
+        from mnemosyne.context_composer import is_conversational_request
+
+        hits = [hit for hit in hits if not (
+            hit.kind == "evidence" and not hit.metadata.get("required")
+            and is_conversational_request(hit.text, hit.metadata)
+        )]
     if include_operational:
         return hits
     return [hit for hit in hits if not (
@@ -3140,7 +3153,9 @@ def run_retrieval_pipeline(
     collapsed_turns = 0
     if diversify_learning:
         fused = _distinct_learning_turns(
-            _relevant_memory_hits(fused, include_operational), source_scope)
+            _relevant_memory_hits(
+                fused, include_operational, bool(effective_filter.get("_exclude_request_echoes"))),
+            source_scope)
     if working:
         fused, collapsed_turns = _collapse_session_duplicates(fused)
     # Bounded 2-hop entity bridge for provider-backed / mixed-memory retrieval

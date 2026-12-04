@@ -431,6 +431,12 @@ class LearningRuntime:
                             "role": "reader", "user_id": user_id, "principal": user_id}
         # Only the authenticated facade supplies these session selectors.
         retrieval_filter.update(read_scope or {})
+        from mnemosyne.context_composer import _history_request
+
+        if not _history_request(query):
+            # compose_context drops past request echoes; exclude them below
+            # ranking so they cannot crowd the answering memory out of top-k.
+            retrieval_filter["_exclude_request_echoes"] = True
         effective_policy = self.engine.policy.to_dict()
         effective_policy["learning_enabled"] = state["policy"].get(
             "enabled", effective_policy["learning_enabled"]
