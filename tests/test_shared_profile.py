@@ -78,7 +78,9 @@ def test_two_connected_clients_share_citations_and_keep_account_provenance(tmp_p
     asyncio.run(exercise())
     # doctor also reads client registrations; keep it away from the real home's settings files.
     monkeypatch.setenv("HOME", str(tmp_path))
-    for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "HERMES_HOME", "XDG_CONFIG_HOME"):
+    for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "HERMES_HOME", "XDG_CONFIG_HOME", "APPDATA",
+                 "USERPROFILE", "CLINE_MCP_SETTINGS_PATH", "CLINE_DIR", "CONTINUE_GLOBAL_DIR", "OPENCLAW_CONFIG_PATH",
+                 "OPENCLAW_STATE_DIR", "COPILOT_HOME", "OPENCODE_CONFIG"):
         monkeypatch.delenv(name, raising=False)
     assert profile_cli("doctor", "--profile", profile)["status"] == "connected"
 
