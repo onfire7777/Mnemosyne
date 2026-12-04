@@ -47674,26 +47674,31 @@ def _run_json_command(
     timeout_seconds: float,
     role: str,
 ) -> Mapping[str, Any]:
+    from mnemosyne.providers.bounded_command import CommandOutputLimitError, run_bounded_command
+
     try:
-        completed = subprocess.run(
+        completed = run_bounded_command(
             list(command),
-            input=json.dumps(payload),
-            check=True,
-            text=True,
-            capture_output=True,
-            timeout=timeout_seconds,
+            json.dumps(payload).encode("utf-8"),
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=1_048_576,
+            max_stderr_bytes=1_048_576,
         )
     except subprocess.TimeoutExpired as exc:
         raise ValueError(f"{role} command timed out") from exc
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "").strip()[:512]
+    except CommandOutputLimitError as exc:
+        raise ValueError(f"{role} command response exceeded 1 MiB") from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).decode("utf-8", "replace").strip()[:512]
         suffix = f": {detail}" if detail else ""
-        raise ValueError(f"{role} command failed{suffix}") from exc
-    output = completed.stdout.strip()
+        raise ValueError(f"{role} command failed{suffix}") from subprocess.CalledProcessError(
+            completed.returncode, list(command), completed.stdout, completed.stderr)
+    try:
+        output = completed.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{role} command response must be valid JSON") from exc
     if not output:
         raise ValueError(f"{role} command returned no JSON")
-    if len(output.encode("utf-8")) > 1_048_576:
-        raise ValueError(f"{role} command response exceeded 1 MiB")
     try:
         parsed = json.loads(output)
     except json.JSONDecodeError as exc:
@@ -48596,27 +48601,30 @@ class CommandMediaEmbeddingProvider:
                 "modality": modality,
                 "metadata": metadata or {},
             }
+            from mnemosyne.providers.bounded_command import CommandOutputLimitError, run_bounded_command
+
             try:
-                completed = subprocess.run(
+                completed = run_bounded_command(
                     [*self.command, tmp.name],
-                    input=json.dumps(request),
-                    check=True,
-                    text=True,
-                    capture_output=True,
-                    timeout=self.timeout_seconds,
+                    json.dumps(request).encode("utf-8"),
+                    timeout_seconds=self.timeout_seconds,
+                    max_stdout_bytes=1_048_576,
+                    max_stderr_bytes=1_048_576,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise ValueError("media embedding command timed out") from exc
-            except subprocess.CalledProcessError as exc:
-                detail = (exc.stderr or exc.stdout or "").strip()[:512]
+            except CommandOutputLimitError as exc:
+                raise ValueError("media embedding response exceeded 1 MiB") from exc
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout).decode("utf-8", "replace").strip()[:512]
                 suffix = f": {detail}" if detail else ""
-                raise ValueError(f"media embedding command failed{suffix}") from exc
-        output = completed.stdout.strip()
-        if not output:
+                raise ValueError(f"media embedding command failed{suffix}") from subprocess.CalledProcessError(
+                    completed.returncode, [*self.command, tmp.name], completed.stdout, completed.stderr)
+        if not completed.stdout.strip():
             raise ValueError("media embedding command returned no JSON")
         try:
-            parsed = json.loads(output)
-        except json.JSONDecodeError as exc:
+            parsed = json.loads(completed.stdout)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("media embedding response must be valid JSON") from exc
         if not isinstance(parsed, dict):
             raise ValueError("media embedding response must be a JSON object")

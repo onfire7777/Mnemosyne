@@ -72,9 +72,12 @@ def test_failed_source_does_not_starve_unattempted_sources(tmp_path, monkeypatch
     runtime, _ = runtime_for(project, count=4)
     path = tmp_path / 'checkpoint.json'
     first = project_memory.advance_project_memory(runtime, 'tenant', 'owner', path)
-    assert first['provider_pending'] == 3
+    # A provider-wide failure opens the circuit for the rest of the tick.
+    assert first['provider_pending'] == 4 and first['provider_circuit_open'] == 'provider_unavailable'
     second = project_memory.advance_project_memory(runtime, 'tenant', 'owner', path)
-    assert second['provider_pending'] == 1
+    assert second['provider_pending'] == 2
+    third = project_memory.advance_project_memory(runtime, 'tenant', 'owner', path)
+    assert third['provider_pending'] == 1
     assert calls == ['source-000', 'source-001', 'source-002', 'source-003']
     saved = json.loads(path.read_text())
     assert len(saved['provider_completed']) == 3 and len(saved['provider_queue']) == 1

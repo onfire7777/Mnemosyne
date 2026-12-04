@@ -7631,24 +7631,27 @@ def _run_json_command_raw(
     timeout_seconds: float,
     provider_name: str,
 ) -> dict[str, Any]:
+    from mnemosyne.providers.bounded_command import CommandOutputLimitError, run_bounded_command
+
     try:
-        completed = subprocess.run(
+        completed = run_bounded_command(
             list(command),
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-            timeout=timeout_seconds,
-            check=False,
+            json.dumps(payload).encode("utf-8"),
+            timeout_seconds=timeout_seconds,
+            max_stdout_bytes=1_048_576,
+            max_stderr_bytes=1_048_576,
         )
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"{provider_name} timed out") from exc
+    except CommandOutputLimitError as exc:
+        raise ValueError(f"{provider_name} response exceeded 1 MiB") from exc
     if completed.returncode != 0:
-        detail = completed.stderr.strip()[:512]
+        detail = completed.stderr.decode("utf-8", "replace").strip()[:512]
         suffix = f": {detail}" if detail else ""
         raise ValueError(f"{provider_name} failed{suffix}")
     try:
-        parsed = json.loads(completed.stdout or "{}")
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(completed.stdout.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{provider_name} response must be valid JSON") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"{provider_name} response must be a JSON object")
