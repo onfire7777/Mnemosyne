@@ -85,6 +85,21 @@ def test_calibration_monitor_reaches_its_minimum_across_singleton_wordings():
     assert {row.get("task_class") for row in failures if row["class"] == "X5"} == {pool_task_class("alice")}
 
 
+def test_acceptance_only_history_does_not_freeze_learning_through_the_user_pool():
+    runtime = LearningRuntime(LocalMemoryEngine())
+    for index in range(101):
+        query = f"how do I rename file number {index} in my repo"
+        context = runtime.prepare_context("t", "alice", "s", query)
+        # Each "thanks" resolves the previous turn with acceptance only, never a verifier.
+        runtime.observe_turn("t", "alice", "s", "thanks, that worked. " + query, "use git mv",
+                             receipt_ids=[context["receipt_id"]])
+    state = runtime.writer.read("t")
+    assert sum(row["status"] == "resolved" for row in state["episodes"].values()) >= 100
+    assert not any(row["class"] == "X5" for row in diagnostics(state))
+    runtime.consolidate("t")
+    assert not runtime.writer.read("t")["policy"].get("frozen")
+
+
 def test_erasing_a_contributing_turn_rebuilds_pooled_credit():
     from mnemosyne.hosts.codex import _bound_verifications, _tool_event
     from mnemosyne.models import Evidence

@@ -39,7 +39,11 @@ def diagnostics(state: dict, *, source_lookup=None) -> list[dict]:
         if episode.get("status") == "resolved":
             by_class[episode["task_class"]].append(episode)
             # Exact request classes rarely repeat; a per-user pass lets X5/X7 reach their minimums.
-            if episode.get("user_id"):
+            # Verified episodes only: they alone feed calibration bins, so an
+            # acceptance-only history cannot freeze learning on a bias nothing corrects.
+            if episode.get("user_id") and any(
+                row.get("kind") in {"verifier", "tests"} for row in episode.get("signals", [])
+            ):
                 by_class[pool_task_class(episode["user_id"])].append(episode)
     for task, episodes in sorted(by_class.items()):
         predictions = []
