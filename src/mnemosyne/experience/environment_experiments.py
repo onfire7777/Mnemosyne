@@ -341,12 +341,14 @@ def environment_retry_at(state):
     misses = policy.get("environment_proposal_misses", {})
     due = None
     from .receipts import digest
+    # Legacy rows hold the full environment: digest each once, not once per episode.
+    checks = [(row, _check_env_digest(row.get("review_contract", {}).get("sandbox_check", {})))
+              for row in hypotheses if row.get("environment_cohort")]
     for episode in state.get("episodes", {}).values():
         for _, environment in _failed_environments(episode):
             env_digest = digest(environment)
-            attempts = [row for row in hypotheses if row.get("environment_cohort")
-                        and row.get("user_id") == episode.get("user_id")
-                        and _check_env_digest(row.get("review_contract", {}).get("sandbox_check", {})) == env_digest
+            attempts = [row for row, row_digest in checks
+                        if row.get("user_id") == episode.get("user_id") and row_digest == env_digest
                         and set(row.get("source_cids", [])) & set(episode.get("source_cids", []))]
             miss = misses.get(_miss_key(episode, environment), {})
             if not _attempts_ready(attempts) or miss.get("n", 0) >= MAX_MISSES:
