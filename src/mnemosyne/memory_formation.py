@@ -27,6 +27,15 @@ _DISCOURSE_LEAD = re.compile(
     r"^(?:(?:actually|no|sorry|well|so|also|oh|yes|fyi|btw|by the way)\b[,:!\s]*|(?:correction|update)\s*[,:!]\s*)+"
     r"(?=(?:I|We|My|Our)(?:\s|['’]))", re.I,
 )
+# Closed-list time/stance leads, likewise only before a first-person word. A
+# dated lead is kept for the extractor; a present/stance lead is dropped.
+_CLAUSE_LEAD = re.compile(
+    r"^(?:(?:right now|now|currently|these days|nowadays|at the moment|at present|presently|recently|lately|"
+    r"honestly|frankly|personally|for the record|for context|just so you know|heads up|quick note|side note)"
+    r"|(?P<dated>today|yesterday|(?:last|this|earlier this)\s+(?:week|weekend|month|year|spring|summer|fall|autumn|winter)"
+    r"|(?:as of|since)(?:\s+(?!(?:I|We|My|Our)\b)[\w'-]+){1,3}))"
+    r"\s*[,:]?\s+(?=(?:I|We|My|Our)(?:\s|['’]))", re.I,
+)
 _DIRECTIVE = re.compile(
     r"^(?:"
     r"(?:please\s+)?(?:always|never)\s+(?:use|keep|respond|write|format|prefer|avoid|include|omit|show|explain|reply|answer|run|check|test|verify|commit|push|ask|confirm|preserve|follow|output|return)\b"
@@ -43,7 +52,7 @@ _DIRECTIVE = re.compile(
 # while the stored clause keeps the user's exact words.
 _CORRECTION_OPENER = re.compile(r"^(?:no|nope|actually)[,!]\s+", re.I)
 _HYPOTHETICAL = re.compile(
-    r"\b(?:if|suppose|imagine|hypothetically|assuming|maybe|perhaps|might|possibly|probably)\b"
+    r"\b(?:(?<!even )if|suppose|imagine|hypothetically|assuming|maybe|perhaps|might|possibly|probably)\b"
     r"|\b(?:I|we|he|she|they|it)\s+may\b|\bmay\s+(?:not\s+)?(?:be|have|live|move|work|prefer|like|need)\b"
     r"|\b(?:think|guess|suspect|uncertain|unsure|not sure)\b|\bwould\s+(?!prefer\b|like\b)", re.I,
 )
@@ -141,6 +150,12 @@ def memory_source_clauses(source_or_text) -> list[str]:
 
 
 
+def _split_lead(clause: str) -> tuple[str, str]:
+    """Return (dated lead or "", first-person core) of a clause."""
+    match = _CLAUSE_LEAD.match(clause)
+    return (match["dated"] or "", clause[match.end():]) if match else ("", clause)
+
+
 def directive_body(clause: str) -> str:
     """The clause without a leading correction interjection ("No, ...")."""
     return _CORRECTION_OPENER.sub("", clause, count=1)
@@ -150,11 +165,12 @@ def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> 
     """Return original declarative clauses, omitting quoted or uncertain prose."""
     def owned(clause: str) -> bool:
         body = directive_body(clause) if include_directives else clause
+        core = _split_lead(body)[1]
         return bool(
-            (_FIRST_PERSON.match(_strip_temporal_affixes(body)) or include_directives and _DIRECTIVE.match(body))
+            (_FIRST_PERSON.match(_strip_temporal_affixes(core)) or include_directives and _DIRECTIVE.match(body))
             and not _HYPOTHETICAL.search(clause)
             and not re.search(r"\b(?:says|said|told|claims|claimed|believes|believed|thinks|thought|suspects|guesses|according to)\b", clause, re.I)
-            and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", body, re.I)
+            and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", core, re.I)
         )
     return [clause for clause in memory_source_clauses(source_or_text) if owned(clause)]
 
@@ -355,7 +371,8 @@ def project_direct_user_memory(
     for clause in clauses:
         if is_owned_entity_clause(clause):
             continue  # The entity projector owns canonical identity and project scope.
-        parser_text = re.sub(r"`([^`\n]{1,80})`", r"\1", clause.replace("’", "'"))
+        lead, core = _split_lead(clause)
+        parser_text = re.sub(r"`([^`\n]{1,80})`", r"\1", (f"{lead}, {core}" if lead else core).replace("’", "'"))
         parser_text = _CONTRACTION_PATTERN.sub(
             lambda match: _CONTRACTIONS[match.group().lower()], parser_text,
         )

@@ -149,3 +149,29 @@ def test_he_she_bind_only_to_a_single_uncrowded_person(engine, texts, expected, 
     assert run(engine)[0] == expected
     rejected = [item["reason"] for result in results for item in result["rejected_proposals"]]
     assert ("ambiguous_entity_reference" in rejected) is ambiguous
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Currently I live in Lisbon.", ("residence", "Lisbon")),
+    ("Currently, I live in Lisbon.", ("residence", "Lisbon")),
+    ("As of last week I live in Lisbon.", ("residence", "Lisbon")),
+    ("These days I use Rust.", ("use", "Rust")),
+    ("Personally, I prefer tabs.", ("prefer", "tabs")),
+    ("I'm not sure about the logo, but I love the blue palette.", ("love", "the blue palette")),
+    ("If I moved to Berlin I would learn German.", None),
+    ("Currently I think I prefer tabs.", None),
+    ("Honestly I might move to Rome.", None),
+    ("Yesterday I said I live in Paris.", None),
+    ("Today I ran pytest successfully.", None),
+    ("Now my friend says I live in Paris.", None),
+    ("Since I moved to Lisbon the weather has been great.", None),
+    ("should I use Postgres or MySQL", None),
+    ("I live in Lisbon if the visa comes through.", None),
+])
+def test_time_and_stance_leads_reach_the_extractor(engine, text, expected):
+    active = run(engine, text)[0]
+    assert active == ({("user", *expected)} if expected else set())
+
+
+def test_lead_phrased_update_supersedes(engine):
+    assert run(engine, "I live in Paris.", "As of last week I live in Lisbon.")[0] == {("user", "residence", "Lisbon")}
