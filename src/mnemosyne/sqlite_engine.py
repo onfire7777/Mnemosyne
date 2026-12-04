@@ -385,6 +385,7 @@ INSERT INTO assertions (
 
 _ASSERTION_UPDATE = """
 UPDATE assertions SET
+    embedding = CASE WHEN subject = ? AND predicate = ? AND object = ? THEN embedding ELSE NULL END,
     user_id = ?, subject = ?, predicate = ?, object = ?, scope = ?,
     confidence = ?, calibration = ?, valid_from = ?, valid_to = ?,
     transaction_time = ?, expired_at = ?, justification_id = ?,
@@ -6745,7 +6746,15 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         values = _assertion_insert_values(assertion)
         conn.execute(
             _ASSERTION_UPDATE,
-            (*values[3:], assertion.tenant_id, assertion.branch, assertion.id),
+            (
+                assertion.subject,
+                assertion.predicate,
+                assertion.object,
+                *values[3:],
+                assertion.tenant_id,
+                assertion.branch,
+                assertion.id,
+            ),
         )
 
     def upsert_assertion(self, assertion: Assertion, branch: str = "main") -> str:
@@ -7103,8 +7112,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                 elif current != snapshot:
                     conn.execute(
-                        "UPDATE preferences SET record = ? WHERE id = ?",
-                        (json_text(current), pref.id),
+                        "UPDATE preferences SET record = ?, embedding = CASE WHEN ? THEN NULL ELSE embedding END "
+                        "WHERE id = ?",
+                        (json_text(current), current.get("statement") != snapshot.get("statement"), pref.id),
                     )
                 self._audit_row(
                     conn,
@@ -9419,9 +9429,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 version = existing.version + 1
                 created_at = dt_to_json(existing.created_at) or now_iso
                 updated_at = now_iso
+                # A vector of the old text (or of a less restricted row) must not survive the edit.
+                stale_vector = (
+                    existing.content != obs.content
+                    or obs.sensitivity > existing.sensitivity
+                    or obs.access_policy != existing.access_policy
+                )
                 conn.execute(
                     """
                     UPDATE observations SET
+                        embedding = CASE WHEN ? THEN NULL ELSE embedding END,
                         user_id = ?, subject = ?, topic = ?, content = ?,
                         proof_quotes = ?, source_evidence_cids = ?, independent_source_count = ?,
                         corroboration_velocity = ?, contradiction_history = ?, freshness_watermark = ?,
@@ -9431,6 +9448,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     WHERE tenant_id = ? AND branch = ? AND observation_id = ?
                     """,
                     (
+                        stale_vector,
                         obs.user_id,
                         obs.subject,
                         obs.topic,
@@ -9881,10 +9899,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             new_version = current.version + 1
             updated_at = dt_to_json(utc_now())
             clean_maint, emb_blob, had_emb_key = _split_kp_embedding(kp.maintenance)
+            # New title/content drops the old vector unless the caller supplied a new one
+            # (a vector that only round-tripped through the loaded page is the old one).
+            text_changed = (kp.title, kp.content_markdown) != (current.title, current.content_markdown)
+            round_tripped = had_emb_key and kp.maintenance.get("embedding") == current.maintenance.get("embedding")
             if kp.status in {"archived", "retired"}:
                 final_emb_blob: bytes | None = None
-            elif had_emb_key:
+            elif had_emb_key and not (text_changed and round_tripped):
                 final_emb_blob = emb_blob
+            elif text_changed:
+                final_emb_blob = None
             else:
                 final_emb_blob = row["embedding"] if "embedding" in row.keys() else None
             changed = conn.execute(

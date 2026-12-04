@@ -3739,6 +3739,14 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 obs, lambda cid: self.get_evidence(tenant_id, cid, branch=branch)
             )
             key = (tenant_id, obs.observation_id, branch)
+            previous = self.observations.get(key)
+            # A vector of the old text (or of a less restricted row) must not survive the edit.
+            if previous is not None and (
+                previous.get("content") != obs.content
+                or int(obs.sensitivity) > int(previous.get("sensitivity", 0) or 0)
+                or obs.access_policy != previous.get("access_policy")
+            ):
+                self._item_embeddings.pop(("observation", tenant_id, branch, obs.observation_id), None)
             self.observations[key] = obs.to_dict()
             self.audit_log.append(
                 {
@@ -4043,6 +4051,16 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             )
             kp.version = current.get("version", 1) + 1
             kp.updated_at = utc_now()
+            current_maint = current.get("maintenance") or {}
+            if (
+                (kp.title, kp.content_markdown) != (current.get("title"), current.get("content_markdown"))
+                and "embedding" in kp.maintenance
+                and kp.maintenance.get("embedding") == current_maint.get("embedding")
+            ):
+                # The vector only round-tripped through the loaded page: it embeds the old text.
+                kp.maintenance = {k: v for k, v in kp.maintenance.items() if k != "embedding"}
+                if kp.maintenance.get("schema") == "mnemosyne.automatic-knowledge/v1":
+                    kp.maintenance["embedding"] = []
             kp_dict = kp.to_dict()
             self.knowledge_pages[key] = kp_dict
             maint_emb = (kp_dict.get("maintenance") or {}).get("embedding")
@@ -5286,6 +5304,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             )
             if inserted is not None:
                 key = self._branch_key(inserted.tenant_id, branch, inserted.id)
+                previous = self.assertions.get(key)
+                if previous is not None and (previous.subject, previous.predicate, previous.object) != (
+                    inserted.subject, inserted.predicate, inserted.object
+                ):
+                    self._item_embeddings.pop(("assertion", inserted.tenant_id, branch, inserted.id), None)
                 self.assertions[key] = inserted
             for op, target_id, diff, trust_tier in emitted_audits:
                 self._audit(
@@ -5535,6 +5558,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             pref, audit_diff = add_preference_transition(
                 preference, self.preferences.values()
             )
+            previous = self.preferences.get(pref.id)
+            if previous is not None and previous.statement != pref.statement:
+                self._item_embeddings.pop(("preference", pref.tenant_id, "*", pref.id), None)
             self.preferences[pref.id] = pref
             self._audit(
                 pref.tenant_id,

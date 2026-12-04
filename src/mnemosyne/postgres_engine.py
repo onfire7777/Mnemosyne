@@ -5501,6 +5501,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         pref.id = str(row["id"])
                         pref.explicit = pref.explicit or bool(row["explicit"])
                         break
+                if self._column_exists(cur, "preferences", "embedding"):
+                    # An in-place statement rewrite must not keep the old statement's vector.
+                    cur.execute(
+                        "UPDATE preferences SET embedding = NULL WHERE tenant_id = %s AND id = %s::uuid "
+                        "AND embedding IS NOT NULL AND statement IS DISTINCT FROM %s",
+                        (db_tenant_id, pref.id, pref.statement),
+                    )
                 cur.execute(
                     """
                     INSERT INTO preferences (
@@ -10884,6 +10891,17 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         row = cur.fetchone()
         if row is not None:
             version = row["version"] + 1
+            # A vector of the old text (or of a less restricted row) must not survive the edit.
+            if row.get("embedding") is not None and (
+                row["content"] != obs.content
+                or obs.sensitivity > int(row["sensitivity"] or 0)
+                or dict(row["access_policy"] or {}) != obs.access_policy
+            ):
+                cur.execute(
+                    "UPDATE observations SET embedding = NULL "
+                    "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
+                    (db_tenant_id, branch, obs.observation_id),
+                )
             cur.execute(
                 """
                 UPDATE observations SET
@@ -11444,6 +11462,15 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             f"KnowledgePage already exists at path '{kp.path}'"
                         )
                 new_version = current.version + 1
+                if row.get("embedding") is not None and (kp.title, kp.content_markdown) != (
+                    current.title, current.content_markdown
+                ):
+                    # The stored vector embeds the old title/content.
+                    cur.execute(
+                        "UPDATE knowledge_pages SET embedding = NULL "
+                        "WHERE tenant_id = %s AND branch = %s AND page_id = %s",
+                        (db_tenant_id, branch, kp.page_id),
+                    )
                 cur.execute(
                     """
                     UPDATE knowledge_pages SET

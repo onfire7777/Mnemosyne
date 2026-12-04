@@ -122,3 +122,66 @@ def test_sqlite_graph_oracle_applies_relation_writes_incrementally_with_fresh_pa
         assert ppr(eng) == fresh()
     finally:
         eng.close()
+
+
+def _engine(tmp_path, backend):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    if backend == "postgres":
+        return _postgres_engine()
+    return LocalMemoryEngine() if backend == "local" else SqliteEngine(tmp_path / "db")
+
+
+def _pending(engine, tenant: str) -> dict[str, set[str]]:
+    targets = engine.list_unembedded_targets(tenant, "main", limit=64)
+    key = {"assertions": "id", "observations": "observation_id", "knowledge_pages": "page_id", "preferences": "id"}
+    return {kind: {str(t[field]) for t in targets[kind]} for kind, field in key.items()}
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite", "postgres"])
+def test_in_place_text_edit_drops_the_stale_vector_but_metadata_edit_keeps_it(tmp_path, backend) -> None:
+    from dataclasses import replace
+
+    from mnemosyne.knowledge_pages import KnowledgePage
+    from mnemosyne.models import Assertion, Preference
+    from mnemosyne.observations import Observation
+    from mnemosyne.retrieval_maintenance import maintain_retrieval_index
+
+    engine = _engine(tmp_path, backend)
+    tenant = f"t-{uuid4()}"
+    cid = engine.append_evidence(Evidence(tenant, "u", "user", "chat", "The user drives a Honda Civic to work.", trust_tier=0,
+                                          access_policy={"tenant": tenant}))
+    obs = Observation(tenant, "u", "user", "commute", "The user drives a Honda Civic to work.", source_evidence_cids=[cid])
+    engine.observation_upsert(tenant, obs)
+    assertion = Assertion(tenant_id=tenant, user_id="u", subject="user", predicate="drives", object="Honda Civic",
+                          source_evidence_cids=[cid], status="active", trust_tier=0, access_policy={"tenant": tenant})
+    engine.upsert_assertion(assertion)
+    page_id = engine.knowledge_page_create(tenant, KnowledgePage(tenant, "topics/commute", "Commute", "Drives a Honda Civic.",
+                                                                  user_id="u", source_evidence_cids=[cid]))
+    pref = Preference(tenant_id=tenant, user_id="u", category="workflow", statement="Prefers driving.",
+                      source_evidence_cids=[cid], access_policy={"tenant": tenant})
+    engine.add_preference(pref)
+    for _ in range(3):
+        maintain_retrieval_index(engine, tenant, "u")
+    # Postgres lists preference owners by internal id, so maintenance skips them; index directly.
+    engine.set_preference_embedding(tenant, pref.id, [1.0, 0.0], only_if_missing=True)
+    assert _pending(engine, tenant) == {"assertions": set(), "observations": set(), "knowledge_pages": set(), "preferences": set()}
+
+    engine.observation_upsert(tenant, replace(obs, salience=0.9))  # metadata only: vector kept
+    assert _pending(engine, tenant)["observations"] == set()
+
+    engine.observation_upsert(tenant, replace(obs, content="The user rides a bicycle to work; the car was sold."))
+    engine.upsert_assertion(replace(assertion, object="bicycle"))
+    page = engine.knowledge_page_get(tenant, page_id=page_id)
+    engine.knowledge_page_update(tenant, replace(page, content_markdown="Rides a bicycle."))
+    engine.add_preference(replace(pref, statement="Prefers cycling."))
+    pending = _pending(engine, tenant)
+    assert pending["observations"] == {obs.observation_id}
+    assert pending["knowledge_pages"] == {page_id}
+    assert pending["preferences"] == {pref.id}
+    if backend != "postgres":  # Postgres upserts never rewrite an assertion's subject/predicate/object in place
+        assert pending["assertions"] == {assertion.id}
+    for _ in range(3):
+        maintain_retrieval_index(engine, tenant, "u")
+    assert _pending(engine, tenant)["observations"] == set()
