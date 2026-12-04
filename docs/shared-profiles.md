@@ -37,7 +37,7 @@ Shared-profile retrieval computes its text similarities locally so clients can s
 
 ### Semantic recall
 
-By default a profile searches by keyword plus hashing vectors, so a question worded differently from the stored memory can miss it. `mneme profile show` and `mneme profile doctor` report the active mode. To add a local embedding model, install `fastembed` in the same environment (`uv pip install fastembed`; an exact `uv sync` removes it again) and run:
+By default a profile searches by keyword plus hashing vectors, so a question worded differently from the stored memory can miss it. `mneme profile show` and `mneme profile doctor` report the active mode. To add a local embedding model, install the `semantic` extra in the same environment (`uv sync --locked --extra mcp --extra semantic`; keep `--extra semantic` on later `uv sync` and `uv run` calls, or the exact sync removes it again) and run:
 
 ```sh
 mneme profile embeddings enable --yes            # default model: BAAI/bge-small-en-v1.5

@@ -114,7 +114,7 @@ uv run --locked --extra mcp mneme profile doctor
 
 Reopen the connected clients. In Claude Code, ask Mnemosyne to remember a fictional workshop name. In Codex, ask Mnemosyne for the name and its source. To add Hermes or Gemini CLI, run the same connect command with `hermes` or `gemini-cli`. [Shared profile guide](docs/shared-profiles.md)
 
-The profile searches by keyword plus hashing vectors until you enable a local embedding model, so a question worded differently from a memory can miss it. To add one (a one-time download, then fully offline): `uv pip install fastembed`, then `uv run --locked --extra mcp mneme profile embeddings enable --yes`. [Semantic recall](docs/shared-profiles.md#semantic-recall)
+The profile searches by keyword plus hashing vectors until you enable a local embedding model, so a question worded differently from a memory can miss it. To add one (a one-time download, then fully offline): `uv sync --locked --extra mcp --extra semantic`, then `uv run --locked --extra mcp --extra semantic mneme profile embeddings enable --yes`. [Semantic recall](docs/shared-profiles.md#semantic-recall)
 
 For ChatGPT, Claude or Gemini on the web, or a CLI on another computer, host the profile once behind HTTPS. Each account authorizes the same memory owner. Access to custom tools and permission to write depend on the host and account plan. [Hosted account setup](docs/hosted-clients.md)
 

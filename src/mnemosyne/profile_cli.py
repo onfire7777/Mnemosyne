@@ -247,7 +247,8 @@ def _run(args: argparse.Namespace) -> dict | None:
 
             provider = load_fastembed_provider(args.model, allow_download=True)
         except ImportError as exc:
-            raise ValueError("Semantic recall needs fastembed in this environment: uv pip install fastembed") from exc
+            raise ValueError("Semantic recall needs fastembed in this environment: "
+                             "uv sync --locked --extra mcp --extra semantic") from exc
         return {"profile": str(path), **enable_semantic_embeddings(profile, args.model, provider)}
     if command == "connect":
         # Reconnecting after a move keeps the existing writer label rather than relabelling future captures.
