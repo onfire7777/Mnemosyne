@@ -5931,7 +5931,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             cur,
                             ev_term_sql,
                             (
-                                list(dict.fromkeys(bm25_query_tokens(query))),
+                                # Cap distinct terms so a long query cannot fan out to
+                                # terms x M rows per call on the hot path.
+                                list(dict.fromkeys(bm25_query_tokens(query)))[:32],
                                 db_tenant_id,
                                 branch,
                                 max_trust,
