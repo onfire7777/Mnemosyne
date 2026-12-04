@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from mnemosyne.evidence_redaction import redact_secret_tree
 from mnemosyne.ids import new_id
 
-from mnemosyne.models import Evidence
+from mnemosyne.models import Evidence, strip_nul
 from mnemosyne.learning import Trajectory
 from mnemosyne.retrieval import is_neural_rerank_metadata
 from .guards import require
@@ -1503,7 +1503,7 @@ class LearningRuntime:
             if actor == "user" and assistant_text:
                 from mnemosyne.ids import evidence_cid
                 evidence.metadata["reply_cid"] = evidence_cid(
-                    assistant_text, tenant_id=tenant_id, user_id=user_id,
+                    strip_nul(assistant_text), tenant_id=tenant_id, user_id=user_id,
                     source_type="learning_turn", content_pointer=None, modality="text", sensitivity=0,
                     document_segment_id=source_segment_id(tenant_id, user_id, session_id, "assistant"),
                 )
