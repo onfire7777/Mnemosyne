@@ -3222,7 +3222,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 f"local memory store {self.store_path} was written by a newer Mnemosyne "
                 f"(format {found!r} > {STORE_FORMAT_VERSION}); upgrade or restore a backup"
             )
-        shared =data.pop(_SHARED_VALUES_KEY, None) if isinstance(data, dict) else None
+        shared = data.pop(_SHARED_VALUES_KEY, None) if isinstance(data, dict) else None
         # Advisory records are plain JSON, never shared-value encoded. Keep
         # arbitrary scope/answer keys out of the core ledger's marker decoder.
         mental_models = data.pop("mental_models", [])
