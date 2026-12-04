@@ -67,7 +67,7 @@ class PremiseVerificationResult:
 
 # Regular expressions for presupposition deconstruction
 _ROLE_TITLE_RE = re.compile(
-    r"\b(?:role|position|job|title|promotion|promoted\s+to|working\s+as|hired\s+as|serving\s+as|lead\s+as)"
+    r"\b(?:role|position|job|title|promot(?:ed|ion)\s+to|promotion|working\s+as|hired\s+as|serving\s+as|lead\s+as)"
     r"\s+(?:as\s+)?(?:a\s+|an\s+|the\s+)?"
     r"(?P<title>[A-Za-z][A-Za-z0-9/&-]{1,25}(?:\s+[A-Za-z][A-Za-z0-9/&-]{1,25}){0,4}?)"
     r"(?:\?|,|\.|;|\s+(?:how|when|where|what|who|which|in\s+my|at|for|since|after|before|recently|last|this|and|but)\b|$)",
@@ -803,8 +803,18 @@ class PremiseConsistencyVerifier:
             # query-time title cannot refute an unspecified historical role.
             return None
 
-        presupposed_title = _clean_str(m.group("title"))
+        # Keep the leading capitalised title ("Release Manager involve" -> "Release Manager").
+        lead = re.match(
+            r"[A-Z][A-Za-z0-9/&-]*(?:\s+(?:(?:of|and|for|&)\s+)?[A-Z][A-Za-z0-9/&-]*)*",
+            _clean_str(m.group("title")),
+        )
+        if lead is None:
+            return None
+        presupposed_title = lead.group(0)
         presupposed_norm = presupposed_title.lower()
+        # The user said this title in their own words; never claim they did not.
+        if any(re.search(r"\b" + re.escape(presupposed_norm) + r"\b", text, re.IGNORECASE) for text in evidence_texts):
+            return None
 
         # Collect eligible user titles, not the first role returned by retrieval.
         titles: set[str] = set()
@@ -830,7 +840,7 @@ class PremiseConsistencyVerifier:
         # Raw self-reports can corroborate structured facts or expose ambiguity.
         if evidence_texts:
             title_pattern = re.compile(
-                r"\b(?:[Pp]romoted\s+to|[Ss]tarted\s+(?:a\s+|my\s+)?(?:new\s+)?(?:role|position|job)\s+as|[Rr]ole\s+as|[Tt]itle\s+as|[Pp]osition\s+as|[Ww]orking\s+as|[Hh]ired\s+as|[Ss]erving\s+as)"
+                r"\b(?:[Pp]romoted\s+to|[Mm]y\s+(?:new\s+)?(?:title|role|position)\s+is|[Ss]tarted\s+(?:a\s+|my\s+)?(?:new\s+)?(?:role|position|job)\s+as|[Rr]ole\s+as|[Tt]itle\s+as|[Pp]osition\s+as|[Ww]orking\s+as|[Hh]ired\s+as|[Ss]erving\s+as)"
                 r"\s+(?:a\s+|an\s+|the\s+)?"
                 r"([A-Z][a-zA-Z0-9/&-]+(?:\s+(?:of|and|for|[A-Z][a-zA-Z0-9/&-]+)){0,5})"
                 r"(?:[.,;!\n?]|\s+(?:at|in|for|since|recently|last|this|and|but|where|when)\b|$)"
@@ -843,7 +853,7 @@ class PremiseConsistencyVerifier:
                         # Third-party, hypothetical, negated, and former roles are
                         # not a current exclusive user title.
                         if not re.fullmatch(
-                            r"(?:I(?:\s+(?:am|was|have|been|just|recently|currently|now|also))*|my)?",
+                            r"(?:I(?:['’]ve|['’]m|\s+(?:am|was|have|been|got|get|just|recently|currently|now|also|finally))*|my)?",
                             prefix, re.IGNORECASE,
                         ):
                             continue

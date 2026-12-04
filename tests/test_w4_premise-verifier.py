@@ -45,3 +45,35 @@ def test_task_prompts_are_not_false_premises(query: str) -> None:
 )
 def test_recall_prompts_still_check_premises(query: str) -> None:
     assert PremiseConsistencyVerifier().verify(query, evidence_rows=STORE).is_consistent is False
+
+
+@pytest.mark.parametrize(
+    "promotion",
+    [
+        "I got promoted to Release Manager",
+        "I've been promoted to Release Manager",
+        "I'm now the Release Manager",
+        "My new title is Release Manager",
+    ],
+)
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What does my role as Release Manager involve?",
+        "What should I focus on in my role as Release Manager?",
+        "How should I celebrate my promotion to Release Manager?",
+    ],
+)
+def test_role_check_accepts_newer_self_reported_title(promotion: str, query: str) -> None:
+    rows = [
+        {"content": "User: I started a new role as Software Engineer.", "created_at": datetime(2025, 1, 5, tzinfo=UTC)},
+        {"content": f"User: {promotion}.", "created_at": datetime(2026, 3, 1, tzinfo=UTC)},
+    ]
+    assert PremiseConsistencyVerifier().verify(query, evidence_rows=rows).is_consistent is True
+
+
+def test_role_conflict_quotes_only_the_title() -> None:
+    rows = [{"content": "User: I started a new role as Software Engineer."}]
+    res = PremiseConsistencyVerifier().verify("What does my role as Release Manager involve?", evidence_rows=rows)
+    assert res.is_consistent is False
+    assert res.mismatches[0].query_premise == "role as Release Manager"
