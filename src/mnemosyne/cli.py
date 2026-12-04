@@ -9698,13 +9698,13 @@ def cmd_procedure_promote(args: argparse.Namespace) -> None:
 def cmd_lesson_search(args: argparse.Namespace) -> None:
     tools = load_tools(args)
     emit(tools.lesson_search(args.signature, tenant_id=args.tenant, status=args.status,
-                             user_id=args.user, role=args.role))
+                             user_id=args.user, role=args.role, limit=getattr(args, "limit", 10)))
 
 
 def cmd_procedure_search(args: argparse.Namespace) -> None:
     tools = load_tools(args)
     emit(tools.procedure_search(args.query, tenant_id=args.tenant, status=args.status,
-                                user_id=args.user, role=args.role))
+                                user_id=args.user, role=args.role, limit=getattr(args, "limit", 10)))
 
 
 def cmd_framework_import(args: argparse.Namespace) -> None:
@@ -22771,6 +22771,7 @@ def build_parser() -> argparse.ArgumentParser:
     lesson_search.add_argument("--status")
     lesson_search.add_argument("--user")
     lesson_search.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"], default="operator")
+    lesson_search.add_argument("--limit", type=int, default=10)
     lesson_search.set_defaults(func=cmd_lesson_search)
 
     procedure_search = sub.add_parser("procedure-search")
@@ -22779,6 +22780,7 @@ def build_parser() -> argparse.ArgumentParser:
     procedure_search.add_argument("--status")
     procedure_search.add_argument("--user")
     procedure_search.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"], default="operator")
+    procedure_search.add_argument("--limit", type=int, default=10)
     procedure_search.set_defaults(func=cmd_procedure_search)
 
     framework_import = sub.add_parser("framework-import")

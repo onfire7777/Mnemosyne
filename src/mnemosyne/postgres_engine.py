@@ -5978,6 +5978,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             hit_metadata["birth_groundedness"] = metadata[
                                 "birth_groundedness"
                             ]
+                        if "document_id" in metadata:
+                            hit_metadata["document_id"] = metadata["document_id"]
                         ev_hits.append(
                             Hit(
                                 id=cid,
@@ -6380,6 +6382,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         hit_metadata["birth_groundedness"] = metadata[
                             "birth_groundedness"
                         ]
+                    if "document_id" in metadata:
+                        hit_metadata["document_id"] = metadata["document_id"]
                     hits.append(
                         Hit(
                             id=cid,
@@ -6544,6 +6548,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         hit_metadata["birth_groundedness"] = metadata[
                             "birth_groundedness"
                         ]
+                    if "document_id" in metadata:
+                        hit_metadata["document_id"] = metadata["document_id"]
                     hits.append(
                         Hit(
                             id=cid,
@@ -9694,6 +9700,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             hit_metadata["birth_groundedness"] = metadata[
                                 "birth_groundedness"
                             ]
+                        if "document_id" in metadata:
+                            hit_metadata["document_id"] = metadata["document_id"]
                         candidates.append(
                             Hit(
                                 id=cid,

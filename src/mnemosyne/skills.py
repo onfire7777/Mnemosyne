@@ -133,7 +133,14 @@ def front_matter(text: str) -> tuple[dict[str, Any], str]:
         return {}, text
     meta: dict[str, Any] = {}
     key = None
+    block: list[str] | None = None  # lines of a YAML ``>`` or ``|`` block scalar
+    fold = False
     for line in match.group(1).splitlines():
+        if block is not None and (not line.strip() or line[:1] in " \t"):
+            block.append(line.strip())
+            meta[key] = (" ".join(b for b in block if b) if fold else "\n".join(block)).strip()
+            continue
+        block = None
         item = re.match(r"^\s+-\s+(.*)$", line)
         if item and key:
             if not isinstance(meta.get(key), list):
@@ -148,6 +155,8 @@ def front_matter(text: str) -> tuple[dict[str, Any], str]:
                 value = [
                     v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()
                 ]
+            elif re.fullmatch(r"[>|][+-]?\d?", value):
+                block, fold, value = [], value[0] == ">", ""
             meta[key] = value
     return meta, text[match.end() :]
 
@@ -1161,6 +1170,9 @@ class SkillStore:
         )  # one folder of model answers per source digest
         #: The server's semantic embedder, handed in by the tools; None ranks by words.
         self.embedder: Any = None
+        #: search() rows, name patterns and word indexes for one skill_generation, which triggers bump
+        #: on every write to skill_revisions, from any process.
+        self._search_cache: tuple[Any, ...] | None = None
         with self._sql() as conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS skill_revisions (
@@ -1175,6 +1187,14 @@ class SkillStore:
                 CREATE TABLE IF NOT EXISTS skill_vectors (
                     text_sha TEXT NOT NULL, model TEXT NOT NULL, vector TEXT NOT NULL,
                     PRIMARY KEY (text_sha, model));
+                CREATE TABLE IF NOT EXISTS skill_generation (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL);
+                INSERT OR IGNORE INTO skill_generation VALUES (1, 0);
+                CREATE TRIGGER IF NOT EXISTS skill_gen_ins AFTER INSERT ON skill_revisions
+                    BEGIN UPDATE skill_generation SET n = n + 1 WHERE id = 1; END;
+                CREATE TRIGGER IF NOT EXISTS skill_gen_upd AFTER UPDATE ON skill_revisions
+                    BEGIN UPDATE skill_generation SET n = n + 1 WHERE id = 1; END;
+                CREATE TRIGGER IF NOT EXISTS skill_gen_del AFTER DELETE ON skill_revisions
+                    BEGIN UPDATE skill_generation SET n = n + 1 WHERE id = 1; END;
             """)
             if "memory" not in {
                 c["name"] for c in conn.execute("PRAGMA table_info(skill_revisions)")
@@ -1844,10 +1864,10 @@ class SkillStore:
             )
 
     def unremembered_sources(self) -> list[dict[str, Any]]:
-        """Imported source units awaiting custody records in their owning tenant."""
+        """Imported source units awaiting custody records in their owning tenant (a book's are its passages)."""
         return self._rows(
             "SELECT * FROM skill_revisions WHERE memory IS NOT NULL "
-            "AND json_extract(memory, '$.source_cids') IS NULL"
+            "AND json_extract(memory, '$.source_cids') IS NULL AND json_extract(meta, '$.book') IS NULL"
         )
 
     def sources_read(self, skill_id: str, revision: int, cids: list[str]) -> None:
@@ -1857,6 +1877,44 @@ class SkillStore:
                 "WHERE skill_id = ? AND revision = ?",
                 (json.dumps(cids), skill_id, revision),
             )
+
+    def release_older(self, skill_id: str, revision: int, key: str) -> tuple[list[str], set[str]]:
+        """Drop older revisions' ``key`` memory references (the library rows stay); returns those cids
+        and every cid any revision still lists, so the caller forgets only the unreferenced ones."""
+        if key not in ("source_cids", "passages"):
+            raise ValueError("key is source_cids or passages")
+        released: list[str] = []
+        with self._sql() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            new = conn.execute(
+                "SELECT memory FROM skill_revisions WHERE skill_id = ? AND revision = ?", (skill_id, revision)
+            ).fetchone()
+            owner = json.loads(new["memory"] or "{}") if new else {}
+            for row in conn.execute(
+                "SELECT * FROM skill_revisions WHERE skill_id = ? AND revision < ? AND memory IS NOT NULL",
+                (skill_id, revision),
+            ).fetchall():
+                memory = json.loads(row["memory"])
+                # learning-managed memory holds conversation evidence and the owner skill_set_state needs
+                if (self._learning_managed(dict(row)) or not memory.get(key)
+                        or (memory.get("tenant"), memory.get("user")) != (owner.get("tenant"), owner.get("user"))):
+                    continue
+                released += memory[key]
+                # [] and not NULL: unremembered_sources/unread_passages would re-ingest a NULL
+                conn.execute(
+                    f"UPDATE skill_revisions SET memory = json_set(memory, '$.{key}', json('[]')) "
+                    "WHERE skill_id = ? AND revision = ?",
+                    (skill_id, row["revision"]),
+                )
+            if not released:  # a first import releases nothing; skip the whole-store scan
+                return released, set()
+            live = {
+                cid
+                for (memory,) in conn.execute("SELECT memory FROM skill_revisions WHERE memory IS NOT NULL")
+                for name in ("cids", "passages", "source_cids")
+                for cid in json.loads(memory).get(name) or []
+            }
+        return released, live
 
     def unremembered(self) -> list[dict[str, Any]]:
         """Finished BurnSkills whose nodes are not in the user's memory yet."""
@@ -2399,14 +2457,31 @@ class SkillStore:
     ) -> dict[str, Any]:
         """Exact name first; then only skills whose needs are met; then rank by meaning (or words)."""
         states = ("active", "probation", "labile", "demoted", "draft") if include_drafts else ("active", "probation", "labile")
-        latest: dict[str, dict[str, Any]] = {}
-        for r in self._rows("SELECT * FROM skill_revisions ORDER BY revision DESC"):
-            if r["state"] in states and (
-                r["skill_id"] not in latest
-                # with drafts listed, the newest usable revision still comes first, as in _skill
-                or r["state"] in states[:3] and latest[r["skill_id"]]["state"] not in states[:3]
-            ):
-                latest[r["skill_id"]] = r
+        cache = self._search_cache
+        with self._sql() as conn:
+            # the generation is read before the rows: a write in between only costs one more rebuild
+            generation = (conn.execute("SELECT n FROM skill_generation").fetchone()[0], include_drafts)
+            if cache is None or cache[0] != generation:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM skill_revisions ORDER BY revision DESC")]
+                cache = None
+        if cache is None:
+            latest: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                if r["state"] in states and (
+                    r["skill_id"] not in latest
+                    # with drafts listed, the newest usable revision still comes first, as in _skill
+                    or r["state"] in states[:3] and latest[r["skill_id"]]["state"] not in states[:3]
+                ):
+                    latest[r["skill_id"]] = r
+            patterns = {
+                skill_id: [
+                    (n, re.compile(rf"(?<!\w){re.escape(n)}(?!\w)"))
+                    for n in {r["name"].lower(), r["name"].lower().replace("-", " "), *json.loads(r["aliases"])}
+                ]
+                for skill_id, r in latest.items()
+            }
+            cache = self._search_cache = (generation, latest, patterns, {})
+        _, latest, patterns, indexes = cache
         have = {a.strip().lower() for a in (available or [])}
         skipped, eligible = [], []
         for r in latest.values():
@@ -2441,27 +2516,28 @@ class SkillStore:
                 "skills": [out(r, 0.0) for r in eligible],
                 "not_eligible": not_eligible,
             }
-        named = [
-            r
-            for r in eligible
-            if any(
-                re.search(rf"(?<!\w){re.escape(n)}(?!\w)", q)
-                for n in {
-                    r["name"].lower(),
-                    r["name"].lower().replace("-", " "),
-                    *json.loads(r["aliases"]),
-                }
-            )
-        ]
-        if named:
-            return {
-                "skills": [out(r, 1.0) for r in named],
-                "matched": "name",
-                "not_eligible": not_eligible,
-            }
+        plain = " ".join(q.replace("-", " ").replace("_", " ").split())
+        exact = {plain, " ".join(w for w in plain.split() if w != "skill")}
+        terms = {r["skill_id"]: [n for n, pattern in patterns[r["skill_id"]] if pattern.search(q)] for r in eligible}
+        for r in eligible:  # only an exact name request skips ranking
+            if exact & {" ".join(n.replace("-", " ").replace("_", " ").split()) for n in terms[r["skill_id"]]}:
+                return {"skills": [out(r, 1.0)], "matched": "name", "not_eligible": not_eligible}
+        longest = {k: max(v, key=len).replace("-", " ") for k, v in terms.items() if v}
+        # a name inside a longer matched name ("caveman" in "caveman-review") is not its own match
+        named = {
+            k: m
+            for k, m in longest.items()
+            if not any(len(o) > len(m) and re.search(rf"(?<!\w){re.escape(m)}(?!\w)", o) for o in longest.values())
+        }
         if not eligible:
             return {"skills": [], "not_eligible": not_eligible}
-        docs = [self._doc(r) for r in eligible]
+        key = tuple((r["skill_id"], r["revision"]) for r in eligible)
+        entry = indexes.get(key)  # held locally: another thread may clear the dict meanwhile
+        if entry is None:
+            if len(indexes) >= 8:
+                indexes.clear()
+            entry = indexes[key] = [[self._doc(r) for r in eligible], None]
+        docs = entry[0]
         scores: list[float] = []
         semantic = (
             embedder is not None and getattr(embedder, "name", "") != "local-hashing"
@@ -2488,15 +2564,25 @@ class SkillStore:
             from mnemosyne.passages import PassageIndex
 
             words = " ".join(w for w in re.findall(r"\w+", q) if w not in STOPWORDS)
-            bm25 = PassageIndex(tuple(docs)).scores(words) if words else {}
+            if words and entry[1] is None:
+                entry[1] = PassageIndex(tuple(docs))
+            bm25 = entry[1].scores(words) if words else {}
             scores = [bm25.get(i, 0.0) for i in range(len(docs))]
+        if named:  # a name in the query is a boost scaled by how much of the query it is, not a filter
+            bonus = max([*scores, floor if semantic else 0.0]) or 1.0
+            asked = [w for w in re.findall(r"\w+", q) if w not in STOPWORDS] or [q]
+            for i, row in enumerate(eligible):
+                if row["skill_id"] in named:
+                    cover = min(1.0, len(re.findall(r"\w+", named[row["skill_id"]])) / len(asked))
+                    scores[i] = max(scores[i], 0.0) + bonus * cover
         scored = [(score * (0.5 + self._posterior(row)["lower_bound"]), row)
                   for score, row in zip(scores, eligible, strict=True)]
         ranked = sorted(scored, key=lambda pair: (-pair[0], pair[1]["skill_id"]))
         hits = [out(r, s) for s, r in ranked if s > 0][: max(1, min(int(limit), 20))]
+        top_named = bool(hits) and hits[0]["skill_id"] in named
         return {
             "skills": hits,
-            "matched": "meaning" if semantic else "words",
+            "matched": "name" if top_named else "meaning" if semantic else "words",
             "not_eligible": not_eligible,
         }
 
