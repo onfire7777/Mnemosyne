@@ -151,3 +151,27 @@ def test_injected_memory_fits_claude_code_and_codex_hook_caps():
     receipt = tools._learning_runtime().writer.read("t")["receipts"][prepared["receipt_id"]]
     assert receipt["context_delivery"]["delivery_byte_budget"] == engine.policy.delivery_byte_budget
     engine.close()
+
+
+def test_current_state_questions_put_the_newest_fact_first():
+    import re
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.compiler_context import compile_retrieved_context
+
+    now = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+    hits = [{"id": f"{i:064x}", "kind": "evidence", "source_cids": [f"{i:064x}"],
+             "text": f"The api service production deploy port was 70{i:02d}. " + "Routine rollout notes. " * 12,
+             "metadata": {"created_at": (now - timedelta(days=300 - i)).isoformat()}} for i in range(8)]
+    hits.insert(3, {"id": "f" * 64, "kind": "evidence", "source_cids": ["f" * 64],
+                    "text": "Update: the api service production deploy port is now 8443.",
+                    "metadata": {"created_at": (now - timedelta(days=1)).isoformat()}})
+
+    def ports(query, max_bytes=None):
+        text = compile_retrieved_context(query, hits=hits, evaluated_at=now, max_bytes=max_bytes)["text"]
+        return re.findall(r"\b(?:70\d\d|8443)\b", text)
+
+    assert ports("what is the deploy port now", max_bytes=2000)[0] == "8443"
+    assert ports("what is the deploy port now")[0] == "8443"
+    counted = ports("how many times did the deploy port change since last year")
+    assert counted[0] == "7000" and counted[-1] == "8443"
