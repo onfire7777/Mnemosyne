@@ -47375,6 +47375,12 @@ def schema_fast_path_rerank(
     }
 
 
+# Whole words only: "know", "snowflake" and "unknown" are not "now".
+_CURRENCY_CUE_RE = re.compile(
+    r"\b(?:current|currently|now|latest|today|presently|at present|so far)\b", re.IGNORECASE
+)
+
+
 def _schema_fast_path_reasons(query: str, hits: Sequence[Hit]) -> dict[str, str]:
     query_text = query.strip()
     query_lower = query_text.lower()
@@ -47422,24 +47428,12 @@ def _schema_fast_path_reasons(query: str, hits: Sequence[Hit]) -> dict[str, str]
         if selected_id:
             reasons[selected_id] = "temporal as-of/current schema support"
 
-    if "current" in query_lower:
+    if re.search(r"\bcurrent\b", query_lower):
         selected_policy = _current_policy_hit_id(query_text, hits)
         if selected_policy:
             reasons[selected_policy] = "current policy schema support"
 
-    if any(
-        term in query_lower
-        for term in (
-            "current",
-            "currently",
-            "now",
-            "latest",
-            "today",
-            "presently",
-            "at present",
-            "so far",
-        )
-    ):
+    if _CURRENCY_CUE_RE.search(query_lower):
         selected_curr = _current_currency_hit_id(query_text, hits)
         if selected_curr and selected_curr not in reasons:
             reasons[selected_curr] = "current currency schema support"
@@ -47553,7 +47547,15 @@ def _current_currency_hit_id(query: str, hits: Sequence[Hit]) -> str | None:
     top_score = max(h.score for h in hits)
     if top_score <= 0.0:
         return None
-    candidates = [h for h in hits if h.id in dts and h.score >= top_score * 0.85]
+    # The newest near-tie is the current value only among rows about the query's subject.
+    terms = {
+        term for term in tokenize(_CURRENCY_CUE_RE.sub(" ", query)) if term not in QUERY_SUPPORT_STOPWORDS
+    }
+    needed = min(2, len(terms))
+    candidates = [
+        h for h in hits
+        if h.id in dts and h.score >= top_score * 0.85 and len(terms & set(tokenize(h.text))) >= needed
+    ]
     if len(candidates) < 2:
         return None
     latest = max(candidates, key=lambda h: dts[h.id])

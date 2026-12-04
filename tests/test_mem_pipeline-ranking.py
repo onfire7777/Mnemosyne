@@ -320,3 +320,20 @@ def test_activation_recency_reads_ledger_time_for_evidence():
     assert scores["evidence"] == scores["assertion"]
     assert scores["evidence"] > scores["mid"] > scores["old"] > scores["undated"]
     assert scores["both"] == scores["old"]
+
+
+def test_currency_boost_needs_a_whole_word_cue_and_the_same_subject():
+    from mnemosyne.retrieval import _current_currency_hit_id, _schema_fast_path_reasons
+
+    def dated(hit_id, text, day, score=1.0):
+        return hit(hit_id, text, score=score, _candidate_created_at=f"2026-10-{day:02d}T00:00:00Z")
+
+    old_fact = dated("old", "Dana is a member of Ironworks gym", 1)
+    new_fact = dated("new", "Dana switched gym membership to Peak Climbing", 20, score=0.9)
+    chatter = dated("chatter", "make sure you use the latest version", 21, score=0.9)
+    for query in ("do you know my name", "how does snowflake pricing work", "unknown acknowledged"):
+        assert "current currency schema support" not in _schema_fast_path_reasons(query, [old_fact, chatter]).values()
+    query = "Which gym is Dana a member of now?"
+    assert _schema_fast_path_reasons(query, [old_fact, new_fact])
+    assert _current_currency_hit_id(query, [old_fact, chatter]) is None
+    assert _current_currency_hit_id(query, [old_fact, new_fact, chatter]) == "new"
