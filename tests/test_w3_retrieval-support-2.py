@@ -1,0 +1,183 @@
+"""Regression tests for wave-3 retrieval-support-2 (query support grounding)."""
+
+from __future__ import annotations
+
+import pytest
+
+from mnemosyne.models import Hit
+from mnemosyne.retrieval import QUERY_SUPPORT_THRESHOLD, query_support
+
+_MEMORIES = [
+    "The auth service is written in Go and owned by the platform team.",
+    "The billing service listens on port 8080.",
+    "The staging server was down all morning on Monday.",
+    "The production database password rotates every month.",
+    "Sam is oncall this week for the payments team.",
+    "The standup meeting is at 3 pm every weekday.",
+    "The quarterly report is due on March 3.",
+    "We pinned Python 3.12 for the backend.",
+    "Our team uses Postgres for the backend data store.",
+]
+
+
+def _hits(*texts: str) -> list[Hit]:
+    return [
+        Hit(id=f"h{i}", kind="evidence", tenant_id="t", branch="main", text=text,
+            score=0.8, channel="lexical", trust_tier=0)
+        for i, text in enumerate(texts)
+    ]
+
+
+def _pick(*needles: str) -> list[Hit]:
+    return _hits(*[m for n in needles for m in _MEMORIES if n in m])
+
+
+@pytest.mark.parametrize(
+    ("query", "needles"),
+    [
+        # Attribute borrowed from a sibling instance of the same head noun.
+        ("Which port does the auth service use?", ("billing service", "auth service")),
+        ("What language is the billing service written in?", ("billing service", "auth service")),
+        # Compound assembled from two different hits.
+        ("What is the staging database password?", ("production database", "staging server")),
+        ("When is the backend report due?", ("quarterly report", "pinned Python")),
+        ("When is the payments team standup?", ("payments team", "standup meeting")),
+    ],
+)
+def test_split_entity_support_rejects_pooled_wrong_instance(query: str, needles: tuple[str, ...]) -> None:
+    report = query_support(query, _pick(*needles))
+    assert "split_entity_support" in report["anchor_grounding"]["missing_arguments"]
+    assert report["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "needles"),
+    [
+        ("Which port does the billing service use?", ("billing service", "auth service")),
+        ("Which team owns the auth service?", ("auth service", "payments team")),
+        ("What database does the backend use?", ("production database", "Postgres", "pinned Python")),
+        ("When is the quarterly report due?", ("quarterly report", "pinned Python")),
+        ("Who is oncall this week?", ("Sam is oncall",)),
+    ],
+)
+def test_split_entity_support_keeps_answerable(query: str, needles: tuple[str, ...]) -> None:
+    report = query_support(query, _pick(*needles))
+    assert "split_entity_support" not in report["anchor_grounding"]["missing_arguments"]
+    assert report["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text"),
+    [
+        ("Did I pay 1200 for the couch?", "I paid $1,200 for the new couch."),
+        ("Did I pay $1,200 for the couch?", "I paid 1200 for the new couch."),
+        ("Is the rate limit 100k requests?", "The rate limit is 100,000 requests."),
+        ("Did I run 5 miles?", "I ran five miles on Saturday."),
+        ("Is the standup at 3pm?", "The standup is at 3 pm."),
+        ("Is the standup at 3 pm?", "The standup is at 3pm."),
+        ("Is the standup at 15:00?", "The standup is at 3 pm."),
+        ("Is the standup at 3pm?", "The standup is at 15:00."),
+        ("Is the monitor 4k?", "The monitor is 4K."),
+    ],
+)
+def test_numerals_match_across_formats(query: str, hit_text: str) -> None:
+    report = query_support(query, _hits(hit_text))
+    assert report["anchor_grounding"]["satisfied"], report["anchor_grounding"]
+    assert report["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text"),
+    [
+        ("Did I pay 1300 for the couch?", "I paid $1,200 for the new couch."),
+        ("Is the rate limit 200k requests?", "The rate limit is 100,000 requests."),
+        ("Did I run 6 miles?", "I ran five miles on Saturday."),
+        ("Is the standup at 4pm?", "The standup is at 3 pm."),
+        ("Is the standup at 16:00?", "The standup is at 3 pm."),
+        ("Is the service on v2?", "The service is on v3."),
+    ],
+)
+def test_numerals_keep_different_values_missing(query: str, hit_text: str) -> None:
+    report = query_support(query, _hits(hit_text))
+    assert not report["anchor_grounding"]["satisfied"]
+    assert report["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text"),
+    [
+        ("What is my work email?", "My e-mail for work is jb@example.com."),
+        ("What is my work e-mail?", "My email for work is jb@example.com."),
+        ("When is hotel check-in?", "Hotel checkin is at 4pm on Friday."),
+        ("When is hotel checkin?", "Hotel check-in is at 4pm on Friday."),
+        ("Who is on-call this week?", "Sam is oncall this week."),
+        ("Who is oncall this week?", "Sam is on-call this week."),
+        ("What is the wifi password at the cabin?", "The Wi-Fi password at the cabin is on the fridge."),
+        ("Which database do we use?", "We use a data base called Postgres."),
+    ],
+)
+def test_compound_spellings_ground_each_other(query: str, hit_text: str) -> None:
+    assert query_support(query, _hits(hit_text))["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text"),
+    [
+        ("What is my work email?", "My mail for work is jb@example.com."),
+        ("Who is my therapist?", "He was the rapist."),
+        ("Who is on-call this week?", "Sam will call this week."),
+        ("Did I do my homework?", "I worked from home. Work was busy."),
+    ],
+)
+def test_compound_join_needs_exact_parts(query: str, hit_text: str) -> None:
+    assert query_support(query, _hits(hit_text))["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(
+    ("query", "hit_text", "supported"),
+    [
+        ("我姐姐在哪里工作？", "我姐姐在一家医院工作，她是护士。", True),
+        ("我哥哥在哪里工作？", "我姐姐在一家医院工作，她是护士。", False),
+        ("我的狗叫什么名字？", "我的猫叫小白。", False),
+        ("私の車は何色ですか？", "私の車は赤いです。", True),
+        ("私の自転車は何色ですか？", "私の車は赤いです。", False),
+        ("내 고양이 이름이 뭐야?", "내 고양이 이름은 나비야.", True),
+        ("내 자동차는 무슨 색이야?", "내 고양이 이름은 나비야.", False),
+        ("Kubernetes集群在哪个区域？", "Kubernetes集群部署在东京区域。", True),
+        ("Kubernetes集群在哪个区域？", "Postgres数据库部署在东京区域。", False),
+        ("Where does my brother work?", "My sister works at a hospital as a nurse.", False),
+    ],
+)
+def test_cjk_questions_are_gated_by_support(query: str, hit_text: str, supported: bool) -> None:
+    report = query_support(query, _hits(hit_text))
+    assert report["query_terms"]
+    assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+def test_korean_particle_stripped_before_question_mark() -> None:
+    from mnemosyne.retrieval import _cjk_query_terms
+
+    assert _cjk_query_terms("내 차는 무슨 색이야?") == ["내", "차", "색"]
+
+
+def test_cjk_near_miss_abstains_end_to_end() -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    for content in ("我姐姐在一家医院工作，她是护士。", "我的猫叫小白。"):
+        engine.append_evidence(Evidence(tenant_id="t", branch="main", user_id="u", actor="user",
+                                        source_type="conversation", content=content, metadata={}))
+    assert engine.retrieve("我哥哥在哪里工作？", tenant_id="t", record_access=False).abstained
+    assert not engine.retrieve("我姐姐在哪里工作？", tenant_id="t", record_access=False).abstained
+    engine.close()
+
+
+def test_support_ab_variants_neutralise_exactly_one_family() -> None:
+    from eval.support_ab import FAMILIES, variant_query_support
+
+    assert all(callable(variant_query_support(family)) for family in FAMILIES)
+    query, hits = "Which port does the auth service use?", _pick("billing service", "auth service")
+    assert query_support(query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
+    assert variant_query_support("split_entity_support")(query, hits)["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert variant_query_support("conjunctions")(query, hits)["score"] < QUERY_SUPPORT_THRESHOLD

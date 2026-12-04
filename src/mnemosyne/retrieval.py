@@ -28,6 +28,7 @@ from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezone
 
 from mnemosyne._temporal_anchors import (
     _MONTH_MAP as _ANCHOR_MONTH_MAP,
+    _NUMBER_WORDS as _ANCHOR_NUMBER_WORDS,
     _CLAUSE_FINITE_PAST_VERBS,
     _IRREGULAR_PAST_TO_BASE,
     _parse_num_word,
@@ -71,6 +72,7 @@ from mnemosyne.policy import OperatingPolicy
 from mnemosyne.security import TrustTier, sanitize_retrieved_text, trust_weight
 from mnemosyne.text import (
     _BM25_IRREGULAR_STEMS,
+    CJK_RUN_RE,
     TAXONOMIC_EXPANSIONS,
     bm25_lexical_scan,
     cosine,
@@ -25163,10 +25165,60 @@ def query_support(query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = 
     return report
 
 
+_NUM_THOUSANDS_RE = re.compile(r"(?<![\d.,])(\d{1,3})((?:,\d{3})+)(?!\d|,\d)")
+_NUM_K_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)k\b", re.IGNORECASE)
+_NUM_AMPM_RE = re.compile(r"(?<![\w:])(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b\.?", re.IGNORECASE)
+
+
+def _canonical_numerals(text: str) -> str:
+    """One spelling per number for support matching: 1,200 -> 1200, 100k -> 100000, 3pm -> 3 pm."""
+    text = _NUM_THOUSANDS_RE.sub(lambda m: m.group(1) + m.group(2).replace(",", ""), text)
+    text = _NUM_K_RE.sub(lambda m: str(round(float(m.group(1)) * 1000)), text)
+    return _NUM_AMPM_RE.sub(
+        lambda m: f"{m.group(1)}{':' + m.group(2) if m.group(2) else ''} {m.group(3).lower()}m", text
+    )
+
+
+def _numeral_extras(text: str) -> list[str]:
+    """Hit-side equivalents of canonical text: digits for number words, 24h and 12h clock forms."""
+    out = [
+        str(_ANCHOR_NUMBER_WORDS[w]) for w in re.findall(r"[a-z]+", text.lower())
+        if w in _ANCHOR_NUMBER_WORDS and w not in {"a", "an", "couple"}
+    ]
+    for m in re.finditer(r"\b(\d{1,2})(?::(\d{2}))? ([ap])m\b", text):
+        if int(m.group(1)) <= 12:
+            out.append(f"{int(m.group(1)) % 12 + (12 if m.group(3) == 'p' else 0)}:{m.group(2) or '00'}")
+    for m in re.finditer(r"\b(\d{1,2}):(\d{2})\b(?! [ap]m\b)", text):
+        if (h := int(m.group(1))) < 24:
+            mins = "" if m.group(2) == "00" else ":" + m.group(2)
+            out.append(f"{h % 12 or 12}{mins} {'pm' if h >= 12 else 'am'}")
+    return out
+
+
+_CJK_QUESTION_WORDS_RE = re.compile(
+    "为什么|為什麼|什么|甚麼|哪里|哪裡|哪儿|哪个|哪個|多少|怎么|怎麼|哪|谁|誰|几|幾|吗|嗎|呢|是"
+    "|ですか|ますか|どこ|いつ|どう|どれ|どの|なぜ|何|か"
+    "|어떻게|무슨|무엇|어디|언제|누구|어느|뭐|몇|왜"
+)
+_HANGUL_TRAILING_PARTICLE_RE = re.compile(r"(?<=[\uac00-\ud7af])(?:에서|이야|은|는|이|가|을|를|의|에|도|와|과|야|요)$")
+
+
+def _cjk_query_terms(query: str) -> list[str]:
+    """Content terms of CJK query runs (tokenize() emits one character per CJK token):
+    single characters or adjacent bigrams, after dropping question words and Korean particles."""
+    out: list[str] = []
+    for word in _CJK_QUESTION_WORDS_RE.sub(" ", query).split():
+        for run in CJK_RUN_RE.findall(word):
+            run = _HANGUL_TRAILING_PARTICLE_RE.sub("", run)  # per run, so "색이야?" still drops "이야"
+            out.extend([run] if len(run) == 1 else [run[i:i + 2] for i in range(len(run) - 1)])
+    return [t for t in dict.fromkeys(out) if not re.fullmatch(r"[\u3040-\u309f]+", t)]
+
+
 def _compute_query_support(
     query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()
 ) -> dict[str, Any]:
     """Specificity-weighted query support with proper-noun, compound-noun, and focal-object grounding."""
+    query = _canonical_numerals(query)
     norm_query_apos = query.replace("’", "'")
     word_matches = list(
         re.finditer(r"[A-Za-z0-9À-ÖØ-öø-ɏ]+(?:[\x27\x2D][A-Za-z0-9À-ÖØ-öø-ɏ]+)*", norm_query_apos)
@@ -25185,7 +25237,8 @@ def _compute_query_support(
         key = (text, min_len)
         if key in hit_token_cache:
             return hit_token_cache[key]
-        toks = tokenize(text)
+        canon = _canonical_numerals(text)
+        toks = tokenize(canon) + tokenize(" ".join(_numeral_extras(canon)))
         out: list[str] = []
         for idx_t, t in enumerate(toks):
             if len(t) < min_len:
@@ -25197,6 +25250,20 @@ def _compute_query_support(
             if variants is None:
                 variants = variants_by_token[t] = _normalise_token_variants(t)
             out.extend(variants)
+        # Joined compounds ground either spelling: "e-mail"/"email", "data base"/"database".
+        for t in toks:
+            if "-" in t and all(part.isalpha() for part in t.split("-")):
+                out.extend(_normalise_token_variants(t.replace("-", "")))
+        # Only words separated by spaces join: "home. Work" must not ground "homework".
+        for phrase in re.split(r"[^A-Za-zÀ-ÖØ-öø-ɏ \t]+", canon):
+            pw = phrase.lower().split()
+            for a, b in zip(pw, pw[1:]):
+                if (len(a) >= 3 and len(b) >= 3
+                        and a not in QUERY_SUPPORT_STOPWORDS and b not in QUERY_SUPPORT_STOPWORDS):
+                    out.extend(_normalise_token_variants(a + b))
+        for run in CJK_RUN_RE.findall(text):
+            out.extend(run)
+            out.extend(run[i:i + 2] for i in range(len(run) - 1))
         # Identifier parts ("API_PORT", "retry.maxAttempts") also ground plain words.
         # Alphabetic parts only, so "3.14", "v1.2" or "10:30" never ground a number.
         for raw in re.findall(r"[A-Za-z0-9_./:]+", text):
@@ -25857,7 +25924,8 @@ def _compute_query_support(
         )
         if not found_num:
             for text in hit_texts:
-                if re.search(rf"\b{re.escape(num)}\b", text):
+                canon = _canonical_numerals(text)
+                if re.search(rf"\b{re.escape(num)}\b", " ".join([canon, *_numeral_extras(canon)])):
                     found_num = True
                     break
         if not found_num:
@@ -30390,6 +30458,11 @@ def _compute_query_support(
                 if term_weights[_pt] < _req_wh_w:
                     term_weights[_pt] = _req_wh_w
 
+    for term in _cjk_query_terms(query):
+        if term not in query_terms:
+            query_terms.append(term)
+            term_weights[term] = 1.0
+
     if not query_terms:
         # Fallback to minimal stopwords if all query terms are conversational stopwords
         for token in tokenize(query):
@@ -30445,6 +30518,13 @@ def _compute_query_support(
         if _term_matches_cands(term, evidence_terms)
     ]
     missing_terms = [term for term in query_terms if term not in matched_terms]
+    for term in list(missing_terms):
+        if ("-" in term and all(part.isalpha() for part in term.split("-"))
+                and _term_matches_cands(term.replace("-", ""), evidence_terms)):
+            # "on-call" grounded by "oncall" also grounds its emitted parts ("call").
+            joined_parts = {term, *(normalise_query_term(p) for p in term.split("-"))}
+            matched_terms = [t for t in query_terms if t in matched_terms or t in joined_parts]
+            missing_terms = [t for t in query_terms if t not in matched_terms]
 
     _matched_act_set = {t.lower() for t in matched_terms}
     _or_satisfied_terms = {
@@ -47010,6 +47090,47 @@ def _compute_query_support(
             and _attested_wh_subject(query, user_hit_texts)):
         missing_arguments.clear()
         missing_focal.clear()
+
+    # 6d. Split-entity support: a query compound ("staging database") must not be pooled
+    # from two hits, nor an instance's attribute ("auth service" port) taken from a
+    # sibling instance ("billing service"). Graph bridges, aggregates and conjunctions pool legitimately.
+    if (not extra_texts and not semantically_verified and not is_multi_entity_or_agg
+            and not re.search(r"\b(?:and|both|either)\b", q_lower)):
+        _se_toks = [
+            _hit_toks_with_variants(text) + (list(hit_anchor_norms[idx]) if idx < len(hit_anchor_norms) else [])
+            for idx, text in enumerate(term_texts)
+        ]
+        _se_terms = [normalise_query_term(re.sub(r"['’]s$", "", w).lower()) for w in words]
+        _se_attrs = {
+            t for t in matched_terms
+            if t not in _CONVERSATIONAL_FRAMING_TERMS and t not in _GENERIC_DESCRIPTORS
+            and t not in date_spec_norms_pre and not t.isdigit()
+        }
+        _se_content = _se_attrs - _LOW_WEIGHT_PREDICATES
+
+        def _se_has(term: str, toks: Sequence[str]) -> bool:
+            return _term_matches_cands(term, toks) or ("-" in term and _term_matches_cands(term.replace("-", ""), toks))
+
+        for _se_i in range(len(words) - 1):
+            _se_mod, _se_head = _se_terms[_se_i], _se_terms[_se_i + 1]
+            if (_se_mod == _se_head or _se_mod not in _se_content or _se_head not in _se_content
+                    or norm_query_apos[word_matches[_se_i].end():word_matches[_se_i + 1].start()].strip()):
+                continue
+            _se_own = [j for j, toks in enumerate(_se_toks)
+                       if _se_has(_se_mod, toks) and _se_has(_se_head, toks)]
+            _se_sibling = False
+            for _se_t in _se_attrs - {_se_mod, _se_head} if _se_own else ():
+                if any(_se_has(_se_t, _se_toks[j]) for j in _se_own):
+                    continue
+                _se_sup = [j for j, toks in enumerate(_se_toks) if _se_has(_se_t, toks)]
+                _se_sibling = bool(_se_sup) and all(
+                    _se_has(_se_head, _se_toks[j]) and not _se_has(_se_mod, _se_toks[j])
+                    for j in _se_sup
+                )
+                if _se_sibling:
+                    break
+            if (not _se_own or _se_sibling) and "split_entity_support" not in missing_arguments:
+                missing_arguments.append("split_entity_support")
 
     # 7. Enforce Anchor Grounding Gating Rule
     anchor_satisfied = not (
