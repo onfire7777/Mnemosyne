@@ -135,3 +135,34 @@ def test_consolidated_fact_holds_from_its_source_time_with_engine_derived_event_
     assert state["Lima"]["status"] == "superseded"
     assert state["Lima"]["valid_from"].startswith("2026-03-02T12:00")
     assert "qualifiers" not in state["Lima"]["calibration"]
+
+
+def test_role_llm_extractor_sees_whole_dated_rows_and_cites_its_source_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_phase3_provider_profiles import _load_role_llm
+
+    role_llm = _load_role_llm()
+    long_row = "word " * 400 + "The decision: Ada moved to Oslo yesterday."
+    evidence = [
+        {"cid": "a" * 64, "created_at": "2026-03-20T12:00:00+00:00", "content": long_row},
+        {"cid": "b" * 64, "created_at": "2026-03-21T09:00:00+00:00", "content": "Bo likes tea."},
+    ]
+    seen: list[str] = []
+
+    def chat(_system: str, user: str, _key: str, **_: object) -> dict:
+        seen.append(user)
+        return {"candidates": [
+            {"subject": "Ada", "predicate": "moved to", "object": "Oslo on 2026-03-19", "source": "a" * 12},
+            {"subject": "Bo", "predicate": "likes", "object": "tea", "source": "(" + "b" * 12 + ")"},
+            {"subject": "Cy", "predicate": "is", "object": "unsourced"},
+        ]}
+
+    monkeypatch.setattr(role_llm, "_chat", chat)
+    result = role_llm.candidate_extractor({"evidence": evidence})
+    assert "The decision: Ada moved to Oslo yesterday." in seen[0]
+    assert f"({'a' * 12}, 2026-03-20)" in seen[0]
+    assert [row["source_evidence_cids"] for row in result["candidates"]] == [["a" * 64], ["b" * 64]]
+
+    monkeypatch.setattr(role_llm, "_chat", lambda *_a, **_k: {"candidates": [
+        {"subject": "Bo", "predicate": "likes", "object": "tea"}]})
+    [single] = role_llm.candidate_extractor({"evidence": evidence[1:]})["candidates"]
+    assert "source_evidence_cids" not in single  # the engine attributes a one-row batch itself
