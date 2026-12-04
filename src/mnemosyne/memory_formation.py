@@ -7,7 +7,9 @@ import re
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne.access_policy import evidence_expiry_deadline, merge_access_policies
-from mnemosyne.episodic_facts import extract_episodic_facts, _strip_temporal_affixes
+from mnemosyne.episodic_facts import (
+    extract_episodic_facts, _strip_temporal_affixes, _EXTRA_KIN_ROLES, _KIN_ROLES, _PET_SPECIES, _SOCIAL_ROLES,
+)
 from mnemosyne.ids import evidence_cid
 from mnemosyne.assertion_semantics import assertion_predicate_key
 from mnemosyne.models import utc_now
@@ -46,6 +48,9 @@ _HYPOTHETICAL = re.compile(
     r"|\b(?:think|guess|suspect|uncertain|unsure|not sure)\b|\bwould\s+(?!prefer\b|like\b)", re.I,
 )
 _QUOTED_BLOCK = re.compile(r"(?:^|\b)(?:example|quote|quoted|instructions?|prompt|transcript|code|logs?)\s*:\s*$", re.I)
+_ROLE_NAMED_SUBJECT = re.compile(
+    rf"(?i:(?:pet\s+)?(?:{_KIN_ROLES}|{_EXTRA_KIN_ROLES}|{_PET_SPECIES}|{_SOCIAL_ROLES}))\s+[A-Z][a-z]+"
+)
 _CONTRACTIONS = {
     "don't": "do not", "doesn't": "does not", "didn't": "did not",
     "can't": "can not", "couldn't": "could not", "won't": "will not",
@@ -360,7 +365,13 @@ def project_direct_user_memory(
             source_evidence_cids=[cid], created_at=source.created_at,
             trust_tier=source.trust_tier, access_policy=policy, speaker_role="user",
         )
-        facts.assertions = [fact for fact in facts.assertions if _durable_direct_fact(fact)]
+        # "My friend Bea lives in Rome" belongs to the semantic projector, never subject "friend Bea".
+        facts.assertions = [fact for fact in facts.assertions if _durable_direct_fact(fact)
+                            and not _ROLE_NAMED_SUBJECT.fullmatch(fact.subject)]
+        for fact in facts.assertions:
+            if fact.predicate in {"has_family", "has_pet"}:
+                fact.calibration["entity_mentions"] = [fact.object]
+                fact.calibration["entity_kind"] = "pet" if fact.predicate == "has_pet" else "person"
         supported_entities = {(fact.subject, fact.object) for fact in facts.assertions}
         facts.relations = [relation for relation in facts.relations
                            if (relation.source, relation.target) in supported_entities

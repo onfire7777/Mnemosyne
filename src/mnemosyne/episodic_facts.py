@@ -2445,6 +2445,18 @@ def _apply_historical_state_window(
                 relation.valid_to = past_end
 
 
+# Closed-class relation nouns shared with the semantic projector.
+_KIN_ROLES = "daughter|son|wife|husband|mother|father|mom|dad|brother|sister"
+_PET_SPECIES = "dog|cat|hamster|rabbit|parrot|puppy|kitten"
+_EXTRA_KIN_ROLES = (
+    "kid|child|grandmother|grandfather|grandma|grandpa|aunt|uncle|cousin|niece|nephew|sibling|"
+    "stepmother|stepfather|stepson|stepdaughter"
+)
+_SOCIAL_ROLES = (
+    "friend|partner|girlfriend|boyfriend|fiance|fiancee|manager|boss|colleague|coworker|roommate|"
+    "neighbor|neighbour"
+)
+
 # Lowercase only, so titles such as "Apocalypse Now" keep their last word.
 _STATE_ADVERB_TAIL = re.compile(
     r"(?:,?\s+(?:right now|now|nowadays|anymore|any more|any longer|these days|currently|"
@@ -4388,7 +4400,7 @@ def extract_episodic_facts(
         # ----------------------------------------------------------------------
         # Family: "My daughter Mira", "My son Lucas", "My wife Ines", "My husband Arlo"
         for m_fam in re.finditer(
-            r"(?i:\bmy\s+(daughter|son|wife|husband|mother|father|mom|dad|brother|sister))\s+([A-Z][a-z]+)\b",
+            rf"(?i:\bmy\s+({_KIN_ROLES}))\s+([A-Z][a-z]+)\b",
             s_clean,
         ):
             role = m_fam.group(1).lower()
@@ -4422,7 +4434,7 @@ def extract_episodic_facts(
 
         # Pets: "My dog Pepper", "My cat Miso", "My pet dog Pepper", "My pet rabbit Coco"
         for m_pet in re.finditer(
-            r"(?i:\bmy\s+(?:pet\s+)?(dog|cat|hamster|rabbit|parrot|puppy|kitten))\s+([A-Z][a-z]+)\b",
+            rf"(?i:\bmy\s+(?:pet\s+)?({_PET_SPECIES}))\s+([A-Z][a-z]+)\b",
             s_clean,
         ):
             species = m_pet.group(1).lower()

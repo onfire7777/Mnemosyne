@@ -99,3 +99,36 @@ def test_object_comparison_is_case_insensitive_and_negation_directional():
     assert assertions_conflict(row("like", "coffee with milk"), row("do_not_like", "coffee"))
     assert not assertions_conflict(row("like", "coffee"), row("do_not_like", "coffee with milk"))
     assert not assertions_conflict(row("like", "coffeehouse"), row("do_not_like", "coffee"))
+
+
+@pytest.mark.parametrize("texts,expected", [
+    (("My sister Anna lives in Berlin and works at Siemens.",),
+     {("user", "has_family", "Anna"), ("Anna", "lives_in", "Berlin"), ("Anna", "works_at", "Siemens")}),
+    (("My friend Bea lives in Rome.",), {("user", "has_friend", "Bea"), ("Bea", "lives_in", "Rome")}),
+    (("Priya is my manager.",), {("user", "has_manager", "Priya")}),
+    (("My manager is Priya.",), {("user", "has_manager", "Priya")}),
+    (("My sister's name is Anna.",), {("user", "has_family", "Anna")}),
+    (("I have two kids, Mia and Leo.",),
+     {("user", "count", "2 kids"), ("user", "has_family", "Mia"), ("user", "has_family", "Leo")}),
+    (("My sister Anna lives in Berlin.", "Anna lives in Munich."),
+     {("user", "has_family", "Anna"), ("Anna", "lives_in", "Munich")}),
+    (("Redis works at scale.",), set()),
+    (("Postgres lives in the eu-west region.",), set()),
+    (("My friend says Anna lives in Paris.",), set()),
+    (("Anna might live in Berlin.",), set()),
+    (("Anna lives in Berlin.",), set()),
+])
+def test_third_party_person_facts(engine, texts, expected):
+    assert run(engine, *texts)[0] == expected
+
+
+def test_cross_turn_person_fact_depends_on_introduction(engine):
+    intro, _ = capture(engine, "My sister Anna visited.")
+    later, result = capture(engine, "Anna moved to Munich.", day=1)
+    rows = {r["id"]: r for r in engine.export_tenant("t")["assertions"]}
+    moved = [rows[i] for i in result["assertion_ids"] if rows[i]["predicate"] == "moved_to"]
+    assert [(r["subject"], r["object"]) for r in moved] == [("Anna", "Munich")]
+    assert {span["cid"] for span in moved[0]["calibration"]["source_spans"]} == {intro, later}
+    assert capture(engine, "Anna moved to Munich.", day=1)[1]["created_count"] == 0
+    engine.forget("t", intro)
+    assert all(r["status"] != "active" or r["predicate"] != "moved_to" for r in engine.export_tenant("t")["assertions"])
