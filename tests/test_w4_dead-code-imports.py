@@ -49,3 +49,21 @@ def test_legacy_dream_rows_are_not_served_but_real_reviews_are():
         runtime, "t", "u", episode["task_class"], TASK, state=state)}
     assert "dream:x" not in ids
     assert "review:x" in ids
+
+
+def test_compiler_context_recall_path_does_not_import_numpy():
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "from mnemosyne.compiler_context import compile_host_sections, compile_retrieved_context\n"
+        "cid = 'a' * 64\n"
+        "compiled = compile_retrieved_context('Atlas status?', hits=[{'id': cid, 'kind': 'evidence',"
+        " 'text': 'Atlas is green.', 'source_cids': [cid]}])\n"
+        "compile_host_sections({}, {})\n"
+        "assert 'Atlas is green' in str(compiled), compiled\n"
+        "assert 'numpy' not in sys.modules\n"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
