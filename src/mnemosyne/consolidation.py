@@ -6592,13 +6592,15 @@ class DeterministicEvidenceSummarizer:
         df = Counter(term for found in terms for term in found)
         idf = {term: math.log(1 + len(sentences) / count) for term, count in df.items()}
         norms = [math.sqrt(sum(idf[term] ** 2 for term in found)) or 1.0 for found in terms]
+        # Summed cosine to every other sentence, in linear time: each term's 1/norm mass over all
+        # sentences, minus this sentence's own share.
+        mass: Counter[str] = Counter()
+        for found, norm in zip(terms, norms):
+            for term in found:
+                mass[term] += 1 / norm
         centrality = [
-            sum(
-                sum(idf[term] ** 2 for term in terms[i] & terms[j]) / (norms[i] * norms[j])
-                for j in range(len(sentences))
-                if j != i
-            )
-            for i in range(len(sentences))
+            sum(idf[term] ** 2 * (mass[term] - 1 / norm) for term in found) / norm
+            for found, norm in zip(terms, norms)
         ]
         chosen: list[int] = []
         used = 0
