@@ -247,6 +247,7 @@ def test_goldens_cover_expected_explain_keyset() -> None:
         "routes",
         "rrf_k",
         "schema_fast_path",
+        "score_cliff",
         "semantic_entropy",
         "standing",
         "working_memory",

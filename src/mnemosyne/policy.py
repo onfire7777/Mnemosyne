@@ -122,6 +122,9 @@ class OperatingPolicy:
     workspace_mismatch_factor: float = 0.6
     rrf_k: int = 60
     rerank_width: int = 32
+    # Opt-in relative score cutoff: drop returned hits scoring below this share of the best one.
+    # None keeps every hit; explain["score_cliff"] always reports where the cliff falls.
+    relative_score_cutoff: float | None = None
     mmr_lambda: float = 0.72
     abstention_threshold: float = 0.45
     max_trust_tier: int = 4
@@ -282,6 +285,9 @@ class OperatingPolicy:
             value = getattr(self, name)
             if type(value) not in {int, float} or not math.isfinite(value) or not minimum <= value <= maximum:
                 raise ValueError(f"{name} must remain within [{minimum}, {maximum}]")
+        cutoff = self.relative_score_cutoff
+        if cutoff is not None and (type(cutoff) not in {int, float} or not math.isfinite(cutoff) or not 0 < cutoff <= 1):
+            raise ValueError("relative_score_cutoff must be None or within (0, 1]")
         if self.learning_exploration_rate < self.learning_exploration_floor:
             raise ValueError("learning exploration rate cannot be below the floor")
         for name, minimum, maximum in (

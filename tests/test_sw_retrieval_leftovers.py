@@ -230,3 +230,60 @@ def test_an_embeddings_only_index_bridges_only_when_multi_hop_is_asked(tmp_path)
     assert 0.0 <= hop2.score < bridged.hits[seed_at].score
     rest = [hit.score for hit in bridged.hits if hit is not hop2]
     assert rest == sorted(rest, reverse=True)
+
+
+# --- sota-benchmarks:1: opt-in relative score cutoff, always shadowed in explain.
+
+
+def _hit(hid: str, score: float, **metadata):
+    from mnemosyne.models import Hit
+
+    kind = metadata.pop("kind", "evidence")
+    return Hit(id=hid, kind=kind, tenant_id="t", branch="main", text=hid, score=score, channel="x", metadata=metadata)
+
+
+def test_score_cliff_is_shadow_only_by_default_and_never_cuts_protected_hits() -> None:
+    from mnemosyne.pipeline import _score_cliff
+
+    hits = [_hit("a", 5.2), _hit("b", 4.0), _hit("c", 0.35), _hit("d", 0.14), _hit("e", 0.13, required=True),
+            _hit("f", 0.12, kind="intention")]
+    same, shadow = _score_cliff(hits, None, None)
+    assert same is hits and shadow["applied"] is False
+    assert (shadow["cliff_after_rank"], shadow["would_keep"]) == (2, 6)
+    kept, report = _score_cliff(hits, 0.5, None)
+    assert [h.id for h in kept] == ["a", "b", "e", "f"] and report["applied"] and report["would_keep"] == 4
+    # Guards: signed or non-finite scores, and the routes that list rather than look up.
+    signed = [_hit("a", 2.0), _hit("b", -1.0)]
+    assert _score_cliff(signed, 0.5, None) == (signed, {"applied": False, "ratio": 0.5,
+                                                         "skipped": "non_positive_or_non_finite_score"})
+    assert _score_cliff(hits, 0.5, "time_window")[0] is hits
+
+
+def test_relative_score_cutoff_policy_trims_the_tail_and_defaults_to_shadow() -> None:
+    from dataclasses import replace
+
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.policy import OperatingPolicy
+
+    with pytest.raises(ValueError):
+        OperatingPolicy(relative_score_cutoff=0.0)
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    try:
+        for text in ["My manager is Dana Whitfield.", "My sister lives in Denver.", "I drive a blue Subaru Outback.",
+                     "I am allergic to penicillin.", "My cat is called Miso."]:
+            tools.capture("t", "u", "user", "chat", text)
+        query = "Where does my sister live?"
+        default = tools.search("t", query, user_id="u")
+        shadow = default["explain"]["score_cliff"]
+        assert shadow["applied"] is False and shadow["ratio"] is None and shadow["cliff_after_rank"] >= 1
+        assert shadow["would_keep"] == len(default["hits"])
+        engine.policy = replace(engine.policy, relative_score_cutoff=0.9)
+        cut = tools.search("t", query, user_id="u")
+        assert cut["explain"]["score_cliff"]["applied"] is True
+        assert [h["id"] for h in cut["hits"]] == [h["id"] for h in default["hits"]][: len(cut["hits"])]
+        assert 1 <= len(cut["hits"]) < len(default["hits"])
+        assert all(h["score"] >= 0.9 * cut["hits"][0]["score"] for h in cut["hits"])
+    finally:
+        engine.close()

@@ -927,6 +927,31 @@ def _best_round_word_span(hit: Hit) -> tuple[int, int] | None:
     return span
 
 
+def _score_cliff(hits: list[Hit], ratio: float | None, skip: str | None) -> tuple[list[Hit], dict[str, Any]]:
+    """Where a relative score cutoff falls in ``hits`` (always reported); it trims only when ``ratio`` is set.
+
+    Priority working memory, due reminders and required hits are never cut, and the best hit stays.
+    """
+    report: dict[str, Any] = {"applied": False, "ratio": ratio}
+    scores = [float(hit.score) for hit in hits]
+    if skip is None and not all(math.isfinite(score) and score > 0 for score in scores):
+        skip = "non_positive_or_non_finite_score"  # signed reranker logits have no ratio
+    if skip is not None or len(hits) < 2:
+        report["skipped"] = skip or "fewer_than_two_hits"
+        return hits, report
+    drops = [scores[i + 1] / scores[i] for i in range(len(scores) - 1)]
+    at = min(range(len(drops)), key=drops.__getitem__)
+    report.update({"cliff_after_rank": at + 1, "cliff_ratio": round(drops[at], 6)})
+    protected = [_is_priority_working(hit) or bool(hit.metadata.get("required")) for hit in hits]
+    top = max((score for score, keep in zip(scores, protected) if not keep), default=0.0)
+    kept = [hit for hit, score, keep in zip(hits, scores, protected) if keep or score >= (ratio or 0.0) * top]
+    report["would_keep"] = len(kept)
+    if ratio is None or len(kept) == len(hits):
+        return hits, report
+    report["applied"] = True
+    return kept, report
+
+
 def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
     """Trim an oversized multi-turn session text to its highest-scoring passage window (~600 tokens),
     preserving hit ID, kind, score, metadata, provenance, and channel."""
@@ -4492,6 +4517,14 @@ def run_retrieval_pipeline(
             ops, ordered, token_budget, query=query,
             cap_oversized=TOKEN_BUDGET_FILTER_KEY in effective_filter,
         )
+    budgeted, score_cliff = _score_cliff(
+        budgeted, policy.relative_score_cutoff,
+        "deep" if deep else "passage_mode" if passage_mode else "time_window" if window is not None
+        else "chronological_order" if chronological_order else "facet_expansion" if query_facets
+        else "temporal_bucket_spread" if temporal_spread_explain else None,
+    )
+    if score_cliff["applied"]:
+        used = sum(approx_tokens(hit.text) for hit in budgeted)
     enumeration = None
     if window is None and not semantic and not passage_mode and diversified and _ENUMERATION_CUE_RE.search(query):
         enumeration = _enumeration_rows(query, budgeted, reranked, 0.55 * float(diversified[-1].score or 0.0),
@@ -4870,6 +4903,7 @@ def run_retrieval_pipeline(
         explain["temporal_bucket_spread"] = temporal_spread_explain
     if observation_dedup_report is not None:
         explain["observation_dedup"] = observation_dedup_report
+    explain["score_cliff"] = score_cliff
     if enumeration is not None:
         explain["enumeration"] = enumeration
     result = RetrievalResult(
