@@ -123,6 +123,9 @@ from mnemosyne._engine_common import (
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
     derived_evidence_forget_plan,
+    drop_lost_custody_observations,
+    erase_manual_knowledge_pages,
+    erase_observation_for_sources,
     filter_knowledge_pages,
     normalise_privacy_tags as _normalise_privacy_tags,
     normalize_knowledge_page_arg,
@@ -8392,6 +8395,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             "trimmed_derived_evidence": [],
             "removed_working_items": [],
             "trimmed_working_items": [],
+            "retracted_observations": [],
+            "erased_knowledge_pages": [],
         }
         with self._lock:
             conn = self._connect(tenant_id)
@@ -8628,19 +8633,38 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             "UPDATE preferences SET record = ?, embedding = NULL WHERE id = ?",
                             (json_text(pref.to_dict()), pref.id),
                         )
-                # Clear embeddings on observations citing erased/affected sources.
+                # Observations (any status) citing an affected source: retract and blank.
                 for row in conn.execute(
-                    "SELECT observation_id, source_evidence_cids FROM observations "
-                    "WHERE tenant_id = ? AND branch = ? AND embedding IS NOT NULL",
+                    "SELECT * FROM observations WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
                     (tenant_id, branch),
                 ).fetchall():
-                    obs_sources = json.loads(row["source_evidence_cids"] or "[]")
-                    if affected_cids.intersection(obs_sources):
-                        conn.execute(
-                            "UPDATE observations SET embedding = NULL "
-                            "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
-                            (tenant_id, branch, row["observation_id"]),
-                        )
+                    obs = _observation_from_row(row)
+                    if not erase_observation_for_sources(obs, affected_cids):
+                        continue
+                    conn.execute(
+                        "UPDATE observations SET status = 'retracted', standing = 0.0, content = ?, "
+                        "proof_quotes = '[]', contradiction_history = '[]', source_evidence_cids = '[]', "
+                        "version = ?, updated_at = ?, embedding = NULL "
+                        "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
+                        (obs.content, obs.version, dt_to_json(obs.updated_at), tenant_id, branch, obs.observation_id),
+                    )
+                    propagated["retracted_observations"].append(obs.observation_id)
+                # Hand-made knowledge pages citing an affected source or retracted observation.
+                for page in erase_manual_knowledge_pages(
+                    [_knowledge_page_from_row(r).to_dict() for r in conn.execute(
+                        "SELECT * FROM knowledge_pages WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
+                        (tenant_id, branch))],
+                    affected_cids, set(propagated["retracted_observations"]),
+                ):
+                    conn.execute(
+                        "UPDATE knowledge_pages SET title = ?, content_markdown = '', maintenance = '{}', "
+                        "source_evidence_cids = ?, source_observation_ids = ?, version = ?, status = ?, "
+                        "updated_at = ?, embedding = NULL WHERE tenant_id = ? AND branch = ? AND page_id = ?",
+                        (page["title"], json_text(page["source_evidence_cids"]),
+                         json_text(page["source_observation_ids"]), page["version"], page["status"],
+                         page["updated_at"], tenant_id, branch, page["page_id"]),
+                    )
+                    propagated["erased_knowledge_pages"].append(page["page_id"])
                 # Relations (branch-scoped).
                 for row in conn.execute(
                     "SELECT id, source_evidence_cids, source, predicate, target FROM relations "
@@ -8748,6 +8772,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 audit_targets = {identifier for name in (
                     "retracted_assertions", "trimmed_assertions", "expired_relations", "trimmed_relations",
                     "retracted_preferences", "trimmed_preferences",
+                    "retracted_observations", "erased_knowledge_pages",
                 ) for identifier in propagated[name]}
                 # Rows whose working-memory custody names an erased source:
                 # erasing the payload removes that list, and a legal hard
@@ -9571,7 +9596,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             query += " ORDER BY created_at DESC LIMIT ?"
             params.append(limit)
             rows = conn.execute(query, tuple(params)).fetchall()
-            return [_observation_from_row(r) for r in rows]
+            return drop_lost_custody_observations(
+                self, tenant_id, branch, [_observation_from_row(r) for r in rows], status)
 
     def observation_reconcile(
         self,

@@ -160,6 +160,9 @@ from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
     check_embedding_policy as check_embedding_policy,
     derived_evidence_forget_plan,
+    drop_lost_custody_observations,
+    erase_manual_knowledge_pages,
+    erase_observation_for_sources,
     filter_knowledge_pages,
     format_unembedded_target,
     merge_relation_overlap_component as _merge_relation_overlap_component_impl,
@@ -3810,7 +3813,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     continue
                 items.append(Observation.from_dict(row))
             items.sort(key=lambda item: item.created_at, reverse=True)
-            return items[:limit]
+            return drop_lost_custody_observations(self, tenant_id, branch, items[:limit], status)
 
     def observation_reconcile(
         self,
@@ -7282,11 +7285,23 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 if model_key_value[:2] == (tenant_id, branch):
                     self.mental_models[model_key_value] = invalidate_model_record(model)
             self._scrub_automatic_knowledge(tenant_id, branch, affected_cids)
-            for (obs_tenant, obs_id, obs_branch), obs_row in list(self.observations.items()):
-                if obs_tenant != tenant_id or obs_branch != branch:
+            retracted_observations: list[str] = []
+            for obs_key, obs_row in list(self.observations.items()):
+                if obs_key[0] != tenant_id or obs_key[2] != branch:
                     continue
-                if affected_cids.intersection(obs_row.get("source_evidence_cids") or []):
-                    self._item_embeddings.pop(("observation", tenant_id, branch, obs_id), None)
+                obs = Observation.from_dict(obs_row)
+                if erase_observation_for_sources(obs, affected_cids):
+                    self.observations[obs_key] = obs.to_dict()
+                    self._item_embeddings.pop(("observation", tenant_id, branch, obs_key[1]), None)
+                    retracted_observations.append(obs_key[1])
+            erased_knowledge_pages: list[str] = []
+            for page in erase_manual_knowledge_pages(
+                [r for (t, _, b), r in self.knowledge_pages.items() if t == tenant_id and b == branch],
+                affected_cids, set(retracted_observations),
+            ):
+                self.knowledge_pages[(tenant_id, page["page_id"], branch)] = page
+                self._item_embeddings.pop(("knowledge_page", tenant_id, branch, page["page_id"]), None)
+                erased_knowledge_pages.append(page["page_id"])
             retained_cascade_metadata = {
                 retained_cid: {
                     **dict(metadata),
@@ -7339,6 +7354,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     }
                     for key, _ in working_trims
                 ],
+                "retracted_observations": retracted_observations,
+                "erased_knowledge_pages": erased_knowledge_pages,
             }
             for intention_key, intention in list(self.intentions.items()):
                 if intention.tenant_id != tenant_id:
@@ -7474,6 +7491,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             audit_targets = {identifier for name in (
                 "retracted_assertions", "trimmed_assertions", "expired_relations", "trimmed_relations",
                 "retracted_preferences", "trimmed_preferences",
+                "retracted_observations", "erased_knowledge_pages",
             ) for identifier in propagated[name]}
             # Rows whose working-memory custody names an erased source. Erasing
             # the payload below removes that list, so note them first: a legal

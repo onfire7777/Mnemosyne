@@ -59,6 +59,9 @@ from mnemosyne._engine_common import (
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
     derived_evidence_forget_plan_bytes,
+    drop_lost_custody_observations,
+    erase_manual_knowledge_pages,
+    erase_observation_for_sources,
     filter_knowledge_pages,
     merge_relation_overlap_component as _merge_relation_overlap_component,
     metadata_source_cids as _shared_metadata_source_cids,
@@ -8384,6 +8387,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             "erased_derived_evidence": [],
             "retained_derived_evidence": [],
             "trimmed_derived_evidence": [],
+            "retracted_observations": [],
+            "erased_knowledge_pages": [],
         }
         with self._source_connection(tenant_id, branch) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
@@ -8568,6 +8573,44 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     )
                 self._invalidate_mental_models(cur, db_tenant_id, branch, affected_cids)
                 self._scrub_document_records(cur, db_tenant_id, branch, affected_cids)
+                # Observations (any status) citing an affected source: retract and blank.
+                self._ensure_observations_schema(cur)
+                cur.execute(
+                    "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s FOR UPDATE",
+                    (db_tenant_id, branch),
+                )
+                obs_embedding = ", embedding = NULL" if self._column_exists(cur, "observations", "embedding") else ""
+                for row in cur.fetchall():
+                    obs = _row_to_observation(row, tenant_id)
+                    if not erase_observation_for_sources(obs, affected_cids):
+                        continue
+                    cur.execute(
+                        "UPDATE observations SET status = 'retracted', standing = 0.0, content = %s, "
+                        "proof_quotes = '[]'::jsonb, contradiction_history = '[]'::jsonb, "
+                        f"source_evidence_cids = '{{}}', version = %s, updated_at = now(){obs_embedding} "
+                        "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
+                        (obs.content, obs.version, db_tenant_id, branch, obs.observation_id),
+                    )
+                    propagated["retracted_observations"].append(obs.observation_id)
+                # Hand-made knowledge pages citing an affected source or retracted observation.
+                self._ensure_knowledge_pages_schema(cur)
+                cur.execute(
+                    "SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s FOR UPDATE",
+                    (db_tenant_id, branch),
+                )
+                page_embedding = ", embedding = NULL" if self._column_exists(cur, "knowledge_pages", "embedding") else ""
+                for page in erase_manual_knowledge_pages(
+                    [_row_to_knowledge_page(row, tenant_id).to_dict() for row in cur.fetchall()],
+                    affected_cids, set(propagated["retracted_observations"]),
+                ):
+                    cur.execute(
+                        "UPDATE knowledge_pages SET title = %s, content_markdown = '', maintenance = '{}'::jsonb, "
+                        "source_evidence_cids = %s, source_observation_ids = %s, version = %s, status = %s, "
+                        f"updated_at = now(){page_embedding} WHERE tenant_id = %s AND branch = %s AND page_id = %s",
+                        (page["title"], page["source_evidence_cids"], page["source_observation_ids"],
+                         page["version"], page["status"], db_tenant_id, branch, page["page_id"]),
+                    )
+                    propagated["erased_knowledge_pages"].append(page["page_id"])
                 for retained_bytes, metadata in retained_metadata.items():
                     cur.execute(
                         """
@@ -8723,6 +8766,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 audit_targets = {identifier for name in (
                     "retracted_assertions", "trimmed_assertions", "expired_relations", "trimmed_relations",
                     "retracted_preferences", "trimmed_preferences",
+                    "retracted_observations", "erased_knowledge_pages",
                 ) for identifier in propagated[name]}
                 # An erasure's own record is its custody report (ids, never
                 # source text); a forget on another branch must not wipe it.
@@ -11088,7 +11132,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 query += " ORDER BY created_at DESC LIMIT %s"
                 params.append(limit)
                 cur.execute(query, tuple(params))
-                return [_row_to_observation(r, tenant_id) for r in cur.fetchall()]
+                items = [_row_to_observation(r, tenant_id) for r in cur.fetchall()]
+        return drop_lost_custody_observations(self, tenant_id, branch, items, status)
 
     def observation_reconcile(
         self,
