@@ -4539,7 +4539,6 @@ class MemoryTools:
             cached_active_observations,
             _query_embedding_if_semantic,
             _query_substantive_terms,
-            _stored_item_embedding,
         )
         from mnemosyne.retrieval import projection_sources_readable
 
