@@ -83,3 +83,38 @@ def test_v1_document_upgrades_to_v2_on_replace(docs):
     assert set(receipt.retired_cids) == set(old.segment_cids) - set(new.segment_cids)
     for cid in receipt.retired_cids:
         assert engine.get_evidence(ctx.tenant_id, cid).retired_at is not None
+
+
+def _skill(store, root, name, description, body="Steps."):
+    folder = root / name
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n{body}\n")
+    return store.import_skill(str(folder), "m")["skill_id"]
+
+
+def test_common_word_skill_name_boosts_instead_of_hijacking_search(tmp_path):
+    from mnemosyne.skills import SkillStore
+
+    store = SkillStore(str(tmp_path / "skills.sqlite"))
+    _skill(store, tmp_path, "search", "Scrape Google result pages through a proxy.")
+    _skill(store, tmp_path, "relational-modeling", "Design a database schema with tables, keys and indexes.",
+           "Model the user tables and their indexes.")
+    _skill(store, tmp_path, "pdf", "Read and fill PDF files.")
+    _skill(store, tmp_path, "caveman", "Talk like a caveman.")
+    _skill(store, tmp_path, "caveman-review", "Review code tersely.")
+    ranked = store.search("design a database schema with indexes for user search", limit=2)
+    assert [hit["name"] for hit in ranked["skills"]][0] == "relational-modeling"
+    assert len(ranked["skills"]) == 2 and ranked["matched"] == "words"
+    for query, name in (("pdf", "pdf"), ("use the pdf skill", "pdf"), ("caveman-review", "caveman-review")):
+        hits = store.search(query)["skills"]
+        assert hits[0]["name"] == name, query
+    assert [hit["name"] for hit in store.search("caveman-review")["skills"]] == ["caveman-review"]
+
+
+def test_front_matter_reads_yaml_block_scalars():
+    from mnemosyne.skills import front_matter
+
+    meta, body = front_matter("---\nname: x\ndescription: >\n  Folded\n  text.\ntags:\n  - a\n"
+                              "notes: |-\n  line one\n  line two\n---\nbody")
+    assert meta == {"name": "x", "description": "Folded text.", "tags": ["a"], "notes": "line one\nline two"}
+    assert body == "body"

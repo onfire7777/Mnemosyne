@@ -133,7 +133,14 @@ def front_matter(text: str) -> tuple[dict[str, Any], str]:
         return {}, text
     meta: dict[str, Any] = {}
     key = None
+    block: list[str] | None = None  # lines of a YAML ``>`` or ``|`` block scalar
+    fold = False
     for line in match.group(1).splitlines():
+        if block is not None and (not line.strip() or line[:1] in " \t"):
+            block.append(line.strip())
+            meta[key] = (" ".join(b for b in block if b) if fold else "\n".join(block)).strip()
+            continue
+        block = None
         item = re.match(r"^\s+-\s+(.*)$", line)
         if item and key:
             if not isinstance(meta.get(key), list):
@@ -148,6 +155,8 @@ def front_matter(text: str) -> tuple[dict[str, Any], str]:
                 value = [
                     v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()
                 ]
+            elif re.fullmatch(r"[>|][+-]?\d?", value):
+                block, fold, value = [], value[0] == ">", ""
             meta[key] = value
     return meta, text[match.end() :]
 
@@ -2441,24 +2450,30 @@ class SkillStore:
                 "skills": [out(r, 0.0) for r in eligible],
                 "not_eligible": not_eligible,
             }
-        named = [
-            r
-            for r in eligible
-            if any(
-                re.search(rf"(?<!\w){re.escape(n)}(?!\w)", q)
+        plain = " ".join(q.replace("-", " ").replace("_", " ").split())
+        exact = {plain, " ".join(w for w in plain.split() if w != "skill")}
+        terms = {
+            r["skill_id"]: [
+                n
                 for n in {
                     r["name"].lower(),
                     r["name"].lower().replace("-", " "),
                     *json.loads(r["aliases"]),
                 }
-            )
-        ]
-        if named:
-            return {
-                "skills": [out(r, 1.0) for r in named],
-                "matched": "name",
-                "not_eligible": not_eligible,
-            }
+                if re.search(rf"(?<!\w){re.escape(n)}(?!\w)", q)
+            ]
+            for r in eligible
+        }
+        for r in eligible:  # only an exact name request skips ranking
+            if exact & {" ".join(n.replace("-", " ").replace("_", " ").split()) for n in terms[r["skill_id"]]}:
+                return {"skills": [out(r, 1.0)], "matched": "name", "not_eligible": not_eligible}
+        longest = {k: max(v, key=len).replace("-", " ") for k, v in terms.items() if v}
+        # a name inside a longer matched name ("caveman" in "caveman-review") is not its own match
+        named = {
+            k: m
+            for k, m in longest.items()
+            if not any(len(o) > len(m) and re.search(rf"(?<!\w){re.escape(m)}(?!\w)", o) for o in longest.values())
+        }
         if not eligible:
             return {"skills": [], "not_eligible": not_eligible}
         docs = [self._doc(r) for r in eligible]
@@ -2490,13 +2505,21 @@ class SkillStore:
             words = " ".join(w for w in re.findall(r"\w+", q) if w not in STOPWORDS)
             bm25 = PassageIndex(tuple(docs)).scores(words) if words else {}
             scores = [bm25.get(i, 0.0) for i in range(len(docs))]
+        if named:  # a name in the query is a boost scaled by how much of the query it is, not a filter
+            bonus = max([*scores, floor if semantic else 0.0]) or 1.0
+            asked = [w for w in re.findall(r"\w+", q) if w not in STOPWORDS] or [q]
+            for i, row in enumerate(eligible):
+                if row["skill_id"] in named:
+                    cover = min(1.0, len(re.findall(r"\w+", named[row["skill_id"]])) / len(asked))
+                    scores[i] = max(scores[i], 0.0) + bonus * cover
         scored = [(score * (0.5 + self._posterior(row)["lower_bound"]), row)
                   for score, row in zip(scores, eligible, strict=True)]
         ranked = sorted(scored, key=lambda pair: (-pair[0], pair[1]["skill_id"]))
         hits = [out(r, s) for s, r in ranked if s > 0][: max(1, min(int(limit), 20))]
+        top_named = bool(hits) and hits[0]["skill_id"] in named
         return {
             "skills": hits,
-            "matched": "meaning" if semantic else "words",
+            "matched": "name" if top_named else "meaning" if semantic else "words",
             "not_eligible": not_eligible,
         }
 
