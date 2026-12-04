@@ -80,3 +80,68 @@ def test_approval_wording_supports_an_approve_question() -> None:
     ask = lambda q: engine.retrieve(q, tenant_id=TENANT, record_access=False)  # noqa: E731
     assert ask("Who currently needs to approve expense reports?").abstained is False
     assert ask("Who approves vacation requests?").abstained is True
+
+
+def test_a_stored_copy_of_the_question_does_not_support_its_own_answer() -> None:
+    engine = _engine("I like tea.", "The cat sleeps on the sofa.", "We repainted the hallway blue.")
+    question = "What is the name of my dentist in Porto?"
+    before = engine.retrieve(question, tenant_id=TENANT, record_access=False)
+    for _ in range(2):
+        engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id="u", actor="user", source_type="conversation", content=question,
+            access_policy={"tenant": TENANT},
+        ))
+    after = engine.retrieve(question, tenant_id=TENANT, record_access=False)
+    assert before.abstained is True and after.abstained is True
+    assert after.confidence <= before.confidence
+    assert after.explain["confidence"]["query_echo_excluded"] >= 1
+    assert any(hit.text == question for hit in after.hits)  # still returned, just not support
+    history = engine.retrieve("What did I ask about my dentist in Porto?", tenant_id=TENANT, record_access=False)
+    assert history.explain["confidence"]["query_echo_excluded"] == 0
+
+
+def test_a_past_request_with_new_facts_still_counts_as_support() -> None:
+    engine = _engine("Can you recommend a restaurant near my office in Lisbon?", "I like tea.")
+    result = engine.retrieve("Where is my office?", tenant_id=TENANT, record_access=False)
+    assert result.explain["confidence"]["query_echo_excluded"] == 0
+
+
+def test_identical_projections_collapse_into_the_highest_ranked_hit() -> None:
+    from mnemosyne.pipeline import _collapse_identical_projections
+
+    def hit(hid: str, kind: str, text: str, provenance: list[str]) -> Hit:
+        return Hit(id=hid, kind=kind, tenant_id=TENANT, branch="main", text=text, score=1.0,
+                   channel="lexical", provenance=provenance)
+
+    hits = [
+        hit("a1", "assertion", "Ana lives in Porto.", ["c1"]),
+        hit("e1", "evidence", "Ana lives in Porto.", ["c1"]),
+        hit("r1", "relation", "ana  lives in porto.", ["c1"]),
+        hit("a2", "assertion", "Ana lives in Porto.", ["c2"]),
+    ]
+    out = _collapse_identical_projections(hits)
+    assert [h.id for h in out] == ["a1", "e1", "a2"]
+    assert out[0].metadata["collapsed_ids"] == ["r1"] and out[0].score == 1.0
+    assert "collapsed_ids" not in hits[0].metadata
+
+
+def test_an_observation_sharing_one_word_with_a_multi_term_question_is_not_delivered() -> None:
+    from mnemosyne.answering import AnswerReadContext
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.observations import Observation, ProofQuote
+
+    engine = LocalMemoryEngine()
+    quote = "The roses in the garden were pruned in March."
+    cid = engine.append_evidence(Evidence(
+        tenant_id=TENANT, user_id="u", actor="user", source_type="conversation", content=quote,
+        access_policy={"tenant": TENANT},
+    ))
+    engine.observation_upsert(Observation(
+        tenant_id=TENANT, user_id="u", subject="garden", topic="roses", content=quote, branch="main",
+        proof_quotes=[ProofQuote(cid=cid, quote=quote, start=0, end=len(quote))],
+        source_evidence_cids=[cid], independent_source_count=1, standing=0.85,
+    ))
+    ctx = AnswerReadContext(tenant_id=TENANT, user_id="u", role="reader")
+    one_word, _ = MemoryTools._read_synthesized_context(engine, ctx, "Did the plumber fix the garden tap?")
+    two_words, _ = MemoryTools._read_synthesized_context(engine, ctx, "When were the garden roses pruned?")
+    assert one_word == [] and len(two_words) == 1

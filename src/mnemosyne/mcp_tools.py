@@ -4110,7 +4110,8 @@ class MemoryTools:
                 for obs_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
                     cand_obs, scores, strict=True
                 ):
-                    if q_terms and overlap == 0 and bm25 <= 0.0 and dense_cos < 0.45:
+                    # Same rule as knowledge pages: one shared word of a multi-term query is not enough.
+                    if q_terms and dense_cos < 0.45 and overlap < min(2, len(q_terms)):
                         continue
                     row = {
                         "id": str(obs_dict.get("observation_id") or obs_dict.get("id") or ""),
@@ -4188,7 +4189,8 @@ class MemoryTools:
                 for m_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
                     cand_models, m_scores, strict=True
                 ):
-                    if q_terms and overlap == 0 and bm25 <= 0.0 and dense_cos < 0.45:
+                    # Same rule as knowledge pages: one shared word of a multi-term query is not enough.
+                    if q_terms and dense_cos < 0.45 and overlap < min(2, len(q_terms)):
                         continue
                     cids = list(dict.fromkeys(m_dict.get("source_evidence_cids") or []))
                     row = {

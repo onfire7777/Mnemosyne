@@ -55,6 +55,7 @@ from mnemosyne.calibration import (
     should_abstain,
 )
 from mnemosyne.cid_lists import shared_or_copy
+from mnemosyne.context_composer import _history_request, _words, is_conversational_request
 from mnemosyne.models import Hit, RetrievalResult, is_passage, parse_dt, utc_now
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
@@ -1654,6 +1655,31 @@ def _source_only_local_routes(adapters: RetrievalAdapters, routes: list[list[Hit
             for route in (dense, lexical) for hit in route
         )
     )
+
+
+def _collapse_identical_projections(hits: list[Hit]) -> list[Hit]:
+    """One sentence projected as both an assertion and a relation is one hit.
+
+    Same words from the same sources keep the highest-ranked copy, which names the
+    ids it absorbed. Scores do not add: repetition is not corroboration.
+    """
+    survivors: list[Hit] = []
+    first: dict[tuple[str, frozenset[str]], int] = {}
+    cloned: set[int] = set()
+    for hit in hits:
+        if hit.kind in {"assertion", "relation"}:
+            key = (" ".join(hit.text.split()).casefold(), frozenset(hit.provenance))
+            index = first.get(key)
+            if index is not None:
+                if index not in cloned:
+                    # Never write into a hit another caller may still hold.
+                    survivors[index] = _clone_hit(survivors[index])
+                    cloned.add(index)
+                survivors[index].metadata.setdefault("collapsed_ids", []).append(hit.id)
+                continue
+            first[key] = len(survivors)
+        survivors.append(hit)
+    return survivors
 
 
 def _collapse_session_duplicates(hits: list[Hit]) -> tuple[list[Hit], int]:
@@ -3558,6 +3584,7 @@ def run_retrieval_pipeline(
         or h.metadata.get("memory_type") in {"observation", "knowledge_page"}
         for h in ordered
     )
+    ordered = _collapse_identical_projections(ordered)
     # Support is judged on full hit text, so trimming for the budget cannot flip abstention.
     pretrim_text = {(h.kind, h.id): h.text for h in ordered}
     if working_requested and any(_is_priority_working(hit) for hit in ordered):
@@ -3630,6 +3657,15 @@ def run_retrieval_pipeline(
     )
     support_hits = [replace(h, text=pretrim_text.get((h.kind, h.id), h.text)) for h in budgeted]
     support_truncated = any(s.text != h.text for s, h in zip(support_hits, budgeted))
+    # A stored copy of this same question is returned, but cannot support its own answer.
+    query_words = _words(query)
+    echo_keys = set() if _history_request(query.lower()) else {
+        (h.kind, h.id) for h in support_hits
+        if h.kind == "evidence" and is_conversational_request(h.text, h.metadata)
+        and (hit_words := _words(h.text))
+        and len(hit_words & query_words) / len(hit_words | query_words) >= 0.75
+    }
+    support_hits = [h for h in support_hits if (h.kind, h.id) not in echo_keys]
     support_report = query_support(
         window_support_query(window) if use_stripped_window_query else query, support_hits, linked_facts
     )
@@ -3795,7 +3831,9 @@ def run_retrieval_pipeline(
                 }
                 support_score = max(support_score, QUERY_SUPPORT_THRESHOLD)
     insufficient_support = support_score < QUERY_SUPPORT_THRESHOLD
-    confidence = ops._confidence(query, budgeted, support_score=support_score)
+    confidence = ops._confidence(
+        query, [h for h in budgeted if (h.kind, h.id) not in echo_keys], support_score=support_score
+    )
     isotonic_cal = ops._isotonic_for(tenant_id, "fact") if hasattr(ops, "_isotonic_for") else None
     confidence, neural_cal_info = calibrate_neural_margin_confidence(
         budgeted,
@@ -3876,6 +3914,7 @@ def run_retrieval_pipeline(
         "threshold": threshold,
         "source": "conformal" if calibration else "evidence_quality",
         "query_support": support_report,
+        "query_echo_excluded": len(echo_keys),
     }
     if neural_signal["has_neural"]:
         confidence_explain["neural_margin"] = neural_cal_info
