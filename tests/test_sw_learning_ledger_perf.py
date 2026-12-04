@@ -107,3 +107,35 @@ def test_full_audit_still_rejects_an_unchanged_bad_row_that_incremental_skips():
         assert error.code == "X7"
     else:
         raise AssertionError("the full audit must recheck every stored row")
+
+
+def test_unedited_compatibility_view_skips_the_baseline_walk_but_edits_still_persist(tmp_path, monkeypatch):
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.learning import LearningSystem
+    from mnemosyne.runtime_state import migrate_legacy_learning
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path)
+    runtime, learning = LearningRuntime(engine), LearningSystem(engine)
+    runtime.writer.apply("t", "observe", lambda state: state["episodes"].update(
+        {key: _episode(key, tool_events=[]) for key in ("a", "b")}))
+    walked = []
+    real_check = LearningSystem._item_unmodified_from_baseline
+    monkeypatch.setattr(LearningSystem, "_item_unmodified_from_baseline",
+                        lambda self, *args: (walked.append(1), real_check(self, *args))[1])
+
+    def migrate():
+        walked.clear()
+        migrate_legacy_learning(runtime, learning, "t")
+        return len(walked)
+
+    migrate()  # loads the view
+    assert migrate() == 0 and set(learning.trajectories) == {"a", "b"}
+    runtime.writer.apply("t", "observe", lambda state: state["episodes"].update(c=_episode("c")))
+    assert migrate() == 0 and "c" in learning.trajectories  # native writes still refresh the view
+    learning.trajectories["a"].task = "edited by an old client"
+    learning.trajectories["b"].steps.append({"name": "lint"})
+    assert migrate()
+    episodes = runtime.writer.read("t")["episodes"]
+    assert episodes["a"]["user_text"] == "edited by an old client"
+    assert episodes["b"]["tool_events"] == [{"name": "lint"}]
