@@ -690,8 +690,12 @@ def resolve_inline_temporal_expressions(
         tense = _clause_tense(text, m.start())
         if tense is None:
             # "On Thursday I have a haircut": the verb follows a clause-initial weekday.
-            for word in list(re.finditer(r"\S+", re.split(r"[.!?;:\n]", text[m.end() :])[0]))[:12]:
+            words = list(re.finditer(r"\S+", re.split(r"[.!?;:\n]", text[m.end() :])[0]))[:12]
+            for i, word in enumerate(words):
                 if tense := _clause_tense(text, m.end() + word.end()):
+                    if word.group(0).lower() in {"have", "has"} and i + 1 < len(words):
+                        # "On Thursday I have been sick / have finished it" is present perfect: past.
+                        tense = _clause_tense(text, m.end() + words[i + 1].end())
                     break
         is_future = bool(_FUTURE_CUE_RE.search(ctx_before)) or tense == "nonpast"
         if is_future:

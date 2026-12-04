@@ -59,6 +59,8 @@ def test_clause_initial_weekday_with_present_verb_anchors_forward() -> None:
     said = "2026-11-24T08:00:00+00:00"  # Tuesday
     assert extract_write_time_temporal_anchors("On Thursday I have a haircut booked.", created_at=said) == ["2026-11-26"]
     assert extract_write_time_temporal_anchors("On Thursday I went hiking.", created_at=said) == ["2026-11-19"]
+    for perfect in ("On Thursday I have been sick all day.", "On Thursday I have finished the report."):
+        assert extract_write_time_temporal_anchors(perfect, created_at=said) == ["2026-11-19"]
 
 
 @pytest.mark.parametrize("engine_name", ["local", "sqlite"])
