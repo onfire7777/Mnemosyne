@@ -28,7 +28,7 @@ import threading
 import time
 import unicodedata
 from array import array
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1300,6 +1300,34 @@ class PassageIndex:
 
         return expanded_counts, dict(stem_expanded)
 
+    def content_match_indices(self, query: str) -> set[int] | None:
+        """Passages matching at least one non-function-word query term; None = do not filter."""
+        from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
+        from mnemosyne.text import _BM25_STOPWORDS
+
+        # Same condition under which _prepare_query_weights gives every token full weight.
+        if not any(
+            t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2 and "-" not in t
+            for t in tokenize(query)
+        ):
+            return None
+        expanded, _ = self._prepare_query_weights(query)
+        content = {t: w for t, w in expanded.items() if t not in _BM25_STOPWORDS}
+        if not content or len(content) == len(expanded):
+            return None
+        stems: dict[str, float] = defaultdict(float)
+        for term, weight in content.items():
+            st = _stem_passage_token(term)
+            stems[st] = max(stems[st], weight)
+        if self._native is not None:
+            return set(self._native.score_docs(list(content.items()), list(stems.items())))
+        matched: set[int] = set()
+        for term in content:
+            matched.update(index for index, _count in self.postings.get(term, ()))
+        for st in stems:
+            matched.update(index for index, _count in self.stem_postings.get(st, ()))
+        return matched
+
     def scores(self, query: str) -> dict[int, float]:
         n_texts = len(self._texts)
         if n_texts == 0:
@@ -1715,6 +1743,11 @@ def rank_passages(
             if receipt["fused_score"] > 0.0
         }
 
+    # Relevance floor: a passage sharing only function words with the query is not a match.
+    allowed = index.content_match_indices(query)
+    if allowed is not None:
+        scores = {i: s for i, s in scores.items() if i in allowed}
+
     dts: dict[int, datetime] = {}
     for i, h in enumerate(passages):
         val = (
@@ -1796,11 +1829,8 @@ def rank_passages(
     ):
         top_sc = max(final_scores.values())
         if top_sc > 0.0:
-            tie_ratio = (
-                0.42
-                if (is_currency_kw or is_update_intent or is_current_intent)
-                else 0.72
-            )
+            currency_route = is_currency_kw or is_update_intent or is_current_intent
+            tie_ratio = 0.42 if currency_route else 0.72
             q_tokens = {
                 _stem_passage_token(t)
                 for t in tokenize(query.lower())
@@ -1829,9 +1859,17 @@ def rank_passages(
                             len(overlap) >= 2
                             and dts[a] > dts[b]
                             and base_scores[a] >= base_scores[b] * tie_ratio
+                            # Default route: a newer version answers the same question, so it
+                            # covers at least the question terms the older passage covers.
+                            and (
+                                currency_route
+                                or len(cand_tokens[a]) >= len(cand_tokens[b])
+                            )
                         ):
+                            # Default route: land just above b; never leapfrog passages between.
                             final_scores[a] = max(
-                                final_scores[a], base_scores[b] * 1.05
+                                final_scores[a],
+                                base_scores[b] * (1.05 if currency_route else 1.001),
                             )
 
     ranked = sorted(
@@ -2111,14 +2149,21 @@ class PassageIndexStore:
                 )
         return rows
 
-    def register(self, scope: str, shas: Mapping[str, str]) -> None:
+    def register(self, scope: str, shas: Mapping[str, str]) -> int:
         """Record that ``scope`` holds these passages (evidence CID -> text sha256).
 
         A passage carried over from the first layout is still keyed by its CID; it is re-keyed
-        to its text hash here, so what was extracted and embedded for it is kept.
+        to its text hash here, so what was extracted and embedded for it is kept. Returns how
+        many registrations are new or changed.
         """
+        changed = 0
         with self._lock, self._conn:
             for cid, sha in shas.items():
+                known = self._conn.execute(
+                    "SELECT sha FROM passages WHERE scope = ? AND cid = ?", (scope, cid)
+                ).fetchone()
+                if known is None or known[0] != sha:
+                    changed += 1
                 if (
                     self._conn.execute(
                         "SELECT 1 FROM passages WHERE sha = ? LIMIT 1", (cid,)
@@ -2143,6 +2188,7 @@ class PassageIndexStore:
                     "INSERT OR REPLACE INTO passages (scope, cid, sha) VALUES (?, ?, ?)",
                     (scope, cid, sha),
                 )
+        return changed
 
     def openie(
         self,
@@ -2455,6 +2501,25 @@ class _Graph:
     dangling: Any
     size: int
     stats: dict[str, Any]
+    #: What a later build of the same scope may reuse instead of reloading and recomputing.
+    base_id: tuple[str, str, str]
+    passage_rows: dict[tuple[str, str], int]
+    entity_rows: dict[str, int]
+    entity_vectors: Any
+    fact_rows: dict[tuple[str, str, str], int]
+    #: Above-threshold neighbours (before ``synonym_top_k``) by entity phrase.
+    synonyms: dict[str, dict[str, float]]
+
+
+def _reusable(np: Any, vectors: Any, rows_of: Mapping[Any, int], keys: Sequence[Any]) -> Any:
+    """(rows here, rows in a cached graph) whose vector can be copied: same key, non-zero."""
+    pairs = [(row, rows_of[key]) for row, key in enumerate(keys) if key in rows_of]
+    if not pairs:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    here, there = (np.asarray(side, dtype=np.int64) for side in zip(*pairs))
+    # A zero row was not embedded yet when that graph was built: fetch it again.
+    keep = np.any(vectors[there] != 0, axis=1)
+    return here[keep], there[keep]
 
 
 def _matrix(np: Any, blobs: dict[str, bytes], shas: Sequence[str], dims: int) -> Any:
@@ -2526,7 +2591,11 @@ class PassageGraphIndex:
     #: Index new memories in a background thread (a long-running server turns this on).
     live_index: bool = False
     live_debounce_seconds: float = 1.0
-    _cache: tuple[tuple[Any, ...], _Graph] | None = field(default=None, repr=False)
+    #: Small LRU of built graphs (None = empty): several scopes and readers stay warm.
+    _cache: OrderedDict[tuple[Any, ...], _Graph] | None = field(default=None, repr=False)
+    _cache_size: int = field(default=4, repr=False)
+    #: Bumped per scope when indexing wrote something; part of the graph cache key.
+    _generations: dict[str, int] = field(default_factory=dict, repr=False)
     _query_vectors: dict[str, Any] = field(default_factory=dict, repr=False)
     _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _erased: set[str] = field(default_factory=set, repr=False)
@@ -2616,7 +2685,7 @@ class PassageGraphIndex:
         cids_by_sha: dict[str, list[str]] = defaultdict(list)
         for cid, sha in shas.items():
             cids_by_sha[sha].append(cid)
-        self.store.register(scope, shas)
+        registered = self.store.register(scope, shas)
         extracted = (
             {} if self.embeddings_only else self.store.openie(scope, model, texts)
         )
@@ -2697,7 +2766,10 @@ class PassageGraphIndex:
         if raced:
             # Forgotten while this run was extracting it: drop what the run wrote back.
             self.store.purge(scope, raced)
-        self._cache = None
+        if registered or len(todo) > len(failures) or any(embedded.values()) or raced:
+            # Only a run that changed what the scope's graph reads makes its graphs stale.
+            with self._cache_lock:
+                self._generations[scope] = self._generations.get(scope, 0) + 1
         return {
             "scope": scope,
             "passages": len(texts),
@@ -2716,7 +2788,8 @@ class PassageGraphIndex:
     def purge(self, scope: str, passage_cids: Iterable[str]) -> dict[str, int]:
         passage_cids = list(passage_cids)
         self._erased.update(passage_cids)
-        self._cache = None
+        with self._cache_lock:
+            self._cache = None
         if self.store.read_only:
             return {"passages": 0, "derived_vectors": 0}
         return self.store.purge(scope, passage_cids)
@@ -2832,10 +2905,20 @@ class PassageGraphIndex:
         readable = tuple(
             (hit.id, text_sha(hit.text), self.disclosable(hit)) for hit in passages
         )
-        key = (scope, self.openie_model, _embedding_model_key(embedder), readable)
         with self._cache_lock:
-            if self._cache is not None and self._cache[0] == key:
-                return self._cache[1]
+            key = (
+                scope,
+                self.openie_model,
+                _embedding_model_key(embedder),
+                self._generations.get(scope, 0),
+                readable,
+            )
+            if self._cache is None:
+                self._cache = OrderedDict()
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached
             started = time.perf_counter()
             dims = int(embedder.dims)
             embed_model = _embedding_model_key(embedder)
@@ -2877,52 +2960,110 @@ class PassageGraphIndex:
             n_passages, n_entities = len(passages), len(entities)
             entity_list = list(entities)
             fact_list = list(facts)
+            # Reuse vectors (and synonym lists) from the largest cached graph of this scope, so a
+            # rebuild after one capture reads and compares only what is new. purge() empties the
+            # cache, so nothing erased is reused.
+            base_id = (scope, self.openie_model, embed_model)
+            base = max(
+                (g for g in self._cache.values() if g.base_id == base_id),
+                key=lambda g: g.n_passages,
+                default=None,
+            )
+            # Passage rows only on the same (cid, text, readable): the disclosure binding above.
+            passage_keys = [(cid, sha) if allowed else None for cid, sha, allowed in readable]
+            fact_shas = [text_sha(fact_text(*fact)) for fact in fact_list]
+            entity_shas = [text_sha(phrase) for phrase in entity_list]
+            empty = np.zeros(0, dtype=np.int64)
+            p_here = p_there = e_here = e_there = f_here = f_there = empty
+            if base is not None:
+                p_here, p_there = _reusable(
+                    np, base.passage_vectors, base.passage_rows, passage_keys
+                )
+                e_here, e_there = _reusable(
+                    np, base.entity_vectors, base.entity_rows, entity_list
+                )
+                f_here, f_there = _reusable(np, base.fact_vectors, base.fact_rows, fact_list)
+            skip = set(p_here.tolist())
             passage_vectors = _matrix(
                 np,
                 self.store.vectors(
                     scope,
                     "passage",
                     embed_model,
-                    expected_text_shas,
+                    [
+                        cid
+                        for row, (cid, _sha, allowed) in enumerate(readable)
+                        if allowed and row not in skip
+                    ],
                     expected_text_shas=expected_text_shas,
                 ),
                 shas,
                 dims,
             )
-            entity_shas = [text_sha(phrase) for phrase in entity_list]
+            reused_entities = set(e_here.tolist())
             entity_vectors = _matrix(
                 np,
-                self.store.vectors(scope, "entity", embed_model, entity_shas),
+                self.store.vectors(
+                    scope,
+                    "entity",
+                    embed_model,
+                    [s for row, s in enumerate(entity_shas) if row not in reused_entities],
+                ),
                 entity_shas,
                 dims,
             )
-            fact_shas = [text_sha(fact_text(*fact)) for fact in fact_list]
+            skip = set(f_here.tolist())
             fact_vectors = _matrix(
                 np,
-                self.store.vectors(scope, "fact", embed_model, fact_shas),
+                self.store.vectors(
+                    scope,
+                    "fact",
+                    embed_model,
+                    [s for row, s in enumerate(fact_shas) if row not in skip],
+                ),
                 fact_shas,
                 dims,
             )
+            if base is not None:
+                passage_vectors[p_here] = base.passage_vectors[p_there]
+                entity_vectors[e_here] = base.entity_vectors[e_there]
+                fact_vectors[f_here] = base.fact_vectors[f_there]
+            # Above-threshold neighbours: carried over among reused entities, computed (new x
+            # all, in the same blocks as a full build) only for the rest.
+            neighbours: dict[int, dict[int, float]] = defaultdict(dict)
+            if base is not None:
+                for row in reused_entities:
+                    for phrase, sim in base.synonyms.get(entity_list[row], {}).items():
+                        other = entities.get(phrase)
+                        if other is not None and other in reused_entities:
+                            neighbours[row][other] = sim
+            fresh = [row for row in range(n_entities) if row not in reused_entities]
+            for start in range(0, len(fresh), 1024):
+                block = fresh[start : start + 1024]
+                sims = entity_vectors[block] @ entity_vectors.T
+                sims[np.arange(len(block)), block] = -1.0
+                # Row-max prefilter: nonzero over the few rows with any synonym, not the block.
+                hot = np.flatnonzero(sims.max(axis=1) >= self.synonym_threshold)
+                hot_rows, cols = np.nonzero(sims[hot] >= self.synonym_threshold)
+                for r, c in zip(hot[hot_rows].tolist(), cols.tolist()):
+                    sim = float(sims[r, c])
+                    neighbours[block[r]][c] = sim
+                    if c in reused_entities:
+                        neighbours[c][block[r]] = sim
             synonym: set[tuple[int, int]] = set()
             synonym_weight: dict[tuple[int, int], float] = {}
-            for start in range(0, n_entities, 1024):
-                sims = entity_vectors[start : start + 1024] @ entity_vectors.T
-                for offset in range(sims.shape[0]):
-                    sims[offset, start + offset] = -1.0
-                rows, cols = np.nonzero(sims >= self.synonym_threshold)
-                per_row: dict[int, list[int]] = defaultdict(list)
-                for r, c in zip(rows.tolist(), cols.tolist()):
-                    per_row[r].append(c)
-                for r, cols_of_row in per_row.items():
-                    if len(cols_of_row) > self.synonym_top_k:
-                        cols_of_row = sorted(cols_of_row, key=lambda c: -sims[r, c])[
-                            : self.synonym_top_k
-                        ]
-                    for c in cols_of_row:
-                        pair = (min(start + r, c), max(start + r, c))
-                        if pair not in synonym:
-                            synonym.add(pair)
-                            synonym_weight[pair] = float(sims[r, c])
+            for r in sorted(neighbours):
+                near = neighbours[r]
+                cols_of_row = sorted(near)
+                if len(cols_of_row) > self.synonym_top_k:
+                    cols_of_row = sorted(cols_of_row, key=lambda c: -near[c])[
+                        : self.synonym_top_k
+                    ]
+                for c in cols_of_row:
+                    pair = (min(r, c), max(r, c))
+                    if pair not in synonym:
+                        synonym.add(pair)
+                        synonym_weight[pair] = near[c]
             src: list[int] = []
             dst: list[int] = []
             weight: list[float] = []
@@ -3106,10 +3247,35 @@ class PassageGraphIndex:
                     "synonym_edges": len(synonym),
                     "temporal_edges": len(temporal_pairs),
                     "causal_edges": len(causal_pairs),
+                    "reused_vectors": len(p_here) + len(e_here) + len(f_here),
+                    "fresh_entities": len(fresh),
                     "build_seconds": round(time.perf_counter() - started, 3),
                 },
+                base_id=base_id,
+                passage_rows={
+                    (cid, sha): row
+                    for row, (cid, sha, allowed) in enumerate(readable)
+                    if allowed
+                },
+                entity_rows=entities,
+                entity_vectors=entity_vectors,
+                fact_rows=facts,
+                synonyms={
+                    entity_list[r]: {entity_list[c]: sim for c, sim in near.items()}
+                    for r, near in neighbours.items()
+                },
             )
-            self._cache = (key, graph)
+            # An older generation of this scope can never be hit again; it only stays as a reuse
+            # base while it is larger than this graph (else up to 4 full graphs would sit in RAM).
+            for old_key in [
+                k
+                for k, g in self._cache.items()
+                if k[0] == scope and k[3] < key[3] and g.n_passages <= n_passages
+            ]:
+                del self._cache[old_key]
+            self._cache[key] = graph
+            while len(self._cache) > max(1, self._cache_size):
+                self._cache.popitem(last=False)
             return graph
 
     def _ppr(self, graph: _Graph, reset: Any) -> Any:

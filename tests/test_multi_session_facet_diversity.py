@@ -72,10 +72,11 @@ def test_counting_synonyms_passage_scores() -> None:
                 metadata={},
             )
         )
-        # Query uses "vehicles", passage uses "motorcycle"
+        # Query uses "vehicles", passage uses "motorcycle": no lexical link (the passage shares
+        # only function words with the query), so the relevance floor returns no padding hit.
         res = engine.retrieve("How many vehicles do I own?", tenant_id="t1", record_access=False)
-        assert len(res.hits) >= 1
-        assert res.hits[0].id == e1
+        assert res.abstained
+        assert all(hit.id == e1 for hit in res.hits)
     finally:
         engine.close()
 
