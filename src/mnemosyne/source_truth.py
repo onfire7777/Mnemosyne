@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
@@ -10,13 +13,20 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from mnemosyne.ids import evidence_cid
-from mnemosyne.models import Assertion, Evidence, parse_dt
+from mnemosyne.assertion_semantics import assertion_predicate_key
+from mnemosyne.models import Assertion, Evidence, dt_to_json, parse_dt
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.security import TrustTier
 
 SOURCE_TRUTH_FENCE = "mnemosyne-assertion"
 SOURCE_TRUTH_SOURCE_TYPE = "markdown_git"
 SOURCE_TRUTH_CAPABILITY_TAG = "human-source-truth"
+EXPORT_MANIFEST = ".mnemosyne-export.json"
+EXPORT_FORMAT = "mnemosyne-markdown-export/1"
+EXPORT_ERASURE_NOTE = (
+    "Git history keeps any memory text you commit from this export, even after `forget`; "
+    "forget cannot reach it. Delete the repository history yourself if that text must go."
+)
 _LIVE_STATUSES = {"active", "contested"}
 
 
@@ -38,6 +48,8 @@ class SourceTruthBlock:
     valid_from: datetime | None = None
     sensitivity: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Set only on blocks written by an export: the stored fact this block edits.
+    assertion_id: str | None = None
 
     def source_identity(self, git_sha: str) -> str:
         return f"git:{self.relative_path}@{git_sha}#{self.block_id}"
@@ -61,6 +73,7 @@ class SourceSyncResult:
     retired_assertion_ids: list[str] = field(default_factory=list)
     superseded_assertion_ids: list[str] = field(default_factory=list)
     would_retire: list[dict[str, Any]] = field(default_factory=list)
+    rejected: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +91,7 @@ class SourceSyncResult:
             "retired_assertion_ids": self.retired_assertion_ids,
             "superseded_assertion_ids": self.superseded_assertion_ids,
             "would_retire": self.would_retire,
+            "rejected": self.rejected,
         }
 
 
@@ -142,6 +156,11 @@ def apply_markdown_git_source(
 
     # Committed content only, so git_sha is exactly what was compiled (allow_dirty ignores uncommitted edits).
     blocks = parse_markdown_git_blocks(source_root, git_sha)
+    manifest = _committed_manifest(git_root_path, source_root, git_sha)
+    if manifest is not None and (
+        manifest.get("tenant_id"), manifest.get("user_id"), manifest.get("branch")
+    ) != (tenant_id, user_id, branch):
+        raise ValueError(f"{EXPORT_MANIFEST} was exported for another tenant, user or branch")
     result = SourceSyncResult(
         root=str(source_root),
         git_sha=git_sha,
@@ -155,6 +174,8 @@ def apply_markdown_git_source(
     changed: set[tuple[str, str]] = set()
     current_cids: set[str] = set()
     for block in blocks:
+        if block.assertion_id is not None:
+            continue  # an exported block: applied by _apply_exported_blocks below
         key = (block.relative_path, block.block_id)
         source_identity = block.source_identity(git_sha)
         row = {
@@ -246,11 +267,16 @@ def apply_markdown_git_source(
         result.evidence_cids.append(cid)
         result.assertion_ids.append(assertion_id)
         result.blocks.append({**row, "cid": cid, "assertion_id": assertion_id, "status": "applied"})
+    _apply_exported_blocks(
+        engine, blocks, result, tenant_id=tenant_id, user_id=user_id, branch=branch, root=str(source_root),
+        git_branch=git_branch, apply=apply, source_trust_tier=source_trust_tier,
+        manifest=manifest,
+    )
     seen = {(block.relative_path, block.block_id) for block in blocks}
     if not apply:
         # A kept block whose subject or predicate changed retires its old assertion too.
         slots = {(block.relative_path, block.block_id): (block.subject, block.predicate) for block in blocks}
-        result.would_retire = [
+        result.would_retire += [
             {"path": path, "id": block_id, "assertion_ids": ids}
             for (path, block_id), entry in sorted(prior.items())
             if (
@@ -264,20 +290,356 @@ def apply_markdown_git_source(
     # Upsert first, retire second: a fact also backed by other evidence (chat, or the same
     # block under a shifted auto id) keeps that support through tombstone recompute.
     candidates = {item["id"] for key, entry in prior.items() if key in changed or key not in seen for item in entry["assertions"]}
+    # An export rewrites a synced block as an assertion_id block; the fact it names keeps its sources.
+    exported_ids = {block.assertion_id for block in blocks if block.assertion_id is not None}
     live_cids = {
         cid for item in _branch_assertions(engine, tenant_id, candidates, branch)
-        if item.get("status") in _LIVE_STATUSES for cid in item.get("source_evidence_cids") or []
+        if item.get("status") in _LIVE_STATUSES and item["id"] not in exported_ids
+        for cid in item.get("source_evidence_cids") or []
     }
     for key, entry in sorted(prior.items()):
         if key in seen and key not in changed:
             continue
         for cid in sorted((entry["cids"] & live_cids) - current_cids):
             engine.forget(tenant_id, cid, branch=branch, erasure_mode=ErasureMode.TOMBSTONE_RECOMPUTE)
-    result.retired_assertion_ids = sorted(
+    result.retired_assertion_ids = sorted({*result.retired_assertion_ids, *(
         item["id"] for item in _branch_assertions(engine, tenant_id, candidates, branch)
         if item.get("status") == "retracted"  # not slot-superseded rows: only what tombstone recompute retracted
-    )
+    )})
     return result
+
+
+def _apply_exported_blocks(
+    engine: Any,
+    blocks: list[SourceTruthBlock],
+    result: SourceSyncResult,
+    *,
+    tenant_id: str,
+    user_id: str,
+    branch: str,
+    root: str,
+    git_branch: str,
+    apply: bool,
+    source_trust_tier: int,
+    manifest: dict[str, Any] | None,
+) -> None:
+    """Apply edits and deletions of blocks written by ``export_markdown_memory``.
+
+    A block names its stored fact by ``assertion_id``. Unchanged blocks write nothing (the
+    fact keeps its tier); an edit supersedes the fact (or retires it and states the new one
+    when its subject or predicate moved); a block the export wrote but the tree no longer
+    has retires its fact. Ids of another tenant, user or branch, and retracted or forgotten
+    facts, are rejected: a file never resurrects erased memory.
+    """
+    keyed = [block for block in blocks if block.assertion_id is not None]
+    if not keyed and not manifest:
+        return
+    git_sha = result.git_sha
+    exported = engine.export_tenant(tenant_id)
+    rows = {
+        row["id"]: row for row in exported.get("assertions", [])
+        if row.get("branch", "main") == branch and row.get("user_id") == user_id
+    }
+    # Live facts a previous sync stated from an edited exported block, by that block's assertion_id,
+    # so a tree that was not re-exported since keeps editing (or retiring) the current value.
+    edited_from: dict[str, str] = {}
+    for ev in exported.get("evidence", []):
+        meta = (ev.get("metadata") or {}).get("source_truth")
+        if (
+            ev.get("source_type") == SOURCE_TRUTH_SOURCE_TYPE and not ev.get("erased")
+            and ev.get("branch", "main") == branch and ev.get("user_id") == user_id
+            and isinstance(meta, dict) and meta.get("root") == root and meta.get("assertion_id")
+        ):
+            edited_from[ev["cid"]] = str(meta["assertion_id"])
+    lineage: dict[str, list[dict[str, Any]]] = {}
+    for row in rows.values():
+        if row.get("status") in _LIVE_STATUSES:
+            for exported_id in {edited_from[c] for c in row.get("source_evidence_cids") or [] if c in edited_from}:
+                lineage.setdefault(exported_id, []).append(row)
+
+    def current(record: dict[str, Any]) -> list[dict[str, Any]]:
+        live = [record] if record.get("status") in _LIVE_STATUSES else []
+        return live + [row for row in lineage.get(record["id"], []) if row["id"] != record["id"]]
+
+    def reject(block: SourceTruthBlock, row: dict[str, Any], reason: str) -> None:
+        result.rejected.append({"path": block.relative_path, "assertion_id": block.assertion_id, "reason": reason})
+        result.blocks.append({**row, "status": "rejected", "reason": reason})
+
+    for block in keyed:
+        row = {
+            "assertion_id": block.assertion_id,
+            "path": block.relative_path,
+            "start_line": block.start_line,
+            "end_line": block.end_line,
+            "source_identity": f"git:{block.relative_path}@{git_sha}#{block.assertion_id}",
+            "subject": block.subject,
+            "predicate": block.predicate,
+            "object": block.object_value,
+        }
+        record = rows.get(str(block.assertion_id))
+        if record is None:
+            reject(block, row, "unknown assertion_id for this tenant, user and branch")
+            continue
+        if (record.get("calibration") or {}).get("dependency_erased") or record.get("predicate") == "erased":
+            reject(block, row, "this fact was forgotten; its export block cannot restore it")
+            continue
+        targets = current(record)
+        ev = _exported_block_evidence(
+            block, targets[0] if len(targets) == 1 else record, tenant_id=tenant_id, user_id=user_id,
+            git_sha=git_sha, git_branch=git_branch, root=root, source_trust_tier=source_trust_tier,
+        )
+        cid = evidence_cid(
+            ev.content, tenant_id=ev.tenant_id, user_id=ev.user_id, source_type=ev.source_type,
+            content_pointer=ev.content_pointer, modality=ev.modality, sensitivity=int(ev.sensitivity),
+            document_segment_id=ev.document_segment_id,
+        )
+        if not targets:
+            if (record.get("status") == "superseded" and _block_matches(block, record)) or cid in edited_from:
+                # Untouched (or already applied) block whose fact changed since: never re-assert it.
+                result.unchanged += 1
+                result.blocks.append({**row, "status": "unchanged"})
+            elif record.get("status") == "superseded":
+                reject(block, row, "this fact changed after the export; export again before editing it")
+            else:
+                reject(block, row, "this fact was retired; add it as a new block without assertion_id to restate it")
+            continue
+        if len(targets) > 1:
+            reject(block, row, "this block maps to several current facts; export again before editing it")
+            continue
+        target = targets[0]
+        if _block_matches(block, target) or cid in (target.get("source_evidence_cids") or []):
+            result.unchanged += 1
+            result.blocks.append({**row, "status": "unchanged"})
+            continue
+        if source_trust_tier > int(target.get("trust_tier", 0)):
+            reject(block, row, "a less trusted source cannot edit this fact")
+            continue
+        same_slot = (
+            block.subject == target["subject"]
+            and assertion_predicate_key(block.predicate)[0] == assertion_predicate_key(target["predicate"])[0]
+            and block.object_value != target["object"]
+        )
+        if not apply:
+            result.blocks.append({**row, "status": "would_supersede" if same_slot else "would_replace",
+                                  "target_assertion_id": target["id"]})
+            continue
+        cid = engine.append_evidence(ev, branch=branch)
+        assertion = Assertion(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            subject=block.subject,
+            predicate=block.predicate,
+            object=block.object_value,
+            confidence=block.confidence,
+            scope=dict(target.get("scope") or {}),
+            source_evidence_cids=[cid],
+            status="active",
+            trust_tier=source_trust_tier,
+            sensitivity=ev.sensitivity,
+            access_policy=dict(ev.access_policy),
+        )
+        exported_from = parse_dt(record.get("valid_from"))
+        if block.valid_from is not None and block.valid_from != exported_from:
+            assertion.valid_from = block.valid_from
+        previous_at = parse_dt(target.get("valid_from"))
+        if same_slot:
+            # The same transition MCP supersede uses: the old value closes, history stays.
+            assertion.calibration = {"replaces_assertion_id": target["id"]}
+            if previous_at is not None and assertion.valid_from <= previous_at:
+                assertion.valid_from = previous_at + timedelta(microseconds=1)
+            result.superseded_assertion_ids.append(target["id"])
+        else:
+            # Another slot, or only confidence/valid_from moved: retire first, so the new
+            # statement is not folded back into the old row.
+            _retire_assertion(engine, target, branch=branch, reason="edited in source export", git_sha=git_sha)
+            result.retired_assertion_ids.append(target["id"])
+        assertion_id = engine.upsert_assertion(assertion, branch=branch)
+        result.applied += 1
+        result.evidence_cids.append(cid)
+        result.assertion_ids.append(assertion_id)
+        result.blocks.append({**row, "cid": cid, "assertion_id": assertion_id, "status": "applied",
+                              "target_assertion_id": target["id"]})
+    present = {block.assertion_id for block in keyed}
+    for exported_id in sorted(set((manifest or {}).get("assertion_ids") or []) - present):
+        record = rows.get(str(exported_id))
+        if record is None:
+            continue
+        retiring = [item for item in current(record) if source_trust_tier <= int(item.get("trust_tier", 0))]
+        if not retiring:
+            continue
+        if not apply:
+            result.would_retire.append({"path": EXPORT_MANIFEST, "id": exported_id,
+                                        "assertion_ids": [item["id"] for item in retiring]})
+            continue
+        for item in retiring:
+            _retire_assertion(engine, item, branch=branch, reason="block removed from source export", git_sha=git_sha)
+            result.retired_assertion_ids.append(item["id"])
+
+
+def _block_matches(block: SourceTruthBlock, row: dict[str, Any]) -> bool:
+    return (
+        (block.subject, block.predicate, block.object_value)
+        == tuple(str(row[key]).strip() for key in ("subject", "predicate", "object"))
+        and abs(block.confidence - float(row.get("confidence", 0.0))) < 1e-9
+        and (block.valid_from is None or block.valid_from == parse_dt(row.get("valid_from")))
+    )
+
+
+def _exported_block_evidence(
+    block: SourceTruthBlock, target: dict[str, Any], *, tenant_id: str, user_id: str, git_sha: str,
+    git_branch: str, root: str, source_trust_tier: int,
+) -> Evidence:
+    return Evidence(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        actor="user",
+        source_type=SOURCE_TRUTH_SOURCE_TYPE,
+        source_identity=f"git:{block.relative_path}@{git_sha}#{block.assertion_id}",
+        # Path- and line-free: moving the block within the export must not mint a new cid.
+        content=f"assertion_id = {block.assertion_id!r}\n\n```{SOURCE_TRUTH_FENCE}\n{block.body}\n```",
+        metadata={
+            **block.metadata,
+            "source_truth": {
+                "assertion_id": block.assertion_id,
+                "path": block.relative_path,
+                "start_line": block.start_line,
+                "end_line": block.end_line,
+                "git_sha": git_sha,
+                "git_branch": git_branch,
+                "root": root,
+            },
+        },
+        trust_tier=source_trust_tier,
+        capability_tags=[SOURCE_TRUTH_CAPABILITY_TAG],
+        # An edit never lowers how sensitive the fact was, or widens who may read it.
+        sensitivity=max(block.sensitivity, int(target.get("sensitivity") or 0)),
+        access_policy=dict(target.get("access_policy") or {"tenant": tenant_id}),
+    )
+
+
+def _retire_assertion(engine: Any, row: dict[str, Any], *, branch: str, reason: str, git_sha: str) -> None:
+    """Retract a fact by status change (audited, text kept as history), never by erasing its sources."""
+    item = Assertion.from_dict(row)
+    item.status = "retracted"
+    item.calibration = {**item.calibration, "source_truth_retired": {"reason": reason, "git_sha": git_sha}}
+    engine.upsert_assertion(item, branch=branch)
+    engine.record_audit_event(
+        item.tenant_id, "source_sync", "retire_assertion", item.id,
+        {"branch": branch, "reason": reason, "git_sha": git_sha, "status": "retracted"},
+        source=SOURCE_TRUTH_SOURCE_TYPE, trust_tier=item.trust_tier,
+    )
+
+
+def _committed_manifest(git_root: Path, source_root: Path, git_sha: str) -> dict[str, Any] | None:
+    pathspec = _git_pathspec(git_root, source_root)
+    name = EXPORT_MANIFEST if pathspec == "." else f"{pathspec}/{EXPORT_MANIFEST}"
+    shown = subprocess.run(["git", "-C", str(git_root), "show", f"{git_sha}:{name}"], capture_output=True)
+    if shown.returncode != 0:
+        return None
+    try:
+        manifest = json.loads(shown.stdout.decode("utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{EXPORT_MANIFEST}: not valid JSON: {exc}") from exc
+    if not isinstance(manifest, dict) or manifest.get("format") != EXPORT_FORMAT:
+        raise ValueError(f"{EXPORT_MANIFEST}: not a {EXPORT_FORMAT} manifest")
+    return manifest
+
+
+def export_markdown_memory(
+    rows: list[dict[str, Any]], *, root: str | Path, tenant_id: str, user_id: str, branch: str = "main"
+) -> dict[str, Any]:
+    """Write current facts as editable Markdown, one file per subject, plus a manifest of what was written.
+
+    ``rows`` are the caller's already-authorized assertion rows. The output is deterministic, so
+    exporting an unchanged store again reproduces the committed tree byte for byte.
+    """
+    target = Path(root).expanduser().resolve()
+    manifest_path = target / EXPORT_MANIFEST
+    previous: dict[str, Any] = {}
+    if target.exists():
+        if not target.is_dir():
+            raise ValueError(f"export root is not a directory: {target}")
+        if manifest_path.is_file():
+            previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (previous.get("format"), previous.get("tenant_id"), previous.get("user_id"), previous.get("branch")) != (
+                EXPORT_FORMAT, tenant_id, user_id, branch
+            ):
+                raise ValueError(f"{target} holds an export for another tenant, user or branch")
+        elif any(entry.name != ".git" for entry in target.iterdir()):
+            raise ValueError(f"{target} is not empty and holds no {EXPORT_MANIFEST}; choose an empty directory")
+        try:
+            dirty = _git_output(target, "status", "--porcelain", "--untracked-files=all", "--", ".")
+        except ValueError:
+            dirty = ""  # not a git work tree: nothing uncommitted to lose
+        if dirty:
+            raise ValueError(f"{target} has uncommitted changes; commit or sync them before exporting again")
+    else:
+        target.mkdir(parents=True, mode=0o700)
+    by_subject: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_subject.setdefault(str(row["subject"]), []).append(row)
+    files: dict[str, str] = {}
+    for subject in sorted(by_subject):
+        stem = re.sub(r"[^a-z0-9]+", "-", subject.casefold()).strip("-")[:60] or "subject"
+        name, n = f"{stem}.md", 1
+        while name in files:
+            n += 1
+            name = f"{stem}-{n}.md"
+        files[name] = _render_subject(subject, by_subject[subject])
+    stale = sorted(set(previous.get("files") or {}) - set(files))
+    for name in stale:
+        if Path(name).name == name and name.endswith(".md"):
+            (target / name).unlink(missing_ok=True)
+    for name, text in files.items():
+        path = target / name
+        if path.exists() and name not in (previous.get("files") or {}):
+            raise ValueError(f"{path} was not written by an export; move it before exporting")
+        path.write_text(text, encoding="utf-8", newline="\n")
+    manifest = {
+        "format": EXPORT_FORMAT,
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "branch": branch,
+        "assertion_ids": sorted(str(row["id"]) for row in rows),
+        "files": {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in files.items()},
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    return {
+        "root": str(target),
+        "files": sorted(files),
+        "removed": stale,
+        "assertions": len(rows),
+        "manifest": str(manifest_path),
+        "next": "Review and edit the files, commit them, then run source sync with apply.",
+        "erasure_note": EXPORT_ERASURE_NOTE,
+    }
+
+
+def _render_subject(subject: str, rows: list[dict[str, Any]]) -> str:
+    def text(value: Any) -> str:
+        return json.dumps(str(value), ensure_ascii=False)  # a JSON string is a valid TOML basic string
+
+    parts = [
+        "<!-- Mnemosyne memory export. Edit a block's subject, predicate, object, confidence or valid_from,",
+        "commit, and sync: the old value is superseded. Delete a block to retire its fact. Add a new fact as a",
+        f"block without assertion_id. trust_tier is shown, not editable. {EXPORT_ERASURE_NOTE} -->",
+        "",
+        f"# {' '.join(subject.split())}",
+    ]
+    for row in sorted(rows, key=lambda item: (str(item["predicate"]), str(item["object"]), str(item["id"]))):
+        parts += [
+            "",
+            f"```{SOURCE_TRUTH_FENCE}",
+            f"assertion_id = {text(row['id'])}",
+            f"subject = {text(row['subject'])}",
+            f"predicate = {text(row['predicate'])}",
+            f"object = {text(row['object'])}",
+            f"confidence = {float(row.get('confidence', 0.95))!r}",
+            f"valid_from = {text(dt_to_json(parse_dt(row.get('valid_from'))))}",
+            f"trust_tier = {int(row.get('trust_tier', 0))}",
+            "```",
+        ]
+    return "\n".join(parts) + "\n"
 
 
 def _branch_assertions(engine: Any, tenant_id: str, ids: set[str], branch: str) -> list[dict[str, Any]]:
@@ -303,6 +665,7 @@ def _prior_source_blocks(
             or not isinstance(meta, dict)
             # Legacy rows without a root can't be told apart from another root's, so they are never retired.
             or meta.get("root") != root
+            or meta.get("assertion_id")  # edits of exported blocks are keyed by assertion id, not path
         ):
             continue
         cids_by_key.setdefault((str(meta.get("path")), str(meta.get("block_id"))), set()).add(row["cid"])
@@ -364,6 +727,9 @@ def _parse_block(root: Path, relative_path: str, start_line: int, end_line: int,
         raise ValueError("scope must be a TOML table")
     if not isinstance(metadata, dict):
         raise ValueError("metadata must be a TOML table")
+    assertion_id = data.get("assertion_id")
+    if assertion_id is not None and not (isinstance(assertion_id, str) and assertion_id.strip()):
+        raise ValueError("assertion_id must be a non-empty string")
     return SourceTruthBlock(
         block_id=block_id,
         path=root / relative_path,
@@ -379,6 +745,7 @@ def _parse_block(root: Path, relative_path: str, start_line: int, end_line: int,
         valid_from=parse_dt(data.get("valid_from")),
         sensitivity=int(data.get("sensitivity", 0)),
         metadata=dict(metadata),
+        assertion_id=assertion_id.strip() if assertion_id is not None else None,
     )
 
 

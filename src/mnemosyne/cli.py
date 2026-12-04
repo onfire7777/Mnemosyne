@@ -2539,6 +2539,11 @@ def cmd_source_sync(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_source_export(args: argparse.Namespace) -> None:
+    tools = load_tools(args)
+    emit(tools.source_export(args.tenant, root=args.root, branch=args.branch, **_read_context_kwargs(args)))
+
+
 def cmd_relation(args: argparse.Namespace) -> None:
     tools = load_tools(args)
     emit(
@@ -21674,6 +21679,15 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     source_sync.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])
     source_sync.add_argument("--source-trust-tier", type=int, default=0)
     source_sync.set_defaults(func=cmd_source_sync)
+
+    source_export = sub.add_parser(
+        "source-export", help="Write current facts as editable Markdown that source-sync applies back"
+    )
+    source_export.add_argument("--tenant", required=True)
+    source_export.add_argument("--root", required=True)
+    source_export.add_argument("--branch", default="main")
+    _add_read_context_args(source_export)
+    source_export.set_defaults(func=cmd_source_export)
 
     relation = sub.add_parser("relation")
     relation.add_argument("--tenant", required=True)
