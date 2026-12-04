@@ -1366,7 +1366,7 @@ def test_multiturn_consolidation_mental_model_and_pg_contradictions(tmp_path, mo
                     if token in text:
                         spans.append({"cid": row["cid"], "quote": token})
             if spans:
-                return {"claims": [{"spans": spans}], "unresolved": False}
+                return {"claims": [{"spans": spans[:3]}], "unresolved": False}
             return {"claims": [], "unresolved": True}
 
     for backend, n_turns in (("local", 2), ("sqlite", 4)):
