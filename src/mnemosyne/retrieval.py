@@ -4035,6 +4035,8 @@ _BOUNDARY_PAST_HEAD = (
     + _AGO_COUNT_PATTERN
     + r" (?:hours?|days?|weeks?|months?|years?) ago|(?:last|this past) (?:"
     + _WEEKDAYS_PATTERN
+    + r")|(?:last|this past) (?:weekend|"
+    + _MONTH_ANY_PATTERN
     + r")|\d{4}-\d{2}-\d{2}"
 )
 _BOUNDARY_RE = re.compile(
@@ -4043,7 +4045,11 @@ _BOUNDARY_RE = re.compile(
     + _BOUNDARY_PAST_HEAD
     + r")|today|tonight|this (?:morning|afternoon|evening|week|month|year)|(?:"
     + _WEEKDAYS_PATTERN
-    + r"))(?![\w'-])"
+    + r")|(?:(?:"
+    + _MONTH_ANY_PATTERN
+    + r") \d{1,2}(?:st|nd|rd|th)?|\d{1,2}(?:st|nd|rd|th)? (?:of )?(?:"
+    + _MONTH_ANY_PATTERN
+    + r"))(?: \d{4})?)(?![\w'-])"
 )
 _MONTH_DAY_RE = re.compile(
     r"(?<![\w'-])(?:(on|in|during) )?(?:(" + _MONTH_ANY_PATTERN + r") (\d{1,2})(st|nd|rd|th)?"
@@ -4062,6 +4068,8 @@ def _month_day_match(text: str) -> re.Match[str] | None:
     for found in _MONTH_DAY_RE.finditer(text):
         if found.group(1) in {"in", "during"}:
             continue
+        if found.group(7) == "may" and not (found.group(1) or found.group(8) or " of " in found.group(0)):
+            continue  # "the 2nd may be cheaper" is the modal verb
         if found.group(1) or found.group(4) or found.group(6) or found.group(8):
             return found
     return None

@@ -37,6 +37,10 @@ def _d(day: int, month: int = 12) -> datetime:
         ("What did I say within the last week?", _d(26, 11), NOW),
         ("What did I say within the last month?", _d(3, 11), NOW),
         ("What did I say in the last 24 hours?", NOW - timedelta(hours=24), NOW),
+        ("What did I say since March 5th?", _d(5, 3), NOW),
+        ("What did I say since last weekend?", _d(28, 11), NOW),
+        ("What did I say until last weekend?", EPOCH, _d(30, 11)),
+        ("What did I say before last December?", EPOCH, datetime(2025, 12, 1, tzinfo=UTC)),
     ],
 )
 def test_boundary_and_rolling_windows(query: str, start: datetime, end: datetime) -> None:
@@ -51,6 +55,7 @@ def test_boundary_and_rolling_windows(query: str, start: datetime, end: datetime
     [
         "What did I say I'd send by Friday?",
         "What did I say I'd send before Friday?",
+        "What did I say I'd send before March 5th?",
         "What did I eat in the last 3 days of the trip?",
     ],
 )
@@ -123,6 +128,7 @@ def test_month_year_weekend_and_month_day_windows(
         "How many months ago did I buy the lamp?",
         "What did I say about my weekend plans?",
         "Did the group march 5 miles?",
+        "What did I say the 2nd may be cheaper?",
         "What did I say about the trip this weekend?",
         "Did I renew my passport in March 14th, 2026?",
         "What did I say 999999 years ago?",
