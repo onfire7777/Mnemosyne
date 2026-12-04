@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from uuid import NAMESPACE_URL, uuid5
@@ -124,6 +125,13 @@ _HOST_ENVELOPE = re.compile(r"\s*(?:(?><([A-Za-z][\w.-]*)(?:\s[^<>]*)?>.*?</\1>)
 def is_host_envelope(text: str) -> bool:
     """True when the whole message is markup elements with no prose outside them (host-generated)."""
     return bool(text and text.strip() and _HOST_ENVELOPE.fullmatch(text))
+
+
+def turn_prefix_hash(text: str) -> str | None:
+    """Template key of a long turn: SHA-256 of its whitespace-collapsed, casefolded first 80 characters."""
+    if len(text) < 200:
+        return None
+    return hashlib.sha256(" ".join(text.split()).casefold()[:80].encode()).hexdigest()
 
 
 def memory_source_clauses(source_or_text) -> list[str]:

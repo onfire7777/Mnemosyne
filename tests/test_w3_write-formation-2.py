@@ -116,3 +116,21 @@ def test_natural_preference_phrasings_reach_the_profile(text, scope):
     assert [entry["statement"] for entry in entries] == ([text] if scope else [])
     if scope:
         assert ("session_id" in entries[0]["scope"]) == (scope == "session")
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_third_session_copy_of_a_long_template_is_host_generated(kind, tmp_path):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    store = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path / "memory")
+    tools = MemoryTools(engine=store)
+    template = "Suggest the next message the user is likely to send in this conversation. " * 4
+    for index in range(3):
+        tools.observe_turn("t", "alice", f"s{index}", f"{template}\nI work at Corp{index}.", "OK.")
+    turns = sorted((ev for ev in store.export_tenant("t")["evidence"] if ev["actor"] == "user"),
+                   key=lambda ev: ev["session_id"])
+    assert [ev["metadata"].get("memory_role") for ev in turns] == [None, None, "host_generated"]
+    assert turns[2]["metadata"]["reality_class"] == "externally_suggested"
+    assert {row["object"] for row in store.export_tenant("t")["assertions"] if row["predicate"] == "work_at"} \
+        == {"Corp0", "Corp1"}
+    store.close()
