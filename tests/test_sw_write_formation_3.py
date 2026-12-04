@@ -131,6 +131,7 @@ def test_base_verb_of_gerunds():
     (["I work at Initech.", "I'm working at Acme as an intern now."], {("work_at", "Acme"), ("occupation", "intern")}),
     (["I work at Acme as a data engineer.", "I work at Acme as a product manager."],
      {("work_at", "Acme"), ("occupation", "product manager")}),
+    (["I started working at Acme as an intern."], {("work_at", "Acme"), ("occupation", "intern")}),
     (["I work for Acme as needed."], {("work_for", "Acme as needed")}),  # no article: not a role
 ])
 def test_role_tail_is_the_occupation_not_part_of_the_employer(engine, statements, expected):

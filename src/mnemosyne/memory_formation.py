@@ -128,12 +128,12 @@ def _state_change_texts(text: str, prior_slot) -> list[tuple[str, str | None]]:
     if match := _PROGRESSIVE_STATE.match(text):
         negation = {"not ": "do not ", "no longer ": "no longer "}.get(match[1] or "", "")
         text = f"I {negation}{_base_verb(match[2])}{text[match.end():]}"
+    elif match := _ASPECTUAL.match(text):
+        text = f"I {'no longer ' if match['stop'] else ''}{_base_verb(match['gerund'])}{text[match.end():]}"
     if match := _ROLE_TAIL.match(text):
         # The role is the user's occupation, not part of the employer's name.
         role = [(f"My occupation is {match['role']}.", None)]
         return [(f"{match['head']}.", None), *role] if match["head"] else role
-    if match := _ASPECTUAL.match(text):
-        return [(f"I {'no longer ' if match['stop'] else ''}{_base_verb(match['gerund'])}{text[match.end():]}", None)]
     if match := _LEFT_JOB.match(text):
         return [("I no longer work at " + text[match.end():], None)]
     if (match := _TRANSITION.match(text)) is None:
