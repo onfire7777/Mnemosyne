@@ -269,3 +269,28 @@ def test_budget_trim_keeps_the_rare_answer_sentence_over_a_generic_dense_region(
     text = "\n\n".join([*generic[:60], answer, *generic[60:]])
     trimmed = _trim_hit_window(hit("s", text), "Which hotel did I book for the Zanzibar trip?", max_tokens=600)
     assert answer in trimmed.text
+
+
+def test_http_reranker_caps_the_sent_query_to_head_and_tail(monkeypatch):
+    from mnemosyne import retrieval
+    from mnemosyne.retrieval import HttpReranker
+
+    sent = []
+
+    def fake_post(url, payload, api_key, timeout, **kwargs):
+        sent.append(payload)
+        return {"results": [{"index": 0, "relevance_score": 1.0}]}
+
+    monkeypatch.setattr(retrieval, "_post_json", fake_post)
+    hits = [hit("a", "alpha beta gamma")]
+    short = "where did I park the car"
+    long = "opening " + " ".join(f"word{n}" for n in range(400)) + " finalask"
+    for reranker in (HttpReranker(url="http://127.0.0.1:1/r", query_prefix=""),
+                     HttpReranker(url="http://127.0.0.1:1/r", query_prefix="", max_query_chars=640)):
+        reranker.rerank(short, hits, k=1)
+        reranker.rerank(long, hits, k=1)
+    assert [payload["query"] for payload in sent[::2]] == [short, short]
+    assert sent[1]["query"] == long[:2000]
+    capped = sent[3]["query"]
+    assert len(capped) <= 640 and capped.startswith("opening ") and capped.endswith(" finalask")
+    assert sent[1]["documents"] == sent[3]["documents"]

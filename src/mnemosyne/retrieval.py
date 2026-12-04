@@ -48727,6 +48727,20 @@ _RERANK_MAX_WINDOWS_PER_HIT = 2
 _RERANK_MAX_QUERY_CHARS = 2000
 
 
+def _rerank_payload_query(query: str, limit: int) -> str:
+    """The query sent to the model: unchanged up to ``limit`` chars, else its head and
+    tail cut at whitespace (agent prompts often put the ask last)."""
+    if len(query) <= limit:
+        return query
+    half = max(1, (limit - 5) // 2)
+    head, tail = query[:half], query[-half:]
+    if not query[half].isspace():
+        head = head.rsplit(None, 1)[0] if " " in head.strip() else head
+    if not query[-half - 1].isspace():
+        tail = tail.split(None, 1)[-1] if " " in tail.strip() else tail
+    return f"{head.strip()} ... {tail.strip()}"
+
+
 def _rerank_windows(
     query: str,
     text: str,
@@ -48857,6 +48871,7 @@ class HttpReranker:
     loopback_only: bool = False
     max_window_chars: int = _RERANK_MAX_WINDOW_CHARS
     max_windows_per_hit: int = _RERANK_MAX_WINDOWS_PER_HIT
+    max_query_chars: int = _RERANK_MAX_QUERY_CHARS
 
     def rerank(self, query: str, hits: Sequence[Hit], k: int) -> list[Hit]:
         if k <= 0 or not hits:
@@ -48882,7 +48897,11 @@ class HttpReranker:
                 window_parents.append(parent_idx)
         has_split = len(window_docs) > len(hits)
         payload: dict[str, object] = {
-            "query": _with_query_prefix(effective_query, self.query_prefix),
+            "query": _with_query_prefix(
+                _rerank_payload_query(query, max(1, int(self.max_query_chars)))
+                if self.max_query_chars < _RERANK_MAX_QUERY_CHARS else effective_query,
+                self.query_prefix,
+            ),
             "documents": window_docs,
             "top_n": len(window_docs) if has_split else k,
         }

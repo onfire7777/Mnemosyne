@@ -659,7 +659,7 @@ def configure_retrieval(facade):
     reranker_url = os.environ.get('MNEMOSYNE_LOCAL_RERANKER_URL', 'http://127.0.0.1:8766/rerank')
     reranker = HttpReranker(reranker_url,
         model=configured_reranker_model(), query_prefix='', timeout_seconds=2.5,
-        score_kind='logit')
+        score_kind='logit', max_query_chars=640)
     facade.engine.adapters = replace(facade.engine.adapters, embedding=embedding, reranker=reranker,
                                     embed_missing_on_read=False)
     from mnemosyne.retrieval import CommandMediaEmbeddingProvider
