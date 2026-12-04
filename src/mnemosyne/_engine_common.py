@@ -63,6 +63,7 @@ from mnemosyne.security import (
     assemble_system_prompt as assemble_guarded_system_prompt,
     is_write_tainted,
     more_trusted,
+    revision_rank,
     sanitize_retrieved_text,
     trust_weight,
 )
@@ -592,15 +593,15 @@ def upsert_assertion_transition(
     if conflicts:
         current = min(
             conflicts,
-            key=lambda item: (item.trust_tier, -item.valid_from.timestamp()),
+            key=lambda item: (revision_rank(item.trust_tier), -item.valid_from.timestamp()),
         )
         inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(tzinfo=UTC)
         cur_vf = _to_utc_opt(current.valid_from) or datetime.min.replace(tzinfo=UTC)
-        if incoming.trust_tier < current.trust_tier:
+        if revision_rank(incoming.trust_tier) < revision_rank(current.trust_tier):
             incoming.version = current.version + 1
             incoming.justification_id = new_id()
             op = "upsert_assertion.trust_supersede"
-        elif incoming.trust_tier > current.trust_tier:
+        elif revision_rank(incoming.trust_tier) > revision_rank(current.trust_tier):
             incoming.status = "superseded"
             incoming.superseded_by = current.id
             op = "upsert_assertion.trust_rejected"

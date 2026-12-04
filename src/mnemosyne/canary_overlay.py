@@ -48,6 +48,7 @@ from typing import Any
 from mnemosyne.access_policy import evidence_expiry_deadline
 from mnemosyne.branch_index import assertion_group_key
 from mnemosyne.cid_lists import evidence_epoch
+from mnemosyne.security import revision_rank
 
 THIN_CANARIES_ENV = "MNEMOSYNE_THIN_CANARIES"
 _ACTIVE = ("active", "contested")
@@ -415,10 +416,10 @@ class CanaryOverlayMixin:
             conflicts = [other for other in peers if other.object != item.object]
             if not conflicts:
                 continue
-            current = min(conflicts, key=lambda other: (other.trust_tier, -other.valid_from.timestamp()))
-            if item.trust_tier < current.trust_tier:
+            current = min(conflicts, key=lambda other: (revision_rank(other.trust_tier), -other.valid_from.timestamp()))
+            if revision_rank(item.trust_tier) < revision_rank(current.trust_tier):
                 return True
-            if item.trust_tier > current.trust_tier:
+            if revision_rank(item.trust_tier) > revision_rank(current.trust_tier):
                 continue
             if item.valid_from >= current.valid_from:
                 return True

@@ -14,6 +14,7 @@ from mnemosyne.assertion_semantics import (
 )
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, BeliefRevisionReport, Contradiction, Justification, parse_dt, utc_now
+from mnemosyne.security import revision_rank
 from mnemosyne.standing import STANDING_FN_VERSION
 
 # AGM theory-change operation for each belief-core classification.
@@ -94,9 +95,10 @@ class BeliefRevisionCore:
         # number; tier 0 = direct user) supersedes a less-trusted conflicting
         # peer regardless of valid time — the belief-core analogue of the
         # engine's trust supersession, so a tier-0 user correction wins the same
-        # turn instead of being recorded as merely contested.
-        most_trusted_peer = min(peers, key=lambda item: item.trust_tier)
-        if assertion.trust_tier < most_trusted_peer.trust_tier:
+        # turn instead of being recorded as merely contested. Tiers 0 and 1 share
+        # one band (the user's own words), so recency decides between them.
+        most_trusted_peer = min(peers, key=lambda item: revision_rank(item.trust_tier))
+        if revision_rank(assertion.trust_tier) < revision_rank(most_trusted_peer.trust_tier):
             return "SUPERSEDE"
         newest = max(peers, key=lambda item: item.valid_from)
         if assertion.valid_from > newest.valid_from:

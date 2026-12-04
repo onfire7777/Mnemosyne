@@ -40,6 +40,13 @@ def more_trusted(left: int, right: int) -> int:
     return min(left, right)
 
 
+def revision_rank(tier: int) -> int:
+    """Trust band used when one belief revises another."""
+
+    # Tiers 0 and 1 are both the user's own words, so recency decides between them.
+    return max(int(tier), int(TrustTier.VERIFIED))
+
+
 def less_trusted(left: int, right: int) -> int:
     """Return the less trusted tier on the blueprint's lower-is-better scale."""
 

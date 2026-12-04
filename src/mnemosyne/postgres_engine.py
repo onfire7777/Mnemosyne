@@ -175,6 +175,7 @@ from mnemosyne.retrieval import (
 from mnemosyne.security import (
     TrustTier,
     is_write_tainted,
+    revision_rank,
     trust_weight,
 )
 from mnemosyne.standing import (
@@ -4940,17 +4941,20 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ]
                 successor_id = str(same[0]["id"]) if same else incoming.id
                 if conflicts:
-                    current = conflicts[0]
+                    current = min(conflicts, key=lambda row: (
+                        revision_rank(int(row["trust_tier"])),
+                        -(parse_dt(row["valid_from"]) or utc_now()).timestamp(),
+                    ))
                     current_valid_from = parse_dt(current["valid_from"]) or utc_now()
-                    current_trust_tier = int(current["trust_tier"])
+                    current_trust_tier = revision_rank(int(current["trust_tier"]))
                     inc_vf = _to_utc_opt(incoming.valid_from) or datetime.min.replace(
                         tzinfo=UTC
                     )
                     cur_vf = _to_utc_opt(current_valid_from) or datetime.min.replace(
                         tzinfo=UTC
                     )
-                    if incoming.trust_tier < current_trust_tier or (
-                        incoming.trust_tier == current_trust_tier and inc_vf > cur_vf
+                    if revision_rank(incoming.trust_tier) < current_trust_tier or (
+                        revision_rank(incoming.trust_tier) == current_trust_tier and inc_vf > cur_vf
                     ):
                         incoming.version = int(current["version"]) + 1
                         incoming.status = "active"
@@ -4976,7 +4980,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                 source_evidence_cids=_bytes_list_to_cids(loser["source_evidence_cids"]) if db_user_id is not None else None,
                                 cur=cur,
                             )
-                    elif incoming.trust_tier > current_trust_tier:
+                    elif revision_rank(incoming.trust_tier) > current_trust_tier:
                         incoming.status = "superseded"
                         incoming.superseded_by = str(current["id"])
                     elif inc_vf == cur_vf:
