@@ -5249,8 +5249,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             ev_cids: set[str] = cached["ev_cids"]
                             affects_graph = False
                             touched_ev: list[tuple[str, str]] = []
+                            touched_rel: list[str] = []
                             for col, r_branch, item_id in changes:
-                                if col == "*" or col == "relations":
+                                if col == "relations" and branch is not None and r_branch == branch and item_id != "*":
+                                    touched_rel.append(item_id)
+                                elif col == "*" or col == "relations":
                                     if col == "*" or branch is None or r_branch in {branch, "*"}:
                                         affects_graph = True
                                         break
@@ -5282,6 +5285,33 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                                     if not self._evidence_graph_custody_equal(old_ev, new_ev):
                                         affects_graph = True
                                         break
+                            if not affects_graph and touched_rel:
+                                # Copy-on-write: graph_ppr traverses the cached oracle outside self._lock.
+                                old = cached["oracle"]
+                                new = LocalMemoryEngine(policy=self.policy, adapters=self.adapters)
+                                new.relations = dict(old.relations)
+                                for ev_key, ev_item in old.evidence.items():
+                                    new.evidence[ev_key] = ev_item
+                                pending: set[tuple[str, str]] = set()
+                                for rel_id in dict.fromkeys(touched_rel):
+                                    row = conn.execute(
+                                        "SELECT * FROM relations WHERE tenant_id = ? AND branch = ? AND id = ?",
+                                        (target, branch, rel_id),
+                                    ).fetchone()
+                                    if row is None:
+                                        new.relations.pop(rel_id, None)
+                                        continue
+                                    rel = _relation_from_row(row)
+                                    if isinstance(rel.source_evidence_cids, list):
+                                        rel.source_evidence_cids = intern_cids(rel.source_evidence_cids)
+                                    new.relations[rel.id] = rel
+                                    pending.update((branch, cid) for cid in rel.source_evidence_cids
+                                                   if cid not in ev_cids)
+                                ev_cids = set(ev_cids)
+                                self._hydrate_graph_custody(
+                                    conn, target, new, pending, {(branch, cid) for cid in ev_cids}, ev_cids
+                                )
+                                cached = self._graph_oracle_memo[gkey] = {**cached, "oracle": new, "ev_cids": ev_cids}
                             if not affects_graph:
                                 cached["source_rev"] = current_rev
                                 cached["fp"] = fp
@@ -5324,38 +5354,15 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if ev.cid:
                     ev_cids_loaded.add(ev.cid)
         else:
-            # Native graph traversal reads only relation sources and their
-            # transitive custody. Do not hydrate unrelated (potentially large)
-            # tool transcripts. Retain branch identity, erased/retired rows,
-            # and malformed lineage for the existing fail-closed read gates.
-            from mnemosyne.retrieval import derived_source_cids
-
-            pending = {(rel.branch, cid) for rel in oracle.relations.values()
-                       for cid in rel.source_evidence_cids}
-            seen: set[tuple[str, str]] = set()
-            while pending:
-                source_branch = next(iter(pending))[0]
-                batch = [cid for candidate_branch, cid in pending
-                         if candidate_branch == source_branch][:500]
-                keys = {(source_branch, cid) for cid in batch}
-                pending.difference_update(keys)
-                seen.update(keys)
-                ev_cids_loaded.update(batch)
-                placeholders = ",".join("?" for _ in batch)
-                with self._lock:
-                    rows = conn.execute(
-                        f"SELECT {_GRAPH_EVIDENCE_COLUMNS} FROM evidence "
-                        "WHERE tenant_id = ? AND branch = ? "
-                        f"AND cid IN ({placeholders})",
-                        (target, source_branch, *batch),
-                    ).fetchall()
-                for row in rows:
-                    ev = _evidence_from_row(row)
-                    oracle.evidence[oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")] = ev
-                    sources, valid = derived_source_cids(ev)
-                    if valid:
-                        pending.update((ev.branch, cid) for cid in sources
-                                       if (ev.branch, cid) not in seen)
+            self._hydrate_graph_custody(
+                conn,
+                target,
+                oracle,
+                {(rel.branch, cid) for rel in oracle.relations.values()
+                 for cid in rel.source_evidence_cids},
+                set(),
+                ev_cids_loaded,
+            )
         if memo_enabled:
             with self._lock:
                 gkey = (target, branch, has_adapter)
@@ -5369,6 +5376,49 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 while len(self._graph_oracle_memo) > _CANDIDATE_MEMO_SIZE:
                     self._graph_oracle_memo.popitem(last=False)
         return oracle
+
+    def _hydrate_graph_custody(
+        self,
+        conn: sqlite3.Connection,
+        target: str,
+        oracle: LocalMemoryEngine,
+        pending: set[tuple[str, str]],
+        seen: set[tuple[str, str]],
+        ev_cids_loaded: set[str],
+    ) -> None:
+        """Load relation sources and their transitive custody into ``oracle``.
+
+        Native graph traversal reads only relation sources and their transitive
+        custody. Do not hydrate unrelated (potentially large) tool transcripts.
+        Retain branch identity, erased/retired rows, and malformed lineage for
+        the existing fail-closed read gates.
+        """
+        from mnemosyne.retrieval import derived_source_cids
+
+        pending = set(pending) - seen
+        while pending:
+            source_branch = next(iter(pending))[0]
+            batch = [cid for candidate_branch, cid in pending
+                     if candidate_branch == source_branch][:500]
+            keys = {(source_branch, cid) for cid in batch}
+            pending.difference_update(keys)
+            seen.update(keys)
+            ev_cids_loaded.update(batch)
+            placeholders = ",".join("?" for _ in batch)
+            with self._lock:
+                rows = conn.execute(
+                    f"SELECT {_GRAPH_EVIDENCE_COLUMNS} FROM evidence "
+                    "WHERE tenant_id = ? AND branch = ? "
+                    f"AND cid IN ({placeholders})",
+                    (target, source_branch, *batch),
+                ).fetchall()
+            for row in rows:
+                ev = _evidence_from_row(row)
+                oracle.evidence[oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")] = ev
+                sources, valid = derived_source_cids(ev)
+                if valid:
+                    pending.update((ev.branch, cid) for cid in sources
+                                   if (ev.branch, cid) not in seen)
 
     def _packed_embedding_for_template(
         self,

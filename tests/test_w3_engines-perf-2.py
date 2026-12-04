@@ -77,3 +77,48 @@ def test_local_search_keeps_access_marks_in_memory_until_write_or_close(tmp_path
     marks = _access_count(engine, "t", cid)
     engine.close()
     assert _access_count(LocalMemoryEngine(store_path=store, read_only=True), "t", cid) == marks
+
+
+def test_sqlite_graph_oracle_applies_relation_writes_incrementally_with_fresh_parity(tmp_path) -> None:
+    from mnemosyne.models import Relation
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    from datetime import UTC, datetime
+
+    filt = {"tenant_id": "t1"}
+
+    def ppr(engine):
+        return [(h.id, round(h.score, 9)) for h in engine.graph_ppr(["apollo"], 8, tenant_id="t1", branch="main", filt=filt)]
+
+    def fresh():
+        other = SqliteEngine(tmp_path / "store")
+        try:
+            return ppr(other)
+        finally:
+            other.close()
+
+    def note(text: str) -> str:
+        return eng.append_evidence(Evidence(tenant_id="t1", user_id="u1", actor="user", source_type="note", content=text))
+
+    eng = SqliteEngine(tmp_path / "store")
+    try:
+        a = note("apollo connects to artemis")
+        r1 = eng.add_relation(Relation(tenant_id="t1", source="apollo", predicate="connects_to", target="artemis", source_evidence_cids=[a]))
+        before = eng._graph_oracle("t1", "main", filt)
+        assert ppr(eng) == fresh()
+
+        b = note("artemis orbits zeus")
+        eng.add_relation(Relation(tenant_id="t1", source="artemis", predicate="orbits", target="zeus", source_evidence_cids=[b]))
+        after = eng._graph_oracle("t1", "main", filt)
+        assert after is not before and len(after.relations) == 2
+        assert after.evidence[after._evidence_key("t1", "main", a)] is before.evidence[before._evidence_key("t1", "main", a)]
+        assert ppr(eng) == fresh() and len(ppr(eng)) > 2
+
+        eng.add_relation(Relation(id=r1, tenant_id="t1", source="apollo", predicate="connects_to", target="artemis",
+                                  source_evidence_cids=[a], valid_to=datetime(2020, 1, 1, tzinfo=UTC)))
+        assert ppr(eng) == fresh()
+
+        eng.forget("t1", b)
+        assert ppr(eng) == fresh()
+    finally:
+        eng.close()
