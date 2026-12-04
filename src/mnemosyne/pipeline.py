@@ -843,6 +843,29 @@ def _relational_bridge_cue(query: str) -> bool:
     )
 
 
+# Bridge entities also include lowercase identifiers (redis-cache, db-02, src/app.py, getUser),
+# which are the usual entity names in coding and ops memory.
+_BRIDGE_IDENTIFIER = r"|\b[a-z0-9]+(?:[-_./][a-z0-9]+)+\b|\b[a-z]+[A-Z]\w*\b"
+_BRIDGE_LEAD_NOISE = frozenset(
+    "yesterday today tomorrow btw fyi ok okay remember update note so also please hey hi".split()
+)
+
+
+def _bridge_entities(text: str):
+    # consolidation imports the engines, which import this module.
+    from mnemosyne.consolidation import _SALIENT_ENTITY, _entity_span
+
+    for match in re.finditer(_SALIENT_ENTITY.pattern + _BRIDGE_IDENTIFIER, text):
+        words = _entity_span(match.group()).split()
+        while len(words) > 1 and words[0].casefold() in _BRIDGE_LEAD_NOISE:
+            words.pop(0)
+        entity = " ".join(words)
+        # Dates, numbers, versions and dotted abbreviations (e.g, i.e) are not entities.
+        if len(entity) < 4 or re.fullmatch(r"v?[\d./:-]+", entity):
+            continue
+        yield entity
+
+
 _SEQUENCE_ORDER_RE = re.compile(
     r"\b(order of (?:the|all)|from earliest to latest|from latest to earliest|earliest to latest|latest to earliest|earliest first|latest first|which .{1,25} first|which .{1,25} second)\b",
     re.IGNORECASE,
@@ -3450,14 +3473,12 @@ def run_retrieval_pipeline(
         uncovered = bool(sources and salient - set(tokenize(sources[0].text)))
         if sources and k > 1 and (explicit_bridge or (relational_query and uncovered)):
             from mnemosyne.algorithms import interleave_fusion
-            from mnemosyne.consolidation import _SALIENT_ENTITY, _entity_span
 
             query_tokens = set(tokenize(query))
             bridges: dict[str, tuple[str, Hit]] = {}
             seed_candidates = sources[:2] if explicit_bridge else sources[:1]
             for source in seed_candidates:
-                for match in _SALIENT_ENTITY.finditer(source.text):
-                    entity = _entity_span(match.group())
+                for entity in _bridge_entities(source.text):
                     entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
                     if entity_tokens and not entity_tokens.issubset(query_tokens):
                         bridges.setdefault(entity.casefold(), (entity, source))
@@ -3488,8 +3509,7 @@ def run_retrieval_pipeline(
                     bridge_seeds.append(seed)
             if len(bridges) < 2 and bridge_lists and bridge_lists[0]:
                 hop2_seed = bridge_lists[0][0]
-                for match in _SALIENT_ENTITY.finditer(hop2_seed.text):
-                    entity = _entity_span(match.group())
+                for entity in _bridge_entities(hop2_seed.text):
                     entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
                     if (
                         entity_tokens
@@ -3665,8 +3685,6 @@ def run_retrieval_pipeline(
         salient_p = {t for t in tokenize(query) if t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2}
         uncovered_p = bool(salient_p - set(tokenize(fused[0].text)))
         if explicit_bridge_p or (relational_query_p and uncovered_p):
-            from mnemosyne.consolidation import _SALIENT_ENTITY, _entity_span
-
             query_tokens_p = set(tokenize(query))
             bridges_p: dict[str, tuple[str, Hit]] = {}
             bridge_filt = (
@@ -3686,8 +3704,7 @@ def run_retrieval_pipeline(
 
             def collect_bridges(seeds: list[Hit]) -> None:
                 for seed in seeds:
-                    for match in _SALIENT_ENTITY.finditer(seed.text):
-                        entity = _entity_span(match.group())
+                    for entity in _bridge_entities(seed.text):
                         entity_tokens = set(tokenize(entity)) - QUERY_SUPPORT_STOPWORDS
                         if entity_tokens and not entity_tokens.issubset(query_tokens_p):
                             bridges_p.setdefault(entity.casefold(), (entity, seed))
