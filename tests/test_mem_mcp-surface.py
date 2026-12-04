@@ -111,3 +111,29 @@ def test_fresh_call_returns_list_results_and_still_rejects_scalars(tmp_path: Pat
         child.write_text(f"import json,sys\njson.load(sys.stdin)\nprint({scalar!r})\n")
         with pytest.raises(ValueError, match="invalid response"):
             runtime.fresh_call("knowledge_page_list", {"tenant_id": "t"})
+
+
+def test_graph_tools_read_the_callers_own_relations_and_hide_others(tmp_path: Path) -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+
+    tools = MemoryTools(LocalMemoryEngine())
+    tools.capture(TENANT, USER, "user", "conversation", "My sister Ilromisa lives in Lisbon.")
+    for reader, visible in ((USER, True), ("someone-else", False), (None, False)):
+        assert bool(tools.graph_neighbors(TENANT, ["Ilromisa"], user_id=reader)["hits"]) is visible
+        assert bool(tools.graph_query(TENANT, ["Ilromisa"], hops=2, user_id=reader)["hits"]) is visible
+
+    # The hop horizon is the caller's view: the owner-only edge user-Ilromisa must not
+    # pull the tenant-wide edge Ilromisa-Porto into a one-hop answer for anyone else.
+    tools.relation(TENANT, "Ilromisa", "visits", "Porto")
+    tools.relation(TENANT, "Porto", "hosts", "user")
+
+    def texts(hops: int) -> set[str]:
+        return {hit["text"] for hit in tools.graph_query(TENANT, ["user"], hops=hops)["hits"]}
+
+    assert "Ilromisa visits Porto" not in texts(1)
+    assert "Ilromisa visits Porto" in texts(2)
+
+    # A signed session binds the caller's identity into both tools.
+    for name in ("graph_neighbors", "graph_query"):
+        assert {"user_id", "role"} <= MnemosyneMcpServer._tool_parameter_names(name)

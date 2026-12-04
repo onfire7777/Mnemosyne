@@ -3795,13 +3795,30 @@ class MemoryTools:
         seeds: list[str],
         branch: str = "main",
         k: int = 8,
+        role: WriteRole = "reader",
+        user_id: str | None = None,
+        max_sensitivity: int | None = None,
+        capability_tags: list[str] | None = None,
+        purpose: str | list[str] | None = None,
+        residency: str | None = None,
+        region: str | None = None,
+        break_glass: bool = False,
+        lawful_basis: str | list[str] | None = None,
     ) -> dict[str, Any]:
+        """Graph PPR over ``seeds``; returns only relations the calling user may read."""
+
         k = _require_count(k, field="k", minimum=1)
-        hits = self.engine.graph_ppr(seeds, k, tenant_id=tenant_id, branch=branch)
+        context = self._read_context(
+            tenant_id, role=role, user_id=user_id, max_sensitivity=max_sensitivity,
+            capability_tags=capability_tags, purpose=purpose, residency=residency,
+            region=region, break_glass=break_glass, lawful_basis=lawful_basis,
+        )
+        context["branch"] = branch
+        hits = self.engine.graph_ppr(seeds, k, tenant_id=tenant_id, branch=branch, filt=context)
         return {"hits": [hit.to_dict() for hit in hits]}
 
     def _hop_limited_relation_ids(
-        self, tenant_id: str, seeds: list[str], branch: str, hops: int
+        self, tenant_id: str, seeds: list[str], branch: str, hops: int, context: dict[str, Any]
     ) -> tuple[set[str], int]:
         """Relation ids with BOTH endpoints within ``hops`` edges of a seed.
 
@@ -3809,14 +3826,14 @@ class MemoryTools:
         caller can size its candidate pool to cover every edge and make the hop
         filter exact instead of dependent on where the ranked pool was cut. Seed
         matching mirrors the engine's own ``matches_seed`` (exact lowercase name or
-        a shared token). Topology only: which of these edges the caller may
-        actually see is still decided by the engine's security lookups.
+        a shared token). The topology is the caller's authorised view, so a hidden
+        edge cannot pull a visible one closer to the seeds.
         """
 
         adjacency: dict[str, set[str]] = defaultdict(set)
         edges: list[tuple[str, str, str]] = []
         try:
-            exported = self.engine.export_tenant(tenant_id)
+            exported = self.engine.export_tenant_filtered(tenant_id, dict(context))
         except Exception:  # pragma: no cover - a backend without export_tenant
             return set(), 0
         for row in exported.get("relations", []) or []:
@@ -3855,22 +3872,45 @@ class MemoryTools:
             len(edges),
         )
 
-    def graph_query(self, tenant_id: str, seeds: list[str], branch: str = "main", hops: int = 1, k: int = 8) -> dict[str, Any]:
+    def graph_query(
+        self,
+        tenant_id: str,
+        seeds: list[str],
+        branch: str = "main",
+        hops: int = 1,
+        k: int = 8,
+        role: WriteRole = "reader",
+        user_id: str | None = None,
+        max_sensitivity: int | None = None,
+        capability_tags: list[str] | None = None,
+        purpose: str | list[str] | None = None,
+        residency: str | None = None,
+        region: str | None = None,
+        break_glass: bool = False,
+        lawful_basis: str | list[str] | None = None,
+    ) -> dict[str, Any]:
         """Graph PPR over ``seeds``, restricted to edges within ``hops`` of a seed.
 
         ``hops`` used to be accepted and echoed back unused, so every depth
         returned the same neighbourhood. An edge is returned when BOTH of its
         endpoints are within ``hops`` edges of a seed; ``k`` then caps how many of
-        those ranked edges come back.
+        those ranked edges come back. Only relations the calling user may read
+        are returned.
         """
 
         k = _require_count(k, field="k", minimum=1)
         hops = _require_count(hops, field="hops", minimum=1)
-        allowed_ids, edge_count = self._hop_limited_relation_ids(tenant_id, seeds, branch, hops)
+        context = self._read_context(
+            tenant_id, role=role, user_id=user_id, max_sensitivity=max_sensitivity,
+            capability_tags=capability_tags, purpose=purpose, residency=residency,
+            region=region, break_glass=break_glass, lawful_basis=lawful_basis,
+        )
+        context["branch"] = branch
+        allowed_ids, edge_count = self._hop_limited_relation_ids(tenant_id, seeds, branch, hops, context)
         pool = min(max(k, edge_count), _GRAPH_QUERY_MAX_POOL)
         hits = [
             hit.to_dict()
-            for hit in self.engine.graph_ppr(seeds, pool, tenant_id=tenant_id, branch=branch)
+            for hit in self.engine.graph_ppr(seeds, pool, tenant_id=tenant_id, branch=branch, filt=context)
         ]
         relation_hits = [hit for hit in hits if hit.get("kind", "relation") == "relation"]
         limited = [hit for hit in relation_hits if str(hit.get("id", "")) in allowed_ids]
