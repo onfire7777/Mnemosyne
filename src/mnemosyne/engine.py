@@ -154,6 +154,8 @@ from mnemosyne._engine_common import (
     _shared_or_copy,
     _to_utc_opt,
     add_preference_transition,
+    fold_restated_relation_hit,
+    restated_relation_fold_key,
     apply_retrieval_access_marks,
     assertion_epistemic_metadata,
     evidence_hit_text,
@@ -6173,6 +6175,17 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             return security
 
         hits: list[Hit] = []
+        folded: dict[Any, int] = {}
+
+        def emit(hit: Hit, access_policy: Any) -> None:
+            # A restated triple takes one slot; its copies' ids and sources ride along.
+            key = restated_relation_fold_key(hit, access_policy) or hit.id
+            if key in folded:
+                hits[folded[key]] = fold_restated_relation_hit(hits[folded[key]], hit)
+            else:
+                folded[key] = len(hits)
+                hits.append(hit)
+
         seen_relation_ids: set[str] = set()
         emitted_relations: list[tuple[Relation, str, float]] = []
         unique_relations: dict[str, tuple[Relation, Any, Any, str]] = {}
@@ -6200,7 +6213,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             seen_relation_ids.add(rel.id)
             rel_score = float(rel.confidence)
             emitted_relations.append((rel, rel_branch, rel_score))
-            hits.append(
+            emit(
                 Hit(
                     id=rel.id,
                     kind="relation",
@@ -6229,7 +6242,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         "direct_seed_relation": True,
                         "privacy": privacy_metadata,
                     },
-                )
+                ),
+                rel.access_policy,
             )
             if len(hits) >= k:
                 return self._mark_retrieved_text_as_data(hits)
@@ -6275,7 +6289,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     }
                 seen_relation_ids.add(rel.id)
                 emitted_relations.append((rel, rel_branch, float(score)))
-                hits.append(
+                emit(
                     Hit(
                         id=rel.id,
                         kind="relation",
@@ -6305,7 +6319,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             ],
                             "privacy": privacy_metadata,
                         },
-                    )
+                    ),
+                    rel.access_policy,
                 )
                 if len(hits) >= k:
                     break

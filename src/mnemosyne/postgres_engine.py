@@ -63,7 +63,9 @@ from mnemosyne._engine_common import (
     is_textless_media_without_vector,
     graph_ppr_as_of_key as _shared_graph_ppr_as_of_key,
     graph_ppr_seed_hash as _shared_graph_ppr_seed_hash,
+    fold_restated_relation_hit,
     reinstate_after_erasure,
+    restated_relation_fold_key,
     relation_closed_with,
     writer_metadata,
 )
@@ -7351,7 +7353,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if cached_hits is not None:
                 return self._mark_retrieved_text_as_data(cached_hits)
         adjacency: dict[str, set[str]] = defaultdict(set)
-        relation_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+        relation_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur, db_tenant_id)
@@ -7418,11 +7420,27 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     row["hit_security"] = security
                     row["hit_access_decision"] = relation_decision
                     row["hit_access_policy"] = relation_policy
-                    relation_by_pair[(source, target)] = dict(row)
-                    relation_by_pair[(target, source)] = dict(row)
+                    # Every row of a pair, as the local engine keeps them: distinct
+                    # predicates and restatements on one pair are all graph facts.
+                    relation_by_pair[(source, target)].append(row)
+                    if source != target:
+                        relation_by_pair[(target, source)].append(row)
         hits: list[Hit] = []
+        folded: dict[Any, int] = {}
+
+        def emit(hit: Hit, access_policy: Any) -> None:
+            # A restated triple takes one slot; its copies' ids and sources ride along.
+            key = restated_relation_fold_key(hit, access_policy) or hit.id
+            if key in folded:
+                hits[folded[key]] = fold_restated_relation_hit(hits[folded[key]], hit)
+            else:
+                folded[key] = len(hits)
+                hits.append(hit)
+
         seen_relation_ids: set[str] = set()
-        for rel in {str(row["id"]): row for row in relation_by_pair.values()}.values():
+        for rel in {
+            str(row["id"]): row for rows in relation_by_pair.values() for row in rows
+        }.values():
             if not (
                 matches_seed(str(rel["source"])) and matches_seed(str(rel["target"]))
             ):
@@ -7446,7 +7464,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     "target": str(rel["target"]),
                 }
             seen_relation_ids.add(relation_id)
-            hits.append(
+            emit(
                 Hit(
                     id=relation_id,
                     kind="relation",
@@ -7476,7 +7494,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         "direct_seed_relation": True,
                         "privacy": privacy_metadata,
                     },
-                )
+                ),
+                relation_policy,
             )
             if len(hits) >= k:
                 return self._mark_retrieved_text_as_data(hits)
@@ -7486,13 +7505,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         # node -> relation rows, built once: the node's edges to a seed (the fact
         # asked about), else the first edge that mentions it.
         relation_by_node: dict[str, list[dict[str, Any]]] = {}
-        for (pair_node, other), row in relation_by_pair.items():
+        for (pair_node, other), rows in relation_by_pair.items():
             if matches_seed(other):
-                relation_by_node.setdefault(pair_node, []).append(row)
-        for pair, row in relation_by_pair.items():
+                relation_by_node.setdefault(pair_node, []).extend(rows)
+        for pair, rows in relation_by_pair.items():
             for pair_node in pair:
                 if pair_node not in relation_by_node:
-                    relation_by_node[pair_node] = [row]
+                    relation_by_node[pair_node] = list(rows)
         for score, rel in (
             (score, rel)
             for node, score in sorted(
@@ -7522,7 +7541,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     "target": str(rel["target"]),
                 }
             seen_relation_ids.add(relation_id)
-            hits.append(
+            emit(
                 Hit(
                     id=relation_id,
                     kind="relation",
@@ -7551,7 +7570,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         ],
                         "privacy": privacy_metadata,
                     },
-                )
+                ),
+                relation_policy,
             )
             if len(hits) >= k:
                 break

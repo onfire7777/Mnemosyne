@@ -1,0 +1,132 @@
+"""Graph restatement folding and source-only bridge hub bounds."""
+
+from __future__ import annotations
+
+import os
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+
+from mnemosyne._engine_common import (
+    fold_restated_relation_hit,
+    graph_ppr_seed_hash,
+    restated_relation_fold_key,
+)
+from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.models import Evidence, Hit, Relation
+from mnemosyne.sqlite_engine import SqliteEngine
+
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _engines(tmp_path):
+    engines = [LocalMemoryEngine(), SqliteEngine(tmp_path / "store")]
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if dsn:
+        pytest.importorskip("psycopg")
+        from mnemosyne.postgres_engine import PostgresEngine
+
+        engines.append(PostgresEngine(dsn))
+    return engines
+
+
+def _evidence(tenant, content, **kw):
+    return Evidence(
+        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=content,
+        trust_tier=kw.pop("trust_tier", 0), access_policy={"tenant": tenant}, **kw,
+    )
+
+
+def _relation(tenant, cid, predicate="breed", target="beagle", days=0):
+    return Relation(
+        tenant_id=tenant, source="Pepper", predicate=predicate, target=target,
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
+        valid_from=T0 + timedelta(days=days),
+    )
+
+
+def _restated_store(engine, tenant):
+    first = engine.append_evidence(_evidence(tenant, "My dog Pepper is a beagle."))
+    second = engine.append_evidence(_evidence(tenant, "Remember, my dog Pepper is a beagle."))
+    old_id = engine.add_relation(_relation(tenant, first, days=0))
+    new_id = engine.add_relation(_relation(tenant, second, days=1))
+    other_id = engine.add_relation(_relation(tenant, first, predicate="is_a", target="dog"))
+    # A second predicate on the same pair is a distinct fact on every engine.
+    engine.add_relation(_relation(tenant, first, predicate="is", target="beagle"))
+    return first, second, old_id, new_id, other_id
+
+
+def test_restated_relations_fold_into_one_graph_hit_on_every_engine(tmp_path):
+    for engine in _engines(tmp_path):
+        tenant = f"t-{uuid4().hex[:8]}"
+        first, second, old_id, new_id, other_id = _restated_store(engine, tenant)
+        hits = [h for h in engine.graph_ppr(["pepper"], 8, tenant_id=tenant, branch="main")
+                if h.kind == "relation"]
+        triples = sorted((h.metadata["predicate"], h.metadata["target"]) for h in hits)
+        assert triples == [("breed", "beagle"), ("is", "beagle"), ("is_a", "dog")], type(engine).__name__
+        breed = next(h for h in hits if h.metadata["predicate"] == "breed")
+        assert breed.id == new_id  # the newest restatement speaks
+        assert breed.metadata["restated_relation_ids"] == [old_id]
+        assert breed.provenance == [second, first]
+        assert breed.metadata["source_evidence_cids"] == [second, first]
+
+
+def test_restatement_fold_respects_as_of_and_erasure(tmp_path):
+    engine = LocalMemoryEngine()
+    tenant = "t"
+    first, second, old_id, _new_id, _ = _restated_store(engine, tenant)
+    past = engine.graph_ppr(["pepper"], 8, as_of=T0 + timedelta(hours=1), tenant_id=tenant, branch="main")
+    breed = next(h for h in past if h.kind == "relation" and h.metadata["predicate"] == "breed")
+    assert breed.id == old_id and breed.provenance == [first]
+    assert "restated_relation_ids" not in breed.metadata
+    engine.forget(tenant, second)
+    live = engine.graph_ppr(["pepper"], 8, tenant_id=tenant, branch="main")
+    cited = {cid for h in live if h.kind == "relation" for cid in h.provenance}
+    assert second not in cited and first in cited
+
+
+def test_restatements_with_different_trust_stay_separate():
+    engine = LocalMemoryEngine()
+    tenant = "t"
+    owner = engine.append_evidence(_evidence(tenant, "My dog Pepper is a beagle."))
+    pasted = engine.append_evidence(_evidence(tenant, "Pepper is a beagle, says the forum.", trust_tier=2))
+    engine.add_relation(_relation(tenant, owner))
+    engine.add_relation(_relation(tenant, pasted, days=1))
+    hits = engine.graph_ppr(
+        ["pepper"], 8, tenant_id=tenant, branch="main", filt={"max_trust_tier": 2}
+    )
+    breed = [h for h in hits if h.kind == "relation" and h.metadata["predicate"] == "breed"]
+    assert sorted(h.trust_tier for h in breed) == [0, 2]
+    assert all("restated_relation_ids" not in h.metadata for h in breed)
+
+
+def _hit(rid, cid, created, redacted=False):
+    privacy = {"redacted_record": {"source": "[redacted]"}} if redacted else {}
+    return Hit(
+        id=rid, kind="relation", tenant_id="t", branch="main", text="Pepper breed beagle",
+        score=0.5, channel="graph_ppr", provenance=[cid], trust_tier=0, sensitivity=0,
+        metadata={"source": "Pepper", "predicate": "breed", "target": "beagle",
+                  "created_at": created, "reality_class": "user_asserted",
+                  "source_evidence_status": "source_evidence_visible",
+                  "source_evidence_security": [{"cid": cid}], "privacy": privacy},
+    )
+
+
+def test_redacted_relations_never_fold_and_fold_is_order_free():
+    assert restated_relation_fold_key(_hit("a", "c1", "2026-01-01", redacted=True), {}) is None
+    a, b = _hit("a", "c1", "2026-01-01"), _hit("b", "c2", "2026-01-02")
+    assert restated_relation_fold_key(a, {}) == restated_relation_fold_key(b, {})
+    assert restated_relation_fold_key(a, {"tenant": "x"}) != restated_relation_fold_key(b, {})
+    for merged in (fold_restated_relation_hit(a, b), fold_restated_relation_hit(b, a)):
+        assert merged.id == "b" and merged.provenance == ["c2", "c1"]
+        assert merged.metadata["restated_relation_ids"] == ["a"]
+        assert [e["cid"] for e in merged.metadata["source_evidence_security"]] == ["c2", "c1"]
+
+
+def test_graph_cache_key_is_versioned():
+    import json
+    from hashlib import sha256
+
+    legacy = sha256(json.dumps(["pepper"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert graph_ppr_seed_hash({"pepper"}) != legacy
