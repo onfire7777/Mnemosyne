@@ -3732,7 +3732,8 @@ def cmd_vector_backfill_apply(args: argparse.Namespace) -> None:
 def cmd_residue_cleanup(args: argparse.Namespace) -> None:
     from mnemosyne.residue import residue_cleanup
 
-    report = residue_cleanup(load_engine(args), load_runtime_state(args), apply=bool(args.apply))
+    report = residue_cleanup(load_engine(args), load_runtime_state(args), apply=bool(args.apply),
+                             skip_compaction=bool(args.skip_compaction))
     emit(report)
     if not report["ok"]:
         raise SystemExit(1)
@@ -22274,6 +22275,9 @@ def build_parser() -> argparse.ArgumentParser:
         "residue-cleanup", help="Count leftovers older versions wrote to this store; --apply removes them"
     )
     residue_cleanup.add_argument("--apply", action="store_true", help="Change the store (default: count only)")
+    residue_cleanup.add_argument(
+        "--skip-compaction", action="store_true",
+        help="With --apply, skip the SQLite FTS rebuild, VACUUM and WAL truncate (free pages stay reported)")
     residue_cleanup.set_defaults(func=cmd_residue_cleanup)
 
     privacy_ops_check = sub.add_parser("privacy-ops-check")
