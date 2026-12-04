@@ -545,7 +545,7 @@ def _build_markdown_summary(
         "",
         "## 7. Actionable Roadmap for Milestone 3 (Quality Improvements)",
         "1. **Calibration Review**: Compare observed ECE with the target and inspect per-query confidence and correctness before choosing a calibration change.",
-        "2. **Interleave Fusion for Consolidation**: Implement `interleave_fusion` in `algorithms.py` and `consolidation.py` to prevent semantic rank #1 near-twins from being demoted during RRF fusion.",
+        "2. **Session Digests**: `interleave_fusion` already protects semantic near-twins in consolidation; the open gap is a per-session, source-cited digest on the sleep path so past work sessions are recallable as a unit.",
         "3. **Coarse Date Interval Aging**: Differentiate calendar periods from point events and cap neutral recency at 0.5 in `retrieval.py` to fix temporal reasoning misses.",
         "4. **Verification**: Rerun `eval/run_quality_gate.py --split dev` during iteration, and verify final lift on `--split held-out` asserting zero safety regressions.",
         "",
