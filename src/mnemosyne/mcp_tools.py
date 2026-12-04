@@ -4223,10 +4223,15 @@ class MemoryTools:
                         workspace: str | None = None, delivery_envelope: dict[str, Any] | None = None,
                         role: WriteRole = "agent", source_trust_tier: int = 1,
                         session_identity: SessionIdentity | None = None,
-                        exclude_recent_session_turns: int = 0) -> dict[str, Any]:
+                        exclude_recent_session_turns: int = 0,
+                        query_timezone: str | None = None) -> dict[str, Any]:
         self._learning_session(tenant_id, user_id, session_id, session_identity)
         self._learning_access("prepare_context", role, source_trust_tier)
         clean_query = _require_text(query, field="query")
+        from mnemosyne.retrieval import resolve_query_timezone
+
+        # The digest's calendar labels follow the caller's zone; omitted means host-local.
+        zone = resolve_query_timezone(query_timezone)
         prefetch = getattr(getattr(self.engine, "adapters", None), "embedding", None)
         prefetch_fn = getattr(prefetch, "prefetch_query", None)
         if callable(prefetch_fn):
@@ -4285,6 +4290,7 @@ class MemoryTools:
                     skills=prepared.get("skills", ()),
                     evaluated_at=datetime.now(UTC),
                     max_bytes=max_bytes,
+                    tz=zone,
                 )
 
             prepared["compiled_context"] = digest(int(delivery_budget) if delivery_budget is not None else None)

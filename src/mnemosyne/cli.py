@@ -20875,6 +20875,8 @@ def cmd_prepare_context(args: argparse.Namespace) -> None:
         delivery_envelope=args.delivery_envelope,
         role=args.role,
         source_trust_tier=args.source_trust_tier,
+        exclude_recent_session_turns=args.exclude_recent_session_turns,
+        query_timezone=args.query_timezone,
     ))
 
 def cmd_observe_turn(args: argparse.Namespace) -> None:

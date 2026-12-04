@@ -172,3 +172,46 @@ def test_low_dense_score_vetoes_a_single_incidental_shared_word():
     assert _relevance(query, text, {}) == _relevance(query, text, {"rerank_is_neural": False}) > 0
     assert _relevance(query, "Python script renames files.", {"dense_score": 0.05}) > 0
     assert _relevance(_words("which car do I drive"), "I drive a Subaru.", {"dense_score": 0.9}) >= 0.9
+
+
+def test_digest_calendar_follows_the_callers_zone_and_keeps_utc_by_default():
+    from datetime import UTC, datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    import pytest
+
+    from mnemosyne.compiler_context import annotate_hit_temporal_epistemic, compile_retrieved_context
+
+    evaluated = datetime(2026, 12, 4, 2, 27, tzinfo=UTC)
+    hits = [{"id": "a", "kind": "evidence", "text": "I saw the dentist yesterday.",
+             "metadata": {"created_at": evaluated.isoformat()}},
+            {"id": "b", "kind": "evidence", "text": "Lunch was good.",
+             "metadata": {"created_at": "2026-12-03T17:00:00+00:00"}}]
+    la = ZoneInfo("America/Los_Angeles")
+    local = compile_retrieved_context("dentist", hits=hits, evaluated_at=evaluated, tz=la)
+    assert "Reference Date: 2026-12-03 (Thu)" in local["text"] and '"yesterday"=2026-12-02' in local["text"]
+    assert [item["calendar_delta_days"] for item in local["items"]] == [0, 0]
+    assert local["reference_timezone"] == "America/Los_Angeles"
+    default = compile_retrieved_context("dentist", hits=hits, evaluated_at=evaluated)
+    assert "Reference Date: 2026-12-04 (Fri)" in default["text"] and '"yesterday"=2026-12-03' in default["text"]
+    assert [item["calendar_delta_days"] for item in default["items"]] == [0, 1]
+    civil = annotate_hit_temporal_epistemic({"id": "c", "text": "x", "created_at": "2026-05-10"},
+                                            evaluated_at=evaluated, tz=la)
+    assert civil["created_date"].startswith("2026-05-10")
+    for zone in ("Pacific/Honolulu", "America/Los_Angeles", "UTC", "Asia/Kolkata", "Asia/Tokyo"):
+        tz = ZoneInfo(zone)
+        for hour in range(0, 48, 5):
+            created = datetime(2026, 3, 7, 1, 30, tzinfo=UTC) + timedelta(hours=hour)  # straddles US DST
+            ann = annotate_hit_temporal_epistemic({"id": "d", "text": "x", "created_at": created.isoformat()},
+                                                  evaluated_at=evaluated, tz=tz)
+            assert ann["calendar_delta_days"] == (evaluated.astimezone(tz).date() - created.astimezone(tz).date()).days
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    with pytest.raises(ValueError):
+        tools.prepare_context("t", "u", "s", "dentist", session_identity=_identity("s"), query_timezone="Not/AZone")
+    tools.observe_turn("t", "u", "s", "I saw the dentist yesterday.", "Noted.", observation_id="d",
+                       session_identity=_identity("s"))
+    prepared = tools.prepare_context("t", "u", "s2", "when did I see the dentist?",
+                                     session_identity=_identity("s2"), query_timezone="Asia/Tokyo")
+    assert prepared["compiled_context"]["reference_timezone"] == "Asia/Tokyo"
+    engine.close()

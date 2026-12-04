@@ -36,7 +36,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 
 try:
@@ -1217,16 +1217,29 @@ def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: st
     return "EVIDENCE"
 
 
+def _wall_clock(dt: datetime, tz: tzinfo | None) -> datetime:
+    """Naive wall-clock time in ``tz`` (None: host-local). A date-only value, stored as
+    midnight UTC, keeps its civil date instead of moving a day west of UTC."""
+    if (dt.hour, dt.minute, dt.second, dt.microsecond) == (0, 0, 0, 0):
+        return dt.replace(tzinfo=None)
+    return dt.astimezone(tz).replace(tzinfo=None)
+
+
 def annotate_hit_temporal_epistemic(
     item: Any,
     *,
     evaluated_at: datetime | None = None,
     kind_hint: str | None = None,
     resolve_inline_dates: bool = True,
+    tz: tzinfo | None = UTC,
 ) -> dict[str, Any]:
-    """Compute compact temporal, epistemic, and supersession annotations for one memory item."""
+    """Compute compact temporal, epistemic, and supersession annotations for one memory item.
+
+    Calendar dates and day deltas use the wall clock of ``tz`` (default UTC; None is host-local).
+    """
     eval_utc = _coerce_utc_datetime(evaluated_at) or datetime.now(UTC)
-    query_d = eval_utc.date()
+    eval_wall = eval_utc.astimezone(tz).replace(tzinfo=None)
+    query_d = eval_wall.date()
     row = _item_as_mapping(item)
     meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
     kind = str(kind_hint or row.get("kind") or meta.get("memory_type") or "evidence").strip().lower()
@@ -1275,9 +1288,10 @@ def annotate_hit_temporal_epistemic(
     elapsed_label: str | None = None
     inline_dates: list[dict[str, Any]] = []
     if created_dt is not None:
-        anchor_d = created_dt.date()
+        created_wall = _wall_clock(created_dt, tz)
+        anchor_d = created_wall.date()
         created_date = _format_date_with_wd(anchor_d)
-        cal_delta = compute_calendar_delta(eval_utc, created_dt)
+        cal_delta = compute_calendar_delta(eval_wall, created_wall)
         delta_days = cal_delta.delta_days
         delta_months = cal_delta.delta_months
         elapsed_label = _format_days_to_current(anchor_d, query_d)
@@ -1520,6 +1534,7 @@ def compile_retrieved_context(
     reporting_references: Mapping[str, tuple[str, str]] | None = None,
     max_items: int = 16,
     max_bytes: int | None = None,
+    tz: tzinfo | None = UTC,
 ) -> dict[str, Any]:
     """Compile retrieved memory records into a lightweight temporal-epistemic digest.
 
@@ -1530,7 +1545,7 @@ def compile_retrieved_context(
     active conflicts.
     """
     eval_utc = _coerce_utc_datetime(evaluated_at) or datetime.now(UTC)
-    query_d = eval_utc.date()
+    query_d = eval_utc.astimezone(tz).date()
     limit = max(1, int(max_items))
     byte_budget = max(0, int(max_bytes)) if max_bytes is not None else None
 
@@ -1554,6 +1569,7 @@ def compile_retrieved_context(
                 evaluated_at=eval_utc,
                 kind_hint=hint,
                 resolve_inline_dates=True,
+                tz=tz,
             )
             key = (ann["kind"], ann["id"] or ann["text"][:64])
             if key in seen or not ann["text"]:
@@ -1665,6 +1681,7 @@ def compile_retrieved_context(
 
     return {
         "reference_date": _format_date_with_wd(query_d),
+        "reference_timezone": str(tz) if tz else "local",
         "evaluated_at": eval_utc.isoformat(),
         "temporal_ordered": temporal_query,
         "item_count": len(admitted_entries),
