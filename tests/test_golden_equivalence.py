@@ -94,6 +94,10 @@ On mem/integration both were re-dumped once more (thin/full and repeated runs id
 union of the merged batches: the three refreshes above plus calibrated abstained confidence,
 query support on untrimmed hit text, echo exclusion and identical-projection collapse.
 
+Both were re-dumped once more for one deliberate erasure change (thin/full identical): a tombstone
+keeps only structural metadata (``erased_metadata``), so the erased rows lose their ``lifecycle``,
+``summary`` and ``derived_source_custody`` keys. Nothing else moved.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json

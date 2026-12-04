@@ -59,6 +59,7 @@ from mnemosyne._engine_common import (
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
     derived_evidence_forget_plan_bytes,
+    erased_metadata,
     filter_knowledge_pages,
     merge_relation_overlap_component as _merge_relation_overlap_component,
     metadata_source_cids as _shared_metadata_source_cids,
@@ -8578,10 +8579,20 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         UPDATE evidence
                         SET content = '', erased = true, embedding = NULL, temporal_lexeme = NULL
                         WHERE tenant_id = %s AND branch = %s AND cid = ANY(%s)
-                        RETURNING cid
+                        RETURNING cid, metadata
                         """,
                         (db_tenant_id, branch, affected_cid_bytes),
                     )
+                    for erased_row in list(cur.fetchall()):
+                        cur.execute(
+                            "UPDATE evidence SET metadata = %s WHERE tenant_id = %s AND branch = %s AND cid = %s",
+                            (
+                                self._jsonb(erased_metadata(erased_row["metadata"])),
+                                db_tenant_id,
+                                branch,
+                                erased_row["cid"],
+                            ),
+                        )
                 self._invalidate_mental_models(cur, db_tenant_id, branch, affected_cids)
                 self._scrub_document_records(cur, db_tenant_id, branch, affected_cids)
                 for retained_bytes, metadata in retained_metadata.items():

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -97,3 +99,54 @@ def test_residue_shreds_objects_only_tombstones_reference(kind, tmp_path) -> Non
     applied = residue_cleanup(tools.engine, object_store=store, apply=True)
     assert applied["after"]["erased_objects"] == 0
     assert not store.exists(pointer)
+
+
+def _raw_metadata(engine, tenant: str, cid: str) -> dict:
+    if isinstance(engine, SqliteEngine):
+        for path in Path(engine.root_dir).glob("*.db"):
+            conn = sqlite3.connect(path)
+            try:
+                row = conn.execute("SELECT metadata FROM evidence WHERE cid = ?", (cid,)).fetchone()
+            except sqlite3.OperationalError:
+                continue
+            finally:
+                conn.close()
+            if row:
+                return json.loads(row[0] or "{}")
+        raise AssertionError("row missing")
+    return next(ev.metadata for ev in engine.evidence.values() if ev.cid == cid)
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "local"])
+def test_tombstone_drops_free_text_metadata(kind, tmp_path) -> None:
+    tools = _tools(kind, tmp_path)
+    image = tools.ingest(
+        "t", "u", "user", "photo", data=b"\x89PNG fake image bytes", modality="image", media_type="image/png",
+        metadata={"ocr_text": f"door pin {CANARY}", "caption": f"note {CANARY}"}, trust_tier=0,
+    )
+    tool = tools.ingest(
+        "t", "u", "user", "learning_tool_result", content="ran a command",
+        metadata={"tool_observation": {"command": f"echo {CANARY}"}, "embedding_partition": "public"}, trust_tier=0,
+    )
+    image_cid = image.get("cid") or image["evidence"]["cid"]
+    tool_cid = tool.get("cid") or tool["evidence"]["cid"]
+    assert CANARY in str(_raw_metadata(tools.engine, "t", image_cid))
+
+    for cid in (image_cid, tool_cid):
+        assert tools.forget("t", cid)["erased"] is True
+        assert CANARY not in str(_raw_metadata(tools.engine, "t", cid))
+    assert _raw_metadata(tools.engine, "t", tool_cid).get("embedding_partition") == "public"
+    assert residue_cleanup(tools.engine)["counts"]["erased_rows"] == 0
+
+
+def test_residue_rescrubs_tombstone_metadata_an_older_forget_left(tmp_path) -> None:
+    tools = _tools("local", tmp_path)
+    result = tools.ingest("t", "u", "user", "chat", content="short note", trust_tier=0)
+    cid = result.get("cid") or result["evidence"]["cid"]
+    tools.forget("t", cid)
+    ev = next(ev for ev in tools.engine.evidence.values() if ev.cid == cid)
+    ev.metadata = {"derived_text": CANARY}  # what an older tombstone kept
+
+    assert residue_cleanup(tools.engine)["counts"]["erased_rows"] == 1
+    assert residue_cleanup(tools.engine, apply=True)["after"]["erased_rows"] == 0
+    assert CANARY not in str(_raw_metadata(tools.engine, "t", cid))

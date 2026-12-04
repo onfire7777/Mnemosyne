@@ -13,12 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from mnemosyne._engine_custody import erased_metadata
 from mnemosyne.models import Preference
 from mnemosyne.retrieval import is_retired_summary_metadata
 from mnemosyne.sqlite_schema import configure_connection, json_text
 
 CATEGORIES = (
-    "erased_rows",  # tombstoned evidence that still holds text or a vector: run through forget() again
+    "erased_rows",  # tombstoned evidence that still holds text, a vector or free-text metadata: run through forget() again
     "unscrubbed_erasures",  # beliefs, edges, preferences a past forget retracted but left their text in
     "embedding_cache_rows",  # SQLite write-only mirror of evidence vectors; nothing reads the table
     "finished_jobs",  # complete queue jobs, or their stored result where the queue keeps the row
@@ -120,6 +121,10 @@ def _cadence_killed(kind: str, status: str, last_error: str | None) -> bool:
     return kind == "consolidate_evidence" and status == "dead" and bool(_CADENCE_REFUSAL.fullmatch(last_error or ""))
 
 
+def _unscrubbed_metadata(metadata: Any) -> bool:
+    return (metadata or {}) != erased_metadata(metadata)
+
+
 def _erasure_ids(propagated_rows: Iterable[Any]) -> dict[str, set[str]]:
     """Ids a past forget retracted; older versions emptied their sources, so only the log links them."""
     ids: dict[str, set[str]] = {table: set() for table in _PROPAGATED}
@@ -185,8 +190,9 @@ def _sqlite(engine: Any, counts: dict[str, int], files: dict, apply: bool) -> No
 
 
 def _sqlite_file(engine: Any, conn: sqlite3.Connection, path: Path, counts: dict[str, int], files: dict, apply: bool) -> None:
-    erased = [tuple(row) for row in conn.execute(
-        "SELECT tenant_id, branch, cid FROM evidence WHERE erased = 1 AND (content != '' OR embedding IS NOT NULL)")]
+    erased = [(row["tenant_id"], row["branch"], row["cid"]) for row in conn.execute(
+        "SELECT tenant_id, branch, cid, content, embedding, metadata FROM evidence WHERE erased = 1").fetchall()
+        if row["content"] or row["embedding"] is not None or _unscrubbed_metadata(json.loads(row["metadata"] or "{}"))]
     gists = [
         (row["tenant_id"], row["branch"], row["cid"], metadata)
         for row in conn.execute(
@@ -256,7 +262,8 @@ def _sqlite_bytes(path: Path) -> int:
 
 def _local(engine: Any, counts: dict[str, int], apply: bool) -> None:
     rows = list(engine.evidence.values())
-    erased = [(ev.tenant_id, ev.branch, ev.cid) for ev in rows if ev.erased and (ev.content or ev.embedding is not None)]
+    erased = [(ev.tenant_id, ev.branch, ev.cid) for ev in rows
+              if ev.erased and (ev.content or ev.embedding is not None or _unscrubbed_metadata(ev.metadata))]
     gists = [
         (ev.tenant_id, ev.branch, ev.cid, ev.metadata)
         for ev in rows
@@ -339,9 +346,10 @@ def _postgres(engine: Any, counts: dict[str, int], apply: bool) -> None:
         with engine.connect() as conn, conn.cursor() as cur:
             engine._set_tenant(cur, db_tenant_id)
             cur.execute(
-                "SELECT branch, cid FROM evidence WHERE tenant_id = %s AND erased "
-                "AND (COALESCE(content, '') <> '' OR embedding IS NOT NULL)", (db_tenant_id,))
-            erased = [(tenant_id, branch, _bytes_to_cid(cid)) for branch, cid in cur.fetchall()]
+                "SELECT branch, cid, COALESCE(content, '') <> '' OR embedding IS NOT NULL, metadata "
+                "FROM evidence WHERE tenant_id = %s AND erased", (db_tenant_id,))
+            erased = [(tenant_id, branch, _bytes_to_cid(cid)) for branch, cid, residue, metadata in cur.fetchall()
+                      if residue or _unscrubbed_metadata(metadata)]
             cur.execute(
                 "SELECT branch, cid, metadata FROM evidence WHERE tenant_id = %s AND NOT erased "
                 "AND source_type = 'consolidation-summary' AND retired_at IS NULL", (db_tenant_id,))

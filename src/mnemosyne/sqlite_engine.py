@@ -123,6 +123,7 @@ from mnemosyne._engine_common import (
 from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
     derived_evidence_forget_plan,
+    erased_metadata,
     filter_knowledge_pages,
     normalise_privacy_tags as _normalise_privacy_tags,
     normalize_knowledge_page_arg,
@@ -8538,10 +8539,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 # Capture original content/user before erasing (needed for the
                 # tombstone journal salted-hash — the UPDATE nulls content).
                 originals: dict[str, tuple[str, str]] = {}
+                original_metadata: dict[str, str] = {}
                 if affected_order:
                     placeholders = ",".join("?" for _ in affected_order)
                     for row in conn.execute(
-                        f"SELECT cid, content, user_id FROM evidence "
+                        f"SELECT cid, content, user_id, metadata FROM evidence "
                         f"WHERE tenant_id = ? AND branch = ? AND cid IN ({placeholders})",
                         (tenant_id, branch, *affected_order),
                     ).fetchall():
@@ -8549,6 +8551,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             row["content"] or "",
                             row["user_id"] or "",
                         )
+                        original_metadata[row["cid"]] = row["metadata"] or "{}"
                 if mode is ErasureMode.HARD_DELETE_LEGAL:
                     for affected_cid in affected_order:
                         conn.execute(
@@ -8558,9 +8561,14 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 else:
                     for affected_cid in affected_order:
                         conn.execute(
-                            "UPDATE evidence SET content = '', erased = 1, embedding = NULL, temporal_anchors = '' "
-                            "WHERE tenant_id = ? AND branch = ? AND cid = ?",
-                            (tenant_id, branch, affected_cid),
+                            "UPDATE evidence SET content = '', erased = 1, embedding = NULL, temporal_anchors = '', "
+                            "metadata = ? WHERE tenant_id = ? AND branch = ? AND cid = ?",
+                            (
+                                json_text(erased_metadata(json.loads(original_metadata.get(affected_cid, "{}")))),
+                                tenant_id,
+                                branch,
+                                affected_cid,
+                            ),
                         )
                 for retained_cid, metadata in retained_metadata.items():
                     conn.execute(

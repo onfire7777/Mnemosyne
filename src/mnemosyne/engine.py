@@ -160,6 +160,7 @@ from mnemosyne._engine_custody import (
     _EngineCustodyMixin,
     check_embedding_policy as check_embedding_policy,
     derived_evidence_forget_plan,
+    erased_metadata,
     filter_knowledge_pages,
     format_unembedded_target,
     merge_relation_overlap_component as _merge_relation_overlap_component_impl,
@@ -7272,6 +7273,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 ev.content = ""
                 ev.erased = True
                 ev.embedding = None
+                ev.metadata = erased_metadata(ev.metadata)
                 self._temporal_anchors_cache().pop(key, None)
                 for derived_cid in derived_cids:
                     dkey = self._evidence_key(tenant_id, branch, derived_cid)
@@ -7280,6 +7282,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         derived.content = ""
                         derived.erased = True
                         derived.embedding = None
+                        derived.metadata = erased_metadata(derived.metadata)
                         self._temporal_anchors_cache().pop(dkey, None)
             for retained_cid, metadata in retained_derived.items():
                 retained = self.evidence.get(

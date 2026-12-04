@@ -55,6 +55,39 @@ def trim_metadata_source_cids(
     )
 
 
+#: Structural, non-text metadata a tombstone keeps. An allowlist because free
+#: text (ocr_text, caption, derived_text, tool_observation, resource, ...) can
+#: sit under any key.
+ERASED_METADATA_KEYS = (
+    "embedding_partition",
+    "reality_class",
+    "memory_role",
+    "workspace",
+    "reply_to_cid",
+    "reply_cid",
+    "derived_text_sources",
+    "modality",
+    "media_type",
+)
+_ERASED_METADATA_CID_LISTS = (
+    "source_evidence_cids",
+    "source_summary_cids",
+    "child_summary_cids",
+)
+
+
+def erased_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The metadata a tombstoned evidence row keeps: structural keys and lineage cids only."""
+    md = metadata if isinstance(metadata, Mapping) else {}
+    kept: dict[str, Any] = {key: md[key] for key in ERASED_METADATA_KEYS if key in md}
+    if isinstance(md.get("source_evidence_cid"), str):
+        kept["source_evidence_cid"] = md["source_evidence_cid"]
+    for key in _ERASED_METADATA_CID_LISTS:
+        if isinstance(md.get(key), list):
+            kept[key] = [item for item in md[key] if isinstance(item, str)]
+    return kept
+
+
 def derived_evidence_forget_plan(
     cid: str,
     candidates: Iterable[tuple[str, Mapping[str, Any]]],
