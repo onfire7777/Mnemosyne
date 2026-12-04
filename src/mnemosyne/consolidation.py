@@ -1606,10 +1606,10 @@ class ConsolidationWorker:
         }
         episodes: list[Any] = []
         if touched or stale:
-            from mnemosyne.experience.store import LearningStore
+            from mnemosyne.experience.writer import LearningWriter
 
             try:
-                episodes = list((LearningStore(self.engine).read(tenant_id).get("episodes") or {}).values())
+                episodes = list((LearningWriter(self.engine).read(tenant_id).get("episodes") or {}).values())
             except Exception:
                 episodes = []
         session_turns: dict[tuple[str, str], list[str]] = defaultdict(list)

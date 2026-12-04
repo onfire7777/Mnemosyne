@@ -103,7 +103,7 @@ def test_postgres_backfill_rederives_stale_temporal_anchors_per_row() -> None:
 
 
 def test_postgres_backfill_waits_for_a_trigger_that_ignores_anchor_version() -> None:
-    import psycopg
+    psycopg = pytest.importorskip("psycopg")
 
     from mnemosyne.postgres_engine import PostgresEngine, _cid_to_bytes, _stable_uuid
 
@@ -131,7 +131,7 @@ def test_postgres_backfill_waits_for_a_trigger_that_ignores_anchor_version() -> 
 
 
 def test_postgres_schema_gate_lets_a_role_without_meta_grant_connect() -> None:
-    import psycopg
+    psycopg = pytest.importorskip("psycopg")
 
     from mnemosyne.postgres_engine import _check_schema_version
 
@@ -153,7 +153,7 @@ def test_postgres_schema_gate_lets_a_role_without_meta_grant_connect() -> None:
 
 
 def test_postgres_refuses_a_store_stamped_by_a_newer_release() -> None:
-    import psycopg
+    psycopg = pytest.importorskip("psycopg")
 
     from mnemosyne.postgres_engine import POSTGRES_SCHEMA_VERSION, PostgresEngine
 
@@ -242,7 +242,7 @@ def test_sqlite_store_with_tenant_wide_page_path_index_migrates(tmp_path: Path) 
 
 
 def test_postgres_store_with_tenant_wide_page_path_index_migrates() -> None:
-    import psycopg
+    psycopg = pytest.importorskip("psycopg")
 
     from mnemosyne.postgres_engine import PostgresEngine
 

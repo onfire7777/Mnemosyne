@@ -280,12 +280,13 @@ def test_relative_score_cutoff_policy_trims_the_tail_and_defaults_to_shadow() ->
         shadow = default["explain"]["score_cliff"]
         assert shadow["applied"] is False and shadow["ratio"] is None and shadow["cliff_after_rank"] >= 1
         assert shadow["would_keep"] == len(default["hits"])
-        engine.policy = replace(engine.policy, relative_score_cutoff=0.9)
+        # The fact row scores close to its source since snake_case predicates index their parts.
+        engine.policy = replace(engine.policy, relative_score_cutoff=0.99)
         cut = tools.search("t", query, user_id="u")
         assert cut["explain"]["score_cliff"]["applied"] is True
         assert [h["id"] for h in cut["hits"]] == [h["id"] for h in default["hits"]][: len(cut["hits"])]
         assert 1 <= len(cut["hits"]) < len(default["hits"])
-        assert all(h["score"] >= 0.9 * cut["hits"][0]["score"] for h in cut["hits"])
+        assert all(h["score"] >= 0.99 * cut["hits"][0]["score"] for h in cut["hits"])
     finally:
         engine.close()
 

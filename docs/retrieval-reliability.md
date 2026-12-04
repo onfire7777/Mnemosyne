@@ -7,9 +7,23 @@ Hindsight parity work. It supplies regression evidence, not a competitive score.
 
 Default local retrieval can follow at most two named entities from its first two
 readable source passages. Relational questions trigger this when the leading
-passage lacks query terms; Python callers can also pass `filt={"multi_hop": True}`.
+passage lacks query terms. Callers can ask for it explicitly: `multi_hop: true` on
+the MCP `search` and `deep_search` tools, `--multi-hop` on `mneme search` and
+`mneme deep-search`, or `filt={"multi_hop": True}` from Python. The explicit form
+expands from the top two passages even when the question has no relational cue.
 A single-hit budget does not expand. This applies to the existing source-only
 fallback, not mixed assertion, external-provider or passage-graph routes.
+
+A bridge list longer than the result size is a hub (an entity named in many
+passages). It is trimmed to the rows that hold a still-uncovered question term,
+plus at least its two best rows, so one hub cannot flood the top k; lists of k
+rows or fewer are kept whole and in order.
+
+On an embeddings-only passage index the cosine order stays final unless
+`multi_hop` is set. With it, the same lexical bridge runs from the top two
+passages and seats up to half of k bridged passages right after their seed, with
+channel `entity_bridge` and `metadata.bridged_from`. It makes no extra embedding
+call; a passage found only by the bridge scores 0.0.
 
 Expansion searches the same tenant, branch and authenticated context, using only
 redacted source text. The connecting passage and related passages are interleaved
@@ -21,7 +35,9 @@ This deterministic name lookup is not a general multi-step reasoning engine.
 Deep reads (`deep_search`, `retrieve(deep=True)`) on a source-only store take
 the same route: scoped BM25 over the readable sources plus this bridge, with the
 deep result size. Before, they ranked by hash vectors and the local reranker,
-which put the hop-1 memory last. Deep and `as_of` reads still name no time window.
+which put the hop-1 memory last. `deep_search` takes `multi_hop` too, so a deep
+read can force the bridge on a question that has no relational cue. Deep and
+`as_of` reads still name no time window.
 
 ## Time, privacy and confidence
 

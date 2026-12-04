@@ -54,3 +54,10 @@
   Earlier LongMemEval-S figures (92.4%, 97.2%) are retired.
 - **Comparisons.** Hindsight's published 94.6% and other vendor numbers use different readers, judges or setups;
   none is a controlled comparison with this run.
+- **Note added 4 Dec 2026, after publication (numbers above unchanged).** After this run, single-question-template
+  rules were added to the engine (commits `9c1625e8`, `f253a5b3`, `c0bbfb2a`, `b805b06b`). They were audited and
+  removed: the chronological event-list rescue (`caf37925`), the referenced-exchange quantity guard (`47c7d76e`), the
+  achievement and `-ical` summary rescues (`ed6cbcb5`) and the artist-to-album expansion (`37b89100`), with the
+  wh-subject attestation narrowed to a verbatim repeat (`26bbcf35`). None of them existed at the frozen commit
+  `044ddd7b`, so this score was not produced with them, but code after this run differs from what was measured.
+  Both internal quality-gate partitions are LongMemEval development data, so neither is a blind test.

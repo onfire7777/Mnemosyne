@@ -82,7 +82,7 @@ achievement and `-ical` summary rescues (`ed6cbcb5`) and the artist-to-album
 expansion (`37b89100`), with the wh-subject attestation narrowed to a verbatim
 repeat (`26bbcf35`). It must also state that both quality-gate partitions are
 LongMemEval development data, so neither is a blind test. The 2026-11-13
-receipt stays as published.
+receipt keeps its published numbers; a dated note in it records the removal.
 
 ## Product-path and scale tracks (offline, development split)
 
