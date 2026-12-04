@@ -4,6 +4,16 @@
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE EXTENSION IF NOT EXISTS vector;
 
+-- Store-wide schema version: only moves upward; an older release refuses a newer
+-- store (postgres_engine.POSTGRES_SCHEMA_VERSION).
+CREATE TABLE IF NOT EXISTS mnemosyne_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+INSERT INTO mnemosyne_meta(key, value) VALUES ('schema_version', '1')
+  ON CONFLICT (key) DO UPDATE SET value = excluded.value
+  WHERE (CASE WHEN mnemosyne_meta.value ~ '^[0-9]+$' THEN mnemosyne_meta.value::int END) < excluded.value::int;
+
 CREATE TABLE IF NOT EXISTS tenants (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   name TEXT NOT NULL UNIQUE,
@@ -1170,12 +1180,15 @@ BEGIN
     GRANT SELECT, INSERT, UPDATE ON memory_source_revisions TO mnemosyne_app;
     GRANT SELECT, INSERT, DELETE ON memory_source_changes TO mnemosyne_app;
     GRANT SELECT, INSERT, UPDATE, DELETE ON isotonic_calibrators TO mnemosyne_app;
+    GRANT SELECT ON mnemosyne_meta TO mnemosyne_app;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_consolidator') THEN
     GRANT SELECT, INSERT, UPDATE, DELETE ON memory_source_revisions, memory_source_changes, isotonic_calibrators TO mnemosyne_consolidator;
+    GRANT SELECT ON mnemosyne_meta TO mnemosyne_consolidator;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mnemosyne_readonly') THEN
     GRANT SELECT ON memory_source_revisions, memory_source_changes, isotonic_calibrators TO mnemosyne_readonly;
+    GRANT SELECT ON mnemosyne_meta TO mnemosyne_readonly;
   END IF;
 END;
 $$;

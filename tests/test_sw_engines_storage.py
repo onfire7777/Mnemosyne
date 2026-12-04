@@ -100,3 +100,45 @@ def test_postgres_backfill_rederives_stale_temporal_anchors_per_row() -> None:
         engine._set_tenant(cur, db_tenant)
         cur.execute("SELECT coalesce(max(revision), 0) FROM memory_source_changes WHERE tenant_id = %s", (db_tenant,))
         assert cur.fetchone()[0] == revision  # a version bump is not a source change
+
+
+def test_postgres_refuses_a_store_stamped_by_a_newer_release() -> None:
+    import psycopg
+
+    from mnemosyne.postgres_engine import POSTGRES_SCHEMA_VERSION, PostgresEngine
+
+    dsn = _pg_dsn()
+    tenant = f"t-sw-es-gate-{uuid4()}"
+    PostgresEngine(dsn).append_evidence(
+        Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat", content="gate row")
+    )
+
+    def stamp(value: str | None) -> None:
+        with psycopg.connect(dsn) as conn:
+            if value is None:
+                conn.execute("DELETE FROM mnemosyne_meta WHERE key = 'schema_version'")
+            else:
+                conn.execute(
+                    "INSERT INTO mnemosyne_meta VALUES ('schema_version', %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value", (value,),
+                )
+
+    def stamped() -> str | None:
+        with psycopg.connect(dsn) as conn:
+            row = conn.execute("SELECT value FROM mnemosyne_meta WHERE key = 'schema_version'").fetchone()
+            return None if row is None else row[0]
+
+    try:
+        stamp(None)
+        PostgresEngine(dsn).get_evidence(tenant, "0" * 64)
+        assert stamped() == str(POSTGRES_SCHEMA_VERSION)  # an unstamped store is stamped upward
+        for newer in (str(POSTGRES_SCHEMA_VERSION + 1), "garbage"):
+            stamp(newer)
+            engine = PostgresEngine(dsn)
+            with pytest.raises(RuntimeError, match="newer Mnemosyne"):
+                engine.append_evidence(
+                    Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat", content="refused")
+                )
+            assert stamped() == newer  # never written downward
+    finally:
+        stamp(str(POSTGRES_SCHEMA_VERSION))

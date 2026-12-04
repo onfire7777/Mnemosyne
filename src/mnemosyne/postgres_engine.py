@@ -284,6 +284,45 @@ _PGVECTOR_HNSW_ITERATIVE_SCAN = "strict_order"
 # connection starts with. Doubles as the acquire-time health check.
 _TENANT_CLEAR_SQL = "SELECT set_config('mnemosyne.tenant_id', '', false)"
 
+# Bump when sql/schema.sql changes in a way an older release could misread or drop
+# (erasure, trust, history fields); older binaries then refuse the store.
+POSTGRES_SCHEMA_VERSION = 1
+
+
+def _check_schema_version(conn: Any) -> None:
+    """Refuse a store a newer release stamped; stamp older ones upward (best effort)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('mnemosyne_meta') IS NOT NULL")
+        stored = None
+        if cur.fetchone()[0]:
+            cur.execute("SELECT value FROM mnemosyne_meta WHERE key = 'schema_version'")
+            row = cur.fetchone()
+            stored = None if row is None else str(row[0])
+    if stored is not None and not (stored.isdigit() and int(stored) <= POSTGRES_SCHEMA_VERSION):
+        conn.rollback()
+        raise RuntimeError(
+            f"postgres store was written by a newer Mnemosyne (schema {stored!r} > "
+            f"{POSTGRES_SCHEMA_VERSION}); upgrade or restore a backup"
+        )
+    if stored is None or int(stored) < POSTGRES_SCHEMA_VERSION:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "CREATE TABLE IF NOT EXISTS mnemosyne_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
+                cur.execute(
+                    "INSERT INTO mnemosyne_meta(key, value) VALUES ('schema_version', %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value "
+                    "WHERE (CASE WHEN mnemosyne_meta.value ~ '^[0-9]+$' "
+                    "THEN mnemosyne_meta.value::int END) < excluded.value::int",
+                    (str(POSTGRES_SCHEMA_VERSION),),
+                )
+        except Exception:
+            # A least-privilege role cannot stamp; applying sql/schema.sql does.
+            conn.rollback()
+            return
+    conn.commit()
+
 
 def _null_embedding_fallback_limit(k: int) -> int:
     return min(
@@ -531,6 +570,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         conn = self._psycopg.connect(self.dsn)
         if self.require_safe_role:
             assert_postgres_safe_role(conn, surface="PostgresEngine")
+        try:
+            _check_schema_version(conn)
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def close_connections(self) -> None:
