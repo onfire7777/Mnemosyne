@@ -825,7 +825,8 @@ _PERIOD_INTERVAL_RE = re.compile(
 _FEW_AGO_RE = re.compile(r"\b(?:a\s+few|several)\s+(?P<unit>days?|weeks?)\s+ago\b", re.IGNORECASE)
 _END_OF_MONTH_RE = re.compile(r"\bend\s+of\s+(?:the|this)\s+month\b", re.IGNORECASE)
 _QUARTER_RE = re.compile(
-    r"\b(?:Q(?P<q>[1-4])|(?P<qw>first|second|third|fourth)\s+quarter)\s*(?:of\s+|,\s*)?(?:FY\s*)?"
+    # Calendar quarters only: a fiscal "Q1 FY2025" may start in any month, so it gets no interval.
+    r"\b(?:Q(?P<q>[1-4])|(?P<qw>first|second|third|fourth)\s+quarter)\s*(?:of\s+|,\s*)?"
     r"(?P<year>(?:19|20)\d{2})\b",
     re.IGNORECASE,
 )

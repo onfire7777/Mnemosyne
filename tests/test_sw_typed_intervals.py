@@ -54,6 +54,7 @@ def _iv(start: str, end: str, precision: str) -> dict[str, str]:
         ("I did not go out last week.", []),
         ("I spent the last week in bed.", []),
         ("The last week of the trip was great.", []),
+        ("Revenue grew in Q1 FY2025.", []),
     ],
 )
 def test_interval_resolver_table(text: str, expected: list[dict[str, str]]) -> None:
