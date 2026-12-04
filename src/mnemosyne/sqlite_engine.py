@@ -269,8 +269,8 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
     return code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 # A query token is FTS5-safe when it is a bare word under the unicode61
-# tokenizer (which we configure with ``tokenchars '_'`` so ``_`` counts too).
-_FTS_SAFE_TOKEN = re.compile(r"[a-z0-9_]+")
+# tokenizer (``_`` included: unicode61 splits it like the app tokenizer's identifier parts).
+_FTS_SAFE_TOKEN = re.compile(r"_*[a-z0-9][a-z0-9_]*")  # an all-"_" token has no FTS term
 
 
 def fts_safe_query(tokens: list[str]) -> bool:
@@ -278,7 +278,7 @@ def fts_safe_query(tokens: list[str]) -> bool:
     :func:`mnemosyne.text.tokenize`).
 
     Rationale (tokenizer-mismatch): the ``evidence_fts`` index tokenizes with
-    unicode61 (``tokenchars '_'``), which splits on ``:+./-`` — characters the
+    unicode61, which splits on ``:+./-`` — characters the
     app-side tokenizer keeps INSIDE a token (URLs, ``v1.2.3``, ``data-only``).
     When a query token carries any of those characters the two tokenizers can
     disagree on the term boundary, so an FTS MATCH could MISS a row that
@@ -522,7 +522,7 @@ def _relation_insert_values(rel: Relation) -> tuple[Any, ...]:
 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
-_SCHEMA_FAST_STAMP = 20261207
+_SCHEMA_FAST_STAMP = 20261208
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -1106,6 +1106,18 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS evidence_anchor_version_idx ON evidence(anchor_version)"
             )
+            # Older stores kept '_' inside FTS tokens; identifier parts need the
+            # current tokenizer, so recreate the table and re-index it below.
+            fts_table = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'evidence_fts'"
+            ).fetchone()
+            retokenize = fts_table is not None and "tokenchars" in (fts_table[0] or "")
+            if retokenize:
+                conn.execute("DROP TABLE evidence_fts")
+                conn.execute(next(
+                    statement for statement in ENSURE_STATEMENTS
+                    if statement.strip().startswith("CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts")
+                ))
             # Migrate legacy evidence_fts triggers so metadata-only updates do not
             # re-index content and learning_tool_result/erased rows stay excluded.
             fts_triggers = {
@@ -1116,7 +1128,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 ).fetchall()
             }
             if (
-                "learning_tool_result" not in fts_triggers.get("evidence_fts_ai", "")
+                retokenize
+                or "learning_tool_result" not in fts_triggers.get("evidence_fts_ai", "")
                 or "new.erased = 0" not in fts_triggers.get("evidence_fts_ai", "")
                 or "learning_tool_result" not in fts_triggers.get("evidence_fts_ad", "")
                 or "learning_tool_result" not in fts_triggers.get("evidence_fts_au", "")

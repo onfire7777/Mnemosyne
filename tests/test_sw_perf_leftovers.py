@@ -221,3 +221,54 @@ def test_prompt_observations_reach_past_the_newest_100_and_recheck_custody(tmp_p
     engine.forget("t", cids[0])
     assert "violin lessons" not in served()
     engine.close()
+
+
+def test_identifier_parts_are_indexed_and_the_fts_prefilter_still_matches_the_full_scan(tmp_path, monkeypatch):
+    import mnemosyne.sqlite_engine as sqlite_engine
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.text import tokenize
+
+    assert tokenize("API_PORT=8443") == ["api_port", "api", "port", "8443"]
+    assert tokenize("10_000 v1.2.3") == ["10_000", "v1.2.3"]  # letterless and dotted tokens stay whole
+    monkeypatch.setattr(sqlite_engine, "_FTS5_BYPASS_THRESHOLD", 1)
+    local, sqlite = LocalMemoryEngine(), sqlite_engine.SqliteEngine(tmp_path / "store")
+    texts = ["Set API_PORT=8443 for the staging api.", "The max_pool_size is 20 connections."]
+    texts += [f"Grocery note {index}: buy apples and bread." for index in range(10)]
+    for content in texts:
+        for engine in (local, sqlite):
+            engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="note",
+                                            content=content, access_policy={"tenant": "t"}))
+    prefiltered = []
+    real = sqlite._fts_candidate_cids_clauses
+    monkeypatch.setattr(sqlite, "_fts_candidate_cids_clauses",
+                        lambda *a: prefiltered.append(1) or real(*a))
+    filt = {"tenant_id": "t", "branch": "main"}
+    for query in ["port", "staging api port", "api_port", "pool size", "max_pool_size"]:
+        want = [(hit.id, round(hit.score, 9)) for hit in local.lexical_search(query, 5, filt)]
+        assert want and [(hit.id, round(hit.score, 9)) for hit in sqlite.lexical_search(query, 5, filt)] == want
+    assert len(prefiltered) == 5
+    sqlite.close()
+
+
+def test_stores_indexed_with_underscores_as_token_chars_are_reindexed_on_open(tmp_path):
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path / "store")
+    engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="note",
+                                    content="Set API_PORT=8443.", access_policy={"tenant": "t"}))
+    conn = engine._connect("t")
+    with engine._lock, conn:  # rebuild the index the way older releases created it
+        conn.execute("DROP TABLE evidence_fts")
+        conn.execute("CREATE VIRTUAL TABLE evidence_fts USING fts5(cid UNINDEXED, tenant_id UNINDEXED, "
+                     "branch UNINDEXED, content, tokenize = \"unicode61 tokenchars '_'\")")
+        conn.execute("INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content) "
+                     "SELECT rowid, cid, tenant_id, branch, content FROM evidence")
+        conn.execute("DELETE FROM meta WHERE key = 'schema_fast_stamp'")
+    assert conn.execute("SELECT count(*) FROM evidence_fts WHERE evidence_fts MATCH 'port'").fetchone()[0] == 0
+    engine.close()
+    reopened = SqliteEngine(tmp_path / "store")
+    conn = reopened._connect("t")
+    assert "tokenchars" not in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'evidence_fts'").fetchone()[0]
+    assert conn.execute("SELECT count(*) FROM evidence_fts WHERE evidence_fts MATCH 'port'").fetchone()[0] == 1
+    reopened.close()
