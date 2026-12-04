@@ -41,7 +41,7 @@ def build_owner_sdk_server(
 
     from mnemosyne.buildinfo import build_version
 
-    facade = MnemosyneMcpServer(fresh_local_embeddings=True, **facade_kwargs)
+    facade = MnemosyneMcpServer(fresh_local_embeddings=True, lean_reads_default=True, **facade_kwargs)
     try:
         if facade.auth_token or facade.require_session or facade.production_profile:
             raise ValueError(

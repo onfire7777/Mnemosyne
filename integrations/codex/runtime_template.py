@@ -39,7 +39,7 @@ AGENT = os.environ.get('MNEMOSYNE_AGENT_ID', 'codex')
 CONFIG = dict(backend='sqlite', store_path=str(ROOT / 'codex-memory'),
               object_store=str(ROOT / 'objects'), object_store_encryption='aesgcm',
               object_key_store=str(ROOT / 'codex/object-keys.json'), queue_tenant=TENANT,
-              parametric_artifact_store=str(ROOT / 'parametric'))
+              parametric_artifact_store=str(ROOT / 'parametric'), lean_reads_default=True)
 PROVIDER_TOOLS = {'reflect', 'mental_model_create', 'mental_model_refresh',
                   'mental_model_update', 'skill_ask', 'skill_make_burnskill'}
 

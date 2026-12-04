@@ -55,3 +55,36 @@ def test_lean_hits_carry_memory_not_ranking_internals(tmp_path: Path) -> None:
     # A bound on non-text bytes per hit, so new diagnostics cannot drift in unnoticed.
     overhead = len(json.dumps(lean["hits"])) - text_bytes
     assert overhead <= 900 * len(lean["hits"]), overhead
+
+
+def _lean_default(server: MnemosyneMcpServer) -> dict[str, Any]:
+    listed = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert listed is not None
+    schemas = {tool["name"]: tool["inputSchema"] for tool in listed["result"]["tools"]}
+    return {name: schemas[name]["properties"]["lean"]["default"] for name in ("search", "deep_search")}
+
+
+def test_agent_hosts_read_lean_by_default_and_lean_false_restores_explain(tmp_path: Path) -> None:
+    ask = {"tenant_id": TENANT, "user_id": USER, "query": "When does the billing service deploy?"}
+    server = _seeded(tmp_path, lean_reads_default=True)
+    try:
+        assert _lean_default(server) == {"search": True, "deep_search": True}
+        for name in ("search", "deep_search"):
+            bare = _rpc(server, name, ask)
+            full = _rpc(server, name, {**ask, "lean": False})
+            assert "explain" not in bare and "explain" in full
+            assert [h["id"] for h in bare["hits"]] == [h["id"] for h in full["hits"]]
+            for key in ("abstained", "confidence", "uncertainty_note", "token_budget", "used_tokens"):
+                assert bare[key] == full[key]
+            assert len(json.dumps(bare)) * 3 <= len(json.dumps(full))
+        # The library method keeps its full answer.
+        assert "explain" in server.tools.search(**ask)
+    finally:
+        server.close()
+
+    plain = MnemosyneMcpServer(store_path=tmp_path / "store.json")
+    try:
+        assert _lean_default(plain) == {"search": False, "deep_search": False}
+        assert "explain" in _rpc(plain, "search", ask)
+    finally:
+        plain.close()

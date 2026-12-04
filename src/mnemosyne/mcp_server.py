@@ -79,6 +79,7 @@ class MnemosyneMcpServer:
         queue_tenant: str | None = None,
         production_profile: bool | None = None,
         fresh_local_embeddings: bool = False,
+        lean_reads_default: bool = False,
     ):
         if backend not in {"local", "postgres", "sqlite"}:
             raise ValueError(f"Unsupported MCP backend: {backend}")
@@ -192,6 +193,13 @@ class MnemosyneMcpServer:
         all_specs = [*TOOL_SPEC, *(s for s in extra_specs if not any(t["name"] == s["name"] for t in TOOL_SPEC))]
         self.tool_names = {item["name"] for item in all_specs}
         self.tool_specs = [_to_mcp_tool_spec(item) for item in all_specs]
+        # Agent-facing hosts answer search/deep_search lean unless the caller passes lean=false;
+        # the signed-session default stays the full answer for existing clients.
+        self.lean_reads_default = lean_reads_default
+        if lean_reads_default:
+            for spec in self.tool_specs:
+                if spec["name"] in _LEAN_READ_TOOLS:
+                    spec["inputSchema"]["properties"]["lean"]["default"] = True
         self.tool_schemas_by_name = {item["name"]: item["inputSchema"] for item in self.tool_specs}
         self._stateless_tools_cache: dict[tuple[Any, ...], tuple[Any, Any, Any, Any]] = {}
         self._stateless_tools_cache_lock = threading.Lock()
@@ -628,6 +636,8 @@ class MnemosyneMcpServer:
             raise ValueError(f"Unknown tool: {name}")
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be a JSON object")
+        if self.lean_reads_default and name in _LEAN_READ_TOOLS:
+            arguments = {"lean": True, **arguments}
         if self.stateless:
             transaction = (
                 self._stateless_transaction_lock
@@ -672,6 +682,9 @@ class MnemosyneMcpServer:
 #: session when the caller names it, but is never read as a request for it. A
 #: signed search that does not name a session answers as it always has.
 _SESSION_OPT_IN_TOOLS = frozenset({"search", "deep_search", "capture"})
+
+#: Reads that answer lean by default on a server built with ``lean_reads_default``.
+_LEAN_READ_TOOLS = frozenset({"search", "deep_search"})
 
 
 @lru_cache(maxsize=1)
