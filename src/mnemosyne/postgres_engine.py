@@ -57,9 +57,15 @@ from mnemosyne._temporal_anchors import (
     format_temporal_anchor_index_text,
     lexical_index_text_for_hit,
 )
-from mnemosyne.engine import _candidate_time_metadata, _check_knowledge_source_scan, trimmed_calibration
+from mnemosyne.engine import (
+    _candidate_time_metadata,
+    _check_knowledge_source_scan,
+    strip_erased_citations,
+    trimmed_calibration,
+)
 from mnemosyne._engine_common import (
     hold_assertion_closure,
+    merge_carries_reopen,
     metadata_field_values,
     metadata_patch_affects_custody,
     MEDIA_LINEAGE_KEYS,
@@ -5524,10 +5530,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._set_tenant(cur, db_tenant_id)
                 # The row ON CONFLICT (id) would overwrite: a stale copy keeps its end and closed status.
                 cur.execute("SELECT * FROM assertions WHERE id = %s FOR UPDATE", (incoming.id,))
+                status = incoming.status
                 if (stored := cur.fetchone()) is not None:
-                    status = incoming.status
                     hold_assertion_closure(incoming, _row_to_assertion(stored), reopen=reopen)
-                    requested_status = requested_status if incoming.status == status else incoming.status
+                cited: dict[str, Any] = {}
+                if incoming.source_evidence_cids:
+                    cur.execute(
+                        "SELECT cid, content, erased FROM evidence WHERE tenant_id = %s AND branch = %s AND cid = ANY(%s)",
+                        (db_tenant_id, branch, _cid_list_to_bytes(list(dict.fromkeys(incoming.source_evidence_cids)))),
+                    )
+                    cited = {_bytes_to_cid(row["cid"]): row for row in cur.fetchall()}
+                strip_erased_citations(incoming, {cid for cid, row in cited.items() if row["erased"]},
+                                       {cid: row["content"] for cid, row in cited.items() if not row["erased"]})
+                requested_status = requested_status if incoming.status == status else incoming.status
                 self._apply_projection_reality_monitoring(cur, incoming, db_tenant_id)
                 self._apply_schema_fast_path_projection_status(
                     incoming,
@@ -5800,7 +5815,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                       to_tsvector('english', %s), %s, %s
                     )
                     ON CONFLICT (id) DO UPDATE
-                    SET confidence = EXCLUDED.confidence,
+                    SET user_id = EXCLUDED.user_id,
+                        subject = EXCLUDED.subject,
+                        predicate = EXCLUDED.predicate,
+                        object = EXCLUDED.object,
+                        scope = EXCLUDED.scope,
+                        valid_from = EXCLUDED.valid_from,
+                        transaction_time = EXCLUDED.transaction_time,
+                        justification_id = EXCLUDED.justification_id,
+                        version = EXCLUDED.version,
+                        last_accessed = EXCLUDED.last_accessed,
+                        access_count = EXCLUDED.access_count,
+                        confidence = EXCLUDED.confidence,
                         calibration = EXCLUDED.calibration,
                         source_evidence_cids = EXCLUDED.source_evidence_cids,
                         status = EXCLUDED.status,
@@ -5866,11 +5892,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         cursor: Any,
         *,
         db_user_id: Any,
+        reopen: bool = False,
     ) -> str:
         """Replay one assertion inside an existing merge transaction."""
         return self.upsert_assertion(
             assertion,
             branch=branch,
+            reopen=reopen,
             _cursor=cursor,
             _db_user_id=db_user_id,
             _branch_ready=True,
@@ -10372,7 +10400,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           superseded_by, trust_tier, sensitivity, access_policy, embedding,
                           embedding_partition, lexeme, last_accessed, access_count{a_space}
                         )
-                        SELECT gen_random_uuid(), tenant_id, user_id, %s, subject, predicate,
+                        SELECT {_BRANCH_COPY_ID_SQL}, tenant_id, user_id, %s, subject, predicate,
                           object, scope, confidence, calibration, valid_from, valid_to,
                           transaction_time, expired_at, justification_id, source_evidence_cids,
                           status, version, superseded_by, trust_tier, sensitivity,
@@ -10380,7 +10408,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         FROM assertions
                         WHERE tenant_id = %s AND branch = %s
                         """,
-                        (name, db_tenant_id, frm),
+                        (name, name, db_tenant_id, frm),
                     )
                     cur.execute(
                         """
@@ -10456,8 +10484,22 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         (db_tenant_id, frm),
                     )
                     source_assertion_rows = list(cur.fetchall())
+                    # A copy branch() made of an ``into`` row replays onto that row, as on Local
+                    # and SQLite, so its closure holds and only an explicit reopen clears it.
+                    origins: dict[str, str] = {}
+                    cur.execute(
+                        "SELECT 1 FROM branches WHERE tenant_id = %s AND name = %s AND from_branch = %s",
+                        (db_tenant_id, frm, into),
+                    )
+                    if cur.fetchone() is not None and source_assertion_rows:
+                        cur.execute(
+                            f"SELECT {_BRANCH_COPY_ID_SQL} AS copy_id, id FROM assertions "
+                            f"WHERE tenant_id = %s AND branch = %s AND {_BRANCH_COPY_ID_SQL} = ANY(%s)",
+                            (frm, db_tenant_id, into, frm, [row["id"] for row in source_assertion_rows]),
+                        )
+                        origins = {str(row["copy_id"]): str(row["id"]) for row in cur.fetchall()}
                     assertion_id_map = {
-                        str(row["id"]): _merge_clone_assertion_id(str(row["id"]), into)
+                        str(row["id"]): origins.get(str(row["id"])) or _merge_clone_assertion_id(str(row["id"]), into)
                         for row in source_assertion_rows
                     }
                     actual_assertion_ids: dict[str, str] = {}
@@ -10468,16 +10510,24 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             cloned.superseded_by = assertion_id_map[
                                 cloned.superseded_by
                             ]
+                        replaced = cloned.calibration.get("replaces_assertion_id")
+                        if isinstance(replaced, str) and replaced in origins:
+                            cloned.calibration = {**cloned.calibration, "replaces_assertion_id": origins[replaced]}
                         cloned.branch = into
                         inserted_id = cloned.id
+                        stored = None
+                        if cloned.calibration.get("reopened_closure"):
+                            cur.execute("SELECT * FROM assertions WHERE id = %s", (cloned.id,))
+                            stored = cur.fetchone()
                         merged_id = self._upsert_assertion_with_cursor(
                             cloned,
                             into,
                             cur,
                             db_user_id=row["user_id"],
+                            reopen=merge_carries_reopen(cloned, None if stored is None else _row_to_assertion(stored)),
                         )
                         actual_assertion_ids[str(row["id"])] = merged_id
-                        if merged_id == inserted_id:
+                        if merged_id == inserted_id and str(row["id"]) not in origins:
                             report.assertions_added += 1
                         else:
                             report.assertions_merged += 1
@@ -13040,6 +13090,10 @@ def _trim_metadata_source_cids(
     return _shared_trim_metadata_source_cids(
         metadata, affected_cids, source_type=source_type
     )
+
+
+# The id branch() gives its copy of an assertion (bound to the branch name), so merge can find the original.
+_BRANCH_COPY_ID_SQL = "md5(id::text || '/' || %s)::uuid"
 
 
 def _merge_clone_assertion_id(source_assertion_id: str, into_branch: str) -> str:

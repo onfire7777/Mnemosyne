@@ -718,11 +718,35 @@ def relation_closed_with(item: Assertion, closed_at: datetime | None, relation: 
     )
 
 
+def assertion_closure(item: Assertion) -> dict[str, Any] | None:
+    """What closes ``item`` (a closed status, its ends, its successor) in a JSON-stable form; None when open."""
+    closure = {
+        "status": item.status if item.status not in {"candidate", "active", "contested"} else None,
+        **{name: moment.isoformat() if (moment := _to_utc_opt(getattr(item, name))) else None
+           for name in ("valid_to", "expired_at")},
+        "superseded_by": item.superseded_by or None,
+    }
+    return closure if any(closure.values()) else None
+
+
+def merge_carries_reopen(incoming: Assertion, stored: Assertion | None) -> bool:
+    """Whether a merged branch copy reopens ``stored`` on the target (all three merges ask this).
+
+    Only when the branch explicitly reopened (``reopened_closure``) the very closure ``stored`` still
+    holds. A closure the target made after the branch forked or reopened differs from it, so a stale
+    copy keeps that closure (``hold_assertion_closure``).
+    """
+    marker = (incoming.calibration or {}).get("reopened_closure")
+    return (bool(marker) and stored is not None and assertion_closure(incoming) is None
+            and assertion_closure(stored) == marker)
+
+
 def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reopen: bool = False) -> None:
     """Keep a stored row's end when ``incoming`` re-upserts its id (all three engines call this first).
 
     An upsert may set or tighten ``valid_to`` / ``expired_at`` and close a row further, but a stale copy
     never clears an end or revives a closed status: only ``reopen=True`` (the explicit un-supersede path) does.
+    A reopen records the closure it cleared (``reopened_closure``) so a merge can carry it (``merge_carries_reopen``).
     A row erasure scrubbed is final: no copy, reopening or not, brings back its text, sources or status.
     """
     if stored is None:
@@ -733,11 +757,17 @@ def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reo
             setattr(incoming, name, copy.deepcopy(getattr(stored, name)))
         return
     if reopen:
+        cleared = assertion_closure(stored)
+        if cleared is not None and assertion_closure(incoming) is None:
+            incoming.calibration = {**(incoming.calibration or {}), "reopened_closure": cleared}
         return
     for name in ("valid_to", "expired_at"):
         kept, new = _to_utc_opt(getattr(stored, name)), _to_utc_opt(getattr(incoming, name))
         if kept is not None and (new is None or new > kept):
             setattr(incoming, name, getattr(stored, name))
+    start, end = _to_utc_opt(incoming.valid_from), _to_utc_opt(incoming.valid_to)
+    if start is not None and end is not None and start >= end and end == _to_utc_opt(stored.valid_to):
+        incoming.valid_from = stored.valid_from  # a held end closes the stored interval: never invert it
     if stored.status not in {"candidate", "active", "contested"} and incoming.status in {"candidate", "active", "contested"}:
         incoming.status, incoming.superseded_by = stored.status, stored.superseded_by
 

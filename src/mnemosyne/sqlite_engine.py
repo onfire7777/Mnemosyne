@@ -112,10 +112,12 @@ from mnemosyne.engine import (
     _check_knowledge_source_scan,
     _merge_relation_overlap_component,
     reality_monitoring_report,
+    strip_erased_citations,
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
     hold_assertion_closure,
+    merge_carries_reopen,
     metadata_field_values,
     metadata_patch_affects_custody,
     _EngineCommonMixin,
@@ -7337,6 +7339,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 # Before the oracle: a held supersession still loads the edges it closes.
                 stored = self._rows_by_key(conn, "assertions", "id", assertion.tenant_id, branch, [assertion.id])
                 hold_assertion_closure(incoming, _assertion_from_row(stored[0]) if stored else None, reopen=reopen)
+                cited = self._rows_by_key(conn, "evidence", "cid", incoming.tenant_id, branch,
+                                          list(dict.fromkeys(incoming.source_evidence_cids)))
+                strip_erased_citations(incoming, {row["cid"] for row in cited if row["erased"]},
+                                       {row["cid"]: row["content"] for row in cited if not row["erased"]})
                 scope = self._assertion_oracle(conn, assertion.tenant_id, branch, incoming)
                 before = {item.id: item.to_dict() for item in scope.assertions.values()}
                 before_relations = {
@@ -8240,7 +8246,10 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         **cloned.calibration, "replaces_assertion_id": origins["assertion"][replaced],
                     }
                 before = self._count_assertions(conn, tenant_id, into)
-                assertion_id_map[source_id] = self.upsert_assertion(cloned, branch=into)
+                stored = (self._rows_by_key(conn, "assertions", "id", tenant_id, into, [cloned.id])
+                          if cloned.calibration.get("reopened_closure") else [])
+                assertion_id_map[source_id] = self.upsert_assertion(cloned, branch=into, reopen=merge_carries_reopen(
+                    cloned, _assertion_from_row(stored[0]) if stored else None))
                 after = self._count_assertions(conn, tenant_id, into)
                 if after > before:
                     report.assertions_added += 1

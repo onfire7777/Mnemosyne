@@ -420,3 +420,133 @@ def test_a_stale_copy_never_brings_back_an_erased_fact(store):
             "retracted", "[erased]", "[erased]", [])
         assert row["calibration"]["dependency_erased"] and "source_quote" not in row["calibration"]
         assert row["expired_at"] is not None
+
+
+# --- a stale copy never re-adds erased evidence; an existing id is replaced alike on every engine --------
+
+
+def test_a_stale_copy_of_a_partly_erased_row_never_re_adds_the_erased_source(store):
+    engine, tenant, _ = store
+    gone = _say(engine, tenant, "Ann owns a red boat.", 0)
+    kept = _say(engine, tenant, "Ann sails her boat on Sundays.", 1)
+    item = Assertion(tenant_id=tenant, subject="Ann", predicate="owns", object="a red boat", user_id="alice",
+                     source_evidence_cids=[gone, kept], valid_from=T0, access_policy=_policy(tenant),
+                     calibration={"source_quote": "Ann owns a red boat.",
+                                  "support_spans": [{"cid": gone, "start": 0, "end": 20, "quote": "Ann owns a red boat."},
+                                                    {"cid": kept, "start": 0, "end": 12, "quote": "Ann sails he"}]})
+    engine.upsert_assertion(item)
+    stale = Assertion.from_dict(item.to_dict())  # held open across the erasure
+    engine.forget(tenant, gone, "main", requested_by="test")
+    for reopen in (False, True):
+        engine.upsert_assertion(Assertion.from_dict(stale.to_dict()), reopen=reopen)
+        row = _row(engine, tenant, item.id)
+        assert (row["status"], row["object"], row["source_evidence_cids"]) == ("active", "a red boat", [kept])
+        assert "source_quote" not in row["calibration"]
+        assert [span["cid"] for span in row["calibration"]["support_spans"]] == [kept]
+        assert gone not in str(row)
+
+    # A row whose only source was erased lands as the tombstone forget leaves, never as the erased fact.
+    orphan = Assertion(tenant_id=tenant, subject="Ann", predicate="painted", object="the red boat", user_id="alice",
+                       source_evidence_cids=[gone], valid_from=T0, access_policy=_policy(tenant),
+                       calibration={"source_quote": "Ann owns a red boat."})
+    engine.upsert_assertion(orphan)
+    row = _row(engine, tenant, orphan.id)
+    assert (row["status"], row["subject"], row["predicate"], row["object"], row["source_evidence_cids"]) == (
+        "retracted", "[erased]", "erased", "[erased]", [])
+    assert row["calibration"]["dependency_erased"] and "source_quote" not in row["calibration"]
+    assert row["expired_at"] is not None
+
+
+@pytest.mark.parametrize("kind", ["scratch", "canary"])
+def test_merging_a_branch_forked_before_an_erasure_never_re_adds_the_erased_source(store, kind):
+    engine, tenant, _ = store
+    gone = _say(engine, tenant, "Bea owns a green kayak.", 0)
+    kept = _say(engine, tenant, "Bea paddles her kayak daily.", 1)
+    item = Assertion(tenant_id=tenant, subject="Bea", predicate="owns", object="a green kayak", user_id="alice",
+                     source_evidence_cids=[gone, kept], valid_from=T0, access_policy=_policy(tenant),
+                     calibration={"source_quote": "Bea owns a green kayak."})
+    engine.upsert_assertion(item)
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", kind=kind, tenant_id=tenant)
+    engine.upsert_assertion(Assertion(  # new on the branch, citing only what main erases next
+        tenant_id=tenant, subject="Bea", predicate="painted", object="the kayak green", user_id="alice",
+        source_evidence_cids=[gone], valid_from=T0, access_policy=_policy(tenant)), branch=branch)
+    engine.forget(tenant, gone, "main", requested_by="test")
+    engine.merge(branch, "main", tenant_id=tenant)
+    main = [row for row in _rows(engine, tenant) if row["branch"] == "main"]
+    assert all(gone not in row["source_evidence_cids"] and "green" not in str(row["calibration"]) for row in main)
+    assert {row["object"] for row in main if row["status"] == "active"} == {"a green kayak"}
+    assert _row(engine, tenant, item.id)["source_evidence_cids"] == [kept]
+
+
+def test_re_upserting_an_existing_id_replaces_its_content_on_every_engine(store):
+    engine, tenant, kind = store
+    item = Assertion(tenant_id=tenant, subject="Cy", predicate="drives", object="a van", user_id="alice",
+                     valid_from=T0, scope={"place": "home"}, access_policy=_policy(tenant))
+    engine.upsert_assertion(item)
+    later = T0 + timedelta(days=3)
+    engine.upsert_assertion(Assertion.from_dict({
+        **item.to_dict(), "subject": "Cyrus", "predicate": "rides", "object": "a bike", "user_id": "bob",
+        "scope": {"place": "work"}, "valid_from": later.isoformat(), "version": 4}))
+    row = _row(engine, tenant, item.id)
+    if kind == "postgres":  # Postgres keeps an owner it never saw as its stable key
+        from mnemosyne.postgres_engine import _stable_uuid
+
+        row["user_id"] = {str(_stable_uuid("user", "bob")): "bob"}.get(row["user_id"], row["user_id"])
+    assert (row["subject"], row["predicate"], row["object"], row["user_id"], row["scope"], row["version"]) == (
+        "Cyrus", "rides", "a bike", "bob", {"place": "work"}, 4)
+    assert _end(row, "valid_from") == later
+
+
+# --- merge carries an explicit reopen, never a stale copy's missing end --------------------------------
+
+
+def _closed(engine, tenant, subject, expired_at):
+    item = Assertion(tenant_id=tenant, subject=subject, predicate="owns", object="a cabin", user_id="alice",
+                     status="active", valid_from=T0, access_policy=_policy(tenant))
+    engine.upsert_assertion(item)
+    if expired_at is not None:
+        _retract(engine, item, expired_at)
+    return item
+
+
+def _retract(engine, item, expired_at, branch="main"):
+    engine.upsert_assertion(Assertion.from_dict({**item.to_dict(), "status": "retracted",
+                                                 "expired_at": expired_at.isoformat()}), branch=branch)
+
+
+def _on(engine, tenant, branch, subject):
+    [row] = [row for row in _rows(engine, tenant) if row["branch"] == branch and row["subject"] == subject]
+    return row
+
+
+def _reopen_on(engine, tenant, branch, subject):
+    row = _on(engine, tenant, branch, subject)
+    engine.upsert_assertion(Assertion.from_dict({**row, "status": "active", "expired_at": None, "valid_to": None,
+                                                 "superseded_by": None}), branch=branch, reopen=True)
+
+
+@pytest.mark.parametrize("kind", ["scratch", "canary"])
+def test_merge_carries_a_reopen_but_never_clears_a_closure_main_made_later(store, kind):
+    engine, tenant, _ = store
+    first, second = T0 + timedelta(days=1), T0 + timedelta(days=2)
+    reopened = _closed(engine, tenant, "Dee", first)  # closed before the fork, reopened on the branch
+    stale = _closed(engine, tenant, "Eve", None)  # open at the fork, closed on main afterwards
+    reclosed = _closed(engine, tenant, "Fay", first)  # reopened on the branch, but main closed it again since
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", kind=kind, tenant_id=tenant)
+    _reopen_on(engine, tenant, branch, "Dee")
+    _reopen_on(engine, tenant, branch, "Fay")
+    assert _on(engine, tenant, branch, "Dee")["status"] == "active"
+    _retract(engine, stale, first)
+    _reopen_on(engine, tenant, "main", "Fay")
+    _retract(engine, reclosed, second)
+
+    engine.merge(branch, "main", tenant_id=tenant)
+    for subject, status, end in (("Dee", "active", None), ("Eve", "retracted", first), ("Fay", "retracted", second)):
+        row = _on(engine, tenant, "main", subject)
+        assert (row["status"], _end(row, "expired_at")) == (status, end), subject
+    assert _on(engine, tenant, "main", "Dee")["id"] == reopened.id
+    engine.merge(branch, "main", tenant_id=tenant)  # a repeated merge converges
+    assert [_on(engine, tenant, "main", subject)["status"] for subject in ("Dee", "Eve", "Fay")] == [
+        "active", "retracted", "retracted"]

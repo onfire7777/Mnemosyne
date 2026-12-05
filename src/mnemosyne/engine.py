@@ -10,7 +10,7 @@ import secrets
 import threading
 import weakref
 from collections import OrderedDict, defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from functools import lru_cache
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import fields as dataclass_fields
@@ -161,6 +161,7 @@ from mnemosyne.text import SparseCosine, cosine, tokenize
 from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
     hold_assertion_closure,
+    merge_carries_reopen,
     metadata_field_values,
     metadata_patch_affects_custody,
     MEDIA_LINEAGE_KEYS,
@@ -926,6 +927,30 @@ def trimmed_calibration(
             **fast_path, "rejected_corroborators": rejected, "rejected_corroboration_count": len(rejected)
         }
     return result
+
+
+def strip_erased_citations(incoming: Assertion, erased: Collection[str], live: Mapping[str, str]) -> None:
+    """Drop what ``incoming`` takes from erased evidence, as forget would have (all three upserts call this).
+
+    A stale copy written before an erasure must not bring back an erased cid or the quote, spans and
+    time wording read from it. ``erased`` holds the cited cids tombstoned on the target branch and
+    ``live`` the content of the cited sources still readable there. With no live source left, or a
+    conjunctive dependency on an erased one, the row becomes the dependency-erased tombstone forget leaves.
+    """
+    if not set(erased).intersection(incoming.source_evidence_cids):
+        return
+    surviving = [cid for cid in incoming.source_evidence_cids if cid not in erased]
+    calibration = incoming.calibration or {}
+    if surviving and not (calibration.get("source_dependency_mode") == "all" or calibration.get("coreference")):
+        incoming.source_evidence_cids = surviving
+        incoming.calibration = trimmed_calibration(calibration, surviving, dict(live))
+        return
+    incoming.status, incoming.expired_at = "retracted", incoming.expired_at or utc_now()
+    incoming.source_evidence_cids = []
+    incoming.subject = incoming.object = "[erased]"
+    incoming.predicate = "erased"
+    incoming.scope = {}
+    incoming.calibration = {"dependency_erased": True}
 
 
 def _share_sources(item: Any) -> Any:
@@ -5692,6 +5717,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             incoming.branch = branch
             hold_assertion_closure(incoming, self.assertions.get(
                 self._branch_key(incoming.tenant_id, branch, incoming.id)), reopen=reopen)
+            cited = {cid: self._evidence_row(incoming.tenant_id, branch, cid) for cid in incoming.source_evidence_cids}
+            strip_erased_citations(incoming, {cid for cid, ev in cited.items() if ev is not None and ev.erased},
+                                   {cid: ev.content for cid, ev in cited.items() if ev is not None and not ev.erased})
+            _share_sources(incoming)
             holders = [
                 item
                 for item in self.assertions.peers(
@@ -8485,7 +8514,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 before_count = len(self.assertions)
                 cloned = copy.deepcopy(assertion)
                 cloned.branch = into
-                actual_id = self.upsert_assertion(cloned, branch=into)
+                stored = self.assertions.get(self._branch_key(assertion.tenant_id, into, assertion.id))
+                actual_id = self.upsert_assertion(cloned, branch=into, reopen=merge_carries_reopen(cloned, stored))
                 assertion_id_map[assertion.id] = actual_id
                 if len(self.assertions) > before_count:
                     report.assertions_added += 1
