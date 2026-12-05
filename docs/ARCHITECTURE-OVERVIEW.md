@@ -628,6 +628,8 @@ flowchart TB
   it to the exact bytes it semantically verifies via a `manifest_sha256` TOCTOU check; `write_signed_deletion_manifest`
   refuses to sign a semantically incomplete manifest. This subsystem is exercised by
   `tests/completion/security/test_deletion_residue.py`; it is **not** yet wired to a CLI subcommand or MCP tool.
+  Its engine step erases through the `MemoryTools.forget` facade serving the engine when there is one, so payloads
+  are shredded and backups scrubbed as for any forget.
 - **Chain of custody:** every evidence item can carry `signed_provenance` (manifest + signer + signature +
   timestamp), verified by `provenance.SignedProvenanceVerifier`; media is verified via C2PA
   (`provenance.C2paToolVerifier` → `c2patool`); keys are wrapped by Vault transit through

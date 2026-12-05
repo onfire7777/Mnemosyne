@@ -257,7 +257,9 @@ plus `src/mnemosyne/deletion_manifest.py`) is engine-agnostic — it wraps whate
 `tests/completion/security/test_deletion_residue.py`. It is **distinct** from the
 engine `forget(...)` erasure method (the `ErasureMode` / `deletion_log` path exposed
 by the CLI/MCP `forget` surface); the signed manifest has no CLI subcommand or MCP
-tool.
+tool. When the engine is served by a `MemoryTools` facade (or one is passed as
+`tools=`), the coordinator erases through the facade's `forget`, so the payload is
+shredded and the store's backups are scrubbed; a bare engine gets `engine.forget`.
 
 `DeletionCoordinator.delete(...)` is idempotent on `operation_id`, requires a
 verified `SessionIdentity`, tenant/user ownership, an authorized destructive write

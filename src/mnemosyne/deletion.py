@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, Sequence
 from uuid import UUID
-from weakref import WeakKeyDictionary
+from weakref import ReferenceType, WeakKeyDictionary
 
 from ._file_lock import exclusive_file_lock
 from .deletion_manifest import is_safe_surface_label
@@ -394,8 +394,14 @@ class DeletionCoordinator:
         session_identity: SessionIdentity | None = None,
         security_policy: SecurityPolicy | None = None,
         ledger: DeletionLedger | None = None,
+        tools: Any | None = None,
     ) -> None:
         self.engine = engine
+        # The forget facade serving this engine, when there is one: it also shreds the payload and scrubs
+        # the store's backups, which a bare engine.forget leaves behind.
+        if tools is None and isinstance(served := getattr(engine, "_learning_tools", None), ReferenceType):
+            tools = served()
+        self.tools = tools
         self.stores = stores if stores is not None else {}
         self.process_cache = process_cache if process_cache is not None else {}
         self.object_keys = object_keys if object_keys is not None else {}
@@ -910,13 +916,25 @@ class DeletionCoordinator:
                         request["tenant_id"], ref, branch
                     ):
                         continue
-                    self.engine.forget(
-                        request["tenant_id"],
-                        ref,
-                        branch=branch,
-                        requested_by="legal",
-                        erasure_mode="hard_delete_legal",
-                    )
+                    if self.tools is not None:
+                        self.tools.forget(
+                            request["tenant_id"],
+                            ref,
+                            branch=branch,
+                            requested_by="legal",
+                            role=self.identity.role,
+                            source_trust_tier=self.identity.source_trust_tier,
+                            erasure_mode="hard_delete_legal",
+                            all_branches=False,
+                        )
+                    else:
+                        self.engine.forget(
+                            request["tenant_id"],
+                            ref,
+                            branch=branch,
+                            requested_by="legal",
+                            erasure_mode="hard_delete_legal",
+                        )
             receipt.cross_tenant_mutations += self._scrub_retained_history(
                 request["tenant_id"], sensitive, sensitive_keys
             )

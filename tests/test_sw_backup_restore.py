@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import stat
 import threading
@@ -45,12 +46,13 @@ def test_restore_round_trips_and_reapplies_erasures_made_after_the_backup(tmp_pa
                                media_type="application/octet-stream", modality="file")["cid"]
     server.close()
     before = _contents(backend, store)
-    # Outside <data>/backups, so forget cannot scrub it: restore alone must keep the erasures.
     outside = tmp_path / "offsite"
     made = backup_store(backend, store, outside)
     assert stat.S_IMODE(outside.stat().st_mode) == 0o700
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in outside.rglob("*") if p.is_file())
     assert verify_backup(outside)["files"] and made["files"] == len(verify_backup(outside)["files"])
+    # A copy made by hand is registered nowhere, so forget cannot scrub it: restore alone must keep the erasures.
+    outside = Path(shutil.copytree(outside, tmp_path / "copied"))
 
     server = _server(backend, store)
     assert server.tools.forget(TENANT, tombstoned)["erased"]
@@ -106,7 +108,7 @@ def test_restore_refuses_a_store_in_use_and_a_tampered_backup(tmp_path):
     with pytest.raises(ValueError, match="in use"):
         restore_store("sqlite", store, backup)
     server.close()
-    assert [p for p in (store.parent / "backups").iterdir()] == [Path(backup)]
+    assert [p for p in (store.parent / "backups").iterdir() if p.is_dir()] == [Path(backup)]
 
     tampered = next(name for name in json.loads(Path(backup, "manifest.json").read_text())["files"]
                     if name.endswith(".db"))
@@ -175,8 +177,8 @@ def test_forget_scrubs_only_backups_holding_it_and_no_restore_brings_it_back(tmp
     kept = _capture(server.tools, "I keep bees on the roof.")
     server.close()
     oldest = backup_store(backend, store)["backup"]
-    offsite = tmp_path / "offsite"  # never scrubbed: restore alone must keep the erasure
-    backup_store(backend, store, offsite)
+    # A hand-made copy is never scrubbed: restore alone must keep the erasure.
+    offsite = Path(shutil.copytree(backup_store(backend, store, tmp_path / "offsite")["backup"], tmp_path / "copied"))
     server = _server(backend, store)
     late = _capture(server.tools, "I started learning the cello.")
     second = backup_store(backend, store)["backup"]
@@ -185,11 +187,12 @@ def test_forget_scrubs_only_backups_holding_it_and_no_restore_brings_it_back(tmp
     monkeypatch.setattr(backup_module, "_tools", lambda *a: opened.append(a[1]) or real_tools(*a))
 
     # Only the backup that holds the late note opens an engine; the oldest is already clean of it.
-    assert server.tools.forget(TENANT, late)["backups"] == {"scrubbed": 2, "failed": 0}
+    assert server.tools.forget(TENANT, late)["backups"] == {"scrubbed": 3, "failed": 0}
     assert [Path(p).parent for p in opened] == [Path(second)]
     opened.clear()
-    assert server.tools.forget(TENANT, secret)["backups"] == {"scrubbed": 2, "failed": 0}
-    assert sorted(Path(p).parent for p in opened) == sorted([Path(oldest), Path(second)])
+    # The registered --to backup is scrubbed like the ones beside the store.
+    assert server.tools.forget(TENANT, secret)["backups"] == {"scrubbed": 3, "failed": 0}
+    assert sorted(Path(p).parent for p in opened) == sorted([Path(oldest), tmp_path / "offsite", Path(second)])
     server.close()
     for backup in (oldest, second):
         verify_backup(backup)
