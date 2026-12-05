@@ -59,6 +59,7 @@ def replay_batch(
     posterior_by_class: dict | None = None,
     curiosity: bool = False,
     interleave_fraction: float = 0.3,
+    folded_counts: dict | None = None,
 ) -> list[dict]:
     eligible = [
         episode
@@ -67,6 +68,7 @@ def replay_batch(
         and replayed.get(episode["id"]) != digest(episode["signals"])
     ]
     counts = Counter(episode["task_class"] for episode in episodes)
+    counts.update(folded_counts or {})  # episodes learning-history retention folded still count
     posteriors = posterior_by_class or {}
 
     def priority(episode):
@@ -390,6 +392,7 @@ def _scoped_splits(state: dict, tenant: str) -> list[dict]:
 
 def consolidate(runtime, tenant: str) -> dict:
     from .hypotheses import process_reviews
+    from .retention import class_counts
     review_result = process_reviews(runtime, tenant)
     snapshot = runtime.writer.read(tenant)
     if not runtime._enabled(snapshot, "lessons"):
@@ -415,6 +418,7 @@ def consolidate(runtime, tenant: str) -> dict:
             "learning_interleave_fraction",
             0.3,
         ),
+        folded_counts=class_counts(snapshot),
     )
     analysis_batch = list(
         {row["id"]: row for row in [*batch, *reflection_episodes]}.values()

@@ -20845,6 +20845,17 @@ def cmd_learning_export_training(args: argparse.Namespace) -> None:
         source_trust_tier=args.source_trust_tier))
 
 
+def cmd_learning_retention(args: argparse.Namespace) -> None:
+    tools = load_tools(args)
+    emit(tools.learning_retention(
+        tenant_id=args.tenant_id,
+        days=args.days,
+        apply=args.apply,
+        role=args.role,
+        source_trust_tier=args.source_trust_tier,
+    ))
+
+
 def _add_learning_commands(sub) -> None:
     from mnemosyne.mcp_server import _to_mcp_tool_spec
     from mnemosyne.mcp_tools import TOOL_SPEC
@@ -23675,6 +23686,23 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
         help="Checkpoint WAL, VACUUM, and run PRAGMA quick_check after compaction",
     )
     compact_local.set_defaults(func=cmd_compact_local)
+    learning_retention = sub.add_parser(
+        "learning-retention",
+        help="Report, or with --apply drop, terminal learning episodes and receipts older than --days "
+             "after folding everything derived from them into aggregates (operator only; dry run by default)",
+    )
+    learning_retention.add_argument("--tenant-id", required=True)
+    learning_retention.add_argument(
+        "--days", type=int, default=None,
+        help="Age cutoff in days (default: OperatingPolicy.learning_retention_days, else 90)",
+    )
+    learning_retention.add_argument(
+        "--apply", action="store_true",
+        help="Fold and drop the reported history; without it nothing is written",
+    )
+    learning_retention.add_argument("--role", default="reader", help="Needs operator authority")
+    learning_retention.add_argument("--source-trust-tier", type=int, default=1)
+    learning_retention.set_defaults(func=cmd_learning_retention)
     if learning_commands:
         _add_learning_commands(sub)
     return parser

@@ -5404,6 +5404,15 @@ class MemoryTools:
         from mnemosyne.experience.candidates import parametric_export
         return parametric_export(self._learning_runtime(), tenant_id)
 
+    def learning_retention(self, tenant_id: str, days: int | None = None, apply: bool = False,
+                           role: WriteRole = "reader", source_trust_tier: int = 1) -> dict[str, Any]:
+        """Report (default) or apply retention of terminal learning history older than ``days``.
+
+        Operator-only and deliberately not an MCP tool: it permanently drops raw history.
+        """
+        self._learning_access("learning_retention", role, source_trust_tier, administrative=True)
+        return self._learning_runtime().retention(tenant_id, days=days, apply=apply)
+
     def learning_reflect(self, tenant_id: str, role: WriteRole = "reader",
                          source_trust_tier: int = 1) -> dict[str, Any]:
         self._learning_access("learning_reflect", role, source_trust_tier, administrative=True)

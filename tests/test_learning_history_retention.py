@@ -1,0 +1,373 @@
+"""Opt-in learning-history retention drops old terminal history without changing what learning derives.
+
+Every statistic the runtime computes from episodes and receipts is taken before
+and after retention on the same store and must agree. Local and SQLite always
+run; PostgreSQL runs the same path when MNEMOSYNE_POSTGRES_DSN is set.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import os
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.experience import monitors, retention
+from mnemosyne.experience.guards import LearningGuardError, _folded_bounds, _outcome_bounds
+from mnemosyne.experience.integration import consolidation_triggers, end_learning_session
+from mnemosyne.experience.receipts import digest
+from mnemosyne.experience.runtime import LearningRuntime, _calibration_bins
+from mnemosyne.experience.store import _to_plain
+from mnemosyne.experience.utility import pooled_randomized_counts
+from mnemosyne.hosts.codex_learning import learning_progress
+from mnemosyne.models import Evidence
+from mnemosyne.sqlite_engine import SqliteEngine
+
+TENANT = "t"
+LATER = datetime.now(UTC) + timedelta(days=400)
+
+
+@pytest.fixture(params=["local", "sqlite", "postgres"])
+def engine(request, tmp_path):
+    if request.param == "local":
+        value = LocalMemoryEngine(tmp_path / "memory.json")
+    elif request.param == "sqlite":
+        value = SqliteEngine(tmp_path / "sqlite")
+    else:
+        dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+        if not dsn:
+            pytest.skip("live PostgreSQL DSN not configured")
+        from mnemosyne.postgres_engine import PostgresEngine
+
+        value = PostgresEngine(dsn)
+    global TENANT
+    TENANT = f"retention-{request.param}-{os.urandom(4).hex()}"
+    yield value
+    if hasattr(value, "close_connections"):
+        value.close_connections()
+    else:
+        value.close()
+
+
+def _turn(runtime, session, query, index, *, observation=False, grade=True):
+    receipt = runtime.prepare_context(TENANT, "u", session, query)
+    observed = runtime.observe_turn(
+        TENANT, "u", session, query, f"tool {index % 5}", receipt_ids=[receipt["receipt_id"]],
+        observation_id=f"turn-{index}" if observation else None)
+    if grade:
+        if index % 4 == 1:
+            runtime.record_signal(TENANT, episode_id=observed["episode_id"], kind="acceptance", value=1)
+        runtime.record_signal(TENANT, episode_id=observed["episode_id"], kind="verifier",
+                              value=-1 if index % 3 == 0 else 1, final=True)
+    return observed["episode_id"]
+
+
+def _history(engine) -> LearningRuntime:
+    """Sessions with repeated and one-off requests, failures, acceptance-only proxies,
+    ungraded turns, receipt-less turns, orphan receipts and one erasure."""
+    engine.policy.learning_withhold_enabled = True
+    for i in range(24):
+        engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id="u", actor="user", source_type="note",
+            content=f"Project {i} builds with tool {i % 5} and ships on day {i % 4}.",
+            access_policy={"tenant": TENANT}))
+    runtime = LearningRuntime(engine)
+    # Early sessions ask one-off questions; later ones repeat requests across sessions.
+    episodes = [_turn(runtime, f"s{index // 3}", f"what does project {index} ship" if index < 12
+                      else f"which tool builds project {index % 7}", index,
+                      observation=bool(index % 2), grade=index % 5 != 4) for index in range(30)]
+    for index in range(6):  # receipt-less turns, as hosts without prepare_context record them
+        observed = runtime.observe_turn(TENANT, "u", f"bare{index // 2}", f"plain note {index}", "ok")
+        runtime.record_signal(TENANT, episode_id=observed["episode_id"], kind="tests",
+                              value=1 if index % 2 else -1, final=True)
+    for index in range(3):  # decisions whose turn was never observed
+        runtime.prepare_context(TENANT, "u", "orphan", f"which tool builds project {index}")
+    for session in {f"s{index // 3}" for index in range(30)} | {f"bare{index}" for index in range(3)}:
+        runtime.end_session(TENANT, session)  # ungraded turns become "unknown"
+    from mnemosyne.experience.integration import _after_outcomes
+
+    _after_outcomes(runtime, TENANT, "u")  # consolidates and completes the due cadence triggers
+    for index in range(30, 36):  # failures no consolidation has claimed yet, then two newer sessions
+        _turn(runtime, f"late{(index - 30) // 2}", f"which day ships project {index % 4}", index * 3)
+    runtime.consolidate(TENANT)
+    # Forget one turn: its tombstone and session must survive retention.
+    forgotten = runtime.episode(TENANT, episodes[4])
+    runtime.erase(TENANT, next(cid for cid in forgotten["source_cids"]
+                               if runtime.engine.get_evidence(TENANT, cid).actor == "user"))
+    return runtime
+
+
+def _targets(state):
+    found = set()
+    for receipt in state["receipts"].values():
+        for item in [*receipt.get("items", []), *receipt.get("eligible_targets", [])]:
+            found.add((item["kind"], item["item_id"], item["revision"]))
+            for row in receipt.get("selection_exposures", []):
+                found.add((row["kind"], row["item_id"], row["revision"], row.get("propensity")))
+    return found
+
+
+def _rebuild(runtime, state, classes=None):
+    """The stats erase (all classes) and outcome reprocessing (some classes) rebuild."""
+    stats = retention.rebuild_base(state, state["stats"], classes)
+    scratch = {**state, "stats": stats, "credit": {}}
+    for row in sorted(state["episodes"].values(), key=lambda e: (e["created_at"], e["id"])):
+        if (row["status"] == "resolved" and row.get("learning_collected", True)
+                and (classes is None or row["task_class"] in classes)):
+            runtime._credit(scratch, row, rebuild=True)
+    return {key: {name: value for name, value in row.items() if name != retention.TAG}
+            for key, row in scratch["stats"].items()}
+
+
+def _derived(runtime, monkeypatch, targets, sessions):
+    state = runtime.writer.read(TENANT)
+    episodes = state["episodes"]
+    for name, value in {"CALIBRATION_MIN_EPISODES": 1, "CALIBRATION_MAX_ERROR": -1.0,
+                        "PROXY_MIN_EPISODES": 1, "PROXY_MAX_GAP": -10.0,
+                        "EXPLORATION_MIN_RECEIPTS": 1, "EXPLORATION_FLOOR": 1.1}.items():
+        monkeypatch.setattr(monitors, name, value)  # every monitor reports, so its counts are compared
+    outcome, verified = _outcome_bounds(episodes.values(), state["receipts"], _folded_bounds(state))
+    completed = set(state["policy"].get("host_consolidation", {}).get("u", {}).get("completed", []))
+    resolved = [row for row in episodes.values() if row["status"] == "resolved"]
+    classes = {row["task_class"] for row in resolved} | retention.resolved_classes(state)
+    tails = {}
+    for session in sessions:
+        rows = sorted((row for row in episodes.values() if row["session_id"] == session and row["status"] != "erased"),
+                      key=lambda e: (e["created_at"], e["id"]))
+        tails[session] = (retention.session_tail(state, "u", session)
+                          + [cid for row in rows for cid in row.get("source_cids", [])])[-retention.SESSION_TAIL:]
+    breaker = {}
+    for task in classes:
+        rows = sorted((row for row in resolved if row["task_class"] == task and not row["receipt_ids"]),
+                      key=lambda e: (e["created_at"], e["id"]))
+        breaker[task] = retention.breaker_outcomes(state, task, "u") + [row["reward"] > 0 for row in rows]
+    examples = [{"confidence": row["prediction"],
+                 "correct": sum(s["value"] * s["weight"] for s in row["signals"] if s["kind"] in {"verifier", "tests"}) > 0}
+                for row in resolved if any(s["kind"] in {"verifier", "tests"} for s in row["signals"])]
+    examples += retention.calibration_examples(state)
+    posterior = {}
+    pooled = {}
+    for target in targets:
+        if len(target) == 4:
+            pooled[target] = pooled_randomized_counts(state, *target)
+            continue
+        for task in [*sorted(classes)[:6], "unseen-request"]:  # an unseen request borrows from every class
+            value = runtime._target_posterior(state, *target, task)
+            posterior[(*target, task)] = (value.alpha, value.beta, value.n)
+    return {
+        "bounds": {key: outcome.get(key) for key in state["stats"]},
+        "verified": {key: verified.get(key) for key in state["stats"]},
+        "diagnostics": monitors.diagnostics(state),
+        "monitor_resolved": (sum(row["status"] == "resolved" for row in episodes.values())
+                             + retention._part(state, retention.SUMMARY).get("resolved", 0)),
+        "calibration": _calibration_bins(state),
+        "cadence": consolidation_triggers(state, "u") - completed,
+        "classes": classes,
+        "replay_counts": Counter(row["task_class"] for row in episodes.values()) + Counter(retention.class_counts(state)),
+        "seed_receipts": len(state["receipts"]) + retention.receipt_count(state),
+        "turns": {session: sum(row["session_id"] == session and not row.get("feedback_for_episode_id")
+                               for row in episodes.values()) + retention.session_turns(state, session)
+                  for session in sessions},
+        "owners": {session: sorted({str(row["user_id"]) for row in episodes.values() if row["session_id"] == session}
+                                   | set(retention.session_users(state, session))) for session in sessions},
+        "tails": tails,
+        "breaker": breaker,
+        "examples": sorted((row["confidence"], row["correct"]) for row in examples),
+        "progress": learning_progress(_to_plain(state)),
+        "posterior": posterior,
+        "pooled": pooled,
+        "rebuild": _rebuild(runtime, state),
+        "reprocess": {task: _rebuild(runtime, state, {task}) for task in sorted(classes)[:4]},
+    }
+
+
+def _same(left, right, path="derived"):
+    if isinstance(left, float) or isinstance(right, float):
+        assert math.isclose(left, right, rel_tol=1e-12, abs_tol=1e-12), path
+    elif isinstance(left, dict) and isinstance(right, dict):
+        assert left.keys() == right.keys(), (path, left.keys() ^ right.keys())
+        for key in left:
+            _same(left[key], right[key], f"{path}[{key!r}]")
+    elif isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        assert len(left) == len(right), path
+        for index, (a, b) in enumerate(zip(left, right)):
+            _same(a, b, f"{path}[{index}]")
+    else:
+        assert left == right, path
+
+
+def test_retention_changes_no_derived_statistic(engine, monkeypatch):
+    runtime = _history(engine)
+    state = runtime.writer.read(TENANT)
+    targets = _targets(state)
+    sessions = sorted({row["session_id"] for row in state["episodes"].values()})
+    before = _derived(runtime, monkeypatch, targets, sessions)
+    keys_before = {"episodes": set(state["episodes"]), "receipts": set(state["receipts"])}
+    erased = {key for key, row in state["episodes"].items() if row["status"] == "erased"}
+    assert erased and before["diagnostics"] and before["rebuild"]
+
+    report = retention.run(runtime, TENANT, days=90, now=LATER)
+    assert report["dry_run"] and not report["applied"] and report["episodes"] > 0
+    assert set(runtime.writer.read(TENANT)["episodes"]) == keys_before["episodes"]  # a report writes nothing
+
+    applied = retention.run(runtime, TENANT, days=90, apply=True, now=LATER)
+    assert applied["applied"] and applied["episodes"] == report["episodes"] > 0 and applied["receipts"] > 0
+    after_state = runtime.writer.read(TENANT)
+    assert len(after_state["episodes"]) < len(keys_before["episodes"])
+    assert len(after_state["receipts"]) < len(keys_before["receipts"])
+    assert erased <= set(after_state["episodes"])  # tombstones keep forgotten turns from returning
+    assert retention.class_counts(after_state)  # at least one class folded
+    _same(before, _derived(runtime, monkeypatch, targets, sessions))
+
+    # A second pass finds nothing new and still changes nothing derived.
+    again = retention.run(runtime, TENANT, days=90, apply=True, now=LATER)
+    assert again["episodes"] == 0 and again["receipts"] == 0
+    _same(before, _derived(runtime, monkeypatch, targets, sessions))
+    monkeypatch.undo()
+    assert monitors.run_monitors(runtime.writer, TENANT)["resolved_episodes"] == before["monitor_resolved"]
+
+
+def test_retained_store_keeps_serving_and_learning(engine, monkeypatch):
+    runtime = _history(engine)
+    before = runtime.writer.read(TENANT)
+    dropping = set(retention.plan(runtime, TENANT, before, days=90, now=LATER)["episodes"])
+    index = next(i for i in range(13, 30, 2)
+                 if digest(["host_observation", TENANT, "u", f"s{i // 3}", f"turn-{i}"]) in dropping)
+    dropped_session = f"s{index // 3}"
+    replay_id = digest(["host_observation", TENANT, "u", dropped_session, f"turn-{index}"])
+    turns = sum(row["session_id"] == dropped_session and not row.get("feedback_for_episode_id")
+                for row in before["episodes"].values())
+    retention.run(runtime, TENANT, days=90, apply=True, now=LATER)
+    state = runtime.writer.read(TENANT)
+    assert replay_id not in state["episodes"]
+
+    # A host replaying a folded turn gets idempotency, not a duplicate episode.
+    replay = runtime.observe_turn(TENANT, "u", dropped_session, f"which tool builds project {index % 7}",
+                                  f"tool {index % 5}", observation_id=f"turn-{index}")
+    assert replay == {"episode_id": replay_id, "already_observed": True, "erased": False,
+                      "memory_formation": [], "retained": True}
+    # A resumed folded session continues its turn numbering.
+    receipt = runtime.prepare_context(TENANT, "u", dropped_session, "which tool builds project 0")
+    observed = runtime.observe_turn(TENANT, "u", dropped_session, "which tool builds project 0", "tool 0",
+                                    receipt_ids=[receipt["receipt_id"]])
+    assert runtime.episode(TENANT, observed["episode_id"])["turn_index"] == turns
+    resolved = runtime.record_signal(TENANT, episode_id=observed["episode_id"], kind="verifier",
+                                     value=1, final=True)
+    assert resolved["status"] == "resolved"
+    # A folded session keeps its owner.
+    with pytest.raises(PermissionError):
+        end_learning_session(runtime, TENANT, "intruder", dropped_session, consolidate=False)
+    runtime.consolidate(TENANT)
+
+    # Erasure after retention rebuilds from the folded prefix: rows of classes it does not reach
+    # keep their counters, including rows a retained outcome changed after folding.
+    current = runtime.writer.read(TENANT)
+    checkpoint = retention._part(current, retention.CHECKPOINT)
+    cid = next(cid for row in current["episodes"].values()
+               if row["status"] == "resolved" for cid in row["source_cids"])
+    reached = {row["task_class"] for row in current["episodes"].values() if cid in row["source_cids"]}
+    folded_rows = {key: copy.deepcopy(_to_plain(row)) for key, row in current["stats"].items()
+                   if (row.get(retention.TAG) or (checkpoint.get(key) or {}).get(retention.TAG))
+                   not in reached | {None}}
+    assert folded_rows
+    runtime.erase(TENANT, cid)
+    after = runtime.writer.read(TENANT)
+    assert not after["policy"].get("frozen")
+    for key, row in folded_rows.items():
+        for name in ("alpha", "beta", "n", "served_n", "control_n", "opportunity_n", "served_successes"):
+            if name in row:
+                assert after["stats"][key][name] == row[name], name
+    monitors.run_monitors(runtime.writer, TENANT)
+
+    status = runtime.status(TENANT)
+    assert status["retention"]["folded_episodes"] > 0
+    explained = runtime.explain(TENANT, replay_id)
+    assert explained["retention"]["target_folded"] is True
+
+
+def test_retention_shreds_audit_copies_and_records_no_payload(engine):
+    runtime = _history(engine)
+    state = runtime.writer.read(TENANT)
+    plan = retention.plan(runtime, TENANT, state, days=90, now=LATER)
+    dropped = plan["episodes"][0]
+    slot = digest(["episodes", dropped])
+    assert slot in state["policy"]["audit_key_slots"]
+    retention.run(runtime, TENANT, days=90, apply=True, now=LATER)
+    after = runtime.writer.read(TENANT)
+    assert slot not in after["policy"]["audit_key_slots"]
+    history = runtime.writer.store.history(TENANT)
+    event = next(row for row in history if row["op"] == "learning.retention" and row.get("retention"))
+    assert event["changes"] == [] and event["retention"]["episodes"] == len(plan["episodes"])
+    for row in history:
+        for change in row.get("changes", []):
+            if change["collection"] == "episodes" and change["key"] == dropped:
+                assert change.get("redacted") and change["before"] is None and change["after"] is None
+    with pytest.raises(ValueError):
+        runtime.rollback(TENANT, event["id"])
+
+
+def test_folded_ledgers_only_change_through_retention(engine):
+    runtime = _history(engine)
+    retention.run(runtime, TENANT, days=90, apply=True, now=LATER)
+    bounds = runtime.writer.read(TENANT)["policy"][retention.BOUNDS]
+    key = next(iter(bounds))
+
+    def inflate(state):
+        state["policy"][retention.BOUNDS][key][0] += 100
+
+    with pytest.raises(LearningGuardError) as raised:
+        runtime.writer.apply(TENANT, "tamper", inflate)
+    assert raised.value.code == "X1"
+
+    # Even a retention write may not raise a ceiling beyond the outcomes it actually dropped.
+    with pytest.raises(LearningGuardError) as raised:
+        runtime.writer.apply(TENANT, "retention", inflate)
+    assert raised.value.code == "X16"
+
+
+def test_cited_pending_and_newest_history_is_kept(engine):
+    runtime = _history(engine)
+    state = copy.deepcopy(_to_plain(runtime.writer.read(TENANT)))
+    old = sorted((row for row in state["episodes"].values() if row["status"] == "resolved"
+                  and row["session_id"].startswith("s")), key=lambda e: e["created_at"])[0]
+    state["artifacts"]["cites"] = {"id": "cites", "source_episode_ids": [old["id"]]}
+    plan = retention.plan(runtime, TENANT, state, days=90, now=LATER)
+    assert old["id"] not in plan["episodes"] and plan["kept"]["referenced"] >= 1
+    # Its whole session and the later episodes of its class stay with it.
+    assert not {row["id"] for row in state["episodes"].values()
+                if row["session_id"] == old["session_id"]} & set(plan["episodes"])
+    newest = max(state["episodes"].values(), key=lambda e: e["created_at"])
+    assert newest["id"] not in plan["episodes"] and plan["kept"]["newest_session"] >= 1
+    assert all(state["episodes"][key]["status"] in retention.DROPPABLE for key in plan["episodes"])
+    # Nothing is old enough at today's date.
+    assert retention.plan(runtime, TENANT, state, days=90, now=datetime.now(UTC))["episodes"] == []
+
+
+def test_retention_is_off_by_default_and_opt_in_by_policy(engine):
+    runtime = _history(engine)
+    assert engine.policy.learning_retention_days == 0
+    assert retention.due(runtime, TENANT) is False
+    assert "retention" not in runtime.consolidate(TENANT)
+    count = len(runtime.writer.read(TENANT)["episodes"])
+    engine.policy.learning_retention_days = 1
+    assert retention.due(runtime, TENANT) is True
+    result = runtime.consolidate(TENANT)
+    assert result["retention"]["applied"] is True
+    assert len(runtime.writer.read(TENANT)["episodes"]) == count  # nothing is a day old yet
+    assert retention.due(runtime, TENANT) is False  # checked today
+    with pytest.raises(ValueError):
+        retention.run(runtime, TENANT, days=0)
+
+
+def test_policy_and_cli_expose_retention(tmp_path):
+    from mnemosyne.cli import build_parser
+    from mnemosyne.policy import OperatingPolicy
+
+    with pytest.raises(ValueError):
+        OperatingPolicy(learning_retention_days=-1)
+    args = build_parser(learning_commands=False).parse_args(["learning-retention", "--tenant-id", "t"])
+    assert args.days is None and args.apply is False and args.role == "reader"

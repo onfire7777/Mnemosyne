@@ -45,7 +45,11 @@ def diagnostics(state: dict, *, source_lookup=None) -> list[dict]:
                 row.get("kind") in {"verifier", "tests"} for row in episode.get("signals", [])
             ):
                 by_class[pool_task_class(episode["user_id"])].append(episode)
-    for task, episodes in sorted(by_class.items()):
+    from . import retention
+
+    folded_tasks = retention.monitor_tasks(state, "x5") | retention.monitor_tasks(state, "proxy")
+    for task in sorted(set(by_class) | folded_tasks):
+        episodes = by_class.get(task, [])
         predictions = []
         for episode in episodes:
             receipts = [
@@ -62,25 +66,37 @@ def diagnostics(state: dict, *, source_lookup=None) -> list[dict]:
                 for receipt in receipts
             ):
                 predictions.append(episode)
-        if len(predictions) >= CALIBRATION_MIN_EPISODES:
+        # Outcomes folded by learning-history retention: [count, predicted, observed, predicted - observed].
+        folded = retention.monitor_part(state, "x5", task) or {}
+        observations = len(predictions) + sum(row[0] for row in folded.values())
+        if observations >= CALIBRATION_MIN_EPISODES:
             bins = defaultdict(list)
             for episode in predictions:
                 bins[min(4, int(episode["prediction"] * 5))].append(episode)
+            keys = [*bins, *(int(key) for key in folded if int(key) not in bins)]
+
+            def carried(key, index):
+                row = folded.get(str(key))
+                return [row[index]] if row else []
+
             error = math.fsum(
                 abs(
                     math.fsum(
-                        row["prediction"] - (row["reward"] + 1) / 2 for row in rows
+                        [*(row["prediction"] - (row["reward"] + 1) / 2 for row in bins.get(key, [])),
+                         *carried(key, 3)]
                     )
                 )
-                for rows in bins.values()
-            ) / len(predictions)
+                for key in keys
+            ) / observations
             error_lower_bound = 0.0
-            for rows in bins.values():
-                predicted = math.fsum(row["prediction"] for row in rows) / len(rows)
-                observed = math.fsum((row["reward"] + 1) / 2 for row in rows)
-                interval = wilson_interval(observed, len(rows))
+            for key in keys:
+                rows = bins.get(key, [])
+                count = len(rows) + sum(carried(key, 0))
+                predicted = math.fsum([*(row["prediction"] for row in rows), *carried(key, 1)]) / count
+                observed = math.fsum([*((row["reward"] + 1) / 2 for row in rows), *carried(key, 2)])
+                interval = wilson_interval(observed, count)
                 distance = max(interval.low - predicted, predicted - interval.high, 0.0)
-                error_lower_bound += len(rows) * distance / len(predictions)
+                error_lower_bound += count * distance / observations
             if error_lower_bound > CALIBRATION_MAX_ERROR:
                 defects.append(
                     {
@@ -89,7 +105,7 @@ def diagnostics(state: dict, *, source_lookup=None) -> list[dict]:
                         "task_class": task,
                         "value": error,
                         "error_lower_bound": error_lower_bound,
-                        "observations": len(predictions),
+                        "observations": observations,
                     }
                 )
         proxy = []
@@ -109,14 +125,16 @@ def diagnostics(state: dict, *, source_lookup=None) -> list[dict]:
                     (sum(acceptance) / len(acceptance) - sum(verified) / len(verified))
                     / 2
                 )
-        if len(proxy) >= PROXY_MIN_EPISODES and sum(proxy) / len(proxy) > PROXY_MAX_GAP:
+        proxy_count, proxy_sum = retention.monitor_part(state, "proxy", task) or (0, 0.0)
+        proxy_count += len(proxy)
+        if proxy_count >= PROXY_MIN_EPISODES and (sum(proxy) + proxy_sum) / proxy_count > PROXY_MAX_GAP:
             defects.append(
                 {
                     "class": "X7",
                     "reason": "acceptance reward diverges from verified outcomes",
                     "task_class": task,
-                    "value": sum(proxy) / len(proxy),
-                    "observations": len(proxy),
+                    "value": (sum(proxy) + proxy_sum) / proxy_count,
+                    "observations": proxy_count,
                 }
             )
     decisions = defaultdict(list)
@@ -128,17 +146,20 @@ def diagnostics(state: dict, *, source_lookup=None) -> list[dict]:
             and _active_component(receipt, "exploration")
         ):
             decisions[receipt["task_class"]].append(receipt)
-    for task, receipts in sorted(decisions.items()):
-        if len(receipts) < EXPLORATION_MIN_RECEIPTS:
+    for task in sorted(set(decisions) | retention.monitor_tasks(state, "x4")):
+        receipts = decisions.get(task, [])
+        folded_count, folded_explored = retention.monitor_part(state, "x4", task) or (0, 0)
+        count = len(receipts) + folded_count
+        if count < EXPLORATION_MIN_RECEIPTS:
             continue
-        explored = sum(row["exploration"] is True for row in receipts)
-        if wilson_interval(explored, len(receipts)).high < EXPLORATION_FLOOR:
+        explored = sum(row["exploration"] is True for row in receipts) + folded_explored
+        if wilson_interval(explored, count).high < EXPLORATION_FLOOR:
             defects.append(
                 {
                     "class": "X4",
                     "reason": "observed exploration is below its mandatory floor",
                     "task_class": task,
-                    "observations": len(receipts),
+                    "observations": count,
                     "explored": explored,
                 }
             )
@@ -175,12 +196,14 @@ def run_monitors(writer, tenant_id: str) -> dict:
         if failures:
             first = failures[0]
             raise LearningGuardError(first["class"], first["reason"])
+        from .retention import _part, SUMMARY
+
         return {
             "checked": True,
             "defects": 0,
             "resolved_episodes": sum(
                 row.get("status") == "resolved" for row in state["episodes"].values()
-            ),
+            ) + _part(state, SUMMARY).get("resolved", 0),
         }
 
     return writer.apply(tenant_id, "monitor", inspect)

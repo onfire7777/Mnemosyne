@@ -195,7 +195,10 @@ def pooled_randomized_counts(state, kind, target, revision, propensity):
     counts from different withholding rates are not comparable.
     """
     totals = dict.fromkeys(("served_n", "served_successes", "control_n", "control_successes"), 0)
+    from .retention import resolved_classes
+
     classes = {row["task_class"] for row in state["episodes"].values() if row.get("status") == "resolved"}
+    classes |= resolved_classes(state)  # classes whose outcomes retention folded still pool
     for task in sorted(classes):  # Fixed order keeps the guard's float recount exact.
         row = state["stats"].get(digest([kind, target, revision, task]))
         if row and row.get("randomized_propensity") == propensity:
