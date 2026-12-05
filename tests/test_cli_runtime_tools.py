@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import pytest
 from mnemosyne.parametric import ParametricArtifactStore
+from mnemosyne.pipeline import OWNER_SCOPE_READ_NOTE
 
 from mnemosyne.cli import (
     PRODUCTION_RELEASE_REQUIRED_COMMANDS,
@@ -4312,7 +4313,8 @@ def test_cli_read_context_flags_apply_without_leakage(tmp_path: Path) -> None:
         assert cid not in encoded
         assert denied["explain"]["gist_support"]["gist_hit_ids"] == []
         assert "denial" not in encoded
-        assert "hidden" not in encoded
+        # The request-keyed owner-scope hint (no --user) names no memory; nothing else may say "hidden".
+        assert "hidden" not in encoded.replace(OWNER_SCOPE_READ_NOTE, "")
 
 
 def test_cli_ingest_rejects_oversized_file_before_read(tmp_path: Path) -> None:

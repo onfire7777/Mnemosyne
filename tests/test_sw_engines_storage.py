@@ -113,7 +113,8 @@ def test_postgres_backfill_waits_for_a_trigger_that_ignores_anchor_version() -> 
     cid = engine.append_evidence(
         Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat", content="Yesterday I swam.")
     )
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    # Swapping in an older release's trigger is a schema change: it needs the schema owner, not the runtime role.
+    with psycopg.connect(os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN") or dsn, autocommit=True) as conn:
         current = conn.execute(
             "SELECT pg_get_functiondef('mnemosyne_record_source_change'::regproc)"
         ).fetchone()[0]

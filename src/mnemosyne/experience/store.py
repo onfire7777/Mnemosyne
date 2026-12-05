@@ -721,7 +721,7 @@ class LearningStore:
                         )
                     ]
             else:
-                from mnemosyne.postgres_engine import _stable_uuid
+                from mnemosyne.postgres_engine import MIGRATED_RECORD_KEY, _stable_uuid
 
                 with (
                     self.engine._source_connection(tenant, "main", read=True) as conn,
@@ -734,7 +734,7 @@ class LearningStore:
                         (db_tenant, "learning"),
                     )
                     events = [
-                        row[0]
+                        {key: value for key, value in row[0].items() if key != MIGRATED_RECORD_KEY}
                         for row in cursor.fetchall()
                         if row[0].get("source") == "experience"
                     ]

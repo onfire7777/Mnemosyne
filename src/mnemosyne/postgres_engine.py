@@ -253,6 +253,33 @@ class _ExistingCursorConnection:
         return nullcontext(self._cursor)
 
 
+def _read_naive_datetimes_as_local_time(conn: Any) -> None:
+    """Send a naive datetime as the process's local time, as dt_to_json and the other engines read it.
+
+    psycopg otherwise sends it as ``timestamp`` and the server applies its own TimeZone, so a
+    server and a process in different zones would store the same instant hours apart.
+    """
+    from psycopg.types.datetime import DatetimeBinaryDumper, DatetimeDumper
+
+    def local(base: type) -> type:
+        class _LocalDumper(base):  # type: ignore[misc, valid-type]
+            def get_key(self, obj: datetime, format: Any) -> Any:
+                return self.cls
+
+            def upgrade(self, obj: datetime, format: Any) -> Any:
+                return self
+
+            def dump(self, obj: datetime) -> Any:
+                return super().dump(obj if obj.tzinfo else obj.astimezone())
+
+        return _LocalDumper
+
+    adapters = getattr(conn, "adapters", None)  # absent on the unit tests' fake connections
+    if adapters is not None:
+        adapters.register_dumper(datetime, local(DatetimeDumper))
+        adapters.register_dumper(datetime, local(DatetimeBinaryDumper))
+
+
 def _require_psycopg() -> tuple[Any, Any]:
     try:
         import psycopg  # type: ignore[import-not-found]
@@ -595,6 +622,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     def _new_connection(self) -> Any:
         conn = self._psycopg.connect(self.dsn)
+        _read_naive_datetimes_as_local_time(conn)
         if self.require_safe_role:
             assert_postgres_safe_role(conn, surface="PostgresEngine")
         try:
@@ -10000,6 +10028,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                              HAVING count(*) = 1
                            ) END AS firing_intention_id
                     FROM audit_log a WHERE a.tenant_id = %s
+                    ORDER BY a.id
                     """,
                     (db_tenant_id,),
                 )
@@ -10007,7 +10036,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 cur.execute(
                     "SELECT * FROM deletion_log WHERE tenant_id = %s", (db_tenant_id,)
                 )
-                deletion = [_json_safe(dict(row)) for row in cur.fetchall()]
+                deletion = [
+                    copy.deepcopy(row["propagated"][MIGRATED_RECORD_KEY])
+                    if MIGRATED_RECORD_KEY in (row["propagated"] or {})
+                    else _json_safe(dict(row))
+                    for row in cur.fetchall()
+                ]
                 cur.execute(
                     "SELECT frm, into_, report, at FROM merges WHERE tenant_id = %s ORDER BY at",
                     (db_tenant_id,),
@@ -10557,14 +10591,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 self._ensure_observations_schema(cur)
                 self._ensure_knowledge_pages_schema(cur)
-                cur.execute(
-                    "DELETE FROM observations WHERE tenant_id = %s AND branch = %s",
-                    (db_tenant_id, branch),
-                )
-                cur.execute(
-                    "DELETE FROM knowledge_pages WHERE tenant_id = %s AND branch = %s",
-                    (db_tenant_id, branch),
-                )
+                # Both tables are zero-DELETE (trigger, and no DELETE grant for runtime
+                # roles), and Postgres checks the grant even when no row matches: only
+                # a branch that actually holds such rows needs, and is refused, a delete.
+                for table in ("observations", "knowledge_pages"):
+                    cur.execute(
+                        f"SELECT EXISTS (SELECT 1 FROM {table} WHERE tenant_id = %s AND branch = %s)",
+                        (db_tenant_id, branch),
+                    )
+                    if (cur.fetchone() or (False,))[0]:
+                        raise ValueError(
+                            f"branch {branch!r} holds {table.replace('_', ' ')}, which Postgres never "
+                            "deletes, so it cannot be discarded"
+                        )
                 cur.execute(
                     "DELETE FROM assertions WHERE tenant_id = %s AND branch = %s",
                     (db_tenant_id, branch),
@@ -10864,6 +10903,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             raise ValueError("audit event time must be timezone-aware")
         target_uuid = _uuid_or_none(target_id)
         audit_diff = dict(diff)
+        # Only `mneme store migrate` may write a source record: a caller's diff must not replace its own export.
+        audit_diff.pop(MIGRATED_RECORD_KEY, None)
         if target_id and not target_uuid:
             audit_diff.setdefault("target_id", target_id)
         normalized_tags = sorted(set(capability_tags or []))
@@ -10987,7 +11028,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             provenance.append(row)
         return provenance
 
-    def _row_to_intention(self, row: dict[str, Any], tenant_id: str) -> Intention:
+    @staticmethod
+    def _row_to_intention(row: dict[str, Any], tenant_id: str) -> Intention:
         """Convert an intentions table row through canonical deserialization."""
 
         due_at_val = row["due_at"]
@@ -12866,7 +12908,14 @@ def _erased_audit_source(data: Mapping[str, Any]) -> str:
     return str(actor) if actor else "erased"
 
 
+# A row copied in by ``mneme store migrate`` keeps its source record here, so the export (and an
+# audit chain built over it) is byte-identical to the source; erasure blanks it with the rest of the diff.
+MIGRATED_RECORD_KEY = "_migrated_record"
+
+
 def _row_to_audit_log(row: Any) -> dict[str, Any]:
+    if isinstance(row.get("diff"), dict) and MIGRATED_RECORD_KEY in row["diff"]:
+        return copy.deepcopy(row["diff"][MIGRATED_RECORD_KEY])
     data = _json_safe(dict(row))
     firing_intention_id = data.pop("firing_intention_id", None)
     event_id = data.pop("event_id", None)

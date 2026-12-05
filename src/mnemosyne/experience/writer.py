@@ -112,6 +112,10 @@ def flush_deferred_writes(engine, timeout: float = 5.0) -> None:
         deferred.flush(timeout)
 
 
+class LearningRevisionConflict(ValueError):
+    """Another writer committed since the snapshot a mutation was computed from; nothing was written."""
+
+
 class LearningWriter:
     def __init__(self, engine):
         self.store = LearningStore(engine)
@@ -152,7 +156,7 @@ class LearningWriter:
             )
             revision = state["policy"].get("revision", 0)
             if expected_revision is not None and revision != expected_revision:
-                raise ValueError("learning revision conflict")
+                raise LearningRevisionConflict("learning revision conflict")
             cached = self._bounds.get(tenant)
             index = dict(zip(("episodes", "receipts", "bounds"), cached)) if cached else {}
             try:
