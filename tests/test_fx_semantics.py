@@ -120,9 +120,8 @@ def test_additive_consolidation_revises_an_unowned_value_it_contradicts(engine):
     assert state["MySQL over Postgres"]["status"] == "active" and state["MySQL over Postgres"]["user_id"] is None
 
 
-def test_additive_negation_revises_an_unowned_value_on_the_keyed_path():
-    # Keyed group read only: the SQL as_of fallback reads one predicate spelling (pre-existing).
-    engine = LocalMemoryEngine()
+def test_additive_negation_revises_an_unowned_value_on_the_keyed_path(engine):
+    # Every engine reads the whole predicate group (Postgres: tests/test_pl_semantics_parity.py).
     seed_unowned(engine, "the dashboard")
     consolidate(engine, "the dashboard", predicate="does_not_host")
     state = {row["predicate"]: row for row in engine.export_tenant("t")["assertions"]}
