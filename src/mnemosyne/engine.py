@@ -586,7 +586,9 @@ def _row_snapshot(item: Any, times: tuple[str, ...]) -> dict[str, Any]:
 _SHARED_VALUES_KEY = "shared_values"
 #: Bump when a persisted row field, policy field or top-level store key is added,
 #: renamed or removed; a store with a higher format is refused, never partly read.
-STORE_FORMAT_VERSION = 1
+#: 2: OperatingPolicy gained learning_ratified_proposals, host_injection_byte_budget,
+#: workspace_mismatch_factor and relative_score_cutoff. Older stores read with their defaults.
+STORE_FORMAT_VERSION = 2
 _SHARED_CIDS_REF = "$mnemosyne:shared_cids"
 _SHARED_MAP_REF = "$mnemosyne:shared_map"
 #: Wrapper for a user value that would otherwise read back as a reference (see encode).

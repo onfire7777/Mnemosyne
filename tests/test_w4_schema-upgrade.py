@@ -140,9 +140,44 @@ def test_local_store_shape_is_pinned_to_its_format_version():
     from mnemosyne.engine import STORE_FORMAT_VERSION
 
     # A persisted field or store key changed: bump STORE_FORMAT_VERSION, then re-pin this hash.
-    # Re-pinned without a bump for two additive policy fields: an older release ignores
-    # relative_score_cutoff and refuses the unknown learning_ratified_proposals (from_dict).
-    assert (STORE_FORMAT_VERSION, _store_shape()) == (1, "3e744b6cd33db7122f0a46940ff743b33e4f7deb5c2c8625c1bf3c4b6106ae6a")
+    assert (STORE_FORMAT_VERSION, _store_shape()) == (2, "3e744b6cd33db7122f0a46940ff743b33e4f7deb5c2c8625c1bf3c4b6106ae6a")
+
+
+def test_format_1_store_upgrades_and_a_format_1_reader_refuses_it_cleanly(tmp_path):
+    import json
+
+    import pytest
+
+    from mnemosyne import LocalMemoryEngine
+    from mnemosyne.engine import STORE_FORMAT_VERSION
+    from mnemosyne.policy import OperatingPolicy
+
+    added = ("learning_ratified_proposals", "host_injection_byte_budget", "workspace_mismatch_factor",
+             "relative_score_cutoff")
+    store = tmp_path / "store.json"
+    engine = LocalMemoryEngine(store_path=store)
+    engine.append_evidence(_evidence("I went to the dentist yesterday.", "seed"))
+    engine.close()
+    data = json.loads(store.read_text())
+    # What a format-1 release wrote: no format-2 policy fields.
+    data["format_version"] = 1
+    data["policy"] = {k: v for k, v in data["policy"].items() if k not in added}
+    store.write_text(json.dumps(data))
+
+    engine = LocalMemoryEngine(store_path=store)
+    assert {k: getattr(engine.policy, k) for k in added} == {k: getattr(OperatingPolicy(), k) for k in added}
+    engine.append_evidence(_evidence("Lunch with Ana tomorrow.", "other"))
+    engine.close()
+    upgraded = json.loads(store.read_text())
+    assert upgraded["format_version"] == STORE_FORMAT_VERSION == 2 and set(added) <= set(upgraded["policy"])
+
+    # A format-1 reader gets the clean format refusal before it ever parses the new policy fields.
+    import mnemosyne.engine as local
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(local, "STORE_FORMAT_VERSION", 1)
+        with pytest.raises(RuntimeError, match=r"newer Mnemosyne \(format 2 > 1\)"):
+            LocalMemoryEngine(store_path=store)
 
 
 def test_local_store_refuses_newer_format_and_stamps_older(tmp_path):
