@@ -419,7 +419,9 @@ def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], er
     """Apply one erasure to every backup of the engine's store; None when it has none.
 
     Only backups that may hold the cid open an engine and are resealed (see ``_holds``); the others
-    already lack it and count as scrubbed, so a forget costs a keyed lookup per backup, not a scrub.
+    already lack it and count as scrubbed, so a forget costs a cheap check per backup, not a scrub.
+    shortcut: a Local backup's check still reads its JSON files; keep a cid index in the manifest
+    if Local backups grow large.
     """
     root = getattr(engine, "root_dir", None)
     backend, store = ("sqlite", root) if root is not None else ("local", getattr(engine, "store_path", None))
