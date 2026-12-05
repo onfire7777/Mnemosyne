@@ -23,6 +23,7 @@ from weakref import WeakKeyDictionary
 
 from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.access_policy import expiry_deadline, may_read_item, merge_access_policies, validate_access_policy
+from mnemosyne.assertion_semantics import assertion_is_additive, tenant_fact_holds
 from mnemosyne.cid_lists import CidList, evidence_caching_safe, evidence_epoch, intern_cids
 from mnemosyne.command_line import split_command
 from mnemosyne.engine import LocalMemoryEngine
@@ -537,12 +538,14 @@ class _PreparedFact:
         and the supersession rail would never see the change.
         """
         job = self.job
+        # An additive value revises nothing; it joins an unowned fact only when that fact holds the same value.
+        obj = job.candidate_object if assertion_is_additive(job.candidate_predicate, job.candidate_subject) else None
         keyed = getattr(engine, "tenant_fact_is_current", None)
         if callable(keyed):
             # The in-memory engine answers by group key without settling a thin canary.
-            return keyed(job.tenant_id, branch, job.candidate_subject, job.candidate_predicate)
+            return keyed(job.tenant_id, branch, job.candidate_subject, job.candidate_predicate, obj)
         return any(
-            item.user_id is None and not item.scope and item.status in {"active", "contested"}
+            tenant_fact_holds(item, job.candidate_predicate, obj)
             for item in engine.as_of(job.candidate_subject, job.candidate_predicate, utc_now(),
                                      tenant_id=job.tenant_id, branch=branch)
         )
@@ -5640,6 +5643,9 @@ _SALIENT_ENTITY = re.compile(
     r"\b(?:[A-Z][A-Za-z0-9'/-]*|Q[1-4])"
     r"(?:\s+(?:[A-Z][A-Za-z0-9'/-]*|Q[1-4]|\d{4})){0,5}\b"
 )
+# Fact extraction keeps a numbered name whole ("Entity 0", "Apollo 11"): dropping the numeral
+# files every numbered sibling's facts under one subject, where they falsely revise each other.
+_FACT_ENTITY = re.compile(_SALIENT_ENTITY.pattern.replace(r"\d{4}", r"\d+"))
 
 
 _FUNCTION_WORDS = frozenset(
@@ -5724,7 +5730,7 @@ def _extract_simple_fact(
                 facts.add((subject, copular.group("predicate").lower(), object_value))
             continue
 
-        entities = list(_SALIENT_ENTITY.finditer(sentence))
+        entities = list(_FACT_ENTITY.finditer(sentence))
         for left, right in zip(entities, entities[1:], strict=False):
             connector = sentence[left.end() : right.start()].strip(" ,;:()[]{}")
             words = re.findall(r"[A-Za-z][A-Za-z'-]*", connector.lower())

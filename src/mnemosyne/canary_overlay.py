@@ -46,6 +46,7 @@ from datetime import datetime
 from typing import Any
 
 from mnemosyne.access_policy import evidence_expiry_deadline
+from mnemosyne.assertion_semantics import tenant_fact_holds
 from mnemosyne.branch_index import assertion_group_key
 from mnemosyne.cid_lists import evidence_epoch
 from mnemosyne.security import revision_rank
@@ -373,8 +374,9 @@ class CanaryOverlayMixin:
                     found.add(fact_id)
         return found
 
-    def tenant_fact_is_current(self, tenant_id: str, branch: str, subject: str, predicate: str) -> bool:
-        """Whether ``branch`` holds a current fact of this group with no owner and no scope.
+    def tenant_fact_is_current(self, tenant_id: str, branch: str, subject: str, predicate: str,
+                               obj: str | None = None) -> bool:
+        """Whether ``branch`` holds a current fact of this group with no owner and no scope (and value ``obj``).
 
         A keyed read that settles nothing. An overlay that has not copied the group
         answers with its parent's rows, which are the rows a copy would hold; a deferred
@@ -386,10 +388,7 @@ class CanaryOverlayMixin:
             members = self._assertion_items.peers(tenant_id, branch, *group)
             if not members and overlay is not None and overlay.tenant_id == tenant_id:
                 members = self._assertion_items.peers(tenant_id, overlay.parent, *group)
-            return any(
-                item.user_id is None and not item.scope and item.status in _ACTIVE
-                for item in members.values()
-            )
+            return any(tenant_fact_holds(item, predicate, obj) for item in members.values())
 
     # ------------------------------------------------------------------ stability
 

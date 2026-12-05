@@ -19,7 +19,7 @@ ADDITIVE_PREDICATES = frozenset({
     "has_application", "depends_on", "hosts", "supports", "requires",
     "plan_to", "intend_to", "committed_to", "promised_to", "decided_to",
     "believes", "conclusion",
-    # "run" stays exclusive: "Atlas runs Fedora" replaces "Atlas runs Debian"; projects use has_project.
+    # "run" depends on its subject: see _PERSON_ADDITIVE_PREDICATES.
     "love", "hate", "avoid", "maintain", "follow", "study", "build",
     "deploy", "host", "store", "require", "depend_on", "always_use",
     "prefers_tool", "uses_stack", "owns_repo", "project_goal", "workflow_rule",
@@ -27,6 +27,12 @@ ADDITIVE_PREDICATES = frozenset({
     # One can have many of these; a new one is not a replacement of the last.
     "has_friend", "has_colleague", "has_coworker", "has_neighbor", "has_neighbour", "has_roommate",
 })
+
+
+# A person runs many things at once (a blog and a podcast); a host or service runs one
+# (Atlas runs Fedora replaces Atlas runs Debian). Additive only for a person subject.
+_PERSON_ADDITIVE_PREDICATES = frozenset({"run"})
+_FIRST_PERSON_SUBJECTS = frozenset({"user", "i", "me", "myself", "we", "us"})
 
 
 # Predicate spellings are retained on the assertion; this key is only for
@@ -72,13 +78,30 @@ def assertion_value_key(predicate: str) -> tuple[str, bool, int | None]:
     return (*assertion_predicate_key(predicate), sentiment_degree(predicate))
 
 
-def assertion_is_additive(predicate: str) -> bool:
+def subject_is_person(subject: Any, *calibrations: Any) -> bool:
+    """The first-person user, or an entity formation typed as a person (``subject_kind``)."""
+    return str(subject or "").strip().casefold() in _FIRST_PERSON_SUBJECTS or any(
+        isinstance(item, Mapping) and item.get("subject_kind") == "person" for item in calibrations)
+
+
+def assertion_is_additive(predicate: str, subject: Any = None, *calibrations: Any) -> bool:
+    """Whether values accumulate; without a subject, subject-dependent predicates stay exclusive."""
     normalized, negative = assertion_predicate_key(predicate)
-    return negative or normalized in ADDITIVE_PREDICATES
+    return negative or normalized in ADDITIVE_PREDICATES or (
+        normalized in _PERSON_ADDITIVE_PREDICATES and subject_is_person(subject, *calibrations))
 
 
-def _field(item: Any, name: str) -> Any:
-    return item.get(name) if isinstance(item, Mapping) else getattr(item, name)
+def _field(item: Any, name: str, default: Any = None) -> Any:
+    return item.get(name, default) if isinstance(item, Mapping) else getattr(item, name, default)
+
+
+def tenant_fact_holds(item: Any, predicate: str, obj: str | None = None) -> bool:
+    """A current unowned, unscoped fact; with ``obj``, one holding that same value."""
+    return (
+        _field(item, "user_id") is None and not _field(item, "scope") and _field(item, "status") in {"active", "contested"}
+        and (obj is None or (assertion_value_key(_field(item, "predicate")) == assertion_value_key(predicate)
+                             and assertion_object_key(_field(item, "object")) == assertion_object_key(obj)))
+    )
 
 
 def assertions_share_interval(left: Any, right: Any) -> bool:
@@ -160,7 +183,8 @@ def assertions_conflict(left: Any, right: Any) -> bool:
         return False
     if left_key == "prefer":
         return _preference_choices_conflict(left_object, right_object)
-    return not assertion_is_additive(_field(left, "predicate"))
+    return not assertion_is_additive(_field(left, "predicate"), _field(left, "subject"),
+                                     _field(left, "calibration"), _field(right, "calibration"))
 
 
 def assertion_replacement_id(

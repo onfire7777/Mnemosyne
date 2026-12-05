@@ -640,6 +640,8 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
                     continue
                 canonical = aliases.get(mentioned, mentioned) if mentioned else fact.subject
                 extra: dict[str, Any] = {"entity_mentions": [canonical]}
+                if canonical in persons or fact.subject in persons:
+                    extra["subject_kind"] = "person"  # subject-dependent cardinality, e.g. "Sarah runs a bakery"
                 fact.calibration.update(semantic_metadata(source, span, **extra))
                 if antecedent or dependency_name:
                     dependency_name = dependency_name or antecedent

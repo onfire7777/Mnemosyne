@@ -4573,7 +4573,7 @@ class MemoryTools:
         )
         context["branch"] = branch
         assertions = self.engine.as_of(subject, predicate, moment, tenant_id=tenant_id, branch=branch)
-        if not assertion_is_additive(predicate):
+        if not assertion_is_additive(predicate, subject, *(item.calibration for item in assertions)):
             latest_by_scope: dict[tuple[str | None, str], datetime] = {}
             for item in assertions:
                 scope_key = (item.user_id, canonical_json(item.scope))
