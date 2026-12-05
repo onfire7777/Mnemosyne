@@ -148,7 +148,9 @@ def test_hosted_clients_share_only_their_linked_owner(tmp_path, installation):
                     "memory:read",
                     "memory:write",
                 ]
-                assert set(capture.input_schema["properties"]) == {"actor", "content", "mentioned_at"}  # sw/event-time
+                # sw/event-time; fz/erasure-completeness adds fresh_user_statement (live re-statement after a forget)
+                assert set(capture.input_schema["properties"]) == {
+                    "actor", "content", "mentioned_at", "fresh_user_statement"}
                 stored = await writer.call_tool(
                     "capture",
                     {
