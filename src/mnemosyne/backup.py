@@ -30,7 +30,8 @@ _SCRUB_LOCK = "scrub.lock"
 # Inside <store dir>/backups: every backup this store made, --to targets included, so forget reaches them all.
 _REGISTRY = "registry.json"
 _SQLITE_MAGIC = b"SQLite format 3\x00"
-_OBJECT_PREFIXES = ("local-object://sha256/", "local-object+aesgcm://sha256/")
+_OBJECT_PREFIXES = ("local-object://sha256/", "local-object+aesgcm://sha256/",
+                    "s3-object://sha256/", "s3-object+aesgcm://sha256/")
 _OBJECT_KEYS = ".keys.json"  # JsonKeyManager's default file inside the object store
 # Per-process side files: SQLite rebuilds its journals from a consistent snapshot.
 _TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp")
@@ -71,7 +72,7 @@ def _sha256(path: Path) -> str:
 
 
 def _object_cid(pointer: Any) -> str | None:
-    """The payload cid of a local object-store pointer (plain or encrypted), else None."""
+    """The payload cid of an object-store pointer (local or S3, plain or encrypted), else None."""
     if not isinstance(pointer, str):
         return None
     for prefix in _OBJECT_PREFIXES:

@@ -15,6 +15,7 @@ from mnemosyne.ids import evidence_cid
 from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, validate_byte_limit
 from mnemosyne.media import MEDIA_EXTRACT_JOB, extract_derived_text
 from mnemosyne.models import Assertion, Evidence, Resource, strip_nul
+from mnemosyne.payloads import attach_object_store, register_store
 from mnemosyne.privacy import (
     DOB_RE,
     EMAIL_RE,
@@ -222,6 +223,8 @@ class IngestionPipeline:
     ):
         self.engine = engine
         self.object_store = object_store or LocalObjectStore(Path(".mnemosyne/objects"))
+        if object_store is not None:
+            attach_object_store(engine, object_store)
         self.provenance_verifier = provenance_verifier or SignedProvenanceVerifier()
         self.queue = queue
         self.inline_text_limit = inline_text_limit
@@ -401,6 +404,7 @@ class IngestionPipeline:
             or len(payload) > self.inline_text_limit
         )
         if should_externalize:
+            register_store(self.engine, self.object_store)  # before the payload: a sweep elsewhere must see us first
             record = self.object_store.put_bytes(
                 payload,
                 tenant_id=request.tenant_id,

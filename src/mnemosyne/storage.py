@@ -15,7 +15,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+from xml.etree import ElementTree
 
 from mnemosyne.command_line import split_command
 
@@ -52,6 +53,10 @@ class ObjectRecord:
             },
             access_policy={"tenant": self.tenant_id},
         )
+
+
+# Inside an object store: one small file per store whose rows point into it (never a credential).
+_STORE_REGISTRY = ".stores"
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -123,6 +128,70 @@ class LocalObjectStore:
         # No key to destroy, so delete the plaintext; callers shred only once no live row references it.
         self._delete_object_bytes(cid)
         return {"shredded": True, "crypto_shredded": False, "reason": "object_deleted", "cid": cid}
+
+    # -- store registry and listing (see mnemosyne.payloads) ----------------
+    def register_store(self, entry: dict[str, Any]) -> None:
+        """Record a store whose rows point into this object store, so another store's sweep keeps its payloads."""
+        data = json.dumps(entry, sort_keys=True).encode("utf-8")
+        key = f"{_STORE_REGISTRY}/{hashlib.sha256(data).hexdigest()[:32]}.json"
+        if not self._key_exists(key):
+            self._write_key(key, data)
+
+    def registered_stores(self) -> dict[str, dict[str, Any]]:
+        """Every registered store by its registry key; raises when an entry cannot be read."""
+        entries = {}
+        for key, _ in self._list_keys(_STORE_REGISTRY + "/"):
+            entry = json.loads(self._read_key(key).decode("utf-8"))
+            if not isinstance(entry, dict):
+                raise ValueError(f"store registry entry {key} is not an object")
+            entries[key] = entry
+        return entries
+
+    def unregister_store(self, key: str) -> None:
+        if not key.startswith(_STORE_REGISTRY + "/"):
+            raise ValueError("not a store registry key")
+        self._delete_key(key)
+
+    def object_cids(self) -> list[tuple[str, float]]:
+        """Every payload cid in this store with when it was last written (epoch seconds)."""
+        found = []
+        for key, modified in self._list_keys(""):
+            head, _, cid = key.partition("/")
+            if len(head) == 2 and len(cid) == 64 and cid.startswith(head) and all(c in "0123456789abcdef" for c in cid):
+                found.append((cid, modified))
+        return found
+
+    # Key-level seams for the registry and the listing; the S3 stores override them too.
+    def _key_path(self, key: str) -> Path:
+        path = (self.root / key).resolve()
+        if self.root not in path.parents:
+            raise ValueError("object key escaped store root")
+        return path
+
+    def _write_key(self, key: str, data: bytes) -> None:
+        path = self._key_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(path, data)
+
+    def _read_key(self, key: str) -> bytes:
+        return self._key_path(key).read_bytes()
+
+    def _key_exists(self, key: str) -> bool:
+        return self._key_path(key).is_file()
+
+    def _delete_key(self, key: str) -> None:
+        self._key_path(key).unlink(missing_ok=True)
+
+    def _list_keys(self, prefix: str) -> list[tuple[str, float]]:
+        base = self.root / prefix if prefix else self.root
+        found = []
+        for path in sorted(base.rglob("*")) if base.is_dir() else ():
+            try:
+                if path.is_file() and not path.name.endswith(".tmp"):
+                    found.append((path.relative_to(self.root).as_posix(), path.stat().st_mtime))
+            except FileNotFoundError:  # shredded while listed
+                continue
+        return found
 
     # -- byte-backend seams -------------------------------------------------
     # These four methods are the ONLY places the store touches its physical
@@ -520,6 +589,11 @@ def _s3_uri_encode(path: str) -> str:
     return "".join(out)
 
 
+def _xml_child(node: ElementTree.Element, name: str) -> str:
+    """Text of the first child named ``name`` (any namespace), else ""."""
+    return next((child.text or "" for child in node if child.tag.rpartition("}")[2] == name), "")
+
+
 def _s3_signing_key(secret_key: str, date_stamp: str, region: str, service: str) -> bytes:
     k_date = hmac.new(("AWS4" + secret_key).encode("utf-8"), date_stamp.encode("utf-8"), hashlib.sha256).digest()
     k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
@@ -561,6 +635,21 @@ class SeaweedS3Client:
         except S3ObjectNotFoundError:
             return
 
+    def list_objects(self, prefix: str = "") -> list[tuple[str, float]]:
+        """Every (key, last-modified epoch seconds) under ``prefix``: ListObjectsV2, all pages."""
+        found: list[tuple[str, float]] = []
+        token = ""
+        while True:
+            query = {"list-type": "2", "prefix": prefix, **({"continuation-token": token} if token else {})}
+            page = ElementTree.fromstring(self._request("GET", f"/{self.config.bucket}", query=query))
+            for node in page:
+                if node.tag.rpartition("}")[2] == "Contents":
+                    modified = datetime.fromisoformat(_xml_child(node, "LastModified")).timestamp()
+                    found.append((_xml_child(node, "Key"), modified))
+            token = _xml_child(page, "NextContinuationToken")
+            if _xml_child(page, "IsTruncated") != "true" or not token:
+                return found
+
     def create_bucket(self) -> None:
         """Best-effort bucket creation. SeaweedFS auto-creates a bucket on the
         first object write, and the least-privilege object identity is
@@ -573,9 +662,13 @@ class SeaweedS3Client:
             if not any(token in message for token in ("AccessDenied", "BucketAlready", "403", "409")):
                 raise
 
-    def _request(self, method: str, canonical_uri: str, *, body: bytes = b"") -> bytes:
+    def _request(self, method: str, canonical_uri: str, *, body: bytes = b"",
+                 query: dict[str, str] | None = None) -> bytes:
         cfg = self.config
-        url = f"{self._scheme}://{self._host_header}{canonical_uri}"
+        # SigV4 canonical query: names and values RFC-3986 encoded (slashes too), sorted by name.
+        canonical_query = "&".join(f"{quote(key, safe='-_.~')}={quote(value, safe='-_.~')}"
+                                   for key, value in sorted((query or {}).items()))
+        url = f"{self._scheme}://{self._host_header}{canonical_uri}" + (f"?{canonical_query}" if canonical_query else "")
         now = datetime.now(UTC)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
@@ -588,7 +681,7 @@ class SeaweedS3Client:
         )
         signed_headers = "host;x-amz-content-sha256;x-amz-date"
         canonical_request = "\n".join(
-            [method, _s3_uri_encode(canonical_uri), "", canonical_headers, signed_headers, payload_hash]
+            [method, _s3_uri_encode(canonical_uri), canonical_query, canonical_headers, signed_headers, payload_hash]
         )
         credential_scope = f"{date_stamp}/{cfg.region}/{self.service}/aws4_request"
         string_to_sign = "\n".join(
@@ -665,6 +758,21 @@ class _S3ByteBackend:
 
     def _delete_object_bytes(self, cid: str) -> None:
         self._s3.delete_object(self._object_key(cid))
+
+    def _write_key(self, key: str, data: bytes) -> None:
+        self._s3.put_object(key, data)
+
+    def _read_key(self, key: str) -> bytes:
+        return self._s3.get_object(key)
+
+    def _key_exists(self, key: str) -> bool:
+        return self._s3.head_object(key)
+
+    def _delete_key(self, key: str) -> None:
+        self._s3.delete_object(key)
+
+    def _list_keys(self, prefix: str) -> list[tuple[str, float]]:
+        return self._s3.list_objects(prefix)
 
 
 class S3ObjectStore(_S3ByteBackend, LocalObjectStore):

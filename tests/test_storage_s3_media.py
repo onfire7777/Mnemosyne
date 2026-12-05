@@ -9,6 +9,7 @@ embedded text extraction from crafted PNG/WAV/MP4 containers.
 from __future__ import annotations
 
 import struct
+import time
 import zlib
 
 import pytest
@@ -73,9 +74,14 @@ class _FakeS3:
 
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
+        self.modified: dict[str, float] = {}
 
     def put_object(self, key: str, data: bytes) -> None:
         self.objects[key] = bytes(data)
+        self.modified[key] = time.time()
+
+    def list_objects(self, prefix: str = "") -> list[tuple[str, float]]:
+        return [(key, self.modified[key]) for key in sorted(self.objects) if key.startswith(prefix)]
 
     def get_object(self, key: str) -> bytes:
         if key not in self.objects:
@@ -125,6 +131,79 @@ def test_encrypted_s3_store_reports_missing_object(tmp_path) -> None:
     missing = store.shred("s3-object+aesgcm://sha256/" + "a" * 64)
     assert missing["crypto_shredded"] is False
     assert missing["reason"] == "object_not_found"
+
+
+def test_seaweed_client_lists_every_page_with_a_signed_query(monkeypatch) -> None:
+    import mnemosyne.storage as storage
+
+    pages = [
+        b'<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        b"<Contents><Key>ab/one</Key><LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents>"
+        b"<IsTruncated>true</IsTruncated><NextContinuationToken>next/page=</NextContinuationToken></ListBucketResult>",
+        b'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        b"<Contents><Key>cd/two</Key><LastModified>2026-01-02T03:04:06Z</LastModified></Contents>"
+        b"<IsTruncated>false</IsTruncated></ListBucketResult>",
+    ]
+    sent = []
+
+    class _Response:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.body
+
+    def urlopen(request, **_):
+        sent.append(request)
+        return _Response(pages[len(sent) - 1])
+
+    monkeypatch.setattr(storage, "validate_fetch_url", lambda url, **_: url)
+    monkeypatch.setattr(storage, "safe_urlopen", urlopen)
+    client = SeaweedS3Client(S3ObjectStoreConfig(endpoint="https://s3.example.test", bucket="media",
+                                                 access_key="a", secret_key="s"))
+
+    listed = client.list_objects("")
+
+    assert [key for key, _ in listed] == ["ab/one", "cd/two"]
+    assert listed[1][1] - listed[0][1] == 1.0
+    assert sent[0].full_url == "https://s3.example.test/media?list-type=2&prefix="
+    assert sent[1].full_url == "https://s3.example.test/media?continuation-token=next%2Fpage%3D&list-type=2&prefix="
+    assert all(request.get_method() == "GET" and request.get_header("Authorization") for request in sent)
+
+
+def test_residue_sweeps_an_s3_bucket_and_keeps_every_registered_stores_payloads(tmp_path) -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.ingestion import IngestionPipeline
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.residue import residue_cleanup
+
+    fake = _FakeS3()
+    bucket = S3ObjectStore(fake)
+    tools = {}
+    for name in ("a", "b"):  # two stores configured with one bucket
+        engine = LocalMemoryEngine(store_path=tmp_path / name / "store.json")
+        tools[name] = MemoryTools(engine, ingestion=IngestionPipeline(engine, object_store=bucket))
+        tools[name].ingest("t1", "u", "user", "file", data=f"a scan store {name} holds ".encode() * 300,
+                           media_type="application/octet-stream", modality="file")
+    orphan = bucket.put_bytes(b"a payload an old discard left " * 300, tenant_id="t1")
+    young = bucket.put_bytes(b"a payload still being written " * 300, tenant_id="t1")
+    for key in fake.modified:
+        if young.cid not in key:
+            fake.modified[key] -= 7200
+
+    report = residue_cleanup(tools["a"].engine, apply=True, skip_compaction=True, object_store=bucket)
+
+    assert report["counts"]["orphaned_objects"] == 1 and report["after"]["orphaned_objects"] == 0
+    assert not bucket.exists(orphan.uri) and bucket.exists(young.uri)
+    assert sum(1 for key in fake.objects if not key.startswith(".stores/")) == 3
+    assert sorted(entry["store"] for entry in bucket.registered_stores().values()) == [
+        str((tmp_path / name / "store.json").resolve()) for name in ("a", "b")]
 
 
 # --- embedded media text ------------------------------------------------------

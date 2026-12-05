@@ -247,3 +247,140 @@ def test_a_backup_missing_from_an_unmounted_drive_stays_registered_as_unreachabl
     assert server.tools.forget(TENANT, secret)["backups"]["unreachable"] == [usb]
     server.close()
     assert [entry["path"] for entry in json.loads(registry.read_text())] == [usb]
+
+
+def _age(path):
+    old = time.time() - 7200
+    os.utime(path, (old, old))
+
+
+def test_residue_keeps_payloads_a_postgres_store_sharing_the_object_directory_names(tmp_path):
+    # A Postgres engine run with the default --store writes into <dir>/objects beside a JSON store.
+    shared = tmp_path / "data" / "objects"
+    _server("postgres", tmp_path).close()  # skips without a live database
+    postgres = MnemosyneMcpServer(backend="postgres", postgres_dsn=os.environ["MNEMOSYNE_POSTGRES_DSN"],
+                                  object_store=str(shared))
+    tenant = f"shared-{uuid.uuid4().hex[:12]}"
+    payload = b"a scan only the Postgres store holds " * 300
+    try:
+        _ingest(postgres.tools, tenant, payload)
+    finally:
+        postgres.close()
+    server = _server("local", tmp_path)
+    tools = server.tools
+    _age(_object(tools, payload))
+
+    report = residue_cleanup(tools.engine, apply=True, skip_compaction=True, object_store=tools.ingestion.object_store)
+    server.close()
+
+    assert report["counts"]["orphaned_objects"] == 0 and _object(tools, payload).is_file()
+    assert "unreadable_object_stores" not in report
+    entries = [json.loads(path.read_text()) for path in (shared / ".stores").glob("*.json")]
+    assert sorted(entry["backend"] for entry in entries) == ["local", "postgres"]
+    assert "password" not in json.dumps(entries)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_residue_shreds_nothing_while_a_registered_store_cannot_be_read(tmp_path, backend, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_POSTGRES_DSN", raising=False)
+    pytest.importorskip("psycopg")
+    server = _server(backend, tmp_path)
+    tools = server.tools
+    objects = tools.ingestion.object_store
+    orphan = b"a payload no store names " * 300
+    objects.put_bytes(orphan, TENANT)
+    _age(_object(tools, orphan))
+    gone = {"backend": "postgres", "host": str(tmp_path / "no-socket"), "port": "1", "dbname": "elsewhere",
+            "user": "reader"}
+    objects.register_store(gone)
+
+    report = residue_cleanup(tools.engine, apply=True, skip_compaction=True, object_store=objects)
+    assert _object(tools, orphan).is_file() and report["counts"]["orphaned_objects"] == 0
+    assert report["unreadable_object_stores"] == [
+        f"postgres host={tmp_path / 'no-socket'} port=1 dbname=elsewhere user=reader"]
+
+    (key,) = objects.registered_stores().keys() - {k for k, e in objects.registered_stores().items()
+                                                    if e["backend"] != "postgres"}
+    objects.unregister_store(key)
+    report = residue_cleanup(tools.engine, apply=True, skip_compaction=True, object_store=objects)
+    server.close()
+    assert report["counts"]["orphaned_objects"] == 1 and not _object(tools, orphan).exists()
+
+
+def test_residue_keeps_payloads_a_registered_store_elsewhere_names_until_it_is_deleted(tmp_path):
+    # Two stores in different folders configured with one --object-store: no neighbour scan sees the other.
+    shared = tmp_path / "shared-objects"
+    first = MnemosyneMcpServer(backend="local", store_path=str(tmp_path / "a" / "store.json"), object_store=str(shared))
+    payload = b"a scan only the first store holds " * 300
+    _ingest(first.tools, TENANT, payload)
+    first.close()
+    second = MnemosyneMcpServer(backend="sqlite", store_path=str(tmp_path / "b" / "memory"), object_store=str(shared))
+    tools = second.tools
+    _age(_object(tools, payload))
+
+    report = residue_cleanup(tools.engine, apply=True, skip_compaction=True, object_store=tools.ingestion.object_store)
+    assert report["counts"]["orphaned_objects"] == 0 and _object(tools, payload).is_file()
+
+    (tmp_path / "a" / "store.json").unlink()  # deleted by its owner: its payloads are orphans now
+    report = residue_cleanup(tools.engine, apply=True, skip_compaction=True, object_store=tools.ingestion.object_store)
+    second.close()
+    assert report["counts"]["orphaned_objects"] == 1 and not _object(tools, payload).exists()
+    assert [e["backend"] for e in tools.ingestion.object_store.registered_stores().values()] == ["sqlite"]
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_discard_reports_unreachable_backups(tmp_path, backend):
+    server = _server(backend, tmp_path)
+    tools = server.tools
+    tools.branch("scratch", "operator", 0, tenant_id=TENANT)
+    _ingest(tools, TENANT, b"a draft scan " * 300, branch="scratch")
+    drive = backup_store(backend, _store(tmp_path, backend), tmp_path / "drive" / "copy")["backup"]
+    (tmp_path / "drive").rename(tmp_path / "unplugged")  # a drive not mounted now
+
+    result = tools.discard("scratch", "operator", 0, tenant_id=TENANT)
+    server.close()
+
+    assert result["object_shred"]["unreachable_backups"] == [drive]
+    assert result["object_shred"]["shredded"] == 1
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite", "postgres"])
+def test_a_rejected_gate_canary_takes_its_payloads_with_it(tmp_path, backend):
+    from mnemosyne.gate import Candidate, PromotionGate
+
+    server = _server(backend, tmp_path)
+    tenant = TENANT if backend != "postgres" else f"canary-{uuid.uuid4().hex[:12]}"
+    tools = server.tools
+    payload, kept = b"a scan only the canary wrote " * 300, b"a scan main holds " * 300
+    try:
+        _ingest(tools, tenant, kept)
+        candidate = Candidate(id="c1", kind="lesson", signature="s", description="d",
+                              branch="canary-c1", source_evidence_cids=[])
+
+        def apply_candidate(engine, branch):
+            _ingest(tools, tenant, payload, branch=branch)
+            _ingest(tools, tenant, kept, branch=branch)
+
+        result = PromotionGate(tools.engine, []).evaluate(tenant, candidate, apply_candidate)
+
+        assert not result.promoted
+        assert not _object(tools, payload).exists() and _object(tools, kept).is_file()
+    finally:
+        server.close()
+
+
+def test_confirm_discards_the_proposal_branch_through_the_shredding_path(tmp_path, monkeypatch):
+    import mnemosyne.mcp_tools as mcp_tools
+
+    calls = []
+    real = mcp_tools.discard_branch
+    monkeypatch.setattr(mcp_tools, "discard_branch", lambda *args, **kw: calls.append(args[1]) or real(*args, **kw))
+    server = _server("sqlite", tmp_path)
+    tools = server.tools
+    evidence = tools.capture(TENANT, USER, "user", "chat", "I like green tea.")["cid"]
+    proposal = tools.propose(TENANT, USER, USER, "likes", "green tea", source_evidence_cids=[evidence],
+                             role="operator", source_trust_tier=0)
+    tools.confirm(proposal["id"], "operator", 0, tenant_id=TENANT, branch=proposal["branch"])
+    server.close()
+
+    assert calls == [proposal["branch"]]
