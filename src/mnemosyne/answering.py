@@ -124,6 +124,23 @@ def locate_quote(content: str, quote: str, *, unique: bool = False) -> tuple[int
     return offsets[at], offsets[at + len(needle) - 1] + 1
 
 
+_ARITHMETIC_OPERATIONS = frozenset({"add", "subtract", "multiply", "divide"})
+_NUMBER_CONTINUES_RIGHT = re.compile(r"[0-9]|\.[0-9]|,[0-9]{3}(?![0-9])")
+_NUMBER_CONTINUES_LEFT = re.compile(r"[0-9]\.?\Z")
+_GROUP_BEFORE = re.compile(r"[0-9],\Z")
+_LEADING_GROUP = re.compile(r"[$€£¥]?[0-9]{3}(?![0-9])")
+
+
+def _partial_number(content: str, start: int, end: int, quote: str) -> bool:
+    """An arithmetic quote cut from a longer number ('1,250' of '1,250,000', '25' of '250') has another value."""
+    before = content[:start]
+    return bool(
+        _NUMBER_CONTINUES_RIGHT.match(content, end)
+        or _NUMBER_CONTINUES_LEFT.search(before)
+        or (_GROUP_BEFORE.search(before) and _LEADING_GROUP.match(quote))
+    )
+
+
 def _required_content(row: Mapping[str, Any]) -> str:
     content = row.get("content")
     if not isinstance(content, str) or not content:
@@ -1639,6 +1656,13 @@ class GroundedAnswerOrchestrator:
                     if located is None:
                         raise ValueError("claim quote is outside authorized evidence or ambiguous")
                     start, end = located
+                    if (
+                        synthesis is not None
+                        and isinstance(synthesis["operation"], str)
+                        and synthesis["operation"] in _ARITHMETIC_OPERATIONS
+                        and _partial_number(evidence[cid], start, end, quote)
+                    ):
+                        raise ValueError("claim quote is part of a longer number")
                     if any(
                         start < right and left < end
                         for left, right in occupied.setdefault(cid, [])

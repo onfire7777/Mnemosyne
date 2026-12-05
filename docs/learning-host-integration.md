@@ -93,7 +93,9 @@ is opt-in: set `MNEMOSYNE_ENVIRONMENT_EXPERIMENTS=1` (`true`, `yes` and `on` als
 work) in the environment of the processes that open the runtime facade (the MCP
 host, the hooks and the maintenance LaunchAgent's `EnvironmentVariables`). Unset,
 consolidation still replays alternatives the capture already carries, locally,
-but asks the provider for none.
+but asks the provider for none. A failure whose captured alternatives are spent stops scheduling
+retries while it is unset; once it is set, the next consolidation pass asks the
+provider about such failures afresh.
 
 The `integrations/codex/automatic_learning.py` entry point advances consolidation
 when recorded outcomes, artifact state, learning controls, or protected cases

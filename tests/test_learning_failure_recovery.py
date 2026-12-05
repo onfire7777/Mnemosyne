@@ -125,6 +125,31 @@ def test_recovered_episode_still_generates_experiment_and_retries_failed_alterna
     assert len(state["episodes"]) == 1 and not state["credit"]
 
 
+def test_without_a_proposer_a_spent_failure_stops_retrying_until_one_is_configured():
+    env = {"version": 1, "kind": "sqlite", "setup": ["CREATE TABLE counters (n INTEGER)", "INSERT INTO counters VALUES (-1)"],
+           "baseline": ["UPDATE counters SET n=n"], "checks": [{"query": "SELECT n FROM counters", "expected_rows": [[0]]}]}
+    engine = LocalMemoryEngine()
+    runtime = LearningRuntime(engine)
+    receipt = runtime.prepare_context("t", "u", "s", "fix counter", ["checker"])
+    runtime.observe_turn("t", "u", "s", "fix counter", "", receipt_ids=[receipt["receipt_id"]],
+        tool_events=[{"name": "checker", "source": "tool", "verdict": False, "output": "negative counter",
+                      "check_id": "counter", "experiment_environment": env}])
+    assert environment_retry_pending(runtime.writer.read("t"))
+    runtime.consolidate("t")
+    state = runtime.writer.read("t")
+    (miss,) = state["policy"]["environment_proposal_misses"].values()
+    assert miss["reason"] == "no_proposer" and not environment_retry_pending(state)
+    calls = []
+
+    def propose(**payload):
+        calls.append(payload)
+        return {"alternatives": [{"id": "fixed", "statements": ["UPDATE counters SET n=MAX(0,n)"]}]}
+
+    engine._learning_configuration = {"environment_experiment_proposer": propose}
+    runtime.consolidate("t")
+    assert len(calls) == 1
+
+
 def test_open_episode_from_an_older_runtime_is_repaired_before_it_earns_credit():
     runtime = LearningRuntime(LocalMemoryEngine())
     receipt = runtime.prepare_context("t", "u", "s", "run the suite")

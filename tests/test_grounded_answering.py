@@ -583,6 +583,31 @@ def test_synthesis_claims_fail_closed_for_invalid_proposals(synthesis: object) -
         )
 
 
+@pytest.mark.parametrize(
+    ("content", "quote", "valid"),
+    [
+        ("The house cost $1,250,000 in total.", "1,250", False),
+        ("The house cost $1,250,000 in total.", "250,000", False),
+        ("The house cost $1,250,000 in total.", "$1,250,000", True),
+        ("It weighs 12.75 kg.", "12", False),
+        ("It weighs 12.75 kg.", "75", False),
+        ("It took 250 days.", "25", False),
+        ("It took 250 days.", "250", True),
+        ("Costs were 1,2,3 dollars.", "2", True),
+        ("It cost $1,250. Then more.", "$1,250", True),
+    ],
+)
+def test_arithmetic_quotes_must_be_whole_numbers_in_the_evidence(content: str, quote: str, valid: bool) -> None:
+    proposal = {"claims": [{"synthesis": {"operation": "add", "spans": [
+        {"cid": "a", "quote": quote}, {"cid": "b", "quote": "1"},
+    ]}}], "unresolved": False}
+    if valid:
+        assert GroundedAnswerOrchestrator._claims(proposal, {"a": content, "b": "add 1"})
+    else:
+        with pytest.raises(ValueError, match="longer number"):
+            GroundedAnswerOrchestrator._claims(proposal, {"a": content, "b": "add 1"})
+
+
 def test_synthesis_claims_reject_ambiguous_quotes() -> None:
     with pytest.raises(ValueError, match="ambiguous"):
         GroundedAnswerOrchestrator._claims(
