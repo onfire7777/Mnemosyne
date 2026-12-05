@@ -112,6 +112,7 @@ from mnemosyne.knowledge_pages import (
     CustodyNotFoundError,
     KnowledgePage,
     KnowledgePageConflict,
+    page_visible_to,
     validate_knowledge_page_path,
     verify_knowledge_page_acyclic_custody,
 )
@@ -9209,6 +9210,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             for (kp_tenant, kp_id, kp_branch), kp_row in kp_store.items():
                 if kp_tenant != tenant_id or kp_branch != branch:
                     continue
+                if not page_visible_to(kp_row.get("user_id"), filt.get("user_id")):
+                    continue  # another owner's page, as knowledge_page_get reads it
                 status = str(kp_row.get("status", "active"))
                 if status != "active":
                     continue

@@ -52,6 +52,15 @@ class KnowledgePageConflict(ValueError):
     """Raised on version/revision conflict updating a knowledge page."""
 
 
+def page_visible_to(page_user_id: Any, reader_user_id: Any) -> bool:
+    """The ``knowledge_page_get``/``_list`` owner rule for any other reader of pages.
+
+    Another owner's page reads as missing; an unowned page is tenant-shared; a read
+    without a user (operator, maintenance) is unscoped.
+    """
+    return not reader_user_id or not page_user_id or str(page_user_id) == str(reader_user_id)
+
+
 def scrub_automatic_pages(records: list[dict[str, Any]], affected_cids: set[str] | None = None) -> list[dict[str, Any]]:
     """Remove derived plaintext and linked titles on source revocation/erasure.
 

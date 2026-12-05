@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import stat
@@ -200,3 +201,98 @@ def test_forget_scrubs_only_backups_holding_it_and_no_restore_brings_it_back(tmp
         restored = _contents(backend, store)
         assert kept in restored and secret not in restored and late not in restored
         assert "31-07-44" not in json.dumps(_export(backend, store)["evidence"])
+
+
+def _payload_copies(root, object_cid):
+    return [p for p in Path(root).rglob("*") if p.is_file() and (
+        p.name == object_cid or (p.name == ".keys.json" and object_cid in p.read_text()))]
+
+
+@pytest.mark.parametrize("encryption", ["none", "aesgcm"])
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_forget_removes_the_payload_from_every_backup_and_restore_keeps_it_gone(tmp_path, monkeypatch, backend,
+                                                                                 encryption):
+    monkeypatch.setenv("MNEMOSYNE_OBJECT_STORE_ENCRYPTION", encryption)
+    store = _store(tmp_path, backend)
+    server = _server(backend, store)
+    payload = b"private scan of my passport " * 200
+    blob = server.tools.ingest(TENANT, USER, "user", "file", data=payload,
+                               media_type="application/octet-stream", modality="file")["cid"]
+    kept = _capture(server.tools, "I keep bees on the roof.")
+    server.close()
+    object_cid = hashlib.sha256(payload).hexdigest()
+    backups = [backup_store(backend, store)["backup"] for _ in range(2)]
+    assert all(_payload_copies(backup, object_cid) for backup in backups)
+
+    server = _server(backend, store)
+    result = server.tools.forget(TENANT, blob)
+    server.close()
+
+    assert result["erased"] and result["backups"] == {"scrubbed": 2, "failed": 0}
+    later = backup_store(backend, store)["backup"]  # a backup made now copies no payload only a tombstone names
+    for backup in (*backups, later):
+        verify_backup(backup)
+        assert _payload_copies(backup, object_cid) == []
+    for backup in (*backups, later):
+        restore_store(backend, store, backup)
+        restored = _contents(backend, store)
+        assert kept in restored and blob not in restored
+        server = _server(backend, store)
+        try:
+            with pytest.raises(KeyError):
+                server.tools.get(TENANT, blob)
+            scheme = "local-object+aesgcm" if encryption == "aesgcm" else "local-object"
+            assert not server.tools.ingestion.object_store.exists(f"{scheme}://sha256/{object_cid}")
+        finally:
+            server.close()
+
+
+def test_a_payload_written_after_the_store_snapshot_stays_out_of_the_backup(tmp_path, monkeypatch):
+    import mnemosyne.backup as backup_module
+
+    store = _store(tmp_path, "sqlite")
+    server = _server("sqlite", store)
+    _capture(server.tools, "An old note.")
+    payload = b"a scan taken while the backup ran " * 200
+    original = backup_module.sqlite_online_backup
+    written = []
+
+    def copy_then_write(*args, **kwargs):
+        original(*args, **kwargs)
+        if not written:  # the store copy is taken; a client writes before the objects are copied
+            written.append(server.tools.ingest(TENANT, USER, "user", "file", data=payload,
+                                               media_type="application/octet-stream", modality="file")["cid"])
+
+    monkeypatch.setattr(backup_module, "sqlite_online_backup", copy_then_write)
+    backup = backup_store("sqlite", store)["backup"]
+    monkeypatch.undo()
+    object_cid = hashlib.sha256(payload).hexdigest()
+    assert (store.parent / "objects" / object_cid[:2] / object_cid).is_file()
+    # Its row is not in the backup's store copy, so a forget could never find this copy: it is not made.
+    verify_backup(backup)
+    assert _payload_copies(backup, object_cid) == [] and written[0] not in _contents("sqlite", Path(backup, "memory"))
+    server.close()
+
+
+def test_residue_cleanup_removes_erased_payloads_older_forgets_left_in_backups(tmp_path):
+    from mnemosyne.residue import residue_cleanup
+
+    store = _store(tmp_path, "sqlite")
+    server = _server("sqlite", store)
+    payload = b"an old forget left this scan behind " * 200
+    blob = server.tools.ingest(TENANT, USER, "user", "file", data=payload,
+                               media_type="application/octet-stream", modality="file")["cid"]
+    backup = backup_store("sqlite", store)["backup"]
+    server.tools.engine.forget(TENANT, blob)  # below the facade: no shred, no backup scrub
+    object_cid = hashlib.sha256(payload).hexdigest()
+    assert _payload_copies(backup, object_cid)
+
+    store_objects = server.tools.ingestion.object_store
+    dry = residue_cleanup(server.tools.engine, object_store=store_objects)
+    assert dry["counts"]["erased_objects"] == 1 and dry["counts"]["backup_erased_objects"] == 1
+    report = residue_cleanup(server.tools.engine, apply=True, skip_compaction=True, object_store=store_objects)
+    server.close()
+
+    assert report["after"]["erased_objects"] == 0 and report["after"]["backup_erased_objects"] == 0
+    assert _payload_copies(backup, object_cid) == [] and _payload_copies(store.parent / "objects", object_cid) == []
+    verify_backup(backup)

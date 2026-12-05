@@ -1511,7 +1511,8 @@ class GroundedAnswerOrchestrator:
             get_page = getattr(self.engine, "knowledge_page_get", None)
             if callable(get_page):
                 try:
-                    page_obj = get_page(context.tenant_id, str(hit.id), context.branch)
+                    page_obj = get_page(context.tenant_id, str(hit.id), context.branch,
+                                        user_id=context.user_id or None)
                 except TypeError:
                     try:
                         page_obj = get_page(context.tenant_id, str(hit.id))

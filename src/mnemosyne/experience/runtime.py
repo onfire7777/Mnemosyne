@@ -1382,7 +1382,7 @@ class LearningRuntime:
             from mnemosyne.hosts.memory_checks import freeze_contracts
             receipt["item_verification_contracts"] = freeze_contracts(
                 self.engine, tenant_id, current_hits, packet.get("knowledge_pages", []),
-                delivered_pages, receipt["item_sources"])
+                delivered_pages, receipt["item_sources"], user=user_id)
             # Budget exclusions are not randomized controls. Their propensity
             # is unknown and cannot count toward a causal comparison.
             probabilities = dict(selection_probabilities)

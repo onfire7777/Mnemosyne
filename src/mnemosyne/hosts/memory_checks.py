@@ -38,7 +38,7 @@ def command_argv(command):
     return tokens
 
 
-def freeze_contracts(engine, tenant, hits, pages, delivered_pages, item_sources):
+def freeze_contracts(engine, tenant, hits, pages, delivered_pages, item_sources, user=None):
     """Only canonical assertions and completely checkable delivered pages qualify."""
     frozen = {}
     for hit in hits:
@@ -68,7 +68,7 @@ def freeze_contracts(engine, tenant, hits, pages, delivered_pages, item_sources)
                 and all(isinstance(contract, dict)
                            and contract.get('source_cid') in item_sources.get(identifier, [])
                            for contract in contracts)):
-            projection = engine.knowledge_page_get(tenant, page_id=identifier)
+            projection = engine.knowledge_page_get(tenant, page_id=identifier, user_id=user)
             if projection is not None:
                 frozen[identifier] = [{**deepcopy(contract), '_projection': {
                     'kind': 'page', 'id': identifier, 'branch': projection.branch,
@@ -93,7 +93,7 @@ def contracts_current(engine, tenant, user, identifier, contracts):
     if identity.get('kind') == 'assertion':
         projection = engine._get_projection_for_adapter(tenant, branch, 'assertion', identifier)
     elif identity.get('kind') == 'page':
-        projection = engine.knowledge_page_get(tenant, branch=branch, page_id=identifier)
+        projection = engine.knowledge_page_get(tenant, branch=branch, page_id=identifier, user_id=user)
     else:
         return False
     if (projection is None or projection.user_id != user or projection.status != 'active'

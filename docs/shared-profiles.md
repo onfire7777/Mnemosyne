@@ -73,11 +73,11 @@ Re-running the import adds nothing: messages whose `import_message_id` is alread
 
 ## Backups
 
-`mneme profile backup` copies the whole memory store into `<profile>.data/backups/<UTC time>/` while clients keep running: every SQLite file through SQLite's online backup, plus runtime state and stored payloads, with a `manifest.json` of SHA-256 hashes. The folder is readable only by you. `--to DIR` writes elsewhere. `mneme profile doctor` reports the newest backup and suggests one when it is older than seven days.
+`mneme profile backup` copies the whole memory store into `<profile>.data/backups/<UTC time>/` while clients keep running: every SQLite file through SQLite's online backup, plus runtime state and the stored payloads (and their keys) the copied store still uses, with a `manifest.json` of SHA-256 hashes. The folder is readable only by you. `--to DIR` writes elsewhere. `mneme profile doctor` reports the newest backup and suggests one when it is older than seven days.
 
 `mneme profile restore BACKUP_DIR` checks every hash and SQLite file first, and refuses while any client still has the store open: close your agents and `mneme profile serve` processes. The store you replace becomes `backups/pre-restore-<time>/`, so a restore can itself be undone. Erasures made after the backup stay erased: restore re-applies every `forget` and branch discard the current store records, and keeps the current payload store, so shredded payloads stay shredded. A store too damaged to read cannot supply that record; `--skip-erasure-replay` restores anyway.
 
-Forgetting a memory also erases it from every backup in `backups/`, and its report counts them (`"backups": {"scrubbed": n, "failed": n}`). Only backups that may hold the memory are rewritten; the rest are checked cheaply (a keyed lookup in a SQLite backup, a scan of the JSON files in a Local one) and counted as scrubbed, because they are already clean of it. A backup you copied somewhere else is outside that reach, so delete such copies when you erase something from memory.
+Forgetting a memory also erases it from every backup in `backups/`, and its report counts them (`"backups": {"scrubbed": n, "failed": n}`). Only backups that may hold the memory are rewritten; the rest are checked cheaply (a keyed lookup in a SQLite backup, a scan of the JSON files in a Local one) and counted as scrubbed, because they are already clean of it. The forgotten memory's stored payload (an ingested file or long text) leaves every backup too, and `mneme residue-cleanup --apply` removes payloads older forgets left in backups. A backup you copied somewhere else is outside that reach, so delete such copies when you erase something from memory.
 
 ## More than one account
 

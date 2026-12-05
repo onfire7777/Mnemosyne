@@ -345,3 +345,26 @@ def test_short_segment_raw_paths_and_body_overlap_gating_and_slash_entities(engi
     # Specific queries targeting context_composer.py still succeed.
     assert [p['title'] for p in read_knowledge_context(engine, context, 'context composer')] == ['src/mnemosyne/context_composer.py']
     assert [p['title'] for p in read_knowledge_context(engine, context, 'context composer mnemosyne')] == ['src/mnemosyne/context_composer.py']
+
+
+def test_related_topic_link_resolves_the_owners_page_not_another_owners_at_the_same_path(engine, context):
+    from mnemosyne.knowledge_pages import KnowledgePage
+
+    def topics(target):
+        fact(target, 'Atlas deploys Borealis.', 'deploys', 'Borealis', entity_mentions=['Atlas', 'Borealis'])
+        fact(target, 'Atlas runs Debian.', 'runs', 'Debian')
+        fact(target, 'Borealis hosts the dashboard.', 'hosts', 'dashboard', entity='Borealis')
+        worker = KnowledgeMaintenanceWorker(target, context)
+        worker.run_once()
+        worker.run_once()  # the second pass links the topics
+
+    probe = LocalMemoryEngine()
+    topics(probe)
+    borealis = next(p for p in probe.knowledge_page_list('tenant', tags=['automatic-knowledge']) if p.title == 'Borealis')
+    # Paths are unique per owner, so Bob may hold a page at the path Alice's view links to, written first.
+    engine.knowledge_page_create(KnowledgePage(tenant_id='tenant', user_id='bob', path=borealis.path,
+                                               title='Borealis', content_markdown='Bob page'))
+    topics(engine)
+    atlas = next(p for p in engine.knowledge_page_list('tenant', user_id='alice') if p.title == 'Atlas')
+    assert borealis.path in atlas.content_markdown
+    assert [p['title'] for p in read_knowledge_context(engine, context, 'Atlas runs Debian')] == ['Atlas']
