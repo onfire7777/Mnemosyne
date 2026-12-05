@@ -40,6 +40,23 @@ _ACTOR_TIERS = {"user": 1, "assistant": 2, "external": 3}
 _WRITE_TOOLS = frozenset({"capture", "memory", "supersede", "forget"})
 
 
+def actor_identity(identity: SessionIdentity, actor: str) -> SessionIdentity:
+    """A write on the owner connection never claims more trust than its actor earns."""
+    return replace(identity, source_trust_tier=max(identity.source_trust_tier, _ACTOR_TIERS[actor]))
+
+
+def capture_provenance(facade: MnemosyneMcpServer, identity: SessionIdentity,
+                       metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    """An owner capture's source fields: chat, written by this agent in its session, in the owner's zone."""
+    return {
+        "source_type": "chat",
+        "source_identity": identity.agent_id,
+        "session_id": identity.session_id,
+        "metadata": {**(metadata or {}), "agent_id": identity.agent_id,
+                     **({"source_timezone": facade.source_timezone} if facade.source_timezone else {})},
+    }
+
+
 def _scopes(name: str) -> list[str]:
     if name == "forget":
         return [READ_SCOPE, DELETE_SCOPE]
@@ -182,21 +199,9 @@ def build_owner_sdk_server(
                             "Changing memory requires write permission."
                         )
                 if "actor" in schemas[name]["properties"]:
-                    actor = args.setdefault("actor", "assistant")
-                    identity = replace(
-                        identity,
-                        source_trust_tier=max(
-                            identity.source_trust_tier, _ACTOR_TIERS[actor]
-                        ),
-                    )
+                    identity = actor_identity(identity, args.setdefault("actor", "assistant"))
                 if name == "capture":
-                    args.update(
-                        source_type="chat",
-                        source_identity=identity.agent_id,
-                        session_id=identity.session_id,
-                        metadata={"agent_id": identity.agent_id,
-                                  **({"source_timezone": facade.source_timezone} if facade.source_timezone else {})},
-                    )
+                    args.update(capture_provenance(facade, identity))
                 if name == "supersede":
                     if ("content" in args) == ("object_value" in args):
                         raise ValueError("Pass content for a memory cid or object_value for an assertion id.")

@@ -11,6 +11,7 @@ import shlex
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 from mnemosyne.client_catalog import (CLIENTS, HOOK_CLIENTS, client_recipe, hook_settings_path, install_client,
@@ -31,6 +32,14 @@ def _retrieval(profile: SharedProfile) -> str:
     except (OSError, ValueError, KeyError, TypeError):
         return "keyword + hashing only; run 'mneme profile embeddings enable' for semantic recall"
     return f"keyword + semantic ({space})"
+
+
+def _aware_datetime(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("use an ISO date or date-time, e.g. 2025-01-31") from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -93,8 +102,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     memory.add_argument("--max-sensitivity", type=int, help="export: leave out facts more sensitive than this")
     memory.add_argument("--apply", action="store_true", help="sync: write the changes (default: dry run)")
     memory.add_argument("--allow-dirty", action="store_true", help="sync: ignore uncommitted edits instead of refusing")
+    chat_import = sub.add_parser("import", help="Import a ChatGPT or Claude.ai data export (default: dry run)")
+    chat_import.add_argument("path", type=Path, help="conversations.json, its export directory, or the export zip")
+    chat_import.add_argument("--apply", action="store_true", help="Capture the new messages (default: dry run)")
+    chat_import.add_argument("--since", type=_aware_datetime,
+                             help="Only messages at or after this ISO date/time (UTC when no offset is given)")
     for child in (init, show, clients, connect, disconnect, hook, serve, call, doctor, maintain, host, config,
-                  embeddings, backup, restore, memory):
+                  embeddings, backup, restore, memory, chat_import):
         child.add_argument("--profile", type=Path, help="Path to the shared profile file")
 
 
@@ -353,6 +367,10 @@ def _run(args: argparse.Namespace) -> dict | None:
     if command == "maintain":
         bind_sqlite_owner(profile.store, profile.tenant_id, profile.user_id)
         return {**_profile_tick(profile), "profile": str(path)}
+    if command == "import":
+        from mnemosyne.chat_export_import import import_export
+
+        return {**import_export(profile, args.path, apply=args.apply, since=args.since), "profile": str(path)}
     if command == "memory":
         from mnemosyne.mcp_tools import MemoryTools
         from mnemosyne.sqlite_engine import SqliteEngine
