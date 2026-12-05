@@ -5564,7 +5564,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         target = validate_retier(trust_tier, expected_trust_tier)
         with self._lock:
             ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
-            if ev is None or ev.erased or int(ev.trust_tier) != int(expected_trust_tier):
+            if (ev is None or ev.erased or ev.retired_at is not None
+                    or int(ev.trust_tier) != int(expected_trust_tier)):
                 return False
             ev.trust_tier = target
             self._audit(tenant_id, actor, "retier_evidence_trust", cid,

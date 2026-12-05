@@ -87,7 +87,8 @@ def test_retier_is_dry_run_by_default_audited_on_apply_and_idempotent(backend, t
     assert set(report["sample_ids"]) == {hidden, as_user}
     assert report["by_change"] == {"0->4": 1, "5->4": 1}
     assert report["by_source_type"] == {"chat": 1, "learning_turn": 1}
-    assert report["skipped"] == {"quarantined": 1, "user_ratified": 1}
+    # The capture from another path is reported, not moved: the operator decides.
+    assert report["skipped"] == {"other_capture_path": 1, "quarantined": 1, "user_ratified": 1}
     assert tiers() == before  # a dry run changes nothing and audits nothing
 
     applied = run("assistant-retier", "--tenant", tenant, "--apply")
@@ -129,7 +130,50 @@ def test_engine_retier_is_compare_and_set_and_refuses_non_tiers(backend, tmp_pat
             with pytest.raises(ValueError):
                 engine.retier_evidence_trust(tenant, cid, bad[0], expected_trust_tier=bad[1], **kwargs)
         assert engine.get_evidence(tenant, cid).trust_tier == 5 and not _audit(engine, tenant)
+        retired = engine.append_evidence(_turn(tenant, "A reply a later revision retired.", 5))
+        assert engine.retire_evidence(tenant, retired)
+        assert not engine.retier_evidence_trust(tenant, retired, 4, expected_trust_tier=5, **kwargs)
+        assert engine.get_evidence(tenant, retired).trust_tier == 5
         engine.forget(tenant, cid)
         assert not engine.retier_evidence_trust(tenant, cid, 4, expected_trust_tier=5, **kwargs)
+        assert not _audit(engine, tenant)
     finally:
         _close(engine)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_retier_out_of_a_models_trust_scope_makes_the_model_stale(backend, tmp_path):
+    """A source whose trust drops below a model's ceiling must not keep serving the cached answer."""
+    from mnemosyne.answering import AnswerReadContext
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mental_models import MentalModelService
+    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    class Provider:
+        disclosure = {"query_decomposer": {"model": "test"}, "grounded_reader": {"model": "test"}}
+
+        def decompose(self, payload):
+            return ExtractiveQueryDecomposer().decompose(payload)
+
+        def read(self, payload):
+            rows = [row for row in payload["evidence"] if "Friday" in row["content"]]
+            return ({"claims": [{"spans": [{"cid": rows[0]["cid"], "quote": "Friday"}]}], "unresolved": False}
+                    if rows else {"claims": [], "unresolved": True})
+
+    engine = LocalMemoryEngine(tmp_path / "store.json") if backend == "local" else SqliteEngine(tmp_path / "db")
+    try:
+        # A user source, so the model reads it (models do not answer from the assistant's own words).
+        cid = engine.append_evidence(Evidence(
+            tenant_id="t", user_id=USER, actor="user", source_type="chat", content="Project Zephyr launches Friday.",
+            access_policy={"tenant": "t", "allow_principals": [USER]}))
+        context = AnswerReadContext(tenant_id="t", user_id=USER, role="agent", max_sensitivity=0, max_trust_tier=3)
+        service = MentalModelService(engine, Provider)
+        model = service.create(context, "Launch", "When does Project Zephyr launch?")["model_id"]
+        assert service.refresh(context, model)["status"] == "ready"
+        assert engine.retier_evidence_trust("t", cid, 4, expected_trust_tier=0,
+                                            actor="operator", source="test", reason="test")
+        view = service.get(context, model)
+        assert view["status"] == "stale" and view["answer"] == ""
+    finally:
+        engine.close()

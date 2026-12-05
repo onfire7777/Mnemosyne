@@ -2985,7 +2985,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT capability_tags FROM evidence WHERE tenant_id = ? AND branch = ? AND cid = ? "
-                    "AND erased = 0 AND trust_tier = ?",
+                    "AND erased = 0 AND retired_at IS NULL AND trust_tier = ?",
                     (tenant_id, branch, cid, int(expected_trust_tier)),
                 ).fetchone()
                 if row is None:

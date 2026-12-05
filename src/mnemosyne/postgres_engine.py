@@ -5246,7 +5246,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 cur.execute(
                     """
                     UPDATE evidence SET trust_tier = %s
-                    WHERE tenant_id = %s AND branch = %s AND cid = %s AND erased = false AND trust_tier = %s
+                    WHERE tenant_id = %s AND branch = %s AND cid = %s AND erased = false
+                      AND retired_at IS NULL AND trust_tier = %s
                     RETURNING capability_tags
                     """,
                     (target, db_tenant_id, branch, _cid_to_bytes(cid), int(expected_trust_tier)),
