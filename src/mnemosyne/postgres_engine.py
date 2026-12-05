@@ -272,8 +272,10 @@ def _read_naive_datetimes_as_local_time(conn: Any) -> None:
 
         return _LocalDumper
 
-    conn.adapters.register_dumper(datetime, local(DatetimeDumper))
-    conn.adapters.register_dumper(datetime, local(DatetimeBinaryDumper))
+    adapters = getattr(conn, "adapters", None)  # absent on the unit tests' fake connections
+    if adapters is not None:
+        adapters.register_dumper(datetime, local(DatetimeDumper))
+        adapters.register_dumper(datetime, local(DatetimeBinaryDumper))
 
 
 def _require_psycopg() -> tuple[Any, Any]:
@@ -10573,7 +10575,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         f"SELECT EXISTS (SELECT 1 FROM {table} WHERE tenant_id = %s AND branch = %s)",
                         (db_tenant_id, branch),
                     )
-                    if cur.fetchone()[0]:
+                    if (cur.fetchone() or (False,))[0]:
                         raise ValueError(
                             f"branch {branch!r} holds {table.replace('_', ' ')}, which Postgres never "
                             "deletes, so it cannot be discarded"
