@@ -59,13 +59,27 @@ class ObjectRecord:
 _STORE_REGISTRY = ".stores"
 # Payloads an erasure or discard could not shred yet (another store unreadable, a failed shred); residue retries.
 _PENDING_SHREDS = ".pending-shred"
+# The owner's record that every store sharing a bucket is in its registry (who, when): a bucket has no neighbour scan.
+_REGISTRY_ACKNOWLEDGED = ".registry-acknowledged.json"
+# Per payload, which registered stores wrote it and whether their write created the bytes (one key per writer).
+_WRITERS = ".writers"
 # (bucket, registry key) pairs this process has seen in place: a write registers itself without a HEAD each time.
 _REGISTERED_IN_BUCKET: set[tuple[Any, str]] = set()
 
 
+def registry_id(entry: dict[str, Any]) -> str:
+    """The registry's name for a store entry (a digest of it, never a credential)."""
+    return hashlib.sha256(json.dumps(entry, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+
+
 def _registry_key(entry: dict[str, Any]) -> tuple[str, bytes]:
-    data = json.dumps(entry, sort_keys=True).encode("utf-8")
-    return f"{_STORE_REGISTRY}/{hashlib.sha256(data).hexdigest()[:32]}.json", data
+    return f"{_STORE_REGISTRY}/{registry_id(entry)}.json", json.dumps(entry, sort_keys=True).encode("utf-8")
+
+
+def _hex(value: str, length: int) -> str:
+    if len(value) != length or any(ch not in "0123456789abcdef" for ch in value):
+        raise ValueError("not a payload cid or registry id")
+    return value
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -135,6 +149,7 @@ class LocalObjectStore:
         if not self._object_exists(cid):
             return {"shredded": False, "crypto_shredded": False, "reason": "object_not_found", "cid": cid}
         # No key to destroy, so delete the plaintext; callers shred only once no live row references it.
+        self._forget_writers(cid)
         self._delete_object_bytes(cid)
         return {"shredded": True, "crypto_shredded": False, "reason": "object_deleted", "cid": cid}
 
@@ -175,6 +190,36 @@ class LocalObjectStore:
         if not key.startswith(_PENDING_SHREDS + "/"):
             raise ValueError("not a pending-shred key")
         self._delete_key(key)
+
+    def acknowledge_registry(self, record: dict[str, Any]) -> None:
+        """Record that every store sharing this object store is registered (who and when; no credential)."""
+        self._write_key(_REGISTRY_ACKNOWLEDGED, json.dumps(record, sort_keys=True).encode("utf-8"))
+
+    def registry_acknowledgement(self) -> dict[str, Any] | None:
+        """The owner's acknowledgement that every sharing store is registered, or None; raises when unreadable."""
+        if not self._key_exists(_REGISTRY_ACKNOWLEDGED):
+            return None
+        record = json.loads(self._read_key(_REGISTRY_ACKNOWLEDGED).decode("utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("registry acknowledgement is not an object")
+        return record
+
+    def record_writer(self, cid: str, writer: str, *, created: bool) -> None:
+        """Note that the registered store ``writer`` wrote payload ``cid``, and whether its write created the bytes."""
+        self._write_key(f"{_WRITERS}/{_hex(cid, 64)}/{_hex(writer, 32)}.json",
+                        json.dumps({"created": bool(created)}).encode("utf-8"))
+
+    def object_writers(self, cid: str) -> dict[str, bool]:
+        """Registry id -> whether that store's write created payload ``cid``; raises when an entry cannot be read."""
+        found = {}
+        for key, _ in self._list_keys(f"{_WRITERS}/{_hex(cid, 64)}/"):
+            found[key.rsplit("/", 1)[1].removesuffix(".json")] = json.loads(self._read_key(key))["created"] is True
+        return found
+
+    def _forget_writers(self, cid: str) -> None:
+        # Before the bytes go: a stale "created" record would let a later write by another store look like ours.
+        for key, _ in self._list_keys(f"{_WRITERS}/{cid}/"):
+            self._delete_key(key)
 
     def object_cids(self) -> list[tuple[str, float]]:
         """Every payload cid in this store with when it was last written (epoch seconds)."""
@@ -483,6 +528,7 @@ class EncryptedLocalObjectStore(LocalObjectStore):
         object_tenant = str(envelope["tenant_id"])
         if tenant_id and tenant_id != object_tenant:
             return {"shredded": False, "crypto_shredded": False, "reason": "tenant_mismatch", "cid": cid}
+        self._forget_writers(cid)
         shredded = self.key_manager.shred_key(object_tenant, cid)
         return {
             "shredded": shredded,
@@ -798,13 +844,19 @@ class _S3ByteBackend:
     def _list_keys(self, prefix: str) -> list[tuple[str, float]]:
         return self._s3.list_objects(prefix)
 
-    def register_store(self, entry: dict[str, Any]) -> None:
+    def _bucket_memo(self, key: str) -> tuple[Any, str]:
         config = getattr(self._s3, "config", None)
-        memo = ((config.endpoint, config.bucket) if isinstance(config, S3ObjectStoreConfig) else self._s3,
-                _registry_key(entry)[0])
+        return (config.endpoint, config.bucket) if isinstance(config, S3ObjectStoreConfig) else self._s3, key
+
+    def register_store(self, entry: dict[str, Any]) -> None:
+        memo = self._bucket_memo(_registry_key(entry)[0])
         if memo not in _REGISTERED_IN_BUCKET:
             super().register_store(entry)  # type: ignore[misc]
             _REGISTERED_IN_BUCKET.add(memo)
+
+    def unregister_store(self, key: str) -> None:
+        super().unregister_store(key)  # type: ignore[misc]
+        _REGISTERED_IN_BUCKET.discard(self._bucket_memo(key))  # registering it again must write it again
 
 
 class S3ObjectStore(_S3ByteBackend, LocalObjectStore):

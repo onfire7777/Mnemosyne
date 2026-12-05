@@ -296,19 +296,20 @@ def test_a_sweep_under_other_libpq_env_reaches_the_recorded_database_or_holds_ba
         server.close()
 
 
-def test_a_postgres_store_whose_connection_cannot_be_read_records_nothing(tmp_path):
-    """A record made of the DSN alone would let libpq's environment send a later sweep to another database."""
+def test_a_postgres_store_whose_connection_cannot_be_read_records_only_a_pending_marker(tmp_path):
+    """A record made of the DSN alone would let libpq's environment send a later sweep to another database, so
+    the store is recorded as registration pending: every sweep reads that as an unreadable store and holds back."""
     pytest.importorskip("psycopg")
     from types import SimpleNamespace
 
-    from mnemosyne.payloads import attach_object_store
+    from mnemosyne.payloads import UNREGISTERED_POSTGRES, attach_object_store
     from mnemosyne.storage import LocalObjectStore
 
     objects = LocalObjectStore(tmp_path / "objects")
     objects.root.mkdir()
     engine = SimpleNamespace(dsn=f"host={tmp_path / 'no-socket'} port=1 dbname=elsewhere user=reader")
-    attach_object_store(engine, objects)  # logged, not raised: its next write records it, or fails
-    assert objects.registered_stores() == {}
+    attach_object_store(engine, objects)  # logged, not raised
+    assert [entry["backend"] for entry in objects.registered_stores().values()] == [UNREGISTERED_POSTGRES]
 
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])

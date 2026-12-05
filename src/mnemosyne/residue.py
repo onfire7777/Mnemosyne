@@ -103,18 +103,37 @@ def residue_cleanup(
     """Count (and with ``apply`` remove) what older versions left in the store.
 
     A bucket has no neighbour scan: a store sharing it that has not opened since stores registered themselves is
-    invisible, so unnamed bucket payloads are only counted unless ``every_bucket_store_registered`` says the
-    caller checked that every store sharing the bucket has opened with this version.
+    invisible. Until the bucket records its owner's acknowledgement that every store sharing it is registered,
+    unnamed bucket payloads are only counted, and erased or pending payloads this store did not alone write wait on
+    the pending-shred list (``pending_unconfirmed_bucket``). ``every_bucket_store_registered`` with ``apply``
+    writes that acknowledgement (who, when) into the bucket; without ``apply`` it previews the acknowledged run.
     """
-    orphans_report_only = (object_store is not None and getattr(object_store, "root", None) is None
-                           and not every_bucket_store_registered)
-    counts, file_bytes, samples = _run(engine, runtime_state, apply=False, object_store=object_store)
+    from mnemosyne.payloads import (
+        ACKNOWLEDGE_HINT,
+        acknowledge_every_store_registered,
+        bucket_unconfirmed,
+        is_bucket,
+    )
+
+    acknowledged = None
+    if every_bucket_store_registered and apply and object_store is not None:
+        acknowledged = acknowledge_every_store_registered(engine, object_store)
+    # A bucket that cannot hold the acknowledgement stays unconfirmed: only its owner's flag vouches for it.
+    unconfirmed = (not every_bucket_store_registered and is_bucket(object_store)
+                   and (bucket_unconfirmed(object_store) or not hasattr(object_store, "registry_acknowledgement")))
+    orphans_report_only = unconfirmed
+    held: list[str] = []
+    counts, file_bytes, samples = _run(engine, runtime_state, apply=False, object_store=object_store,
+                                       unconfirmed=unconfirmed, held=held)
     report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "samples": samples, "ok": True}
+    if acknowledged is not None:
+        report["bucket_registry_acknowledged"] = acknowledged
     if listed := samples.pop(_UNMARKED_LISTING, None):  # every candidate, not a sample: the owner reviews them all
         report["candidates"] = {"unmarked_consolidated_facts": listed}
     if apply:
+        held.clear()
         _, report["file_bytes_after"], applied = _run(engine, runtime_state, apply=True, skip_compaction=skip_compaction,
-                                                      object_store=object_store, shred_orphans=not orphans_report_only)
+                                                      object_store=object_store, unconfirmed=unconfirmed, held=held)
         applied.pop(_UNMARKED_LISTING, None)
         # Re-derivations today's consolidation refused: their damaged rows are withdrawn, nothing written in their place.
         if refused := {category: applied[key] for category in ("numbered_name_facts", "numbered_name_observations")
@@ -126,6 +145,9 @@ def residue_cleanup(
         report["ok"] = not any(value for key, value in report["after"].items()
                                if not (skip_compaction and key == "sqlite_free_pages")
                                and not (orphans_report_only and key == "orphaned_objects"))
+    if held:
+        # Erased bytes another store the bucket's registry may not know could name: not shredded, still readable.
+        report["pending_unconfirmed_bucket"] = {"count": len(set(held)), "note": ACKNOWLEDGE_HINT}
     if orphans_report_only and counts["orphaned_objects"]:
         report["orphaned_objects_report_only"] = (
             "unnamed bucket payloads are counted, not shredded: pass --every-bucket-store-registered once every "
@@ -143,7 +165,7 @@ def residue_cleanup(
 
 def _run(
     engine: Any, runtime_state: Any, *, apply: bool, skip_compaction: bool = False, object_store: Any = None,
-    shred_orphans: bool = True,
+    unconfirmed: bool = False, held: list[str] | None = None,
 ) -> tuple[dict[str, int], dict[str, int], dict[str, list[str]]]:
     counts = dict.fromkeys(CATEGORIES, 0)
     files: dict[str, int] = {}
@@ -171,16 +193,18 @@ def _run(
         _runtime_queue(runtime_state, counts, apply)
     _stale_temp_files(engine, runtime_state, counts, files, apply)
     if object_store is not None:
-        from mnemosyne.payloads import live_elsewhere, other_store_references
+        from mnemosyne.payloads import live_elsewhere, other_store_references, writer_id
 
         # Read once: stores sharing the object store, and whether a live row of theirs names each payload.
         named, unreadable = (other_store_references(engine, object_store)
                              if hasattr(object_store, "registered_stores") else ({}, []))
         live_others = set(live_elsewhere(named))
-        _erased_objects(engine, object_store, counts, apply, live_others, unreadable)
-        _pending_shreds(engine, object_store, counts, apply, live_others, unreadable)
+        # On an unconfirmed bucket only bytes this store alone wrote are shredded; ``held`` gets the rest.
+        hold = _Hold(object_store, writer_id(engine), [] if held is None else held) if unconfirmed else None
+        _erased_objects(engine, object_store, counts, apply, live_others, unreadable, hold)
+        _pending_shreds(engine, object_store, counts, apply, live_others, unreadable, hold)
         _orphaned_objects(engine, object_store, counts, apply, {cid for cids in named.values() for cid in cids},
-                          unreadable, shred=apply and shred_orphans)
+                          unreadable, shred=apply and not unconfirmed)
         if unreadable:
             samples["unreadable_object_stores"] = unreadable
     counts["passage_sidecars"] = purge_passage_sidecars(engine) if apply else len(passage_sidecar_files(engine))
@@ -827,14 +851,32 @@ def _erased_pointers(engine: Any, *, erased_only: bool = True) -> set[str]:
     return found
 
 
+class _Hold:
+    """On a bucket whose owner has not confirmed every store sharing it is registered: which payloads wait."""
+
+    def __init__(self, object_store: Any, writer: str | None, held: list[str]):
+        self.object_store, self.writer, self.held = object_store, writer, held
+
+    def __call__(self, pointer: str) -> bool:
+        """Whether ``pointer`` must wait (a store the registry does not know may name it); notes it if so."""
+        from mnemosyne.payloads import sole_writer
+
+        if sole_writer(self.object_store, self.writer, pointer):
+            return False
+        self.held.append(pointer)
+        return True
+
+
 def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool, live_others: set[str],
-                    unreadable: list[str]) -> None:
+                    unreadable: list[str], hold: _Hold | None = None) -> None:
     """Erased payloads still readable. Bytes another store sharing the object store holds live stay; while one
-    of those stores cannot be read they are counted, not shredded. This store's backups lose them either way."""
+    of those stores cannot be read they are counted, not shredded. On an unconfirmed bucket those this store did
+    not alone write go on the pending-shred list instead. This store's backups lose them either way."""
     from mnemosyne.backup import _engine_backups, _object_cid, scrub_backup_objects
 
     backed_up = _engine_backups(engine) is not None
     unneeded: list[str] = []
+    waiting: list[str] = []
     for pointer in sorted(_erased_pointers(engine)):
         try:
             present = object_store.exists(pointer)
@@ -846,27 +888,41 @@ def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], appl
         unneeded.append(pointer)
         if present and _object_cid(pointer) not in live_others:
             counts["erased_objects"] += 1
-            if apply and not unreadable:
+            if unreadable:
+                continue
+            if hold is not None and hold(pointer):
+                waiting.append(pointer)
+            elif apply:
                 object_store.shred(pointer)
+    if apply and waiting:
+        from mnemosyne.payloads import record_pending_shreds
+
+        record_pending_shreds(object_store, waiting, [])
     counts["backup_erased_objects"] += scrub_backup_objects(engine, unneeded, apply=apply)
 
 
 def _pending_shreds(engine: Any, object_store: Any, counts: dict[str, int], apply: bool, live_others: set[str],
-                    unreadable: list[str]) -> None:
+                    unreadable: list[str], hold: _Hold | None = None) -> None:
     """Retry the pending-shred list: shred what no live row of any store names; a payload one names leaves the
-    list unshredded. While a store sharing the object store cannot be read every entry stays (and is counted)."""
+    list unshredded. While a store sharing the object store cannot be read every entry stays (and is counted);
+    on an unconfirmed bucket so does every entry whose bytes this store did not alone write."""
     from mnemosyne.backup import _object_cid
 
     pending = getattr(object_store, "pending_shreds", None)
     for key, pointer in sorted(pending().items()) if pending is not None else ():
         counts["pending_shreds"] += 1
-        if not apply or unreadable:
+        if unreadable or (not apply and hold is None):
             continue
         try:
             present = object_store.exists(pointer)
         except ValueError:
             continue  # another kind of store's payload (encrypted or not) in this folder: left, counted, for its own
-        if present and not (engine.has_live_pointer_reference(pointer) or _object_cid(pointer) in live_others):
+        named = engine.has_live_pointer_reference(pointer) or _object_cid(pointer) in live_others
+        if present and not named and hold is not None and hold(pointer):
+            continue
+        if not apply:
+            continue
+        if present and not named:
             object_store.shred(pointer)
         object_store.clear_pending_shred(key)
 

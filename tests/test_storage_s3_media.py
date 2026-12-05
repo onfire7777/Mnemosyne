@@ -207,7 +207,8 @@ def test_residue_sweeps_an_s3_bucket_and_keeps_every_registered_stores_payloads(
 
     assert report["counts"]["orphaned_objects"] == 1 and report["after"]["orphaned_objects"] == 0
     assert not bucket.exists(orphan.uri) and bucket.exists(young.uri)
-    assert sum(1 for key in fake.objects if not key.startswith(".stores/")) == 3
+    assert sum(1 for key in fake.objects if not key.startswith(".")) == 3  # payloads; the rest is bookkeeping
+    assert bucket.registry_acknowledgement() == report["bucket_registry_acknowledged"]
     assert sorted(entry["store"] for entry in bucket.registered_stores().values()) == [
         str((tmp_path / name / "store.json").resolve()) for name in ("a", "b")]
 

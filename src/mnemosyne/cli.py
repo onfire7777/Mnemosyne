@@ -22190,8 +22190,9 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
         help="With --apply, skip the SQLite FTS rebuild, VACUUM and WAL truncate (free pages stay reported)")
     residue_cleanup.add_argument(
         "--every-bucket-store-registered", action="store_true",
-        help="With --apply on an S3 object store, also shred payloads no registered store names: you confirm "
-             "every store sharing the bucket has opened with this version (a bucket has no neighbour scan)")
+        help="On an S3 object store, confirm every store sharing the bucket has opened with this version (a bucket "
+             "has no neighbour scan). With --apply this is recorded in the bucket once (who, when): from then on "
+             "forget, discard and residue-cleanup shred there without holding payloads back for unknown stores")
     residue_cleanup.set_defaults(func=cmd_residue_cleanup)
 
     assistant_retier = sub.add_parser(
