@@ -247,3 +247,24 @@ def test_person_run_facts_superseded_by_a_sibling_are_reopened(store, monkeypatc
                                       access_policy=_policy(tenant), calibration={"subject_kind": "person"}))
     assert {row["object"] for row in _rows(engine, tenant)
             if row["subject"] == "Sarah" and row["status"] == "active"} == {"a bakery", "a cafe", "a gym"}
+
+
+def test_person_run_facts_the_user_replaced_on_purpose_stay_superseded(store):
+    engine, tenant, kind = store
+    direct = {"epistemic_class": "direct_user"}
+    newsletter = _legacy(engine, tenant, "user", "run", "a newsletter", _say(engine, tenant, "I run a newsletter.", 0),
+                         0, calibration=direct)
+    _legacy(engine, tenant, "user", "run", "a zine", _say(engine, tenant, "I run a zine.", 1), 1,
+            calibration={**direct, "replaces_assertion_id": newsletter.id})  # MCP supersede
+    club = _legacy(engine, tenant, "user", "run", "a club", _say(engine, tenant, "I run a club.", 2), 2,
+                   calibration=direct)
+    fix = engine.append_evidence(Evidence(tenant, "alice", "user", "correction", "I run a league, not a club.",
+                                          trust_tier=0, created_at=T0 + timedelta(hours=3),
+                                          access_policy=_policy(tenant)))
+    league = _legacy(engine, tenant, "user", "run", "a league", fix, 3, calibration=direct, trust_tier=0)
+    _supersede(engine, club, league)  # the old exclusive rule applied to the correction
+    status = {row["id"]: row["status"] for row in _rows(engine, tenant)}
+    assert status[newsletter.id] == status[club.id] == "superseded"
+    assert _repair(engine, tenant, kind, apply=True)["counts"]["person_run_supersessions"] == 0
+    status = {row["id"]: row["status"] for row in _rows(engine, tenant)}
+    assert status[newsletter.id] == status[club.id] == "superseded"

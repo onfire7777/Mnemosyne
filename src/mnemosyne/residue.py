@@ -411,6 +411,7 @@ def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], sampl
                 expires = parse_dt((edge.get("access_policy") or {}).get("expires_at"))
                 if ((edge["source"].strip().casefold(), edge["predicate"].strip().casefold(),
                      edge["target"].strip().casefold()) == triple and (expires is None or expires > now)
+                        and edge["source_evidence_cids"]  # an unsourced edge is not this row's to expire
                         and set(edge["source_evidence_cids"]) <= set(row["source_evidence_cids"])):
                     edge["access_policy"] = {**(edge.get("access_policy") or {}), "expires_at": now.isoformat()}
                     engine.add_relation(Relation.from_dict(edge), branch=branch)
@@ -505,10 +506,15 @@ def _person_run_reopenings(rows: list[dict[str, Any]], source: Any) -> list[tupl
             calibration["subject_kind"] = "person"
         candidate = {**row, "calibration": calibration, "valid_to": None}  # as reopened: its old end hides the clash
         end, start = _instant(row.get("valid_to")), _instant(row["valid_from"])
-        reviser = by_id.get(row.get("superseded_by") or "") or next(
+        # A superseded_by naming no row (a residue withdrawal) is not a sibling revision: no fallback search.
+        reviser = by_id.get(row["superseded_by"]) if row.get("superseded_by") else next(
             (peer for peer in rows if end is not None and peer["id"] != row["id"] and slot(peer) == slot(row)
              and _instant(peer["valid_from"]) == end), None)
-        if (reviser is None or slot(reviser) != slot(row) or assertions_same_value(reviser, candidate)
+        # The user replaced it on purpose (MCP supersede, a source edit, a correction): never undone here.
+        if (reviser is None or (reviser.get("calibration") or {}).get("replaces_assertion_id") == row["id"]
+                or any(getattr(source(cid), "source_type", None) == "correction"
+                       for cid in reviser["source_evidence_cids"])
+                or slot(reviser) != slot(row) or assertions_same_value(reviser, candidate)
                 or assertions_conflict(reviser, candidate)
                 or end not in {None, _instant(reviser["valid_from"]), start + timedelta(microseconds=1)}):
             continue
