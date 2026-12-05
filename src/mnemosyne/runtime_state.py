@@ -242,7 +242,10 @@ class RuntimeState:
                             or learning.engine.evidence or getattr(learning.engine, "_learning_data", {})):
                         raise ValueError("load a learning checkpoint with an empty local engine")
                     if not path.is_file():
-                        raise FileNotFoundError(path)
+                        # Fail soft: the process still starts, with no learning records, and says what is missing.
+                        _LOG.error("Learning checkpoint %s named by %s is missing; learning starts empty. "
+                                   "Restore the file beside the runtime state to recover it.", path.name, self.path.name)
+                        return learning
                     learning.engine = LocalMemoryEngine.shared_writer(path)
             learning.load_native(learning_data["engine_tenants"])
             return learning

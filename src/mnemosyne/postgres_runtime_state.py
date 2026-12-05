@@ -420,50 +420,8 @@ class PostgresRuntimeState:
         with (nullcontext(connection) if connection is not None else self.connect()) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur)
-                cur.execute("SELECT * FROM trajectories WHERE tenant_id = %s FOR UPDATE", (self.db_tenant_id,))
-                learning.trajectories = {
-                    str(row["id"]): Trajectory(
-                        id=str(row["id"]),
-                        tenant_id=self.tenant_id,
-                        user_id=str(row["user_id"]),
-                        session_id=str(row["session_id"]),
-                        task=row["task"],
-                        steps=list(row["steps"] or []),
-                        outcome=row["outcome"],
-                        reward=float(row["reward"] or 0.0),
-                        memory_version=bytes(row["memory_version"] or b"").decode("utf-8"),
-                        created_at=row["created_at"],
-                    )
-                    for row in cur.fetchall()
-                }
-                cur.execute("SELECT * FROM lessons WHERE tenant_id = %s FOR UPDATE", (self.db_tenant_id,))
-                learning.lessons = {
-                    str(row["id"]): Lesson(
-                        id=str(row["id"]),
-                        tenant_id=self.tenant_id,
-                        lesson_type=row["lesson_type"],
-                        failure_signature=row["failure_signature"] or "",
-                        content=row["content"],
-                        votes=row["votes"],
-                        status=row["status"],
-                    )
-                    for row in cur.fetchall()
-                }
-                cur.execute("SELECT * FROM procedures WHERE tenant_id = %s FOR UPDATE", (self.db_tenant_id,))
-                learning.procedures = {
-                    str(row["id"]): Procedure(
-                        id=str(row["id"]),
-                        tenant_id=self.tenant_id,
-                        kind=row["kind"],
-                        name=row["name"],
-                        body=row["body"],
-                        signature=dict(row["signature"] or {}),
-                        status=row["status"],
-                        success_rate=float(row["success_rate"]) if row["success_rate"] is not None else None,
-                        n_trials=row["n_trials"],
-                    )
-                    for row in cur.fetchall()
-                }
+                learning.trajectories, learning.lessons, learning.procedures = legacy_learning_from_tables(
+                    cur, self.db_tenant_id, self.tenant_id, lock=True).values()
         return learning
 
     def _load_gate_cases_from_tables(self) -> list[RegressionCase]:
@@ -557,6 +515,59 @@ class PostgresRuntimeState:
                         ),
                     )
 
+
+
+def legacy_learning_from_tables(cur: Any, db_tenant_id: Any, tenant_id: str, *, lock: bool = False) -> dict[str, dict]:
+    """One tenant's pre-payload ``trajectories``/``lessons``/``procedures`` rows (dict_row cursor) as learning objects."""
+    lock_clause = " FOR UPDATE" if lock else ""
+
+    def rows(table: str) -> list[dict[str, Any]]:
+        cur.execute(f"SELECT * FROM {table} WHERE tenant_id = %s{lock_clause}", (db_tenant_id,))
+        return cur.fetchall()
+
+    return {
+        "trajectories": {
+            str(row["id"]): Trajectory(
+                id=str(row["id"]),
+                tenant_id=tenant_id,
+                user_id=str(row["user_id"]),
+                session_id=str(row["session_id"]),
+                task=row["task"],
+                steps=list(row["steps"] or []),
+                outcome=row["outcome"],
+                reward=float(row["reward"] or 0.0),
+                memory_version=bytes(row["memory_version"] or b"").decode("utf-8"),
+                created_at=row["created_at"],
+            )
+            for row in rows("trajectories")
+        },
+        "lessons": {
+            str(row["id"]): Lesson(
+                id=str(row["id"]),
+                tenant_id=tenant_id,
+                lesson_type=row["lesson_type"],
+                failure_signature=row["failure_signature"] or "",
+                content=row["content"],
+                votes=row["votes"],
+                status=row["status"],
+            )
+            for row in rows("lessons")
+        },
+        "procedures": {
+            str(row["id"]): Procedure(
+                id=str(row["id"]),
+                tenant_id=tenant_id,
+                kind=row["kind"],
+                name=row["name"],
+                body=row["body"],
+                signature=dict(row["signature"] or {}),
+                status=row["status"],
+                success_rate=float(row["success_rate"]) if row["success_rate"] is not None else None,
+                n_trials=row["n_trials"],
+            )
+            for row in rows("procedures")
+        },
+    }
 
 
 def gate_case_from_row(row: dict[str, Any]) -> RegressionCase:
