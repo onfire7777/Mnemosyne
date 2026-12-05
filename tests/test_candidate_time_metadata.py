@@ -21,9 +21,9 @@ def candidates(request, tmp_path):
         engine.append_evidence(evidence)
         filt = {"tenant_id": "t", "role": role}
         if request.param == "postgres-projection":
-            # Exercise the PG projection with a real authorized export; no DB
+            # Exercise the PG projection over a real evidence batch; no DB
             # or provider is needed for this mapping/privacy regression.
-            ops = SimpleNamespace(policy=engine.policy, export_tenant_filtered=engine.export_tenant_filtered)
+            ops = SimpleNamespace(policy=engine.policy, knowledge_source_batch=engine.knowledge_source_batch)
             return PostgresEngine.passage_candidates(ops, filt)
         if full:
             return engine.retrieve("launch", "t", filt=filt, record_access=False).hits

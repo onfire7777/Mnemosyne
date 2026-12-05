@@ -56,10 +56,11 @@ def test_automatic_topic_is_compact_cited_current_and_quiet(engine, context):
 
 
 def test_corrected_source_never_injected_before_or_after_refresh(engine, context):
-    seed(engine)
+    (_, debian), _ = seed(engine)
     worker = KnowledgeMaintenanceWorker(engine, context)
     worker.run_once()
-    fact(engine, 'Atlas runs Fedora.', 'runs', 'Fedora')
+    # `runs` is additive, so the correction names the value it replaces.
+    fact(engine, 'Atlas runs Fedora.', 'runs', 'Fedora', replaces_assertion_id=debian.id)
     assert read_knowledge_context(engine, context, 'Atlas') == []
     report = worker.run_once()
     assert report['updated'] == 1
