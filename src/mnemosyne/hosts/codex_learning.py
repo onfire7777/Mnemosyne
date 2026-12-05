@@ -34,11 +34,19 @@ def learning_progress(state):
                 verified.append(row)
     trials = [row for row in state.get("stats", {}).values()
               if row.get("randomized_served_n") or row.get("randomized_control_n")]
-    if not resolved:
+    from mnemosyne.experience.retention import progress
+
+    # Episodes learning-history retention folded still count as observed evidence.
+    folded = progress(state) if "policy" in state else {}
+    captured_n = len(episodes) + folded.get("captured", 0)
+    resolved_n = len(resolved) + folded.get("resolved", 0)
+    applied_n = len(applied) + folded.get("applied", 0)
+    verified_n = len(verified) + folded.get("verified", 0)
+    if not resolved_n:
         stage = "awaiting_task_outcomes"
-    elif not applied:
+    elif not applied_n:
         stage = "awaiting_memory_use"
-    elif not verified:
+    elif not verified_n:
         stage = "awaiting_target_verification"
     elif not state.get("credit"):
         stage = "collecting_controlled_evidence"
@@ -46,10 +54,10 @@ def learning_progress(state):
         stage = "learning_from_verified_use"
     return {
         "stage": stage,
-        "captured_episodes": len(episodes),
-        "resolved_episodes": len(resolved),
-        "applied_memory_episodes": len(applied),
-        "verified_memory_episodes": len(verified),
+        "captured_episodes": captured_n,
+        "resolved_episodes": resolved_n,
+        "applied_memory_episodes": applied_n,
+        "verified_memory_episodes": verified_n,
         "credit_rows": len(state.get("credit", {})),
         "controlled_served_trials": sum(row.get("randomized_served_n", 0) for row in trials),
         "controlled_withheld_trials": sum(row.get("randomized_control_n", 0) for row in trials),
@@ -126,10 +134,12 @@ def advance(facade, tenant, state_path):
         not previous.get("retry_after") or time.time() < previous["retry_after"]
     ):
         return {**previous, "progress": learning_progress(state)}
+    from mnemosyne.experience.retention import progress
+
     report = {
         "resolved_episodes": sum(
             row["status"] == "resolved" for row in state["episodes"].values()
-        ),
+        ) + progress(state).get("resolved", 0),
         "consolidation": runtime.consolidate(tenant),
     }
     if migration is not None:

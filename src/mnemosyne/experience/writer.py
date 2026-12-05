@@ -137,6 +137,7 @@ class LearningWriter:
         expected_revision: int | None = None,
         erasure_terms: list[str] | None = None,
         nowait: bool = False,
+        audit_retired: list[tuple[str, str]] | None = None,
     ):
         # The pre-read only triggers legacy migration; once per writer and tenant is enough.
         if operation != "legacy_migration" and tenant not in self._migrated:
@@ -249,7 +250,9 @@ class LearningWriter:
                 "created_at": datetime.now(UTC).isoformat(),
             }
             self.store.save(
-                tenant, before, state, handle, event, erasure_terms=erasure_terms
+                tenant, before, state, handle, event, erasure_terms=erasure_terms,
+                # A contained guard failure deleted nothing, so no audit key retires.
+                retire_slots=audit_retired if error is None and audit_retired else None,
             )
             saved = getattr(self.store, "_pending_save", None)
         if error:
@@ -277,6 +280,7 @@ class LearningWriter:
             "learning.capture",
             "learning.observe",
             "learning.erasure",
+            "learning.retention",
             "learning.defect",
             "learning.legacy_archive",
             "learning.legacy_migration",

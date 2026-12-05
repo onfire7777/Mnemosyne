@@ -79,6 +79,8 @@ compared like for like.
 
 Learning is enabled by default for the learning host APIs. Hosts forward turns and real tool outcomes through the [learning integration](docs/learning-host-integration.md). [Learning documentation](docs/learning.md) describes controls and the remaining evaluation work.
 
+Learning history is kept by default. `mneme learning-retention` (dry run unless `--apply`) or `OperatingPolicy.learning_retention_days` opts into dropping old terminal episodes and receipts after folding what learning derives from them into aggregates; see [history retention](docs/learning.md#history-retention-opt-in).
+
 The completed development learning matrix does **not** pass the broad acceptance gate.
 A longer scripted procedure test demonstrates a task-specific benefit; the local model
 comparison does not demonstrate an adaptive advantage over frozen memory. See the

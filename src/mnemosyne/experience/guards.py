@@ -31,7 +31,7 @@ FORBIDDEN = {
 _MISSING = object()
 # Bulk operations may legitimately touch rows they did not change, so they keep full validation.
 FULL_VALIDATION_OPERATIONS = frozenset(
-    {"erasure", "rollback", "legacy_migration", "compatibility_save", "outcome_reprocess"}
+    {"erasure", "rollback", "legacy_migration", "compatibility_save", "outcome_reprocess", "retention"}
 )
 ASYMMETRIC_RATES = {
     "positive_rate",
@@ -99,6 +99,13 @@ def changed_records(before: dict, after: dict) -> dict[str, set]:
                 keys.add(key)
         changed[collection] = keys
     return changed
+
+
+def _folded_bounds(state: dict) -> tuple[dict, dict]:
+    """Ceilings carried by outcomes that learning-history retention folded away."""
+    from .retention import folded_bounds
+
+    return folded_bounds(state)
 
 
 def _outcome_bounds(episodes, receipts, base=None) -> tuple[dict, dict]:
@@ -174,7 +181,16 @@ def _forbidden_inputs(value, code: str) -> None:
 def _validate_receipts(before: dict, after: dict, operation: str, keys=None) -> None:
     from .task_class import validated_scope_query
 
-    if operation != "erasure":
+    if operation == "retention":
+        owners = {key: episode_id for episode_id, episode in before["episodes"].items()
+                  for key in episode.get("receipt_ids", [])}
+        require(
+            all(owners.get(key) is None or owners[key] not in after["episodes"]
+                for key in before["receipts"].keys() - after["receipts"].keys()),
+            "X12",
+            "retention drops a receipt only with its episode",
+        )
+    elif operation != "erasure":
         require(
             before["receipts"].keys() <= after["receipts"].keys(),
             "X12",
@@ -480,7 +496,7 @@ def _validate_stats(
     ):
         changed = None  # A removed outcome can lower any ceiling, so recheck every row.
     if changed is None:
-        bounds = _outcome_bounds(after["episodes"].values(), after["receipts"])
+        bounds = _outcome_bounds(after["episodes"].values(), after["receipts"], _folded_bounds(after))
         rows = after["stats"].items()
     else:
         # Ceilings only grow with new outcomes, so unchanged rows still hold.
@@ -489,7 +505,7 @@ def _validate_stats(
             bounds = _outcome_bounds(
                 [after["episodes"][key] for key in sorted(changed["episodes"]) if key in after["episodes"]],
                 after["receipts"],
-                bounds or _outcome_bounds(before["episodes"].values(), before["receipts"]),
+                bounds or _outcome_bounds(before["episodes"].values(), before["receipts"], _folded_bounds(before)),
             )
     if index is not None:
         index["bounds"] = bounds
@@ -868,6 +884,55 @@ def _validate_artifacts(
             )
 
 
+def _validate_retention(before: dict, after: dict, operation: str, changed=None) -> None:
+    """Folded history only grows by what retention actually dropped, and never raises a ceiling."""
+    from .retention import BOUNDS, CHECKPOINT, DROPPABLE, LEDGER_KEYS, OWNED, SESSIONS, TAG, TARGETS, normalized
+
+    old_policy, new_policy = before["policy"], after["policy"]
+    if operation == "retention":
+        dropped = [row for key, row in before["episodes"].items() if key not in after["episodes"]]
+        require(all(row.get("status") in DROPPABLE for row in dropped),
+                "X12", "retention drops only terminal episodes")
+        outcome, verified = _outcome_bounds([row for row in dropped if row.get("status") == "resolved"],
+                                            before["receipts"])
+        expected = {key: list(row) for key, row in (old_policy.get(BOUNDS) or {}).items()}
+        for key, (count, successes, failures) in outcome.items():
+            if key in after["stats"]:
+                added = (count, successes, failures, *verified.get(key, (0, 0.0)))
+                expected[key] = [a + b for a, b in zip(expected.get(key, [0, 0.0, 0.0, 0, 0.0]), added)]
+        actual = new_policy.get(BOUNDS) or {}
+        require(
+            actual.keys() == expected.keys() and all(
+                len(actual[key]) == 5 and all(
+                    _finite(value, 0, float("inf")) and math.isclose(value, target, rel_tol=1e-9, abs_tol=1e-8)
+                    for value, target in zip(actual[key], expected[key]))
+                for key in expected),
+            "X16", "folded outcome ceilings must equal the dropped resolved outcomes",
+        )
+        return
+    names = LEDGER_KEYS if changed is None else [name for name in LEDGER_KEYS if name in changed["policy"]]
+    for name in names:
+        old, new = old_policy.get(name) or {}, new_policy.get(name) or {}
+        if old == new:
+            continue
+        if operation == "erasure" and name in {BOUNDS, CHECKPOINT, TARGETS}:
+            # Erasure may only forget the folded rows of an erased item, never alter one.
+            require(all(key in old and old[key] == row for key, row in new.items()),
+                    "X1", "erasure only drops folded rows")
+            continue
+        if name == CHECKPOINT and operation != "rollback":
+            # A retained outcome may first snapshot a folded row, exactly as it stood.
+            require(all(key in new and new[key] == row for key, row in old.items()) and all(
+                (current := before["stats"].get(key)) is not None and current.get(TAG) is not None
+                and row == normalized(current)
+                for key, row in new.items() if key not in old),
+                "X16", "a folded stats checkpoint must record the folded row unchanged")
+            continue
+        require(operation in ({"rollback"} if name == CHECKPOINT else
+                              {"erasure"} if name in {OWNED, SESSIONS} else set()),
+                "X1", "folded learning history changes only through retention")
+
+
 def _validate_replay(before: dict, after: dict) -> None:
     old_replayed = before["policy"].get("replayed", {})
     for episode_id, fingerprint in after["policy"].get("replayed", {}).items():
@@ -975,6 +1040,7 @@ def validate(
         }
     new_credit = _validate_credit(before, after, operation, credit_keys)
     _validate_stats(before, after, operation, new_credit, changed, index)
+    _validate_retention(before, after, operation, changed)
     _validate_artifacts(before, after, operation, source_lookup)
     _validate_replay(before, after)
     _validate_hypotheses(before, after, operation, source_lookup)

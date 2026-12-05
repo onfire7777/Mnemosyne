@@ -96,6 +96,33 @@ The runtime owns the lifecycle of learned and runtime-imported skills. `SkillSto
 
 Audit payloads are encrypted with independently revocable keys. Erasure removes the relevant keys and source-dependent learning state while retaining append-only audit events. Terminal revisions remain terminal. Rolling back retirement creates a new candidate revision for validation.
 
+### History retention (opt-in)
+
+Terminal episodes and their decision receipts are kept forever by default. Retention is off unless an operator runs it or sets `OperatingPolicy.learning_retention_days`:
+
+```bash
+mneme learning-retention --tenant-id TENANT --role operator --source-trust-tier 0             # report only
+mneme learning-retention --tenant-id TENANT --role operator --source-trust-tier 0 --apply     # fold and drop
+```
+
+`--days` defaults to `learning_retention_days`, else 90. Without `--apply` nothing is written; the report gives the episodes and receipts that would go, their approximate size, and why the rest is kept. With `learning_retention_days` above 0, consolidation applies the same pass at most once a day, and never while learning is frozen by a guard defect. The SDK entry point is `LearningRuntime.retention(tenant, days=..., apply=...)`; `MemoryTools.learning_retention` adds the operator check. It is deliberately not an MCP tool.
+
+Retention drops `resolved` and `unknown` episodes older than the cutoff, whole sessions at a time, and each task class's oldest episodes first. It keeps open and erased episodes (an erased tombstone stops a forgotten turn from being observed again), legacy and imported provenance, the sessions of each workspace up to the second newest one that can still hand off (at least the newest two; the next session's handoff skips the caller's session and sessions without a live turn), episodes any artifact, credit row, hypothesis, outbox or retained receipt still cites, probation and revision trials, episodes still pending replay or outcome repair, and episodes whose tool events feed pending reviews or experiments. Orphan receipts older than the cutoff go too.
+
+Before dropping anything, it folds what the runtime still derives from that history into policy ledgers (`retention*` records), so derived behaviour does not change:
+
+- X16/X7 outcome ceilings per stats key (`retention_bounds`); the guard checks a retention write adds exactly the dropped outcomes and that no other write changes the ledger;
+- the stats a guarded rebuild would replay: folded rows carry `retained_class`, and erasure and outcome reprocessing rebuild from that folded prefix; a row a retained outcome later changes is snapshotted first (`retention_checkpoint`);
+- forecast calibration bins, X5/X7/X4 monitor counts, the calibration job's examples, and host progress counts;
+- consolidation cadence (resolved count and unclaimed failures per user), replay priority counts per class, task classes that pool randomized counts or lend cross-class evidence, the regression breaker's window (each folded outcome with its participation condition: always, or while an artifact it served is installed or its policy variant verified; entries that can no longer reach the newest 40 are pruned), and the receipt count that seeds exploration;
+- per session: turn numbering, owners, replayable observation ids (a replayed observation returns `already_observed` with `retained: true`) and the tail of turn cids session digests read; plus digests of the cids native episodes owned, so legacy consolidation still skips them.
+
+`learning_status` and `learning_explain` report folded history under `retention`. The retention audit event records counts and a payload hash only, and the audit keys of dropped records are retired, so earlier audit copies of them become unreadable and their events cannot be rolled back; retention itself is immutable.
+
+Ledgers hold counts, digests and identifiers, never turn text. Erasure scrubs a forgotten cid from the folded session tails and ownership digests, and drops the folded stats rows, checkpoints and ceilings of the item it names (indexed by cid digest in `retention_targets`), exactly as a rebuild without that item would; because cids are content addresses, a re-captured item therefore starts without its forgotten history. Task-class numbers of folded outcomes cannot be attributed to a turn any more, so a later erasure does not subtract them.
+
+Analyses that re-read raw episodes see retained episodes only: lesson, strategy, split and correction mining, paraphrase task matching, revalidation tests, and a session resumed after its turns were folded (its recent-turn exclusion). That raw history is what retention removes, so leave retention off if the store should keep mining it.
+
 ## Evaluation status
 
 All F1–F26 families have executable specialized probes, and the test suite exercises concrete guard faults for X1–X22 and E1–E4. Advanced probes report unmet training prerequisites explicitly. A full all-arm sealed evaluation, external-model evaluation and production latency validation have not been completed. Current diagnostics do not establish that every learning mechanism improves task success. See `eval/learning/COVERAGE.md` for the remaining evaluation work and `eval/learning/README.md` for reporting rules.

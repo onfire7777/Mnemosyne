@@ -156,7 +156,9 @@ class _CowDict(dict):
         return dict.__eq__(self, other)
 
     def __ne__(self, other) -> bool:
-        return not self.__eq__(other)
+        # dict.__eq__ returns NotImplemented for a non-dict, such as a missing-value sentinel.
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
 
     def __deepcopy__(self, memo) -> dict:
         out: dict = {}
@@ -290,7 +292,8 @@ class _CowList(list):
         return list.__eq__(self, other)
 
     def __ne__(self, other) -> bool:
-        return not self.__eq__(other)
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
 
     def __deepcopy__(self, memo) -> list:
         out: list = []
@@ -600,11 +603,15 @@ class LearningStore:
         event: dict,
         *,
         erasure_terms=None,
+        retire_slots=None,
     ) -> None:
         """Only LearningWriter calls this method, while holding transaction()."""
         if erasure_terms:
             self._revoke_audit_keys(state, erasure_terms)
             event = self._redacted(event)
+        elif retire_slots:
+            self._retire_audit_slots(state, retire_slots)
+            event = self._retention_event(event)
         else:
             event = self._seal_event(state, event)
         if self.backend == "local":
@@ -753,6 +760,37 @@ class LearningStore:
             "changes": [],
             "redacted_payload_hash": digest(event),
         }
+
+    @staticmethod
+    def _retention_event(event: dict) -> dict:
+        """Retention never re-copies dropped history into the audit log; it records counts and a hash."""
+        from .receipts import digest
+
+        dropped = {"episodes": 0, "receipts": 0}
+        for change in event["changes"]:
+            if change["collection"] in dropped and change["after"] is None:
+                dropped[change["collection"]] += 1
+        return {
+            "id": event["id"],
+            "op": event["op"],
+            "revision": event["revision"],
+            "created_at": event["created_at"],
+            "retention": dropped,
+            "changes": [],
+            "redacted_payload_hash": digest(event),
+        }
+
+    @staticmethod
+    def _retire_audit_slots(state: dict, records) -> None:
+        """Shred earlier audit copies of dropped records: one key seals each record's history."""
+        from .receipts import digest
+
+        keyring = state["policy"].get("audit_keys", {})
+        slots = state["policy"].get("audit_key_slots", {})
+        for collection, key in records:
+            key_id = slots.pop(digest([collection, key]), None)
+            if key_id is not None:
+                keyring.pop(key_id, None)
 
     @staticmethod
     def _references(value, field="") -> set[str]:

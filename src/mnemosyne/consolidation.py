@@ -1605,14 +1605,19 @@ class ConsolidationWorker:
             )
         }
         episodes: list[Any] = []
+        session_turns: dict[tuple[str, str], list[str]] = defaultdict(list)
         if touched or stale:
+            from mnemosyne.experience.retention import session_tail
             from mnemosyne.experience.writer import LearningWriter
 
             try:
-                episodes = list((LearningWriter(self.engine).read(tenant_id).get("episodes") or {}).values())
+                learning_state = LearningWriter(self.engine).read(tenant_id)
+                episodes = list((learning_state.get("episodes") or {}).values())
+                # Turns of a session learning-history retention folded precede any retained ones.
+                for key in set(touched) | stale:
+                    session_turns[key].extend(session_tail(learning_state, key[0], key[1]))
             except Exception:
                 episodes = []
-        session_turns: dict[tuple[str, str], list[str]] = defaultdict(list)
         for episode in sorted(
             (ep for ep in episodes if isinstance(ep, Mapping) and str(ep.get("status") or "") != "erased"),
             key=lambda ep: (str(ep.get("created_at") or ""), str(ep.get("id") or "")),
@@ -2405,8 +2410,12 @@ class ConsolidationWorker:
         owned_cids = {cid for episode in state["episodes"].values()
                       if episode.get("status") != "legacy"
                       for cid in episode.get("source_cids", [])}
+        from mnemosyne.experience.retention import owns_cid
+
+        # Episodes learning-history retention folded still own their turns.
         return [candidate for candidate in candidates
                 if not owned_cids.intersection(candidate.get("source_evidence_cids", []))
+                and not any(owns_cid(state, cid) for cid in candidate.get("source_evidence_cids", []))
                 and candidate.get("episode_id") not in state["episodes"]]
 
     def _distill_lessons(self, tenant_id: str, candidates: list[dict[str, Any]], *, branch: str = "main") -> dict[str, Any]:

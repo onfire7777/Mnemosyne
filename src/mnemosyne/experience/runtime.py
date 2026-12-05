@@ -28,6 +28,7 @@ from .stats import Posterior, contingency_lower_bound, wilson_interval
 from .task_class import METHOD as TASK_CLASS_METHOD, classify, resolve_task
 from .traces import plastic_rate, stiff_step, trace
 from .writer import LearningWriter
+from .retention import folded_episode, receipt_count, resolved_classes, session_turns, summary as retention_summary
 from .utility import selection_utility, exposure_record, artifact_exposure_record
 
 COMPONENTS = (
@@ -198,7 +199,9 @@ def _calibration_row(state: dict, episode: dict) -> tuple[str, float] | None:
 
 
 def _calibration_bins(state: dict) -> dict:
-    bins = {}
+    from .retention import calibration_bins
+
+    bins = copy.deepcopy(calibration_bins(state))  # outcomes folded by learning-history retention
     for episode in state["episodes"].values():
         if (row := _calibration_row(state, episode)) is not None:
             target = bins.setdefault(row[0], {"n": 0, "successes": 0.0})
@@ -354,6 +357,7 @@ class LearningRuntime:
                 and row.get("needs_approval") and not row.get("approved")
                 and row["state"] not in {"retired", "archived", "rejected"}
             ),
+            **({"retention": folded} if (folded := retention_summary(state)) is not None else {}),
         }
 
     def mode(self, tenant_id: str, component: str, mode: str) -> dict:
@@ -719,7 +723,7 @@ class LearningRuntime:
                 }
             )
         seed = int(
-            digest([tenant_id, session_id, query, len(state["receipts"])])[:16], 16
+            digest([tenant_id, session_id, query, len(state["receipts"]) + receipt_count(state)])[:16], 16
         )
         rng = random.Random(seed)
         exploration = (
@@ -1695,6 +1699,8 @@ class LearningRuntime:
                 return {"episode_id": existing["id"], "already_observed": True,
                         "erased": existing["status"] == "erased",
                         "memory_formation": self._project_episode_memory(tenant_id, existing)}
+            if folded_episode(state, session_id, observation_key):
+                return self._folded_observation(observation_key)
         supplied = []
         for cid in source_cids or []:
             source = self.engine.get_evidence(tenant_id, cid)
@@ -2006,7 +2012,7 @@ class LearningRuntime:
             "turn_index": len(
                 [e for e in dict.values(state["episodes"])
                  if e["session_id"] == session_id and not e.get("feedback_for_episode_id")]
-            ),
+            ) + session_turns(state, session_id),
         }).to_record()
         feedback = None
         if (
@@ -2034,6 +2040,8 @@ class LearningRuntime:
         def observe(current):
             if observation_key is not None and observation_key in current["episodes"]:
                 return observation_key, None, True
+            if observation_key is not None and folded_episode(current, session_id, observation_key):
+                return observation_key, None, None
             if any(  # read-only scans use raw rows; copy-on-write wrapping is for writes
                 receipt_id in row["receipt_ids"]
                 for row in dict.values(current["episodes"])
@@ -2058,6 +2066,8 @@ class LearningRuntime:
             return episode_id, feedback_id, False
 
         episode_id, feedback_id, already_observed = self.writer.apply(tenant_id, "observe", observe)
+        if already_observed is None:
+            return self._folded_observation(episode_id)
         if feedback_id is not None:
             self.resolve(tenant_id, feedback_id)
         stored = self.episode(tenant_id, episode_id)
@@ -2068,6 +2078,12 @@ class LearningRuntime:
             return {"episode_id": episode_id, "already_observed": True,
                     "erased": stored["status"] == "erased", "memory_formation": formation}
         return {"episode_id": episode_id, "memory_formation": formation}
+
+    @staticmethod
+    def _folded_observation(episode_id: str) -> dict:
+        """A replayed observation whose episode learning-history retention already folded."""
+        return {"episode_id": episode_id, "already_observed": True, "erased": False,
+                "memory_formation": [], "retained": True}
 
     def _project_episode_memory(self, tenant_id: str, episode: dict, *, provider_cids: set[str] | None = None,
                                 provider_cursors: dict | None = None) -> list[dict]:
@@ -2445,7 +2461,11 @@ class LearningRuntime:
                 stat_key(row["kind"], row["id"], row["revision"], row["task_class"])
                 for row in state["artifacts"].values() if row["task_class"] in tasks
             )
+            from .retention import rebuild_base
+            folded = rebuild_base(state, state["stats"], tasks)
+            affected_stats.update(folded)
             state["stats"] = {key: row for key, row in state["stats"].items() if key not in affected_stats}
+            state["stats"].update(folded)
             for row in retracted.values():
                 # Rows outside the rebuilt classes keep their counts; only the retracted utility resets.
                 kept = state["stats"].get(stat_key(row["target_kind"], row["target_id"], row["revision"], row["task_class"]))
@@ -2505,6 +2525,10 @@ class LearningRuntime:
             for item in receipt["items"]
         }
         class_key = stat_key("class", task, 1, task)
+        if not rebuild:
+            from .retention import preserve_folded
+            # A folded class's rows hold history a later rebuild must start from.
+            preserve_folded(state, episode)
         class_stats = _posterior(state["stats"].get(class_key))
         class_stats.update(probability)
         state["stats"][class_key] = class_stats.to_dict()
@@ -2778,7 +2802,7 @@ class LearningRuntime:
             row["task_class"]
             for row in state["episodes"].values()
             if row["status"] == "resolved" and row["task_class"] != task
-        }
+        } | (resolved_classes(state) - {task})
         others = [
             _posterior(state["stats"].get(stat_key(kind, target, revision, other)))
             for other in classes
@@ -3042,55 +3066,17 @@ class LearningRuntime:
         ) or state["policy"].get("frozen", False):
             return
         task, user = episode["task_class"], episode.get("user_id")
-        installed = {
-            item["id"] for item in state["artifacts"].values()
-            if item.get("user_id") == user
-            and (item["task_class"] == task or task in item.get("task_classes", []))
-            and item["state"] in {"active", "labile"}
-        }
-        learned_routes = state["policy"].get("routes", {}).get(task)
-        verified_policy = (
-            state["policy"].get("active_policy_variants", {}).get(task)
-            and state["policy"].get("policy_evaluations", {}).get(task, {}).get("gate", {}).get("promoted")
-        )
-        if not (installed or learned_routes or verified_policy):
+        outcomes = self._breaker_window(state, task, user)
+        if outcomes is None:
             return
-
-        def participated(row):
-            receipts = [
-                state["receipts"][key] for key in row.get("receipt_ids", [])
-                if key in state["receipts"]
-            ]
-            # Historical records predate receipts. Their installed learned
-            # behavior remains eligible for the original regression monitor.
-            if not receipts:
-                return True
-            return any(
-                receipt.get("effective_policy", {}).get("applied_route_weights")
-                or verified_policy and receipt.get("effective_policy", {}).get("applied_policy_variant")
-                or any(item["item_id"] in installed for item in receipt["items"])
-                for receipt in receipts
-            )
-
-        rows = sorted(
-            [
-                row
-                for row in state["episodes"].values()
-                if row["status"] == "resolved"
-                and row["task_class"] == task
-                and row.get("user_id") == user
-                and participated(row)
-            ],
-            key=lambda row: (row["created_at"], row["id"]),
-        )
         checkpoints = state["policy"].setdefault("last_good", {})
         checkpoint_key = task if user is None else digest([task, user])
         if checkpoint_key not in checkpoints and episode.get("reward", 0) > 0:
             checkpoints[checkpoint_key] = self._behavior_checkpoint(state, task, user)
-        if len(rows) < 40:
+        if len(outcomes) < 40:
             return
-        previous = sum(row["reward"] > 0 for row in rows[-40:-20]) / 20
-        current = sum(row["reward"] > 0 for row in rows[-20:]) / 20
+        previous = sum(outcomes[-40:-20]) / 20
+        current = sum(outcomes[-20:]) / 20
         previous_interval = wilson_interval(previous * 20, 20)
         current_interval = wilson_interval(current * 20, 20)
         if previous - current >= 0.15 and previous_interval.low > current_interval.high:
@@ -3125,6 +3111,54 @@ class LearningRuntime:
             state["policy"]["breaker"]["restored_last_good"] = bool(checkpoint)
         elif current >= previous:
             checkpoints[checkpoint_key] = self._behavior_checkpoint(state, task, user)
+
+    def _breaker_window(self, state: dict, task: str, user, installed=None, verified_policy=None) -> list | None:
+        """A class's participating outcomes in order; None while no learned behaviour is installed."""
+        if installed is None:
+            installed = {
+                item["id"] for item in state["artifacts"].values()
+                if item.get("user_id") == user
+                and (item["task_class"] == task or task in item.get("task_classes", []))
+                and item["state"] in {"active", "labile"}
+            }
+            learned_routes = state["policy"].get("routes", {}).get(task)
+            verified_policy = (
+                state["policy"].get("active_policy_variants", {}).get(task)
+                and state["policy"].get("policy_evaluations", {}).get(task, {}).get("gate", {}).get("promoted")
+            )
+            if not (installed or learned_routes or verified_policy):
+                return None
+
+        def participated(row):
+            receipts = [
+                state["receipts"][key] for key in row.get("receipt_ids", [])
+                if key in state["receipts"]
+            ]
+            # Historical records predate receipts. Their installed learned
+            # behavior remains eligible for the original regression monitor.
+            if not receipts:
+                return True
+            return any(
+                receipt.get("effective_policy", {}).get("applied_route_weights")
+                or verified_policy and receipt.get("effective_policy", {}).get("applied_policy_variant")
+                or any(item["item_id"] in installed for item in receipt["items"])
+                for receipt in receipts
+            )
+
+        rows = sorted(
+            [
+                row
+                for row in state["episodes"].values()
+                if row["status"] == "resolved"
+                and row["task_class"] == task
+                and row.get("user_id") == user
+                and participated(row)
+            ],
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+        from .retention import breaker_outcomes
+        # Outcomes learning-history retention folded all precede the class's retained ones.
+        return breaker_outcomes(state, task, user, installed, verified_policy) + [row["reward"] > 0 for row in rows]
 
     @staticmethod
     def _behavior_checkpoint(state: dict, task: str, user_id: str | None = None) -> dict:
@@ -3179,7 +3213,7 @@ class LearningRuntime:
 
     def explain(self, tenant_id: str, target: str) -> dict:
         state = self.writer.read(tenant_id)
-        return {
+        result = {
             "target": target,
             "artifact": state["artifacts"].get(target),
             "credit": [
@@ -3191,6 +3225,19 @@ class LearningRuntime:
                 if any(change["key"] == target for change in row["changes"])
             ],
         }
+        if (folded := retention_summary(state)) is not None:
+            from .retention import SESSIONS
+            # A replayable episode id names its folded session; other folded ids are not indexed.
+            folded["target_folded"] = any(
+                target in record.get("ids", []) for record in state["policy"].get(SESSIONS, {}).values())
+            result["retention"] = folded
+        return result
+
+    def retention(self, tenant_id: str, *, days: int | None = None, apply: bool = False) -> dict:
+        """Report, or with ``apply`` perform, opt-in retention of old terminal learning history."""
+        from .retention import run
+
+        return run(self, tenant_id, days=days, apply=apply)
 
     def set_import_state(
         self, tenant_id: str, skill_id: str, revision: int, state: str,
@@ -3413,7 +3460,10 @@ class LearningRuntime:
                     if not pending["triggers"]:
                         tracking.pop("pending", None)
             # Rebuild sufficient statistics without reissuing credit or learning again.
-            state["stats"] = {}
+            # Rows folded by learning-history retention start from their folded prefix.
+            from .retention import rebuild_base, scrub as scrub_folded
+            scrub_folded(state, cid)
+            state["stats"] = rebuild_base(state, state["stats"])
             for row in sorted(
                 state["episodes"].values(), key=lambda e: (e["created_at"], e["id"])
             ):
@@ -3646,4 +3696,8 @@ class LearningRuntime:
         from .monitors import run_monitors
 
         result["monitors"] = run_monitors(self.writer, tenant_id)
+        from .retention import due, run
+
+        if due(self, tenant_id):  # opt-in via OperatingPolicy.learning_retention_days, at most daily
+            result["retention"] = run(self, tenant_id, apply=True)
         return result

@@ -109,6 +109,9 @@ class OperatingPolicy:
     # "yes" is host-reported observe_turn text: no signed owner identity proves the human, not an agent, said it.
     learning_ratified_proposals: bool = False
     learning_resolution_window_minutes: int = 180
+    # Opt-in: fold terminal learning episodes and receipts older than N days into aggregates
+    # and drop them (at most daily, during consolidation). 0 keeps all learning history.
+    learning_retention_days: int = 0
     learning_probation_outcomes: dict[str, int] = field(default_factory=lambda: {"schema": 5, "standalone": 12})
     learning_interleave_fraction: float = 0.3
     learning_homeostasis_budget: float = 0.08
@@ -304,6 +307,7 @@ class OperatingPolicy:
             ("learning_resolution_window_minutes", 1, 1440),
             ("learning_contingency_min_samples", 8, 1000000),
             ("currency_stale_after_days", 0, 36500),
+            ("learning_retention_days", 0, 36500),
         ):
             value = getattr(self, name)
             if type(value) is not int or not minimum <= value <= maximum:

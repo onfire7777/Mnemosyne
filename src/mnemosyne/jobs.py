@@ -338,12 +338,15 @@ class RuntimeJobHandlers:
         )
 
     def run_calibration(self, payload: dict[str, Any]) -> RuntimeJobResult:
-        learning_rows = {}
+        from mnemosyne.experience.retention import calibration_examples
+
+        learning_rows, folded_examples = {}, []
         if payload.get("memory_type") == "learning" or ("examples" not in payload and "scores" not in payload):
-            learning_rows = self.consolidator._learning_runtime().writer.read(str(payload["tenant_id"]))["episodes"]
-        automatic_learning = "examples" not in payload and "scores" not in payload and any(
+            learning_state = self.consolidator._learning_runtime().writer.read(str(payload["tenant_id"]))
+            learning_rows, folded_examples = learning_state["episodes"], calibration_examples(learning_state)
+        automatic_learning = "examples" not in payload and "scores" not in payload and (bool(folded_examples) or any(
             row["status"] == "resolved" and any(signal["kind"] in {"verifier", "tests"} for signal in row["signals"])
-            for row in learning_rows.values())
+            for row in learning_rows.values()))
         if payload.get("memory_type") == "learning" or automatic_learning:
             runtime = self.consolidator._learning_runtime()
             tenant_id = str(payload["tenant_id"])
@@ -353,6 +356,7 @@ class RuntimeJobHandlers:
                                         if signal["kind"] in {"verifier", "tests"}) > 0}
                         for row in state["episodes"].values()
                         if row["status"] == "resolved" and any(signal["kind"] in {"verifier", "tests"} for signal in row["signals"])]
+            examples.extend(calibration_examples(state))  # outcomes learning-history retention folded
             tuning = tune_calibration_set(
                 tenant_id=tenant_id, memory_type="learning",
                 examples=calibration_examples_from_rows(examples),

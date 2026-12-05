@@ -25,7 +25,7 @@ validation. The older counts and milestone snapshot below describe their stated 
 > complete. Remaining ~18% = Tier-B *real-infrastructure operational evidence*, not code.
 
 - **Package:** `mnemosyne-memory` v1.7.0 · Python ≥3.12 · Apache-2.0
-- **Entry points:** `mneme` (CLI, 199 subcommands) · `mneme-mcp` (MCP server, 118 tools)
+- **Entry points:** `mneme` (CLI, 201 subcommands) · `mneme-mcp` (MCP server, 118 tools)
 - **Source:** ~71,822 lines across 73 `.py` files in `src/mnemosyne/` (including the `providers/` subpackage)
 - **Wiki:** [Home](https://github.com/onfire7777/Mnemosyne/wiki) ·
   [Data Model](https://github.com/onfire7777/Mnemosyne/wiki/Data-Model) ·
@@ -45,7 +45,7 @@ flowchart TB
 
     subgraph mneme["Mnemosyne (single process, local-first)"]
         direction TB
-        CLI["CLI · <b>mneme</b><br/>199 subcommands"]
+        CLI["CLI · <b>mneme</b><br/>201 subcommands"]
         MCP["MCP Server · <b>mneme-mcp</b><br/>118 tools · 4 transports"]
         ENGINE["<b>Memory Engine</b><br/>MemoryEngine Protocol<br/>Local ⟷ Postgres ⟷ Sqlite backend"]
         WORK["<b>Background Workers</b><br/>consolidation · lifecycle<br/>calibration · eval"]
@@ -84,7 +84,7 @@ pins no server version, so the engine is not restricted to PG16.
 ```mermaid
 flowchart TB
     subgraph IF["① Interface layer"]
-        cli["cli.py · mneme CLI (199 cmds)"]
+        cli["cli.py · mneme CLI (201 cmds)"]
         mcps["mcp_server.py · 4 transports<br/>(stdio shim · SDK stdio · SDK<br/>StreamableHTTP · hosted HTTP)"]
         mcpt["mcp_tools.py · 118 MCP tools facade"]
     end
@@ -811,7 +811,7 @@ Mnemosyne session (header `X-Mnemosyne-Session-Token`); `--require-session` enfo
 
 | Module | LOC | Role |
 |---|--:|---|
-| `cli.py` | 20.8K | `mneme` CLI — 199 subcommands across memory/graph/correction/branch/learning/parametric/profile/prospective/working/ops |
+| `cli.py` | 20.8K | `mneme` CLI — 201 subcommands across memory/graph/correction/branch/learning/parametric/profile/prospective/working/ops |
 | `postgres_engine.py` | 6.9K | PostgreSQL engine: RLS, FTS, pgvector, recursive PPR, bitemporal `as_of()`, prospective/working planes |
 | `engine.py` | 5.4K | `MemoryEngine` Protocol + `LocalMemoryEngine`; `route()` / `RoutePlan`; `Intention` + prospective/working planes; `assertion_id_map` merge; read-side sensitivity/access enforcement |
 | `sqlite_engine.py` | 4.5K | Per-tenant single-file engine: FTS5, `as_of()`, prospective/working planes |
@@ -843,4 +843,4 @@ Mnemosyne session (header `X-Mnemosyne-Session-Token`); `--require-session` enfo
 *Generated from a structural read of `/Users/admin/Mnemosyne` @ `main`; reconciled to the merged W3
 prospective-/working-memory planes + W2 signed deletion manifest (PR #39 @ `a60114a`). Counts computed from
 code: 28 schema tables. CLI and MCP counts updated 2026-11-20 from the runtime parser and `MnemosyneMcpServer.tool_specs`
-(199 CLI subcommands, 118 MCP tools); `tests/test_docs_runtime_counts.py` keeps them in sync.*
+(201 CLI subcommands, 118 MCP tools); `tests/test_docs_runtime_counts.py` keeps them in sync.*

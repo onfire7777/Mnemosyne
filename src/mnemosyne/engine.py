@@ -589,8 +589,8 @@ _SHARED_VALUES_KEY = "shared_values"
 #: Bump when a persisted row field, policy field or top-level store key is added,
 #: renamed or removed; a store with a higher format is refused, never partly read.
 #: 2: OperatingPolicy gained learning_ratified_proposals, host_injection_byte_budget,
-#: workspace_mismatch_factor, relative_score_cutoff and currency_stale_after_days. Older stores
-#: read with their defaults.
+#: workspace_mismatch_factor, relative_score_cutoff, currency_stale_after_days and
+#: learning_retention_days. Older stores read with their defaults.
 STORE_FORMAT_VERSION = 2
 _SHARED_CIDS_REF = "$mnemosyne:shared_cids"
 _SHARED_MAP_REF = "$mnemosyne:shared_map"

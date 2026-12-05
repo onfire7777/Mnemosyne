@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from mnemosyne.gate import GATING_CASE_ORIGINS
 
+from .retention import session_users, user_record
 from .runtime import LearningRuntime, now
 
 
@@ -100,6 +101,19 @@ def build_learning_runtime(engine, *, skill_store=None, lesson_distiller=None,
     return runtime
 
 
+def consolidation_triggers(state, user_id) -> set[str]:
+    """Each failed outcome and every tenth resolved outcome of a user is due one consolidation."""
+    resolved = [row for row in dict.values(state["episodes"])  # read-only: skip copy-on-write wrapping
+                if row["user_id"] == user_id and row["status"] == "resolved"]
+    # Outcomes folded by learning-history retention keep the cadence where it was.
+    folded = user_record(state, user_id)
+    triggers = {"failure:" + row["id"] for row in resolved if row["reward"] < 0}
+    triggers.update("failure:" + key for key in folded.get("failures", []))
+    count = len(resolved) + folded.get("resolved", 0)
+    triggers.update("batch:" + str(index) for index in range(1, count // 10 + 1))
+    return triggers
+
+
 def _after_outcomes(runtime, tenant_id, user_id):
     """Claim automatic triggers atomically; never hold a DB lock over providers."""
     if getattr(runtime.engine, "_learning_configuration", {}).get("defer_semantic_review"):
@@ -110,10 +124,7 @@ def _after_outcomes(runtime, tenant_id, user_id):
     def claim(state):
         if not runtime._enabled(state, "lessons"):
             return False
-        resolved = [row for row in dict.values(state["episodes"])  # read-only: skip copy-on-write wrapping
-                    if row["user_id"] == user_id and row["status"] == "resolved"]
-        triggers = {"failure:" + row["id"] for row in resolved if row["reward"] < 0}
-        triggers.update("batch:" + str(index) for index in range(1, len(resolved) // 10 + 1))
+        triggers = consolidation_triggers(state, user_id)
         cadence = state["policy"].get("host_consolidation", {}).get(user_id, {})
         triggers.difference_update(cadence.get("completed", []))
         if not triggers:
@@ -186,9 +197,11 @@ def record_completed_signal(runtime, tenant_id, user_id, **signal):
 
 
 def end_learning_session(runtime, tenant_id, user_id, session_id, *, consolidate=True):
-    matching = [row for row in runtime.writer.read(tenant_id)["episodes"].values()
+    state = runtime.writer.read(tenant_id)
+    matching = [row for row in state["episodes"].values()
                 if row["session_id"] == session_id]
-    if any(row["user_id"] != user_id for row in matching):
+    if any(row["user_id"] != user_id for row in matching) or any(
+            owner != str(user_id) for owner in session_users(state, session_id)):
         raise PermissionError("session includes another learning owner")
     result = runtime.end_session(tenant_id, session_id)
     if consolidate:
