@@ -14,7 +14,8 @@ forget path's own profile erasure for every erased cid it cites (unless, as for 
 on another branch), and jobs or legacy learning records citing one are dropped. Local state splits by each row's
 tenant; store-wide state (the gate suite, metrics, and jobs or legacy records of no known tenant) goes to the
 ``system`` scope only (PostgresRuntimeState's default tenant), never into a memory tenant. Per-tenant state joins
-back into one file. A learning checkpoint the runtime names (``<runtime>.learning.json``, a Local store of its own)
+back into one file; a tenant's own gate cases join its store-wide suite only when no other tenant is there to see
+them (otherwise they are counted, not carried). A learning checkpoint the runtime names (``<runtime>.learning.json``, a Local store of its own)
 is copied beside a Local or SQLite target's runtime state, with its own erasures applied, or merged into a
 Postgres target.
 
@@ -656,7 +657,7 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
 
     def source_record(key: str, row: dict[str, Any]) -> dict[str, Any]:
         """What the target's export shows for ``row``: its Postgres record when it came from one, else the row."""
-        return exported.get(id(row)) or _pg_native(key, row) or row
+        return exported.get(id(row)) or _pg_native(key, row) or _without_native(row)
 
     for tenant in tenants:
         db = stable_uuid("tenant", tenant)
@@ -867,7 +868,10 @@ def _pg_native(key: str, row: dict[str, Any]) -> dict[str, Any] | None:
     if key == "deletion_log":  # Postgres keeps the erasure mode inside ``propagated``
         mode = native.pop("erasure_mode", None)
         native["propagated"] = {**(native.get("propagated") or {}), **({"erasure_mode": mode} if mode else {})}
-    return {**native, **overlay}
+    rebuilt = {**native, **overlay}
+    if str(overlay.get("id")) != str(native.get("id")):  # re-keyed by a later erasure: its old id must not return
+        rebuilt["id"] = native.get("id")
+    return rebuilt
 
 
 def _attach_pg_native(doc: dict[str, Any]) -> None:
@@ -1203,10 +1207,16 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
     scrubbed = sum(_scrub_runtime(state, gone)
                    for state in ([doc["runtime"]] if "runtime" in doc else []) + list(doc.get("runtime_by_tenant", {}).values()))
     legacy_scrubbed = _scrub_legacy_learning(doc, gone)
+    withheld_gate_cases = 0
     if dst_backend == "postgres" and "runtime" in doc:
         doc["runtime_by_tenant"] = _runtime_split(doc.pop("runtime"), tenants)
     elif dst_backend != "postgres" and doc.get("runtime_by_tenant"):
-        doc["runtime"] = _runtime_join(doc.pop("runtime_by_tenant"))
+        by_tenant = doc.pop("runtime_by_tenant")
+        # Local keeps one store-wide gate suite: a tenant's own cases join it only when no other tenant would see them.
+        if len((set(tenants) | set(by_tenant)) - {SYSTEM_TENANT}) > 1:
+            withheld_gate_cases = sum(len(part.pop("gate_cases", None) or [])
+                                      for tenant, part in by_tenant.items() if tenant != SYSTEM_TENANT)
+        doc["runtime"] = _runtime_join(by_tenant)
     runtime = doc.get("runtime") or doc.get("runtime_by_tenant")
     if dst_backend != "postgres":
         _attach_pg_native(doc)
@@ -1216,6 +1226,7 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
         not_carried["profile_owner_bindings"] = len(doc.get("profile_owners") or {})
     # Legacy learning rows of a tenant no runtime would import them under: skipped, never guessed.
     not_carried["legacy_learning_rows_without_a_tenant"] = doc.get("legacy_learning_unresolved", 0)
+    not_carried["tenant_gate_cases"] = withheld_gate_cases  # would widen to every tenant of the target
     if checkpoint_state == "missing":
         not_carried["learning_checkpoint"] = f"{src_ckpt.name} is named by the runtime state but missing"
     if dst_backend != "local":

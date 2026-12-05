@@ -583,6 +583,32 @@ def test_store_wide_runtime_state_goes_to_the_system_scope_only() -> None:
     assert _runtime_join(split) == state  # and back into one store-wide document
 
 
+def test_tenant_gate_cases_never_widen_into_a_shared_local_suite(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
+    from mnemosyne.gate import RegressionCase
+    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+
+    dsn = pg_dsn()
+    migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+    PostgresRuntimeState(dsn, tenant_id=TENANTS[0], require_safe_role=False).save_gate_cases(
+        [RegressionCase(id="mine", signature="sig", query="Where does alpha live?", expected_substring="Porto")])
+    out = tmp_path / "out" / "memory.json"
+
+    report = migrate_store(dsn, f"local:{out}", apply=True)
+
+    # A Local store has one suite for every tenant: t-alpha's own case would reach t-beta, so it is counted, not carried.
+    assert report["not_carried"]["tenant_gate_cases"] == 1
+    runtime = out.parent / "memory.json.runtime.json"
+    assert not runtime.exists() or "Porto" not in runtime.read_text()
+
+
+def test_postgres_passthrough_never_restores_an_erasure_rekeyed_id() -> None:
+    from mnemosyne.store_migrate import PG_NATIVE_KEY, _pg_native
+
+    row = {"id": "fresh", "tenant_id": "t", "op": "working_promote", PG_NATIVE_KEY: {"tenant_id": "uuid-t", "id": 7}}
+    assert _pg_native("audit_log", row) == {"id": "fresh", "tenant_id": "uuid-t", "op": "working_promote"}
+    assert _pg_native("audit_log", {**row, "id": "7"})["id"] == 7  # unchanged: the native id comes back exactly
+
+
 def _checkpointed_store(tmp_path: Path) -> tuple[Path, str]:
     """A Local store whose runtime state keeps its learning in the ``<runtime>.learning.json`` checkpoint."""
     from mnemosyne.learning import LearningSystem, Trajectory
