@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -283,3 +284,26 @@ def test_engines_read_import_keys_alike(tmp_path, backend):
                                                                            "chatgpt:6"}
     finally:
         engine.close()
+
+
+def test_folder_search_is_bounded(tmp_path, monkeypatch):
+    from mnemosyne import chat_export_import as importer
+
+    folder = tmp_path / "export"
+    (folder / "one" / "two").mkdir(parents=True)
+    (folder / "one" / "two" / "conversations.json").write_text("[]", encoding="utf-8")  # too deep: not searched
+    with pytest.raises(ValueError, match="no conversations.json"):
+        importer.load_conversations(folder)
+    (folder / "one" / "conversations-000.json").write_text(json.dumps([claude_conversation()]), encoding="utf-8")
+    assert [c["uuid"] for c in importer.load_conversations(folder)] == ["conv-claude"]
+
+    monkeypatch.setattr(importer, "MAX_SCANNED_ENTRIES", 2)
+    (folder / "noise.txt").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="more than 2 entries"):
+        importer.load_conversations(folder)
+
+    monkeypatch.setenv("HOME", str(folder))
+    with pytest.raises(ValueError, match="home folder or filesystem root"):
+        importer.load_conversations(folder)
+    with pytest.raises(ValueError, match="home folder or filesystem root"):
+        importer.load_conversations(Path(tmp_path.anchor))
