@@ -113,6 +113,74 @@ def test_hooks_recall_and_capture_through_the_shared_profile(tmp_path, homes, mo
     assert captured and not (tmp_path / "hook-errors.log").exists()
 
 
+def _receipts(profile):
+    import contextlib
+
+    from mnemosyne.mcp_server import MnemosyneMcpServer
+    from mnemosyne.shared_profile import SharedProfile
+
+    loaded = SharedProfile.load(profile)
+    with contextlib.closing(MnemosyneMcpServer(backend="sqlite", store_path=loaded.store,
+                                               fresh_local_embeddings=True)) as facade:
+        return set(facade.tools._learning_runtime().writer.read(loaded.tenant_id)["receipts"])
+
+
+def test_codex_subagent_prompt_previews_through_the_profile_facade_without_a_receipt(tmp_path, homes, monkeypatch):
+    pytest.importorskip("mcp")
+    profile = tmp_path / "profile.json"
+    initialize_profile(profile, store=tmp_path / "store")
+    cli("call", "capture", "--agent", "gemini-cli", "--profile", profile,
+        stdin=json.dumps({"content": "My favourite editor is Helix.", "actor": "user"}))
+    before = _receipts(profile)
+
+    # A subagent prompt runs prepare_context(record=False) end to end: signed-session facade, MCP tool, runtime.
+    spawn = {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}}
+    prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "child", "turn_id": "t1", "cwd": str(tmp_path),
+              "source": spawn, "prompt": "Which editor do I like?"}
+    context = hook(monkeypatch, "codex", profile, "codex-work", prompt)["hookSpecificOutput"]["additionalContext"]
+    assert context.startswith(HEADER) and "Helix" in context
+    assert _receipts(profile) == before
+    state = tmp_path / "store" / "hosts" / "codex"
+    assert not state.exists() or not any(state.iterdir())
+
+    # The same prompt in the parent thread does write one, so the check above is live.
+    parent = {key: value for key, value in prompt.items() if key != "source"} | {"session_id": "parent"}
+    assert "Helix" in hook(monkeypatch, "codex", profile, "codex-work", parent)["hookSpecificOutput"]["additionalContext"]
+    assert len(_receipts(profile) - before) == 1
+    assert not (tmp_path / "hook-errors.log").exists()
+
+
+def test_codex_profile_stop_deletes_stale_captured_session_state_only(tmp_path, homes, monkeypatch):
+    pytest.importorskip("mcp")
+    profile = tmp_path / "profile.json"
+    initialize_profile(profile, store=tmp_path / "store")
+    state = tmp_path / "store" / "hosts" / "codex"
+    state.mkdir(parents=True)
+    stale, fresh, pending = (state / f"session-{name}.json" for name in ("stale", "fresh", "pending"))
+    stale.write_text(json.dumps({"session_id": "stale", "transcript_missing": True}))
+    (state / "session-stale.lock").touch()
+    fresh.write_text(json.dumps({"session_id": "fresh", "transcript_missing": True}))
+    pending.write_text(json.dumps({"session_id": "pending", "transcript_missing": True,
+                                   "pending_observations": {"t": {}}}))
+    for path in (stale, state / "session-stale.lock", pending):
+        os.utime(path, (0, 0))
+
+    hook(monkeypatch, "codex", profile, "codex-work", {"hook_event_name": "Stop", "session_id": "s1", "turn_id": "t1"})
+    # Idle 14 days and fully captured: gone with its lock. Recent, or still owing a capture: kept.
+    assert not stale.exists() and not (state / "session-stale.lock").exists()
+    assert fresh.exists() and pending.exists()
+    assert not (tmp_path / "hook-errors.log").exists()
+
+    # Recovery reads every session's transcript, so the next Stops skip it until the interval has passed.
+    stale.write_text(json.dumps({"session_id": "stale", "transcript_missing": True}))
+    os.utime(stale, (0, 0))
+    hook(monkeypatch, "codex", profile, "codex-work", {"hook_event_name": "Stop", "session_id": "s1", "turn_id": "t2"})
+    assert stale.exists()
+    os.utime(state / "recovered-at", (0, 0))
+    hook(monkeypatch, "codex", profile, "codex-work", {"hook_event_name": "Stop", "session_id": "s1", "turn_id": "t3"})
+    assert not stale.exists()
+
+
 def test_a_failing_hook_injects_nothing_and_logs_without_the_prompt(tmp_path, monkeypatch):
     missing = tmp_path / "missing.json"
     payload = {"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "secret sk-abcdefghijklmnop1234"}
