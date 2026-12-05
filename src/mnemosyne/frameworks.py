@@ -2311,7 +2311,7 @@ class AutoMemorySession:
         kp_snippets: list[str] = []
         if hasattr(self.engine, "knowledge_page_list"):
             try:
-                kps = self.engine.knowledge_page_list(self.tenant_id, branch=self.branch, limit=3)
+                kps = self.engine.knowledge_page_list(self.tenant_id, branch=self.branch, limit=3, user_id=self.user_id)
                 for p in kps:
                     kp_snippets.append(f"[{p.path}]: {p.title}\n{p.content_markdown[:250]}")
             except Exception as exc:

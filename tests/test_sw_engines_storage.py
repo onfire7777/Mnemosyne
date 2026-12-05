@@ -475,3 +475,83 @@ def test_sqlite_packed_buffer_owns_the_vectors_and_results_stay_identical(tmp_pa
     assert patched is not _oracle and patched._candidate_memo  # views compare equal: templates carried
     fresh = open_engine()
     assert sig(fresh, filt) == sig(engine, filt) == first
+
+
+def test_knowledge_page_reads_by_id_and_list_are_owner_scoped(engine_tenant: tuple[Any, str]) -> None:
+    from mnemosyne.knowledge_pages import KnowledgePage
+
+    engine, tenant = engine_tenant
+    if hasattr(engine, "ensure_tenant_and_branch"):
+        engine.ensure_tenant_and_branch(tenant)
+
+    def page(user: str, path: str) -> str:
+        return engine.knowledge_page_create(
+            KnowledgePage(tenant_id=tenant, user_id=user, path=path, title=path, content_markdown=path)
+        )
+
+    alice, bob, shared = page("alice", "notes/a"), page("bob", "notes/b"), page("", "notes/shared")
+    assert engine.knowledge_page_get(tenant, page_id=bob, user_id="alice") is None
+    assert engine.knowledge_page_get(tenant, page_id=alice, user_id="alice").page_id == alice
+    assert engine.knowledge_page_get(tenant, page_id=shared, user_id="alice").page_id == shared
+    assert engine.knowledge_page_get(tenant, page_id=bob).page_id == bob  # no owner: unchanged
+    assert engine.knowledge_page_refresh(tenant, page_id=bob, user_id="alice") is None
+    with pytest.raises(ValueError, match="not found"):
+        engine.knowledge_page_render_markdown(tenant, page_id=bob, user_id="alice")
+    assert not engine.knowledge_page_archive(tenant, page_id=bob, user_id="alice")
+    # The owner filter runs before the limit, so other owners' pages never take the slots.
+    assert [p.page_id for p in engine.knowledge_page_list(tenant, user_id="bob", limit=2)] == [bob, shared]
+    assert [p.page_id for p in engine.knowledge_page_list(tenant, user_id="alice", limit=1)] == [alice]
+    assert len(engine.knowledge_page_list(tenant)) == 3
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_mcp_knowledge_pages_read_the_callers_own_page_at_a_shared_path(kind: str, tmp_path: Path) -> None:
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path / "sqlite")
+    tools = MemoryTools(engine)
+    # Bob's page is created first, so an owner-blind path lookup would find his.
+    bob = tools.knowledge_page_create("t", "bob", "people/me", "Bob", "Bob page")["page_id"]
+    alice = tools.knowledge_page_create("t", "alice", "people/me", "Alice", "Alice page")["page_id"]
+    assert tools.knowledge_page_get("t", "alice", path="people/me")["page_id"] == alice
+    assert tools.knowledge_page_get("t", "alice", page_id=bob) is None
+    assert "Alice page" in tools.knowledge_page_render_markdown("t", "alice", path="people/me")["markdown"]
+    assert tools.knowledge_page_refresh("t", "alice", path="people/me")["page_id"] == alice
+    assert tools.knowledge_page_refresh("t", "alice", page_id=bob) is None
+    with pytest.raises(ValueError, match="not found"):
+        tools.knowledge_page_render_markdown("t", "alice", page_id=bob)
+    with pytest.raises(ValueError, match="not found"):
+        tools.knowledge_page_update("t", "alice", page_id=bob, title="hijack")
+    assert tools.knowledge_page_update("t", "alice", path="people/me", title="Mine")["page_id"] == alice
+    assert [p["page_id"] for p in tools.knowledge_page_list("t", "alice", limit=1)] == [alice]
+    assert engine.knowledge_page_get("t", page_id=bob).title == "Bob"
+
+
+def test_auto_memory_session_context_lists_only_the_callers_knowledge_pages() -> None:
+    from mnemosyne.frameworks import AutoMemorySession
+    from mnemosyne.knowledge_pages import KnowledgePage
+
+    engine = LocalMemoryEngine()
+    for user in ("alice", "bob"):
+        engine.knowledge_page_create(KnowledgePage(
+            tenant_id="t", user_id=user, path=f"people/{user}", title=user, content_markdown=f"{user} private notes"))
+    session = AutoMemorySession(engine, "t", "alice", session_id="s", auto_consolidate=False)
+    context = session.pre_turn_retrieve("private notes")["context_text"]
+    assert "alice private notes" in context and "bob private notes" not in context
+
+
+def test_hierarchical_page_layer_asks_the_engine_for_the_callers_pages_only() -> None:
+    from mnemosyne.answering import resolve_hierarchical_evidence
+
+    engine = LocalMemoryEngine()
+    seen: list[Any] = []
+    real = engine.knowledge_page_list
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("user_id"))
+        return real(*args, **kwargs)
+
+    engine.knowledge_page_list = spy  # type: ignore[method-assign]
+    resolve_hierarchical_evidence(engine, "deploy window", tenant_id="t", user_id="alice")
+    # The owner filter runs in the engine before its limit, not after it.
+    assert seen == ["alice"]

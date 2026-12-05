@@ -205,7 +205,9 @@ def test_source_transaction_context_is_thread_local(fake_engine):
 
 
 @pytest.mark.parametrize("stored_segment,incoming_segment,stored_owner,incoming_owner,blocks", [
-    (None, "new", "one", "two", True),
+    (None, "new", "one", "one", True),
+    (None, "new", "one", "two", False),
+    (None, None, "one", "two", True),
     ("same", "same", "one", "one", True),
     ("same", "different", "one", "one", False),
     ("same", None, "one", "one", False),

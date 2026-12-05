@@ -2710,7 +2710,12 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     and existing.content_pointer == ev.content_pointer
                     and existing.modality == ev.modality
                     and (
-                        existing.document_segment_id is None
+                        # An unsegmented tombstone fences every unsegmented replay and its owner's own
+                        # segments; another owner's segment is that owner's independent custody.
+                        (
+                            existing.document_segment_id is None
+                            and (ev.document_segment_id is None or existing.user_id in (ev.user_id, ""))
+                        )
                         or (
                             existing.document_segment_id == ev.document_segment_id
                             and existing.user_id == ev.user_id
@@ -10575,9 +10580,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             conn = self._connect(tenant_id)
             row = None
             if actual_page_id is not None:
+                # Another owner's page reads as missing; an unowned page is tenant-shared.
+                owner_sql, owner_args = ("", ()) if user_id is None else (" AND user_id IN (?, '')", (user_id,))
                 row = conn.execute(
-                    "SELECT * FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND page_id = ?",
-                    (tenant_id, actual_branch, actual_page_id),
+                    "SELECT * FROM knowledge_pages WHERE tenant_id = ? AND branch = ? AND page_id = ?" + owner_sql,
+                    (tenant_id, actual_branch, actual_page_id, *owner_args),
                 ).fetchone()
             elif actual_path is not None:
                 norm = validate_knowledge_page_path(actual_path)
@@ -10629,6 +10636,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         tags: list[str] | None = None,
         status: str = "active",
         limit: int = 100,
+        user_id: str | None = None,
     ) -> list[KnowledgePage]:
         with self._lock:
             conn = self._connect(tenant_id)
@@ -10637,6 +10645,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if status != "all":
                 query += " AND status = ?"
                 params.append(status)
+            if user_id is not None:
+                query += " AND user_id IN (?, '')"
+                params.append(user_id)
             # Filter before LIMIT so other pages never take the slots (Local parity).
             for tag in tags or []:
                 query += " AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)"

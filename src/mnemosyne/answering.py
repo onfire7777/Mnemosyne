@@ -2733,7 +2733,8 @@ def resolve_hierarchical_evidence(
             if callable(fn):
                 try:
                     raw_pages = list(
-                        fn(context.tenant_id, branch=context.branch, status="active")
+                        # Owner filter in the engine, before its limit, so other owners' pages never take the slots.
+                        fn(context.tenant_id, branch=context.branch, status="active", user_id=context.user_id or None)
                     )
                     break
                 except TypeError:
