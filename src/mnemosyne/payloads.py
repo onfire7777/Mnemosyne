@@ -29,13 +29,6 @@ _PG_REACHED = ("host", "port", "dbname", "search_path")
 _NOT_THE_STORE = ("user", "device")  # how a store was reached, not which store it is
 
 
-def _postgres_identity(dsn: str) -> dict[str, Any]:
-    from psycopg.conninfo import conninfo_to_dict
-
-    params = conninfo_to_dict(dsn)
-    return {"backend": "postgres", **{key: str(params[key]) for key in _PG_CONNECT if params.get(key)}}
-
-
 def postgres_connection_identity(conn: Any) -> dict[str, Any]:
     """The database a live connection reached, whatever PGHOST/PGPORT/PGDATABASE/PGSERVICE/PGOPTIONS said."""
     info = conn.info
@@ -59,16 +52,13 @@ _REACHED: dict[tuple[str, ...], dict[str, Any]] = {}
 def _engine_postgres_identity(dsn: str) -> dict[str, Any]:
     memo = (dsn, *(os.environ.get(name, "") for name in _LIBPQ_ENV))
     if memo not in _REACHED:
-        try:
-            import psycopg
+        import psycopg
 
-            # Its own connection, not the engine's pool: a source transaction refuses any other statement.
-            with psycopg.connect(dsn, connect_timeout=10) as conn:
-                _REACHED[memo] = postgres_connection_identity(conn)
-        except Exception:  # noqa: BLE001 - recorded as configured now, by the live connection next time
-            logger.warning("could not read the Postgres connection's identity; recording the configured DSN's",
-                           exc_info=True)
-            return _postgres_identity(dsn)
+        # Its own connection, not the engine's pool: a source transaction refuses any other statement. No
+        # fallback to the DSN's own fields: libpq's environment fills what they omit, so a sweep run under another
+        # environment would read another database as this store's and shred its payloads. Raises instead.
+        with psycopg.connect(dsn, connect_timeout=10) as conn:
+            _REACHED[memo] = postgres_connection_identity(conn)
     return dict(_REACHED[memo])
 
 
@@ -239,7 +229,11 @@ def other_store_references(engine: Any, object_store: Any) -> tuple[dict[str, di
     """
     from mnemosyne.backup import _object_cid
 
-    own = store_identity(engine)
+    try:
+        own = store_identity(engine)
+    except Exception:  # noqa: BLE001 - its own record is then read like any other store's: kept, never shredded
+        logger.warning("could not read this store's own identity", exc_info=True)
+        own = None
     named: dict[str, dict[str, bool]] = {}
     unreadable: list[str] = []
 

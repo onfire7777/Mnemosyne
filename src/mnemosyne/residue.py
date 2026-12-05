@@ -777,7 +777,7 @@ def _pending_shreds(engine: Any, object_store: Any, counts: dict[str, int], appl
         try:
             present = object_store.exists(pointer)
         except ValueError:
-            present = False  # not this object store's payload: nothing of it to shred here
+            continue  # another kind of store's payload (encrypted or not) in this folder: left, counted, for its own
         if present and not (engine.has_live_pointer_reference(pointer) or _object_cid(pointer) in live_others):
             object_store.shred(pointer)
         object_store.clear_pending_shred(key)

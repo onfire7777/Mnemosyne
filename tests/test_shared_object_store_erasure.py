@@ -294,3 +294,32 @@ def test_a_sweep_under_other_libpq_env_reaches_the_recorded_database_or_holds_ba
         assert report["unreadable_object_stores"] and _object(shared, payload).is_file()
     finally:
         server.close()
+
+
+def test_a_postgres_store_whose_connection_cannot_be_read_records_nothing(tmp_path):
+    """A record made of the DSN alone would let libpq's environment send a later sweep to another database."""
+    pytest.importorskip("psycopg")
+    from types import SimpleNamespace
+
+    from mnemosyne.payloads import attach_object_store
+    from mnemosyne.storage import LocalObjectStore
+
+    objects = LocalObjectStore(tmp_path / "objects")
+    objects.root.mkdir()
+    engine = SimpleNamespace(dsn=f"host={tmp_path / 'no-socket'} port=1 dbname=elsewhere user=reader")
+    attach_object_store(engine, objects)  # logged, not raised: its next write records it, or fails
+    assert objects.registered_stores() == {}
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_a_pending_payload_of_another_kind_of_object_store_waits_for_that_store(tmp_path, backend):
+    server = _server(backend, tmp_path)
+    tools = server.tools
+    objects = tools.ingestion.object_store
+    foreign = "local-object+aesgcm://sha256/" + "ab" * 32  # an encrypted store sharing the folder recorded it
+    objects.record_pending_shreds([foreign])
+
+    report = residue_cleanup(tools.engine, apply=True, skip_compaction=True, object_store=objects)
+    server.close()
+    assert report["after"]["pending_shreds"] == 1 and not report["ok"]
+    assert list(objects.pending_shreds().values()) == [foreign]
