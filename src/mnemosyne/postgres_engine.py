@@ -9976,6 +9976,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                              HAVING count(*) = 1
                            ) END AS firing_intention_id
                     FROM audit_log a WHERE a.tenant_id = %s
+                    ORDER BY a.id
                     """,
                     (db_tenant_id,),
                 )
@@ -9983,7 +9984,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 cur.execute(
                     "SELECT * FROM deletion_log WHERE tenant_id = %s", (db_tenant_id,)
                 )
-                deletion = [_json_safe(dict(row)) for row in cur.fetchall()]
+                deletion = [
+                    copy.deepcopy(row["propagated"][MIGRATED_RECORD_KEY])
+                    if MIGRATED_RECORD_KEY in (row["propagated"] or {})
+                    else _json_safe(dict(row))
+                    for row in cur.fetchall()
+                ]
                 cur.execute(
                     "SELECT frm, into_, report, at FROM merges WHERE tenant_id = %s ORDER BY at",
                     (db_tenant_id,),
@@ -10963,7 +10969,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             provenance.append(row)
         return provenance
 
-    def _row_to_intention(self, row: dict[str, Any], tenant_id: str) -> Intention:
+    @staticmethod
+    def _row_to_intention(row: dict[str, Any], tenant_id: str) -> Intention:
         """Convert an intentions table row through canonical deserialization."""
 
         due_at_val = row["due_at"]
@@ -12842,7 +12849,14 @@ def _erased_audit_source(data: Mapping[str, Any]) -> str:
     return str(actor) if actor else "erased"
 
 
+# A row copied in by ``mneme store migrate`` keeps its source record here, so the export (and an
+# audit chain built over it) is byte-identical to the source; erasure blanks it with the rest of the diff.
+MIGRATED_RECORD_KEY = "_migrated_record"
+
+
 def _row_to_audit_log(row: Any) -> dict[str, Any]:
+    if isinstance(row.get("diff"), dict) and MIGRATED_RECORD_KEY in row["diff"]:
+        return copy.deepcopy(row["diff"][MIGRATED_RECORD_KEY])
     data = _json_safe(dict(row))
     firing_intention_id = data.pop("firing_intention_id", None)
     event_id = data.pop("event_id", None)

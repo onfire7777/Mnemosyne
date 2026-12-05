@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -93,8 +95,8 @@ def _strict(export: dict) -> dict:
             for key, value in out.items() if key != "policy"}
 
 
-def _assert_same_memory(source, target) -> None:
-    src, dst = source.export_all(), target.export_all()
+def _assert_same_memory(source, target, view=lambda export: export) -> None:
+    src, dst = view(source.export_all()), target.export_all()
     assert H.normalise_export(dst) == H.normalise_export(src)  # the parity normaliser
     assert _strict(dst) == _strict(src)  # and nothing it scrubs moved: tx/valid times, ids, links
     for tenant in TENANTS:
@@ -175,8 +177,6 @@ def test_refuses_non_empty_targets_unsupported_backends_and_unfinished_jobs(loca
     (stale.parent / "memory.runtime.json").write_text("{}")  # left by an earlier store of that name
     with pytest.raises(ValueError, match="side files already exist"):
         migrate_store(f"sqlite:{taken}", f"sqlite:{stale}")
-    with pytest.raises(ValueError, match="Postgres"):
-        migrate_store(f"local:{local_store}", "postgresql://user@localhost/db")
 
     sqlite_dir = tmp_path / "s" / "memory"
     migrate_store(f"local:{local_store}", f"sqlite:{sqlite_dir}", apply=True)
@@ -222,3 +222,135 @@ def test_sqlite_to_sqlite_keeps_the_profile_owner_binding(local_store: Path, tmp
         target.close()
     with pytest.raises(ValueError, match="another profile owner"):
         bind_sqlite_owner(second, TENANTS[0], "someone-else")
+
+
+# --- PostgreSQL (needs MNEMOSYNE_POSTGRES_DSN with CREATEDB; each test gets a fresh database) ---
+
+def _uuid_ids(ops: list[dict]) -> list[dict]:
+    """Postgres keys assertions and relations by UUID; the chaos workload pins readable ids."""
+    from uuid import NAMESPACE_URL, uuid5
+
+    return [{**op, "id": str(uuid5(NAMESPACE_URL, op["id"]))} if "id" in op else op for op in ops]
+
+
+@pytest.fixture
+def pg_local_store(tmp_path: Path) -> Path:
+    """The fixture store, minus what Postgres cannot hold: one assertion id on two branches."""
+    store = tmp_path / "pgsrc" / "memory.json"
+    engine = LocalMemoryEngine(store_path=store)
+    original = H.build_workload
+    try:
+        # Local branches keep assertion ids, so branches and assertions go to different tenants.
+        H.build_workload = lambda seed, tenant: _uuid_ids(original(
+            seed, tenant=tenant, allow_branches=seed == 3, allow_assertions=seed != 3))
+        _populate(engine)
+    finally:
+        H.build_workload = original
+        engine.close()
+    return store
+
+
+def _pg_user_ids(export: dict) -> dict:
+    """What Postgres can give back: it keys users by UUID and finds the external id on cited evidence."""
+    from mnemosyne.ids import stable_uuid
+
+    out = copy.deepcopy(export)
+    for part in (out, *out.get("tenants", [])):
+        for key in ("assertions", "preferences"):
+            for row in part.get(key, []):
+                if row.get("user_id") and not row.get("source_evidence_cids"):
+                    row["user_id"] = stable_uuid("user", row["user_id"])
+    return out
+
+
+@pytest.fixture
+def pg_dsn():
+    psycopg = pytest.importorskip("psycopg")
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    base = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if not base:
+        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    made = []
+
+    def fresh() -> str:
+        name = f"mnemo_migrate_{uuid4().hex[:12]}"
+        with psycopg.connect(base, autocommit=True) as admin:
+            admin.execute(f'CREATE DATABASE "{name}"')
+        made.append(name)
+        dsn = make_conninfo(**{**conninfo_to_dict(base), "dbname": name})
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute((Path(__file__).resolve().parents[1] / "sql" / "schema.sql").read_text(encoding="utf-8"))
+        return dsn
+
+    yield fresh
+    with psycopg.connect(base, autocommit=True) as admin:
+        for name in made:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def _pg_count(dsn: str, sql: str) -> int:
+    import psycopg
+
+    with psycopg.connect(dsn) as conn:
+        return conn.execute(sql).fetchone()[0]
+
+
+def test_local_to_postgres_to_sqlite_keeps_every_row(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
+    from mnemosyne.postgres_engine import PostgresEngine
+
+    dsn = pg_dsn()
+    plan = migrate_store(f"local:{pg_local_store}", dsn)
+    assert plan["applied"] is False and plan["tenants"] == list(TENANTS)  # dry run by default
+    lost = plan["not_carried"]["user_ids_resolved_from_evidence"]
+    assert lost == sum(1 for row in LocalMemoryEngine(store_path=pg_local_store, read_only=True).export_all()["assertions"]
+                       if not row["source_evidence_cids"])
+    assert _pg_count(dsn, "SELECT count(*) FROM tenants") == 0
+    assert plan["side_files"] == []  # a database holds no side files
+
+    report = migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+    assert report["applied"] and report["rows"] == plan["rows"]
+    with pytest.raises(ValueError, match="not empty"):
+        migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+
+    source = LocalMemoryEngine(store_path=pg_local_store, read_only=True)
+    pg = PostgresEngine(dsn)
+    try:
+        for tenant in TENANTS:  # the audit chain continues on Postgres itself, not only after a copy out
+            provider = local_hmac_provider("test-only")
+            chain = build_audit_chain(source.export_tenant(tenant)["audit_log"], tenant_id=tenant,
+                                      provider_name="local-hmac", hmac_provider=provider)
+            verify_audit_chain(chain, pg.export_tenant(tenant)["audit_log"], tenant_id=tenant, hmac_provider=provider)
+        # A firing receipt still blocks the fired intention on the new backend.
+        assert _pg_count(dsn, "SELECT count(*) FROM intention_firing_receipts_v2") == len(TENANTS)
+    finally:
+        pg.close()
+
+    sqlite_dir = tmp_path / "out" / "memory"
+    assert migrate_store(dsn, f"sqlite:{sqlite_dir}", apply=True)["rows"] == plan["rows"]
+    target = SqliteEngine(sqlite_dir)
+    try:
+        _assert_same_memory(source, target, _pg_user_ids)
+        assert _raw(target) == _raw(source)
+    finally:
+        target.close()
+
+    back = tmp_path / "back" / "memory.json"
+    migrate_store(dsn, f"local:{back}", apply=True)
+    _assert_same_memory(source, LocalMemoryEngine(store_path=back, read_only=True), _pg_user_ids)
+
+
+def test_postgres_target_refuses_ids_it_cannot_hold_and_keeps_erasures(local_store: Path, pg_local_store: Path,
+                                                                        pg_dsn) -> None:
+    dsn = pg_dsn()
+    with pytest.raises(ValueError, match="UUID"):  # the chaos ids ("as-3-2") and branch clones of one id
+        migrate_store(f"local:{local_store}", dsn)
+    assert _pg_count(dsn, "SELECT count(*) FROM tenants") == 0
+
+    data = json.loads(pg_local_store.read_text())
+    tomb = next(row for row in data["evidence"] if row["erased"] and row["tenant_id"] == TENANTS[1])  # no branches
+    tomb.update(erased=False, content=SECRET)
+    pg_local_store.write_text(json.dumps(data))
+    assert migrate_store(str(pg_local_store), dsn, apply=True)["erased_evidence_skipped"] == 1
+    assert _pg_count(dsn, f"SELECT count(*) FROM evidence WHERE content LIKE '%{SECRET}%'") == 0
+    assert _pg_count(dsn, f"SELECT count(*) FROM audit_log WHERE diff::text LIKE '%{SECRET}%'") == 0

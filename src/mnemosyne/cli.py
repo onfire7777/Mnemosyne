@@ -22088,7 +22088,7 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
                                          "another backend (a dry run unless --apply)")
     store.add_argument("store_command", choices=["migrate"])
     store.add_argument("--from", dest="source", required=True,
-                       help="Source store: local:PATH, sqlite:DIR (a bare *.json path is Local)")
+                       help="Source store: local:PATH, sqlite:DIR or a postgresql:// DSN (a bare *.json path is Local)")
     store.add_argument("--to", dest="target", required=True, help="New, empty target store, same forms")
     store.add_argument("--apply", action="store_true", help="Write the target; without it, only report the plan")
     store.set_defaults(func=cmd_store_migrate)
