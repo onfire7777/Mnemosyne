@@ -251,9 +251,10 @@ except that a stale copy never clears a stored end or closed status
 taken from evidence tombstoned on the target branch (`strip_erased_citations`;
 with no live source left the row becomes forget's dependency-erased tombstone).
 `upsert_assertion(..., reopen=True)` records the closure it cleared in
-`calibration.reopened_closure`; a merge carries that reopen only while the target
-still holds exactly that closure (`merge_carries_reopen`), so a closure the target
-made after the branch forked or reopened is kept.
+`calibration.reopened_closure` (later upserts keep the last marker); a merge carries
+that reopen only while the target still holds exactly that closure and has not
+already taken the same reopen (`merge_carries_reopen`), so a closure the target
+made after the branch forked or reopened is kept, even an identical re-closure.
 
 The MCP `confirm` tool is backend-agnostic: it promotes the proposal branch, then
 resolves the caller's submitted id through `assertion_id_map` and returns the

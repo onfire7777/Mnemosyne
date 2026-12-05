@@ -734,11 +734,14 @@ def merge_carries_reopen(incoming: Assertion, stored: Assertion | None) -> bool:
 
     Only when the branch explicitly reopened (``reopened_closure``) the very closure ``stored`` still
     holds. A closure the target made after the branch forked or reopened differs from it, so a stale
-    copy keeps that closure (``hold_assertion_closure``).
+    copy keeps that closure (``hold_assertion_closure``). A target that already took this reopen (it
+    carries the same marker) and closed again, even with an identical closure (a supersession's end
+    and successor are deterministic), is past it: the stale copy never reopens it twice.
     """
     marker = (incoming.calibration or {}).get("reopened_closure")
     return (bool(marker) and stored is not None and assertion_closure(incoming) is None
-            and assertion_closure(stored) == marker)
+            and assertion_closure(stored) == marker
+            and (stored.calibration or {}).get("reopened_closure") != marker)
 
 
 def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reopen: bool = False) -> None:
@@ -756,6 +759,10 @@ def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reo
                      "status", "valid_to", "expired_at", "superseded_by"):
             setattr(incoming, name, copy.deepcopy(getattr(stored, name)))
         return
+    # The last reopen stays recorded however the row is rewritten, so a stale copy cannot replay it.
+    if (kept_marker := (stored.calibration or {}).get("reopened_closure")) and not (
+            incoming.calibration or {}).get("reopened_closure"):
+        incoming.calibration = {**(incoming.calibration or {}), "reopened_closure": kept_marker}
     if reopen:
         cleared = assertion_closure(stored)
         if cleared is not None and assertion_closure(incoming) is None:

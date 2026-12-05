@@ -550,3 +550,33 @@ def test_merge_carries_a_reopen_but_never_clears_a_closure_main_made_later(store
     engine.merge(branch, "main", tenant_id=tenant)  # a repeated merge converges
     assert [_on(engine, tenant, "main", subject)["status"] for subject in ("Dee", "Eve", "Fay")] == [
         "active", "retracted", "retracted"]
+
+
+@pytest.mark.parametrize("kind", ["scratch", "canary"])
+def test_a_stale_copy_never_replays_a_reopen_main_took_and_closed_again_identically(store, kind):
+    engine, tenant, _ = store
+    first = T0 + timedelta(days=1)
+    item = _closed(engine, tenant, "Gus", first)
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", kind=kind, tenant_id=tenant)
+    _reopen_on(engine, tenant, branch, "Gus")
+    engine.merge(branch, "main", tenant_id=tenant)
+    assert _on(engine, tenant, "main", "Gus")["status"] == "active"
+    _retract(engine, item, first)  # main closes it again with the very same closure, from a copy without the marker
+    engine.merge(branch, "main", tenant_id=tenant)
+    row = _on(engine, tenant, "main", "Gus")
+    assert (row["status"], _end(row, "expired_at")) == ("retracted", first)
+
+
+def test_a_reopen_merges_up_through_nested_branches_onto_the_original_row(store):
+    engine, tenant, _ = store
+    item = _closed(engine, tenant, "Ivy", T0 + timedelta(days=1))
+    outer, inner = f"outer-{uuid4().hex[:8]}", f"inner-{uuid4().hex[:8]}"
+    engine.branch(outer, "main", tenant_id=tenant)
+    engine.branch(inner, outer, tenant_id=tenant)
+    _reopen_on(engine, tenant, inner, "Ivy")
+    engine.merge(inner, outer, tenant_id=tenant)
+    assert _on(engine, tenant, outer, "Ivy")["status"] == "active"
+    engine.merge(outer, "main", tenant_id=tenant)
+    assert (_on(engine, tenant, "main", "Ivy")["status"], _on(engine, tenant, "main", "Ivy")["id"]) == (
+        "active", item.id)
