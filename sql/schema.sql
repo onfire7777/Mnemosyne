@@ -949,6 +949,12 @@ CREATE TABLE IF NOT EXISTS knowledge_pages (
 );
 
 ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS maintenance JSONB NOT NULL DEFAULT '{}'::jsonb;
+-- Item vectors the runtime writes in any dimension (hence untyped VECTOR) with their vector space;
+-- a least-privilege runtime role cannot add them on demand, so the privileged schema does.
+ALTER TABLE preferences ADD COLUMN IF NOT EXISTS embedding VECTOR;
+ALTER TABLE observations ADD COLUMN IF NOT EXISTS embedding VECTOR;
+ALTER TABLE observations ADD COLUMN IF NOT EXISTS embedding_space TEXT;
+ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS embedding VECTOR;
 -- Hand-made page paths are unique per owner, not tenant-wide.
 CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_user_path_unique
   ON knowledge_pages (tenant_id, branch, user_id, path) WHERE status != 'retired' AND status != 'archived';

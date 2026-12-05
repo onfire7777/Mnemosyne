@@ -162,3 +162,41 @@ def test_a_forget_during_a_backup_still_reaches_that_backup(tmp_path, monkeypatc
     assert result["erased"] and result["backups"] == {"scrubbed": 1, "failed": 0}
     assert secret not in _contents("sqlite", Path(made["backup"], "memory"))
     verify_backup(made["backup"])
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_forget_scrubs_only_backups_holding_it_and_no_restore_brings_it_back(tmp_path, monkeypatch, backend):
+    import mnemosyne.backup as backup_module
+
+    store = _store(tmp_path, backend)
+    server = _server(backend, store)
+    secret = _capture(server.tools, "My safe combination is 31-07-44.")
+    kept = _capture(server.tools, "I keep bees on the roof.")
+    server.close()
+    oldest = backup_store(backend, store)["backup"]
+    offsite = tmp_path / "offsite"  # never scrubbed: restore alone must keep the erasure
+    backup_store(backend, store, offsite)
+    server = _server(backend, store)
+    late = _capture(server.tools, "I started learning the cello.")
+    second = backup_store(backend, store)["backup"]
+    opened = []
+    real_tools = backup_module._tools
+    monkeypatch.setattr(backup_module, "_tools", lambda *a: opened.append(a[1]) or real_tools(*a))
+
+    # Only the backup that holds the late note opens an engine; the oldest is already clean of it.
+    assert server.tools.forget(TENANT, late)["backups"] == {"scrubbed": 2, "failed": 0}
+    assert [Path(p).parent for p in opened] == [Path(second)]
+    opened.clear()
+    assert server.tools.forget(TENANT, secret)["backups"] == {"scrubbed": 2, "failed": 0}
+    assert sorted(Path(p).parent for p in opened) == sorted([Path(oldest), Path(second)])
+    server.close()
+    for backup in (oldest, second):
+        verify_backup(backup)
+        assert secret not in _contents(backend, Path(backup, store.name))
+    assert late not in _contents(backend, Path(second, store.name))
+
+    for backup in (oldest, offsite, second):
+        restore_store(backend, store, backup)
+        restored = _contents(backend, store)
+        assert kept in restored and secret not in restored and late not in restored
+        assert "31-07-44" not in json.dumps(_export(backend, store)["evidence"])
