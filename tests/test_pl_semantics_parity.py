@@ -605,6 +605,22 @@ def test_a_stale_copy_never_re_closes_a_row_the_target_reopened_after_the_fork(s
             assert (row["status"], _end(row, "expired_at")) == (status, end), subject
 
 
+@pytest.mark.parametrize("kind", ["scratch", "canary"])
+def test_a_stale_copy_with_an_older_reopen_marker_never_re_closes_a_post_fork_reopen(store, kind):
+    engine, tenant, _ = store
+    first, second = T0 + timedelta(days=1), T0 + timedelta(days=2)
+    item = _closed(engine, tenant, "Uma", first)
+    _reopen_on(engine, tenant, "main", "Uma")  # an older reopen: the copy carries its marker
+    _retract(engine, Assertion.from_dict(_on(engine, tenant, "main", "Uma")), second)
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", kind=kind, tenant_id=tenant)
+    _reopen_on(engine, tenant, "main", "Uma")  # main reopens the closure the copy still holds
+    for _ in range(2):  # the second merge must not be undone by the first one's marker
+        engine.merge(branch, "main", tenant_id=tenant)
+        row = _row(engine, tenant, item.id)
+        assert (row["status"], _end(row, "expired_at")) == ("active", None)
+
+
 def test_a_reopen_made_before_the_fork_leaves_the_copy_s_later_closure_alone(store):
     engine, tenant, _ = store
     first = T0 + timedelta(days=1)
