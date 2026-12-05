@@ -15,7 +15,7 @@ from mnemosyne.ids import evidence_cid
 from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, validate_byte_limit
 from mnemosyne.media import MEDIA_EXTRACT_JOB, extract_derived_text
 from mnemosyne.models import Assertion, Evidence, Resource, strip_nul
-from mnemosyne.payloads import attach_object_store, register_store
+from mnemosyne.payloads import attach_object_store, write_payload
 from mnemosyne.privacy import (
     DOB_RE,
     EMAIL_RE,
@@ -404,8 +404,10 @@ class IngestionPipeline:
             or len(payload) > self.inline_text_limit
         )
         if should_externalize:
-            register_store(self.engine, self.object_store)  # before the payload: a sweep elsewhere must see us first
-            record = self.object_store.put_bytes(
+            # Registered before the payload, so a sweep elsewhere sees us first (or holds back while we cannot be).
+            record = write_payload(
+                self.engine,
+                self.object_store,
                 payload,
                 tenant_id=request.tenant_id,
                 kind=request.modality,

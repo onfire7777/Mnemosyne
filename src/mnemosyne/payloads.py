@@ -5,41 +5,71 @@ Postgres engine run with the default --store, or one --object-store or bucket co
 records itself in the object store's registry (``.stores/``) when it opens it or writes a payload, so a sweep
 run from one store keeps every payload another registered store names, and shreds nothing while a registered
 store cannot be read. A Postgres store is recorded by the host, port, database, user, options and schema search
-path its live connection reached, never by its password. Payloads an erasure or discard could not shred yet wait
-in the object store's pending-shred list (``.pending-shred/``) until residue-cleanup can.
+path its live connection reached, and the schema its Mnemosyne tables resolve to, never by its password; it is the
+same store while host, port, database and that schema match, whatever the search path string says. A Postgres
+store whose connection cannot be identified records a registration-pending marker instead, which every sweep reads
+as an unreadable store until the store registers. Payloads an erasure or discard could not shred yet wait in the
+object store's pending-shred list (``.pending-shred/``) until residue-cleanup can.
+
+A bucket has no neighbour scan, so until its owner records that every store sharing it is registered
+(``acknowledge_every_store_registered``) erasure there shreds only bytes this store alone wrote (the bucket keeps
+which registered stores wrote each payload, ``.writers/``); the rest wait on the pending-shred list.
 """
 
 from __future__ import annotations
 
+import getpass
 import json
 import logging
 import os
 import sqlite3
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
+
+from mnemosyne.storage import _registry_key, registry_id
 
 logger = logging.getLogger(__name__)
 
 # "service" names a pg_service.conf entry: without it a sweep would reach libpq's default database instead.
 _PG_CONNECT = ("service", "host", "hostaddr", "port", "dbname", "user", "options")
-_PG_FIELDS = (*_PG_CONNECT, "search_path")
-# What a connection reached, checked against the record: another database or schema is not the recorded store.
-_PG_REACHED = ("host", "port", "dbname", "search_path")
-_NOT_THE_STORE = ("user", "device")  # how a store was reached, not which store it is
+_PG_FIELDS = (*_PG_CONNECT, "search_path", "schema")
+# What a connection reached, checked against the record: another database, or another schema holding the Mnemosyne
+# tables, is not the recorded store. The search path string itself may drift harmlessly (a schema added or dropped).
+_PG_REACHED = ("host", "port", "dbname", "schema")
+_NOT_THE_STORE = ("user", "device", "search_path")  # how a store was reached, not which store it is
+_SCHEMA_OF_EVIDENCE = ("SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                       "WHERE c.oid = to_regclass('evidence')")
+# The first schema on a recorded search path that holds the evidence table: where that store's tables resolved.
+_SCHEMA_ON_PATH = ("SELECT s FROM unnest(%s::text[]) WITH ORDINALITY AS t(s, i) "
+                   "WHERE to_regclass(format('%%I.evidence', s)) IS NOT NULL ORDER BY i LIMIT 1")
+UNREGISTERED_POSTGRES = "postgres-unregistered"  # a registration-pending marker's backend
 
 
 def postgres_connection_identity(conn: Any) -> dict[str, Any]:
     """The database a live connection reached, whatever PGHOST/PGPORT/PGDATABASE/PGSERVICE/PGOPTIONS said."""
     info = conn.info
     with conn.cursor() as cur:
-        cur.execute("SELECT array_to_string(current_schemas(false), ',')")
+        cur.execute(f"SELECT array_to_string(current_schemas(false), ','), ({_SCHEMA_OF_EVIDENCE})")
         row = cur.fetchone()
     entry = {"backend": "postgres", "host": str(info.host), "port": str(info.port), "dbname": str(info.dbname),
-             "user": str(info.user), "search_path": str(row[0] or "")}
+             "user": str(info.user), "search_path": str(row[0] or ""), "schema": str(row[1] or "")}
     if info.options:
         entry["options"] = str(info.options)
     return entry
+
+
+def _recorded_schema(cur: Any, entry: dict[str, Any]) -> str | None:
+    """The schema a record's Mnemosyne tables were in: recorded, else resolved along its recorded search path
+    (records older than the schema field, or made before the tables existed). None when the record says neither."""
+    if entry.get("schema"):
+        return str(entry["schema"])
+    if "search_path" not in entry:
+        return None
+    cur.execute(_SCHEMA_ON_PATH, ([s for s in str(entry["search_path"]).split(",") if s],))
+    row = cur.fetchone()
+    return str(row[0]) if row else ""
 
 
 # libpq's environment fills whatever a DSN leaves out, so it is part of what a DSN reaches.
@@ -58,7 +88,10 @@ def _engine_postgres_identity(dsn: str) -> dict[str, Any]:
         # fallback to the DSN's own fields: libpq's environment fills what they omit, so a sweep run under another
         # environment would read another database as this store's and shred its payloads. Raises instead.
         with psycopg.connect(dsn, connect_timeout=10) as conn:
-            _REACHED[memo] = postgres_connection_identity(conn)
+            reached = postgres_connection_identity(conn)
+        if not reached["schema"]:
+            return reached  # its tables are not created yet: identified again once they are, not remembered
+        _REACHED[memo] = reached
     return dict(_REACHED[memo])
 
 
@@ -84,16 +117,163 @@ def _same_store(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 
 def _label(entry: dict[str, Any]) -> str:
+    if entry.get("backend") == UNREGISTERED_POSTGRES:
+        return "postgres store not yet registered " + " ".join(
+            f"{key}={value}" for key, value in sorted(entry.get("connection", {}).items()))
     if entry.get("backend") == "postgres":
         return "postgres " + " ".join(f"{key}={entry[key]}" for key in _PG_FIELDS if key in entry)
     return str(entry.get("store"))
 
 
-def register_store(engine: Any, object_store: Any) -> None:
-    """Record the engine's store in the object store's registry (once: an entry already there is kept)."""
+def _registration_pending_marker(engine: Any) -> dict[str, Any] | None:
+    """What stands in the registry for a Postgres store whose connection could not be identified: the connection
+    fields its DSN and libpq's environment name (never a password), so its later registration clears this marker."""
+    dsn = getattr(engine, "dsn", None)
+    if not isinstance(dsn, str):
+        return None
+    from psycopg.conninfo import conninfo_to_dict
+
+    # sslpassword too: no secret of any kind reaches the shared registry or a report label.
+    fields = {key: str(value) for key, value in conninfo_to_dict(dsn).items() if "password" not in key and value}
+    fields.update({name: value for name in _LIBPQ_ENV if (value := os.environ.get(name, ""))})
+    return {"backend": UNREGISTERED_POSTGRES, "connection": fields}
+
+
+def _object_store_location(object_store: Any) -> Any:
+    config = getattr(getattr(object_store, "_s3", None), "config", None)
+    return getattr(object_store, "root", None) or (
+        (config.endpoint, config.bucket) if config is not None else id(object_store))
+
+
+# (object store, marker key) pairs this process has cleared: a write does not delete the marker again each time.
+_MARKERS_CLEARED: set[tuple[Any, str]] = set()
+
+
+def register_store(engine: Any, object_store: Any) -> dict[str, Any] | None:
+    """Record the engine's store in the object store's registry (once: an entry already there is kept), and
+    return the entry recorded (None when there is none to record).
+
+    A Postgres store whose connection cannot be identified now is recorded by a registration-pending marker
+    instead, so the write that called this goes ahead and every sweep holds back (the marker is an unreadable
+    store) until a later registration succeeds and clears it.
+    """
     register = getattr(object_store, "register_store", None)
-    if register is not None and (entry := store_identity(engine)) is not None:
-        register(entry)
+    if register is None:
+        return None
+    try:
+        entry = store_identity(engine)
+    except Exception:
+        if (marker := _registration_pending_marker(engine)) is None:
+            raise
+        logger.warning("could not identify this Postgres store; its object store records it as registration "
+                       "pending, so sweeps hold back until it registers", exc_info=True)
+        register(marker)
+        _MARKERS_CLEARED.discard((_object_store_location(object_store), registry_id(marker)))
+        return None
+    if entry is None:
+        return None
+    register(entry)
+    if (marker := _registration_pending_marker(engine)) is not None:
+        memo = (_object_store_location(object_store), registry_id(marker))
+        if memo not in _MARKERS_CLEARED and hasattr(object_store, "unregister_store"):
+            object_store.unregister_store(_registry_key(marker)[0])  # deleting a key not there is a no-op
+            _MARKERS_CLEARED.add(memo)
+    return entry
+
+
+def is_bucket(object_store: Any) -> bool:
+    """An object store with no folder, so no neighbour scan: an S3 bucket."""
+    return object_store is not None and getattr(object_store, "root", None) is None
+
+
+def writer_id(engine: Any) -> str | None:
+    """This store's registry id (the name its writes are recorded under), None when it cannot be identified now."""
+    try:
+        entry = store_identity(engine)
+    except Exception:  # noqa: BLE001 - unidentified: none of its writes counts as its alone
+        return None
+    return _writer_of(entry)
+
+
+def _writer_of(entry: dict[str, Any] | None) -> str | None:
+    # Without how it was reached (a drive's device appears once its folder exists): the same store, the same id.
+    return registry_id({k: v for k, v in entry.items() if k not in _NOT_THE_STORE}) if entry is not None else None
+
+
+def write_payload(engine: Any, object_store: Any, payload: bytes, **put: Any) -> Any:
+    """Register the store, then write ``payload``; on a bucket also record whether this write created the bytes.
+
+    Bytes this store alone created may be shredded on its erasure before the bucket's owner confirms every store
+    sharing it is registered: a store the registry does not know could only name bytes it wrote itself.
+    """
+    entry = register_store(engine, object_store)  # identified once: a failing identity costs one attempt, not two
+    record_writer = getattr(object_store, "record_writer", None)
+    if not is_bucket(object_store) or record_writer is None:
+        return object_store.put_bytes(payload, **put)
+    from mnemosyne.ids import bytes_cid
+
+    writer = _writer_of(entry)
+    try:
+        created = writer is not None and not object_store._object_exists(bytes_cid(payload))
+    except Exception:  # noqa: BLE001 - unknown: counted as not ours alone (held), and the user's write goes ahead
+        created = False
+    record = object_store.put_bytes(payload, **put)
+    if writer is not None:
+        try:
+            record_writer(record.cid, writer, created=created)
+        except Exception:  # noqa: BLE001 - unrecorded bytes count as another store's too: held, never lost
+            logger.warning("could not record this store as a payload's writer", exc_info=True)
+    return record
+
+
+def bucket_unconfirmed(object_store: Any) -> bool:
+    """A bucket whose owner has not recorded that every store sharing it is registered (unreadable counts)."""
+    if not is_bucket(object_store) or not hasattr(object_store, "registry_acknowledgement"):
+        return False
+    try:
+        return object_store.registry_acknowledgement() is None
+    except Exception:  # noqa: BLE001 - an acknowledgement this run cannot read confirms nothing
+        return True
+
+
+def sole_writer(object_store: Any, writer: str | None, pointer: str) -> bool:
+    """Whether ``writer`` alone wrote ``pointer``'s bytes and its write created them."""
+    from mnemosyne.backup import _object_cid
+
+    if writer is None or (cid := _object_cid(pointer)) is None:
+        return False
+    try:
+        return bool(object_store.object_writers(cid) == {writer: True})
+    except Exception:  # noqa: BLE001 - unknown writers: maybe another store's
+        return False
+
+
+ACKNOWLEDGE_HINT = ("held on the pending-shred list: run `mneme residue-cleanup --apply --every-bucket-store-registered` "
+                    "once every store sharing the bucket has opened with this version")
+
+
+def acknowledge_every_store_registered(engine: Any, object_store: Any) -> dict[str, Any] | None:
+    """Record in the bucket that its owner confirmed every store sharing it is registered: who, when, and the
+    stores registered then. Kept once written; None for an object store that is not a bucket."""
+    if not is_bucket(object_store) or not hasattr(object_store, "acknowledge_registry"):
+        return None
+    if (existing := object_store.registry_acknowledgement()) is not None:
+        return existing
+    try:
+        own = store_identity(engine)
+    except Exception:  # noqa: BLE001 - the acknowledgement stands without naming the store that wrote it
+        own = None
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001 - no login name in this environment
+        user = ""
+    record = {
+        "acknowledged_at": datetime.now(UTC).isoformat(),
+        "acknowledged_by": {"user": user, "store": _label(own) if own else None},
+        "registered_stores": sorted(_label(entry) for entry in object_store.registered_stores().values()),
+    }
+    object_store.acknowledge_registry(record)
+    return record
 
 
 def attach_object_store(engine: Any, object_store: Any) -> None:
@@ -195,7 +375,9 @@ def _registered_postgres_pointers(entry: dict[str, Any], own: dict[str, Any] | N
     with psycopg.connect(make_conninfo(**params), connect_timeout=10) as conn:
         conn.read_only = True
         reached = postgres_connection_identity(conn)
-        if any(key in entry and str(entry[key]) != reached[key] for key in _PG_REACHED):
+        with conn.cursor() as cur:
+            recorded = {**entry, "schema": _recorded_schema(cur, entry)}
+        if any(recorded.get(key) is not None and str(recorded[key]) != reached[key] for key in _PG_REACHED):
             raise ValueError("the recorded Postgres store's connection reached another database or schema")
         if own is not None and own.get("backend") == "postgres" and all(
                 own.get(key) == reached[key] for key in _PG_REACHED):
@@ -206,6 +388,8 @@ def _registered_postgres_pointers(entry: dict[str, Any], own: dict[str, Any] | N
 
 def _registered_pointers(entry: dict[str, Any], own: dict[str, Any] | None) -> dict[str, bool]:
     backend = entry.get("backend")
+    if backend == UNREGISTERED_POSTGRES:
+        raise ValueError("a Postgres store sharing the object store has not registered yet")
     if backend == "postgres":
         return _registered_postgres_pointers(entry, own)
     if backend not in ("local", "sqlite"):
@@ -248,9 +432,19 @@ def other_store_references(engine: Any, object_store: Any) -> tuple[dict[str, di
     except Exception:  # noqa: BLE001 - an unreadable registry might list any store
         entries = {}
         unreadable.append("the object store's store registry")
+    own_marker = None
+    with suppress(Exception):  # no marker of its own to recognise: any marker is read as an unreadable store
+        own_marker = _registration_pending_marker(engine) if own is not None else None
     for key, entry in sorted(entries.items()):
         if own is not None and _same_store(entry, own):
             continue  # the engine's own rows are read through the engine
+        if own_marker is not None and entry == own_marker:
+            # This store's own marker (same DSN and libpq environment), now identified: registered in its place, so
+            # a marker left by a process that never wrote again does not hold every sweep back for good.
+            with suppress(Exception):
+                object_store.register_store(own)
+                object_store.unregister_store(key)
+            continue
         try:
             add(_label(entry), _registered_pointers(entry, own))
         except _Deleted:
@@ -340,6 +534,8 @@ def shred_erased_payloads(engine: Any, object_store: Any, pointers: Iterable[str
     named, unreadable = (other_store_references(engine, object_store)
                          if candidates and hasattr(object_store, "registered_stores") else ({}, []))
     holders = live_elsewhere(named)
+    unconfirmed = bool(candidates) and bucket_unconfirmed(object_store)
+    writer = writer_id(engine) if unconfirmed else None
     retained: set[str] = set()
     pending: list[str] = []
     for pointer in candidates:
@@ -349,11 +545,16 @@ def shred_erased_payloads(engine: Any, object_store: Any, pointers: Iterable[str
         elif unreadable:
             pending.append(pointer)
             reports[pointer] = {"shredded": False, "reason": "pending_shred"}
+        elif unconfirmed and not sole_writer(object_store, writer, pointer):
+            pending.append(pointer)  # a store the bucket's registry does not know may still name these bytes
+            reports[pointer] = {"shredded": False, "reason": "pending_unconfirmed_bucket"}
         else:
             reports[pointer] = _shred_or_pending(object_store, pointer, tenant_id, pending)
     extra: dict[str, Any] = {}
     if kept := sum(r.get("reason") == "retained_shared_with_other_store" for r in reports.values()):
         extra["retained_shared_with_other_store"] = {"count": kept, "stores": sorted(retained)}
+    if held := sum(r.get("reason") == "pending_unconfirmed_bucket" for r in reports.values()):
+        extra["pending_unconfirmed_bucket"] = {"count": held, "note": ACKNOWLEDGE_HINT}
     if pending:
         extra["pending_shred"] = record_pending_shreds(object_store, pending, unreadable)
     return reports, extra
@@ -445,6 +646,8 @@ def _shred_discarded(engine: Any, object_store: Any, pointers: list[str]) -> dic
     # stores cannot be read none is shredded: the ones this store no longer needs wait on the pending-shred list.
     others, unreadable = (other_store_cids(engine, object_store)
                           if pointers and hasattr(object_store, "registered_stores") else (set(), []))
+    unconfirmed = bool(pointers) and bucket_unconfirmed(object_store)
+    writer = writer_id(engine) if unconfirmed else None
     unneeded: list[str] = []
     pending: list[str] = []
     reports = []
@@ -456,12 +659,17 @@ def _shred_discarded(engine: Any, object_store: Any, pointers: list[str]) -> dic
         elif unreadable:
             pending.append(pointer)
             reports.append({"shredded": False, "reason": "unreadable_object_store"})
+        elif unconfirmed and not sole_writer(object_store, writer, pointer):
+            pending.append(pointer)
+            reports.append({"shredded": False, "reason": "pending_unconfirmed_bucket"})
         else:
             unneeded.append(pointer)
             reports.append(_shred_or_pending(object_store, pointer, None, pending))
     report: dict[str, Any] = {"payloads": len(pointers), "shredded": sum(bool(r.get("shredded")) for r in reports)}
     if unreadable:
         report["unreadable_object_stores"] = unreadable
+    if held := sum(r["reason"] == "pending_unconfirmed_bucket" for r in reports if "reason" in r):
+        report["pending_unconfirmed_bucket"] = {"count": held, "note": ACKNOWLEDGE_HINT}
     if pending:
         report["pending_shred"] = record_pending_shreds(object_store, pending, unreadable)
     if unneeded:
