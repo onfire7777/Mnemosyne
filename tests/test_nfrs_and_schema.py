@@ -459,3 +459,17 @@ def test_audit_log_trigger_and_roles_allow_only_the_erasure_redaction() -> None:
     grant = "GRANT UPDATE (diff) ON audit_log TO mnemosyne_app, mnemosyne_consolidator;"
     # a table-level REVOKE also drops column grants, so the grant must come after it
     assert roles.index("REVOKE UPDATE, DELETE, TRUNCATE ON audit_log") < roles.index(grant)
+
+
+def test_canonical_schema_declares_every_column_the_postgres_runtime_adds() -> None:
+    # A column the runtime only adds on demand is missing under a least-privilege role.
+    schema = Path("sql/schema.sql").read_text(encoding="utf-8")
+    runtime = Path("src/mnemosyne/postgres_engine.py").read_text(encoding="utf-8")
+    declared: dict[str, set[str]] = {}
+    for table, body in re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)\s*\((.*?)\n\);", schema, re.S):
+        declared.setdefault(table, set()).update(re.findall(r"^\s+(\w+)\s+[A-Z]", body, re.M))
+    for table, column in re.findall(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+)", schema):
+        declared.setdefault(table, set()).add(column)
+    added = set(re.findall(r"ALTER TABLE (\w+)\s+ADD COLUMN IF NOT EXISTS (\w+)", runtime))
+    added |= {(table, "embedding_space") for table in re.findall(r'_embedding_space_column\(cur, "(\w+)"\)', runtime)}
+    assert added and not {(t, c) for t, c in added if c not in declared.get(t, set())}
