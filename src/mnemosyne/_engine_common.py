@@ -723,8 +723,16 @@ def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reo
 
     An upsert may set or tighten ``valid_to`` / ``expired_at`` and close a row further, but a stale copy
     never clears an end or revives a closed status: only ``reopen=True`` (the explicit un-supersede path) does.
+    A row erasure scrubbed is final: no copy, reopening or not, brings back its text, sources or status.
     """
-    if stored is None or reopen:
+    if stored is None:
+        return
+    if (stored.calibration or {}).get("dependency_erased"):
+        for name in ("subject", "predicate", "object", "scope", "calibration", "source_evidence_cids",
+                     "status", "valid_to", "expired_at", "superseded_by"):
+            setattr(incoming, name, copy.deepcopy(getattr(stored, name)))
+        return
+    if reopen:
         return
     for name in ("valid_to", "expired_at"):
         kept, new = _to_utc_opt(getattr(stored, name)), _to_utc_opt(getattr(incoming, name))

@@ -402,3 +402,21 @@ def test_reprojection_regenerates_a_retired_fact_under_its_own_id(store, monkeyp
     row = _row(engine, tenant, old["id"])  # the tombstone is reopened by its regeneration, not left retracted
     assert (row["status"], row["expired_at"], row["object"]) == ("active", None, "Globex")
     assert row["calibration"]["derivation_version"] == semantic_memory.DERIVATION_VERSION
+
+
+def test_a_stale_copy_never_brings_back_an_erased_fact(store):
+    engine, tenant, _ = store
+    cid = _say(engine, tenant, "Ann owns a red boat.", 0)
+    item = Assertion(tenant_id=tenant, subject="Ann", predicate="owns", object="a red boat", user_id="alice",
+                     source_evidence_cids=[cid], valid_from=T0, access_policy=_policy(tenant),
+                     calibration={"source_quote": "Ann owns a red boat."})
+    engine.upsert_assertion(item)
+    stale = Assertion.from_dict(item.to_dict())  # held open across the erasure
+    engine.forget(tenant, cid, "main", requested_by="test")
+    for reopen in (False, True):  # erasure is final, even on the reopen path
+        engine.upsert_assertion(Assertion.from_dict(stale.to_dict()), reopen=reopen)
+        row = _row(engine, tenant, item.id)
+        assert (row["status"], row["subject"], row["object"], row["source_evidence_cids"]) == (
+            "retracted", "[erased]", "[erased]", [])
+        assert row["calibration"]["dependency_erased"] and "source_quote" not in row["calibration"]
+        assert row["expired_at"] is not None
