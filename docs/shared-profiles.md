@@ -55,6 +55,22 @@ Without `--yes` the command only describes what it would do. With it, the model 
 
 `mneme profile show` prints the actual paths. The registered launcher uses the absolute Python interpreter in your installation. If you move the installation, rerun `mneme profile connect <client>` from the new installation; it updates its own entry for the same profile and keeps the entry's writer label and client settings.
 
+## Import ChatGPT and Claude.ai history
+
+Request a data export from ChatGPT (Settings → Data controls → Export data) or Claude.ai (Settings → Privacy → Export data), then point the importer at the zip, the unpacked folder or its `conversations.json`:
+
+```sh
+mneme profile import ~/Downloads/chatgpt-export.zip            # dry run: counts only, writes nothing
+mneme profile import ~/Downloads/chatgpt-export.zip --apply
+mneme profile import ~/Downloads/claude-export.zip --apply --since 2025-01-01
+```
+
+Each user and assistant message becomes one capture through the same path as a connected client's `capture`: owned by the profile owner, `source_type` `chat`, dated with `mentioned_at` from the message's timestamp, your words at the user trust tier and the assistant's replies at the lower assistant tier. Each conversation is its own session (`chatgpt-export:<id>` or `claude-ai-export:<id>`), and every memory records `conversation_id`, `conversation_title`, `import_source` and `import_message_id` in its metadata. Text is redacted like the automatic turn hooks before it is stored.
+
+Only the conversation you see is imported: for ChatGPT the branch ending at `current_node`, so edited prompts and regenerated replies you moved away from are left out; for Claude.ai the branch ending at the current leaf when the export carries message parents. System, tool and hidden messages, code-interpreter calls, reasoning and thinking blocks, and empty messages are skipped. Attachments and images are never imported (the report counts them). Conversations are imported oldest first, so a later statement supersedes an earlier one.
+
+Re-running the import adds nothing: messages whose `import_message_id` is already stored are skipped, and a message you have since forgotten stays forgotten. Assistant replies count against the self-generation budget like any other assistant capture, so a large export can report some as `not_stored`; run the import again later to add the deferred ones.
+
 ## Backups
 
 `mneme profile backup` copies the whole memory store into `<profile>.data/backups/<UTC time>/` while clients keep running: every SQLite file through SQLite's online backup, plus runtime state and stored payloads, with a `manifest.json` of SHA-256 hashes. The folder is readable only by you. `--to DIR` writes elsewhere. `mneme profile doctor` reports the newest backup and suggests one when it is older than seven days.
