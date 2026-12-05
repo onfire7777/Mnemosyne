@@ -25,6 +25,11 @@ import pytest
 from .corroborated_erasure_verifier import CorroboratedErasureVerifier
 
 
+def _fresh_verifier() -> CorroboratedErasureVerifier:
+    tmp = tempfile.mkdtemp(prefix="corro-erasure-test-")
+    return CorroboratedErasureVerifier(store=os.path.join(tmp, "store.json"), object_store=os.path.join(tmp, "objstore"))
+
+
 @pytest.fixture(scope="module")
 def verifier() -> CorroboratedErasureVerifier:
     """One hermetic verifier (fresh store + object store) shared across cases.
@@ -32,10 +37,7 @@ def verifier() -> CorroboratedErasureVerifier:
     Each case seeds its own disjoint subject/predicate, so module scope is safe
     and keeps the (relatively expensive) subprocess count down.
     """
-    tmp = tempfile.mkdtemp(prefix="corro-erasure-test-")
-    store = os.path.join(tmp, "store.json")
-    objstore = os.path.join(tmp, "objstore")
-    return CorroboratedErasureVerifier(store=store, object_store=objstore)
+    return _fresh_verifier()
 
 
 def test_a_corroborated_projection_is_retained_with_trimmed_provenance(verifier):
@@ -79,10 +81,14 @@ def test_d_legal_erasure_is_corroboration_blind_and_shreds(verifier):
     assert result.passed, result.observed
 
 
-def test_full_audit_report_is_emitted_and_self_consistent(verifier):
+def test_full_audit_report_is_emitted_and_self_consistent():
     """The whole audit runs, emits a machine-readable report, and every
-    corroborated-erasure invariant is enforced."""
-    report = verifier.run().to_dict()
+    corroborated-erasure invariant is enforced.
+
+    On its own store, as run_audit runs it: in the cases' shared store their sources are already
+    erased, a replayed capture stays erased, and an assertion never cites erased evidence.
+    """
+    report = _fresh_verifier().run().to_dict()
     summary = report["summary"]
     assert summary["total"] == 4, report
     assert summary["errors"] == 0, report
