@@ -105,7 +105,8 @@ class OperatingPolicy:
     learning_exploration_floor: float = 0.02
     # Opt-in: randomly withhold lower-ranked hits to gather item-level controls.
     learning_withhold_enabled: bool = False
-    # Opt-in until the owner signs off: a short "yes, go with that" stores the adopted assistant proposal.
+    # Opt-in: a short "yes, go with that" stores the adopted assistant proposal. Off by default because the
+    # "yes" is host-reported observe_turn text: no signed owner identity proves the human, not an agent, said it.
     learning_ratified_proposals: bool = False
     learning_resolution_window_minutes: int = 180
     learning_probation_outcomes: dict[str, int] = field(default_factory=lambda: {"schema": 5, "standalone": 12})

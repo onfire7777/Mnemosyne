@@ -2403,6 +2403,7 @@ class AutoMemorySession:
         from mnemosyne.models import Evidence, strip_nul, utc_now
         from mnemosyne.privacy import detect_pii_tags
         from mnemosyne.evidence_redaction import redact_secrets
+        from mnemosyne.security import turn_trust_tier
 
         user_text = strip_nul(redact_secrets(user_text)[0])
         assistant_text = strip_nul(redact_secrets(assistant_text)[0])
@@ -2484,7 +2485,7 @@ class AutoMemorySession:
             document_segment_id=assistant_segment,
             content=assistant_text,
             sensitivity=3 if detect_pii_tags(assistant_text) else 0,
-            trust_tier=4,
+            trust_tier=turn_trust_tier("assistant"),
             metadata={"reality_class": "self_generated"},
             branch=self.branch,
             cid=cid_asst,

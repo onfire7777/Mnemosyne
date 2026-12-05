@@ -3878,6 +3878,16 @@ def cmd_residue_cleanup(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def cmd_assistant_retier(args: argparse.Namespace) -> None:
+    from mnemosyne.trust_retier import assistant_retier
+
+    report = assistant_retier(load_engine(args), args.tenant, branch=str(args.branch),
+                              apply=bool(args.apply), actor=str(args.actor))
+    emit(report)
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
 def _privacy_backfill_scan(
     engine: MemoryEngine,
     *,
@@ -22167,6 +22177,16 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
         "--skip-compaction", action="store_true",
         help="With --apply, skip the SQLite FTS rebuild, VACUUM and WAL truncate (free pages stay reported)")
     residue_cleanup.set_defaults(func=cmd_residue_cleanup)
+
+    assistant_retier = sub.add_parser(
+        "assistant-retier",
+        help="Count assistant turns older versions stored at another trust tier; --apply re-tiers them, audited",
+    )
+    assistant_retier.add_argument("--tenant", required=True)
+    assistant_retier.add_argument("--branch", default="main")
+    assistant_retier.add_argument("--actor", default="operator")
+    assistant_retier.add_argument("--apply", action="store_true", help="Change the store (default: count only)")
+    assistant_retier.set_defaults(func=cmd_assistant_retier)
 
     privacy_ops_check = sub.add_parser("privacy-ops-check")
     privacy_ops_check.add_argument("--bundle", help="Path to production privacy/KMS/residency evidence bundle")

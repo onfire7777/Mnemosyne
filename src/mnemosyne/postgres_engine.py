@@ -91,6 +91,8 @@ from mnemosyne._engine_custody import (
     observation_lost_custody,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
+    retier_audit_diff,
+    validate_retier,
     resolve_knowledge_page_lookup,
     retract_observation_for_custody,
     trim_metadata_source_cids as _shared_trim_metadata_source_cids,
@@ -5227,6 +5229,47 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     trust_tier=row["trust_tier"],
                     capability_tags=list(row["capability_tags"] or []),
                 )
+        from mnemosyne.mental_model_sources import purge_source_snapshot_caches
+        self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
+        return True
+
+    def retier_evidence_trust(
+        self,
+        tenant_id: str,
+        cid: str,
+        trust_tier: int,
+        branch: str = "main",
+        *,
+        expected_trust_tier: int,
+        actor: str,
+        source: str,
+        reason: str,
+    ) -> bool:
+        """Move one live row from ``expected_trust_tier`` to ``trust_tier``, audited; False if it moved meanwhile."""
+        target = validate_retier(trust_tier, expected_trust_tier)
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self.connect() as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                self._acquire_tenant_source_write_lock(cur, db_tenant_id)
+                cur.execute(
+                    """
+                    UPDATE evidence SET trust_tier = %s
+                    WHERE tenant_id = %s AND branch = %s AND cid = %s AND erased = false
+                      AND retired_at IS NULL AND trust_tier = %s
+                    RETURNING capability_tags
+                    """,
+                    (target, db_tenant_id, branch, _cid_to_bytes(cid), int(expected_trust_tier)),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return False
+                self._scrub_automatic_knowledge(cur, db_tenant_id, branch, {cid})
+                self._audit(cur, db_tenant_id, actor, "retier_evidence_trust", cid,
+                            retier_audit_diff(branch, expected_trust_tier, target, reason),
+                            source=source, trust_tier=target,
+                            capability_tags=list(row["capability_tags"] or []))
+        self._passage_bm25_index = None
         from mnemosyne.mental_model_sources import purge_source_snapshot_caches
         self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
         return True
