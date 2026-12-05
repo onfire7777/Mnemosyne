@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import re
+from itertools import count
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne.access_policy import evidence_expiry_deadline, merge_access_policies
@@ -493,6 +494,28 @@ def restated_segment_id(engine, evidence, branch: str = "main") -> str | None:
             break
         segment = f"{base}:{uuid5(NAMESPACE_URL, json.dumps(replaced))}"
     return segment
+
+
+def fresh_segment_after_erasure(engine, evidence, branch: str = "main") -> str:
+    """Segment for a user's fresh statement of words they erased: the first whose cid no tombstone holds.
+
+    The erased cid stays a tombstone. Deterministic, so the same statement captured again dedups onto
+    its row; erasing that row too moves the next statement one segment on.
+    """
+    from mnemosyne.experience.receipts import digest
+
+    base = evidence.document_segment_id or "capture:" + digest(
+        [evidence.tenant_id, evidence.user_id, evidence.source_type])
+    for generation in count(1):
+        segment = f"{base}:restated-after-erasure:{generation}"
+        cid = evidence_cid(
+            evidence.content, tenant_id=evidence.tenant_id, user_id=evidence.user_id,
+            source_type=evidence.source_type, content_pointer=evidence.content_pointer,
+            modality=evidence.modality, sensitivity=int(evidence.sensitivity), document_segment_id=segment,
+        )
+        if not engine.evidence_is_erased(evidence.tenant_id, cid, branch):
+            return segment
+    raise AssertionError("unreachable")
 
 
 _DURABLE_PREDICATES = frozenset({

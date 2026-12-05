@@ -431,7 +431,7 @@ class CanaryOverlayMixin:
     # ------------------------------------------------------------------ merge and discard
 
     def _merge_overlay(self, frm: str, into: str, tenant_id: str | None) -> Any:
-        from mnemosyne.engine import MergeReport, _merge_relation_overlap_component, new_id
+        from mnemosyne.engine import MergeReport, _merge_relation_overlap_component, new_id, strip_erased_relation_sources
 
         overlay = self._overlays[frm]
         tenant = overlay.tenant_id
@@ -551,6 +551,10 @@ class CanaryOverlayMixin:
             added_rel_keys: list[str] = []
 
             def replay_relation(rel: Any) -> None:
+                if erased := self._erased_on(rel.tenant_id, into, rel.source_evidence_cids):
+                    rel = copy.deepcopy(rel)
+                    if strip_erased_relation_sources(rel, erased):
+                        return  # every source it cites is erased on ``into``: nothing of it lands
                 peers = [
                     item
                     for item in relations.peers(rel.tenant_id, into, rel.source, rel.predicate, rel.target).values()

@@ -407,9 +407,15 @@ def normalize_observation_arg(
     return tenant_id, obs, branch
 
 
+def observation_cited_cids(obs: Observation) -> list[str]:
+    return list(dict.fromkeys([*obs.source_evidence_cids, *(q.cid for q in obs.proof_quotes)]))
+
+
 def prepare_observation_for_upsert(
-    obs: Observation, get_evidence: Callable[[str], Any]
+    obs: Observation, get_evidence: Callable[[str], Any], erased: Iterable[str] = ()
 ) -> Observation:
+    # ``erased``: cited cids tombstoned on the target branch. A stale copy citing one lands as forget's blank.
+    erase_observation_for_sources(obs, set(erased))
     verify_observation_proof_quotes(obs, get_evidence)
     ev_rows = [get_evidence(cid) for cid in obs.source_evidence_cids]
     obs.independent_source_count = compute_independent_source_count(
@@ -455,7 +461,7 @@ def erase_observation_for_sources(obs: Observation, affected_cids: set[str]) -> 
     One lost source is total custody loss (``observation_lost_custody``), and
     synthesized content and verbatim proof quotes cannot be split by source.
     """
-    cited = {*obs.source_evidence_cids, *(q.cid for q in obs.proof_quotes)}
+    cited = set(observation_cited_cids(obs))
     if not cited & affected_cids:
         return False
     obs.status = "retracted"

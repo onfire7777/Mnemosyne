@@ -1749,6 +1749,7 @@ def cmd_capture(args: argparse.Namespace) -> None:
             mirror_turn=getattr(args, "mirror_turn", False),
             session_identity=getattr(args, "session_identity", None),
             mentioned_at=getattr(args, "mentioned_at", None),
+            fresh_user_statement=getattr(args, "fresh_user_statement", False),
         )
     )
 
@@ -21596,6 +21597,9 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     capture.add_argument("--metadata", help="JSON object stored as the evidence metadata")
     capture.add_argument("--mirror-turn", action="store_true", default=False, help="Mirror captured turn to working memory")
     capture.add_argument("--mentioned-at", help="ISO 8601 time with offset when backfilled content was originally said")
+    capture.add_argument("--fresh-user-statement", action="store_true", default=False,
+                         help="The user is saying this now: words they erased before get a new memory instead of "
+                              "being blocked as a replay (actor user, trust tier 0 or 1, no --mentioned-at)")
     capture.set_defaults(func=cmd_capture)
 
     def add_working_scope(command: argparse.ArgumentParser) -> None:

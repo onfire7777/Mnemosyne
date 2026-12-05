@@ -10,7 +10,7 @@ import secrets
 import threading
 import weakref
 from collections import OrderedDict, defaultdict
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from functools import lru_cache
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import fields as dataclass_fields
@@ -85,6 +85,8 @@ from mnemosyne.mental_model_storage import (
     json_copy as copy_model_json,
     model_key,
     prepare_save as prepare_model_save,
+    cited_cids as cited_model_cids,
+    scrub_erased as scrub_erased_model,
     validate_record as validate_model_record,
 )
 from mnemosyne.models import (
@@ -202,6 +204,7 @@ from mnemosyne._engine_custody import (
     normalize_knowledge_page_arg,
     normalize_observation_arg,
     observation_lost_custody,
+    observation_cited_cids,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
     retier_audit_diff,
@@ -953,6 +956,34 @@ def strip_erased_citations(incoming: Assertion, erased: Collection[str], live: M
     incoming.calibration = {"dependency_erased": True}
 
 
+def relation_is_erased(relation: Relation) -> bool:
+    """Whether ``relation`` is the tombstone forget leaves of an edge with no live source."""
+    return (relation.predicate == "erased" and relation.source == relation.target == "[erased]"
+            and not relation.source_evidence_cids)
+
+
+def strip_erased_relation_sources(incoming: Relation, erased: Collection[str], stored: Relation | None = None) -> bool:
+    """Drop the cids ``incoming`` cites from evidence tombstoned on the target branch, as forget would have.
+
+    Every relation write (``stored``: the row it replaces) and every merge (no ``stored``) calls this on all
+    three engines. With no live source left, or when ``stored`` is already forget's tombstone (an erasure is
+    final), ``incoming`` becomes that tombstone; returns whether it did.
+    """
+    final = stored is not None and relation_is_erased(stored)
+    if not final:
+        if not set(erased).intersection(incoming.source_evidence_cids):
+            return False
+        surviving = [cid for cid in incoming.source_evidence_cids if cid not in erased]
+        if surviving:
+            incoming.source_evidence_cids = surviving
+            return False
+    incoming.valid_to = stored.valid_to if final and stored is not None else utc_now()
+    incoming.source_evidence_cids = []
+    incoming.source = incoming.target = "[erased]"
+    incoming.predicate = "erased"
+    return True
+
+
 def _share_sources(item: Any) -> Any:
     """Give a row about to be stored the shared read-only form of its source list.
 
@@ -1004,7 +1035,12 @@ class MemoryEngine(Protocol):
     class is a structural contract, never instantiated directly.
     """
 
-    def append_evidence(self, ev: Evidence, branch: str = "main") -> str:
+    def append_evidence(self, ev: Evidence, branch: str = "main", *, fresh_capture: bool = False) -> str:
+        """Store ``ev``; a replay of erased words returns the tombstone's cid and stores nothing.
+
+        ``fresh_capture`` (only the capture tool and CLI set it, for a user's own new statement) skips the
+        fence a tombstone puts on other cids of the same words; a tombstone at ``ev``'s own cid still blocks it.
+        """
         raise NotImplementedError
 
     def backfill_evidence_privacy(
@@ -3864,6 +3900,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             saved = prepare_model_save(
                 tenant_id, model_id, record, branch, current, expected_version
             )
+            saved = scrub_erased_model(saved, self._erased_on(tenant_id, branch, cited_model_cids(saved)))
             before_version = self._store_version
             self.mental_models[key] = saved
             try:
@@ -3923,7 +3960,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 raise PermissionError("observation storage is read-only")
             self._require_branch(branch)
             prepare_observation_for_upsert(
-                obs, lambda cid: self.get_evidence(tenant_id, cid, branch=branch)
+                obs, lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
+                self._erased_on(tenant_id, branch, observation_cited_cids(obs)),
             )
             key = (tenant_id, obs.observation_id, branch)
             previous = self.observations.get(key)
@@ -4477,11 +4515,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._store_version = store_version
             raise
 
-    def append_evidence(self, ev: Evidence, branch: str = "main") -> str:
+    def append_evidence(self, ev: Evidence, branch: str = "main", *, fresh_capture: bool = False) -> str:
         with self._source_operation(ev.tenant_id, branch):
-            return self._append_source_evidence(ev, branch)
+            return self._append_source_evidence(ev, branch, fresh_capture)
 
-    def _append_source_evidence(self, ev: Evidence, branch: str = "main") -> str:
+    def _append_source_evidence(self, ev: Evidence, branch: str = "main", fresh_capture: bool = False) -> str:
         if ev.retired_at is not None:
             raise ValueError("append_evidence cannot set retired_at")
         access_policy = validate_access_policy(ev.access_policy, tenant_id=ev.tenant_id, location="evidence.access_policy")
@@ -4520,7 +4558,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
                 for content in replay_contents
             }
-            for existing in self.evidence.in_branch(ev.tenant_id, branch).values():
+            # A fresh user statement (see MemoryEngine.append_evidence) is fenced only by a tombstone at its own cid.
+            for existing in () if fresh_capture else self.evidence.in_branch(ev.tenant_id, branch).values():
                 if (
                     existing.tenant_id == ev.tenant_id
                     and existing.branch == branch
@@ -5920,6 +5959,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 return self._add_relation_core(relation, branch)
         return self._add_relation_core(relation, branch)
 
+    def _erased_on(self, tenant_id: str, branch: str, cids: Iterable[str]) -> set[str]:
+        """The cids in ``cids`` whose evidence on ``branch`` is a tombstone."""
+        return {cid for cid in cids if (ev := self._evidence_row(tenant_id, branch, cid)) is not None and ev.erased}
+
     def _add_relation_core(self, relation: Relation, branch: str = "main") -> str:
         access_policy = validate_access_policy(
             relation.access_policy,
@@ -5933,6 +5976,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             item.branch = branch
             key = self._branch_key(item.tenant_id, branch, item.id)
             existing = self.relations.get(key)
+            strip_erased_relation_sources(item, self._erased_on(item.tenant_id, branch, item.source_evidence_cids),
+                                          existing)
+            _share_sources(item)
             if (
                 existing is not None
                 and existing.tenant_id == item.tenant_id
@@ -8539,6 +8585,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 if item.branch == frm
                 and (tenant_id is None or item.tenant_id == tenant_id)
             ]:
+                if erased := self._erased_on(rel.tenant_id, into, rel.source_evidence_cids):
+                    rel = copy.deepcopy(rel)
+                    if strip_erased_relation_sources(rel, erased):
+                        continue  # every source it cites is erased on ``into``: nothing of it lands
                 peers = [
                     item
                     for item in self.relations.peers(
