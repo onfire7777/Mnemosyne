@@ -555,3 +555,32 @@ def test_hierarchical_page_layer_asks_the_engine_for_the_callers_pages_only() ->
     resolve_hierarchical_evidence(engine, "deploy window", tenant_id="t", user_id="alice")
     # The owner filter runs in the engine before its limit, not after it.
     assert seen == ["alice"]
+
+
+def test_search_page_hits_are_owner_scoped(engine_tenant: tuple[Any, str]) -> None:
+    from mnemosyne.knowledge_pages import KnowledgePage
+
+    engine, tenant = engine_tenant
+    if hasattr(engine, "ensure_tenant_and_branch"):
+        engine.ensure_tenant_and_branch(tenant)
+
+    def page(user: str, path: str, text: str) -> str:
+        return engine.knowledge_page_create(
+            KnowledgePage(tenant_id=tenant, user_id=user, path=path, title="Saffron risotto", content_markdown=text)
+        )
+
+    # Source-free pages: no evidence ACL stands between another owner and the text.
+    alice = page("alice", "notes/a", "Saffron risotto needs arborio rice.")
+    bob = page("bob", "notes/b", "Saffron risotto: Bob's bank PIN hint is the old street name.")
+    shared = page("", "notes/shared", "Saffron risotto serves four.")
+
+    def pages(user: str | None) -> set[str]:
+        filt = {"tenant_id": tenant, "role": "reader", "include_synthesized": True,
+                **({"user_id": user} if user else {})}
+        hits = engine.retrieve(query="saffron risotto", tenant_id=tenant, branch="main", filt=filt).hits
+        return {hit.id for hit in hits if hit.kind == "knowledge_page"}
+
+    assert pages("alice") == {alice, shared}
+    assert pages("bob") == {bob, shared}
+    assert pages("carol") == {shared}
+    assert bob in pages(None)  # no owner: the unscoped operator read, as knowledge_page_list reads it

@@ -1,10 +1,11 @@
 """Consistent backups of a Local or SQLite memory store, and restores that keep later erasures.
 
 A backup copies every file the store's memory lives in: the store itself (a JSON file, or a
-directory of per-tenant SQLite files with its skill library), its runtime state and its object
-store. Restore re-applies, from the current store, every erasure made after the backup; and
-forgetting memory scrubs every backup of the store, so neither a copy nor a restore brings
-back what the owner asked to forget.
+directory of per-tenant SQLite files with its skill library), its runtime state and the object
+payloads (with their keys) that the copied store's live rows point at. Restore re-applies, from
+the current store, every erasure made after the backup; and forgetting memory scrubs every
+backup of the store, erased payloads included, so neither a copy nor a restore brings back what
+the owner asked to forget.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import json
 import os
 import shutil
 import sqlite3
+from collections.abc import Iterable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +28,8 @@ SCHEMA = "mnemosyne.backup.v1"
 MANIFEST = "manifest.json"
 _SCRUB_LOCK = "scrub.lock"
 _SQLITE_MAGIC = b"SQLite format 3\x00"
+_OBJECT_PREFIXES = ("local-object://sha256/", "local-object+aesgcm://sha256/")
+_OBJECT_KEYS = ".keys.json"  # JsonKeyManager's default file inside the object store
 # Per-process side files: SQLite rebuilds its journals from a consistent snapshot.
 _TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp")
 
@@ -44,7 +48,7 @@ def data_paths(backend: str, store: Path) -> list[Path]:
     names = [store.name, store.name + ".runtime.json"]
     if backend == "local":  # a SQLite store keeps its skill library inside its own directory
         names += ["skills.sqlite", "frameworks.sqlite", "skill-sources", "framework-cache"]
-    # Objects last: one written after the store snapshot is unreferenced, never missing.
+    # Objects last, filtered by the store copy: one written after the snapshot is left out, never missing.
     return [store.parent / name for name in [*names, "objects"]]
 
 
@@ -62,6 +66,95 @@ def _is_sqlite(path: Path) -> bool:
 def _sha256(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _object_cid(pointer: Any) -> str | None:
+    """The payload cid of a local object-store pointer (plain or encrypted), else None."""
+    if not isinstance(pointer, str):
+        return None
+    for prefix in _OBJECT_PREFIXES:
+        cid = pointer.removeprefix(prefix)
+        if cid != pointer and _is_cid(cid):
+            return cid
+    return None
+
+
+def _is_cid(name: str) -> bool:
+    return len(name) == 64 and all(ch in "0123456789abcdef" for ch in name)
+
+
+def _live_object_cids(backend: str, store_copy: Path) -> set[str] | None:
+    """Payload cids the copied store's non-erased evidence points at; None when it cannot be read."""
+    pointers: set[str] = set()
+    try:
+        if backend == "sqlite":
+            for db in sorted(store_copy.glob("*.db")):
+                conn = sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)
+                try:
+                    pointers.update(row[0] for row in conn.execute(
+                        "SELECT DISTINCT content_pointer FROM evidence WHERE erased = 0 "
+                        "AND COALESCE(content_pointer, '') != ''"))
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc):
+                        raise
+                finally:
+                    conn.close()
+        elif store_copy.is_file():
+            data = json.loads(store_copy.read_text(encoding="utf-8"))
+            pointers.update(row.get("content_pointer") for row in data.get("evidence", [])
+                            if isinstance(row, dict) and not row.get("erased"))
+    except (OSError, ValueError, AttributeError, sqlite3.Error):
+        return None
+    return {cid for pointer in pointers if (cid := _object_cid(pointer))}
+
+
+def _copy_objects(source: Path, target: Path, keep: set[str] | None) -> list[Path]:
+    """Copy the object store; with ``keep``, only those payloads and their keys. Returns the copies."""
+    copies = []
+    for item in _files(source):
+        relative = item.relative_to(source)
+        copy = target / relative
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if keep is not None and relative.parts == (_OBJECT_KEYS,):
+                data = json.loads(item.read_text(encoding="utf-8"))
+                data["keys"] = {key_id: record for key_id, record in data["keys"].items()
+                                if isinstance(record, dict) and record.get("cid") in keep}
+                _atomic_write_bytes(copy, json.dumps(data, sort_keys=True, indent=2).encode("utf-8"))
+            elif keep is not None and len(relative.parts) == 2 and _is_cid(item.name) and item.name not in keep:
+                continue  # unreferenced: erased, tombstoned, or written after the store snapshot
+            else:
+                shutil.copyfile(item, copy)
+        except FileNotFoundError:  # shredded while the backup ran
+            copy.unlink(missing_ok=True)
+            continue
+        except (ValueError, KeyError, AttributeError, TypeError):  # an unreadable key file is copied as it is
+            shutil.copyfile(item, copy)
+        copies.append(copy)
+    return copies
+
+
+def _drop_objects(backup: Path, cids: set[str]) -> bool:
+    """Remove these payloads and their keys from a backup's object store; whether anything changed."""
+    changed = False
+    objects = backup / "objects"
+    for cid in sorted(cids):
+        path = objects / cid[:2] / cid
+        if path.is_file():
+            path.unlink()
+            changed = True
+    keys = objects / _OBJECT_KEYS
+    if cids and keys.is_file():
+        try:
+            data = json.loads(keys.read_text(encoding="utf-8"))
+            kept = {key_id: record for key_id, record in data["keys"].items()
+                    if not (isinstance(record, dict) and record.get("cid") in cids)}
+        except (ValueError, KeyError, AttributeError, TypeError):
+            return changed  # not a key file this module wrote; the payload is gone either way
+        if len(kept) != len(data["keys"]):
+            _atomic_write_bytes(keys, json.dumps({**data, "keys": kept}, sort_keys=True, indent=2).encode("utf-8"))
+            changed = True
+    return changed
 
 
 def _check_integrity(conn: sqlite3.Connection, path: Path) -> None:
@@ -127,6 +220,13 @@ def backup_store(backend: str, store: Path, destination: Path | None = None, *,
             _write_manifest(target, {"schema": SCHEMA, "backend": backend, "store": str(store),
                                      "created_at": created_at.isoformat(), "files": {}})
             for path in paths:
+                if path.name == "objects":
+                    # Only what the store copy's live rows point at: a payload written after the store
+                    # snapshot, or one an erasure left behind, would be a copy no forget can find.
+                    keep = _live_object_cids(backend, target / store.name)
+                    for copy in _copy_objects(path, target / "objects", keep):
+                        files[copy.relative_to(target).as_posix()] = _sha256(copy)
+                    continue
                 for source in _files(path):
                     relative = source.relative_to(store.parent)
                     copy = target / relative
@@ -414,29 +514,53 @@ def _holds(backend: str, backup: Path, store_name: str, tenant_id: str, cid: str
         return True
 
 
-def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], erasure_mode: str,
-                  requested_by: str) -> dict[str, int] | None:
-    """Apply one erasure to every backup of the engine's store; None when it has none.
-
-    Only backups that may hold the cid open an engine and are resealed (see ``_holds``); the others
-    already lack it and count as scrubbed, so a forget costs a cheap check per backup, not a scrub.
-    shortcut: a Local backup's check still reads its JSON files; keep a cid index in the manifest
-    if Local backups grow large.
-    """
+def _engine_backups(engine: Any) -> tuple[str, Path, list[Path]] | None:
+    """The engine's backend, store and backups beside it; None for a store that has none."""
     root = getattr(engine, "root_dir", None)
     backend, store = ("sqlite", root) if root is not None else ("local", getattr(engine, "store_path", None))
     if store is None:
         return None
     store = Path(store).expanduser().resolve()
     backups = list_backups(backend, store)
-    if not backups:
+    return (backend, store, backups) if backups else None
+
+
+def _reseal(backup: Path, manifest: dict[str, Any]) -> None:
+    files = {relative: _sha256(backup / relative)
+             for relative in manifest["files"] if (backup / relative).is_file()}
+    # Side files the scrub's engine opened (journals, a queue) are not part of the backup.
+    for path in backup.rglob("*"):
+        relative = path.relative_to(backup).as_posix()
+        if path.is_file() and relative not in files and relative not in (MANIFEST, _SCRUB_LOCK):
+            path.unlink()
+    _write_manifest(backup, {**manifest, "files": files, "scrubbed_at": datetime.now(UTC).isoformat()})
+
+
+def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], erasure_mode: str,
+                  requested_by: str, pointers: Iterable[str] = ()) -> dict[str, int] | None:
+    """Apply one erasure to every backup of the engine's store; None when it has none.
+
+    Only backups that may hold the cid open an engine and are resealed (see ``_holds``); the others
+    already lack it and count as scrubbed, so a forget costs a cheap check per backup, not a scrub.
+    ``pointers`` are the erased payloads no live row still needs: they leave every backup's object
+    store whether or not its store copy holds the cid (a payload can outlive its row there).
+    shortcut: a Local backup's check still reads its JSON files; keep a cid index in the manifest
+    if Local backups grow large.
+    """
+    found = _engine_backups(engine)
+    if found is None:
         return None
+    backend, store, backups = found
+    cids = {object_cid for pointer in pointers if (object_cid := _object_cid(pointer))}
     report = {"scrubbed": 0, "failed": 0}
     for backup in backups:
         try:
             with exclusive_file_lock(backup / _SCRUB_LOCK):
                 manifest = json.loads((backup / MANIFEST).read_text(encoding="utf-8"))
+                dropped = _drop_objects(backup, cids)
                 if not _holds(backend, backup, store.name, tenant_id, cid, branches):
+                    if dropped:
+                        _reseal(backup, manifest)
                     report["scrubbed"] += 1
                     continue
                 try:
@@ -459,17 +583,32 @@ def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], er
                 finally:
                     # Reseal even after a failed scrub: opening the engine may have rewritten files, and an
                     # unsealed backup would no longer verify or restore.
-                    files = {relative: _sha256(backup / relative)
-                             for relative in manifest["files"] if (backup / relative).is_file()}
-                    # Side files the scrub's engine opened (journals, a queue) are not part of the backup.
-                    for path in backup.rglob("*"):
-                        relative = path.relative_to(backup).as_posix()
-                        if path.is_file() and relative not in files and relative not in (MANIFEST, _SCRUB_LOCK):
-                            path.unlink()
-                    _write_manifest(backup, {**manifest, "files": files,
-                                             "scrubbed_at": datetime.now(UTC).isoformat()})
+                    _reseal(backup, manifest)
             report["scrubbed"] += 1
         except Exception:  # noqa: BLE001 - one damaged backup must not hide the others' state
             if backup.exists():  # a backup whose copy failed and was removed holds nothing
                 report["failed"] += 1
     return report
+
+
+def scrub_backup_objects(engine: Any, pointers: Iterable[str], *, apply: bool = True) -> int:
+    """Erased payloads (``pointers`` no live row needs) still in the engine's backups; removed with ``apply``.
+
+    The residue path for payloads an erasure shredded without reaching the backups (older forgets, or
+    a tombstone written outside the forget facade). Returns how many payload copies were found.
+    """
+    found = _engine_backups(engine)
+    cids = {object_cid for pointer in pointers if (object_cid := _object_cid(pointer))}
+    if found is None or not cids:
+        return 0
+    count = 0
+    for backup in found[2]:
+        try:
+            with exclusive_file_lock(backup / _SCRUB_LOCK):
+                held = {cid for cid in cids if (backup / "objects" / cid[:2] / cid).is_file()}
+                count += len(held)
+                if apply and _drop_objects(backup, cids):
+                    _reseal(backup, json.loads((backup / MANIFEST).read_text(encoding="utf-8")))
+        except (OSError, ValueError):  # a backup removed or damaged meanwhile: its copies are not counted
+            continue
+    return count

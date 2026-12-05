@@ -3647,6 +3647,7 @@ class MemoryTools:
             per_branch[erased_branches[0]]["passage_index_purge"] = passage_graph.purge(tenant_id, [cid])
         # Every erasure mode shreds: a tombstone blanks the inline text, so leaving
         # an externalized payload readable would make forgetting depend on size.
+        unneeded_pointers: list[str] = []  # shredded here, so removed from every backup too
         if live_pointers and all(per_branch[name].get("erased") for name in live_pointers):
             shred_reports: dict[str, Any] = {}
             for name, pointer in live_pointers.items():
@@ -3659,6 +3660,7 @@ class MemoryTools:
                     if self.engine.has_live_pointer_reference(pointer):
                         report = {"shredded": False, "reason": "shared_live_reference"}
                     else:
+                        unneeded_pointers.append(pointer)
                         try:
                             report = self.ingestion.object_store.shred(pointer, tenant_id=tenant_id)
                         except ValueError:  # a caller-supplied pointer this store does not own
@@ -3708,7 +3710,8 @@ class MemoryTools:
             from mnemosyne.backup import scrub_backups
 
             # A local backup is a copy too: the erasure reaches it, or the report says it did not.
-            backups = scrub_backups(self.engine, tenant_id, cid, erased_branches, mode.value, requested_by)
+            backups = scrub_backups(self.engine, tenant_id, cid, erased_branches, mode.value, requested_by,
+                                    pointers=unneeded_pointers)
             if backups is not None:
                 result["backups"] = backups
         result["security"] = decision

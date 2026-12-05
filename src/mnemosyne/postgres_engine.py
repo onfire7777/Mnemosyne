@@ -176,6 +176,7 @@ from mnemosyne.knowledge_pages import (
     CustodyNotFoundError,
     KnowledgePage,
     KnowledgePageConflict,
+    page_visible_to,
     validate_knowledge_page_path,
     verify_knowledge_page_acyclic_custody,
 )
@@ -7563,7 +7564,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 """
                 SELECT page_id, branch, path, title, content_markdown,
                        source_evidence_cids, tags, version, status,
-                       trust_tier, sensitivity, access_policy, created_at, updated_at
+                       trust_tier, sensitivity, access_policy, created_at, updated_at, user_id
                 FROM knowledge_pages
                 WHERE tenant_id = %s AND branch = %s AND status = 'active'
                   AND trust_tier <= %s AND sensitivity <= %s
@@ -7571,6 +7572,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 (db_tenant_id, branch, max_trust, max_sensitivity),
             )
             for row in cur.fetchall():
+                if not page_visible_to(row.get("user_id"), filt.get("user_id")):
+                    continue  # another owner's page, as knowledge_page_get reads it
                 status = str(row.get("status") or "active")
                 kp_trust = int(row.get("trust_tier") or 0)
                 kp_sens = int(row.get("sensitivity") or 0)
@@ -7794,7 +7797,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 SELECT page_id, branch, path, title, content_markdown,
                        source_evidence_cids, tags, version, status,
                        trust_tier, sensitivity, access_policy, maintenance,
-                       created_at, updated_at, {emb_expr}
+                       created_at, updated_at, user_id, {emb_expr}
                 FROM knowledge_pages
                 WHERE tenant_id = %s AND branch = %s AND status = 'active'
                   AND trust_tier <= %s AND sensitivity <= %s
@@ -7802,6 +7805,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 (db_tenant_id, branch, max_trust, max_sensitivity),
             )
             for row in cur.fetchall():
+                if not page_visible_to(row.get("user_id"), filt.get("user_id")):
+                    continue  # another owner's page, as knowledge_page_get reads it
                 status = str(row.get("status") or "active")
                 kp_trust = int(row.get("trust_tier") or 0)
                 kp_sens = int(row.get("sensitivity") or 0)

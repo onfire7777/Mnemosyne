@@ -57,6 +57,7 @@ CATEGORIES = (
     "stale_temp_files",  # runtime-state / passage-index copies a killed save left; forget never reaches them
     "unnamed_prose_claims",  # tool-prose "facts" whose subject is no name ("if the cache", "Do not"): superseded
     "erased_objects",  # externalized payloads only tombstones reference (older forgets kept them): shredded
+    "backup_erased_objects",  # copies of such payloads in the store's backups (older forgets left them): removed
     # Still written, as a cache: an older forget left erased text in it. Deleted; rebuilt on the next query.
     "passage_sidecars",
     # configuration.* claims the structural leaf rule no longer tracks (list items, deep or wide-table leaves)
@@ -459,16 +460,24 @@ def _erased_pointers(engine: Any) -> set[str]:
 
 
 def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool) -> None:
+    from mnemosyne.backup import _engine_backups, scrub_backup_objects
+
+    backed_up = _engine_backups(engine) is not None
+    unneeded: list[str] = []
     for pointer in sorted(_erased_pointers(engine)):
         try:
             present = object_store.exists(pointer)
         except ValueError:
             continue  # not this store's object
-        if not present or engine.has_live_pointer_reference(pointer):
+        # Gone here, a payload may still sit in a backup; the reference scan runs only when it can matter.
+        if not (present or backed_up) or engine.has_live_pointer_reference(pointer):
             continue
-        counts["erased_objects"] += 1
-        if apply:
-            object_store.shred(pointer)
+        unneeded.append(pointer)
+        if present:
+            counts["erased_objects"] += 1
+            if apply:
+                object_store.shred(pointer)
+    counts["backup_erased_objects"] += scrub_backup_objects(engine, unneeded, apply=apply)
 
 
 def _stale_temp_files(engine: Any, runtime_state: Any, counts: dict[str, int], files: dict, apply: bool) -> None:

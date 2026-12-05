@@ -394,8 +394,10 @@ def automatic_page_current(engine: Any, page: KnowledgePage, context: AnswerRead
         if page.content_markdown != _render(page.title, claims, meta.get("related_topics") or []):
             return False
         for link in meta.get("related_topics") or []:
+            # Paths are unique per owner: an unscoped lookup could resolve another owner's page.
             target = engine.knowledge_page_get(context.tenant_id, branch=context.branch,
-                                               path=link["path"], validate_custody=False)
+                                               path=link["path"], validate_custody=False,
+                                               user_id=context.user_id or None)
             if (target is None or target.status != "active" or target.user_id != context.user_id
                     or target.title != link["title"] or not projection_sources_readable(engine,
                         target.source_evidence_cids, tenant_id=context.tenant_id, branch=context.branch,
@@ -605,7 +607,7 @@ def read_knowledge_context(engine: Any, context: AnswerReadContext, query: str, 
     for _, _, page in sorted(scored)[:max_pages * 3]:
         with engine.mental_model_guard(context.tenant_id):
             current = engine.knowledge_page_get(context.tenant_id, page.page_id, context.branch,
-                                                validate_custody=False)
+                                                validate_custody=False, user_id=context.user_id)
             if current is None or current.version != page.version or not automatic_page_current(engine, current, context):
                 continue
         claims = []
