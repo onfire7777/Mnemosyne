@@ -179,6 +179,17 @@ def test_recall_server_logs_one_line_per_request_without_query_text(tmp_path, mo
         return {"ok": True}, ("local" if tool == "search" else "provider")
 
     monkeypatch.setattr(server, "_execute_recall", fake_execute)
+    # The handler logs after its reply is sent, so wait for each request's log call, not on timing.
+    logged = threading.Semaphore(0)
+    real_log = server._log_request
+
+    def log_request(*args):
+        try:
+            real_log(*args)
+        finally:
+            logged.release()
+
+    monkeypatch.setattr(server, "_log_request", log_request)
     secret = "sentinel private query about my dentist"
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mn-rl-") as sock_dir:
         sock_path = Path(sock_dir) / "recall.sock"
@@ -189,10 +200,12 @@ def test_recall_server_logs_one_line_per_request_without_query_text(tmp_path, mo
         try:
             def rpc(payload):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                    client.settimeout(2.0)
+                    client.settimeout(30.0)
                     client.connect(str(sock_path))
                     client.sendall((json.dumps(payload) + "\n").encode())
-                    return json.loads(client.makefile("rb").readline() or b"null")
+                    reply = json.loads(client.makefile("rb").readline() or b"null")
+                assert logged.acquire(timeout=30.0), "the request was never logged"
+                return reply
 
             assert rpc({"tool": "prepare_context", "arguments": {"query": secret}, "session_id": "s1"})["mode"] == "provider"
             assert rpc({"tool": "search", "arguments": {"query": "abc"}})["mode"] == "local"

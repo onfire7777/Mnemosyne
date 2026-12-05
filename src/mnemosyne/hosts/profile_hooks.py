@@ -62,15 +62,17 @@ def _handle(client: str, profile_path: Path, agent: str, report: str | None) -> 
 
         if report:  # the agent's explicit memory-use or tool-manifest report, as for the Codex host
             payload["hook_event_name"] = report
-        # shortcut: no worker runs recover_completed here, so ended sessions' state files stay under
-        # <store>/hosts/codex; a later Stop of the same session still retries its uncaptured turns.
         codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        output = CodexAdapter(state_dir=state, tenant_id=profile.tenant_id, user_id=profile.user_id,
-                              open_facade=open_facade, locked=contextlib.nullcontext, invoke=invoke,
-                              transcript_root=codex_home / "sessions",
-                              report_command=[*shlex.split(_hook_command(profile_path, client, agent)),
-                                              "--report-use"],
-                              ).handle(payload)
+        adapter = CodexAdapter(state_dir=state, tenant_id=profile.tenant_id, user_id=profile.user_id,
+                               open_facade=open_facade, locked=contextlib.nullcontext, invoke=invoke,
+                               transcript_root=codex_home / "sessions",
+                               report_command=[*shlex.split(_hook_command(profile_path, client, agent)),
+                                               "--report-use"])
+        output = adapter.handle(payload)
+        if payload.get("hook_event_name") == "Stop":
+            # What the Codex worker does (a profile runs none): retry one session's missed turns and delete
+            # fully captured session state idle for 14 days, at most 64 sessions per call.
+            adapter.recover_completed(max_sessions=1)
         output.pop("_mnemosyne_delivery", None)
         specific = output.get("hookSpecificOutput") or {}
         context = specific.get("additionalContext")
