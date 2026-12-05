@@ -152,6 +152,39 @@ def test_perf_bench_prompt_cells_report_ratio_and_profile():
     assert cell["p50_ms"] > 0 and cell["profile_top"] and "ncalls" in cell["profile_top"][0]
 
 
+def test_warm_recall_server_previews_a_codex_subagent_prompt_with_record_false(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    stub = types.ModuleType("runtime")
+    stub.AGENT, stub.ROOT, stub.STATE = "codex", Path("/nonexistent"), Path("/nonexistent")
+    stub.configure_retrieval = stub.invoke = stub.open_facade = None
+    monkeypatch.setitem(sys.modules, "runtime", stub)
+    path = Path(__file__).resolve().parents[1] / "integrations/codex/recall_server.py"
+    spec = importlib.util.spec_from_file_location("recall_server_subagent_under_test", path)
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    calls = []
+
+    def fake_execute(srv, tool, arguments, session_id, agent, deadline, connection=None, expires_at=None):
+        calls.append((tool, dict(arguments), session_id))
+        return {"compiled_context": {"text": "- favourite editor: Helix"}}, "provider"
+
+    monkeypatch.setattr(server, "_execute_recall", fake_execute)
+    srv = types.SimpleNamespace(state_dir=tmp_path, tenant_id="personal", user_id="owner", facade=None)
+    payload = {"hook_event_name": "UserPromptSubmit", "session_id": "child", "turn_id": "t1", "cwd": str(tmp_path),
+               "source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}},
+               "prompt": "Which editor do I like?"}
+    output, mode = server._handle_codex_user_prompt(srv, payload, 1.0)
+    # The warm path hands the runtime the read-only preview unchanged, under the parent thread, and keeps no state.
+    assert [(tool, arguments["record"], session) for tool, arguments, session in calls] == [
+        ("prepare_context", False, "parent")]
+    assert "Helix" in output["hookSpecificOutput"]["additionalContext"] and mode == "provider"
+    assert not any(tmp_path.iterdir())
+
+
 def test_recall_server_logs_one_line_per_request_without_query_text(tmp_path, monkeypatch):
     import importlib.util
     import json

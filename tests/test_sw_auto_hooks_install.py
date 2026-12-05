@@ -171,6 +171,15 @@ def test_codex_profile_stop_deletes_stale_captured_session_state_only(tmp_path, 
     assert fresh.exists() and pending.exists()
     assert not (tmp_path / "hook-errors.log").exists()
 
+    # Recovery reads every session's transcript, so the next Stops skip it until the interval has passed.
+    stale.write_text(json.dumps({"session_id": "stale", "transcript_missing": True}))
+    os.utime(stale, (0, 0))
+    hook(monkeypatch, "codex", profile, "codex-work", {"hook_event_name": "Stop", "session_id": "s1", "turn_id": "t2"})
+    assert stale.exists()
+    os.utime(state / "recovered-at", (0, 0))
+    hook(monkeypatch, "codex", profile, "codex-work", {"hook_event_name": "Stop", "session_id": "s1", "turn_id": "t3"})
+    assert not stale.exists()
+
 
 def test_a_failing_hook_injects_nothing_and_logs_without_the_prompt(tmp_path, monkeypatch):
     missing = tmp_path / "missing.json"
