@@ -17,6 +17,7 @@ from mnemosyne.ids import new_id
 from mnemosyne.models import Evidence, strip_nul
 from mnemosyne.learning import Trajectory
 from mnemosyne.retrieval import is_neural_rerank_metadata
+from mnemosyne.security import turn_trust_tier
 from .guards import require
 from .receipts import ContextReceipt, ROUTE_OF_CHANNEL, ServedItem, digest, reporting_references, source_segment_id
 from .signals import (
@@ -1631,7 +1632,10 @@ class LearningRuntime:
                      and source.session_id == session_id and source.user_id == user_id]
         user = self.engine.get_evidence(tenant_id, user_cid)
         # A bare "yes" cannot say which part of a long reply it adopted; echoes and chatter propose nothing.
-        if (len(proposals) != 1 or user is None or not 0 < len(proposals[0].content) <= 1200
+        # Only the user's own words ratify: a host-generated or lower-trust "yes" vouches for nothing.
+        if (len(proposals) != 1 or user is None or user.actor != "user"
+                or user.trust_tier > turn_trust_tier("user") or user.metadata.get("memory_role") == "host_generated"
+                or not 0 < len(proposals[0].content) <= 1200
                 or proposals[0].metadata.get("memory_role") or proposals[0].metadata.get("quarantine_reason")
                 or is_write_tainted(proposals[0].capability_tags)
                 or not self._sources_live(tenant_id, [proposals[0].cid, user_cid], user_id)):
@@ -1810,8 +1814,7 @@ class LearningRuntime:
             prefix_hash = turn_prefix_hash(text) if actor == "user" else None
             host_generated = actor == "user" and (is_host_envelope(text) or prefix_hash is not None and len(
                 self._template_sessions(tenant_id, user_id, session_id, prefix_hash)) >= 2)
-            # The agent's own reply is low-trust self-generated text, not untrusted external content.
-            trust_tier = 3 if host_generated else 1 if actor == "user" else 4
+            trust_tier = turn_trust_tier(actor, host_generated=host_generated)
             has_direct_clauses = bool(
                 actor == "user" and direct_user_clauses(text, include_directives=True)
             )

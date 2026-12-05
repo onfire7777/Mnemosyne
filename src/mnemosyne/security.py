@@ -60,6 +60,17 @@ def meets_trust(source_tier: int, required_tier: int) -> bool:
     return source_tier <= required_tier
 
 
+def turn_trust_tier(actor: str, *, host_generated: bool = False) -> int:
+    """Tier a captured conversation turn is stored at; ``assistant-retier`` moves older rows to it.
+
+    The agent's own reply is low-trust self-generated text, not untrusted external content.
+    """
+
+    if host_generated:
+        return int(TrustTier.NORMAL)
+    return int(TrustTier.VERIFIED) if actor == "user" else int(TrustTier.LOW)
+
+
 def trust_weight(trust_tier: int) -> float:
     """Convert blueprint trust tiers to a confidence multiplier."""
 

@@ -142,6 +142,8 @@ from mnemosyne._engine_custody import (
     observation_lost_custody,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
+    retier_audit_diff,
+    validate_retier,
     resolve_knowledge_page_lookup,
     retract_observation_for_custody,
 )
@@ -2958,6 +2960,45 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     trust_tier=ev.trust_tier,
                     capability_tags=ev.capability_tags,
                 )
+            from mnemosyne.mental_model_sources import purge_source_snapshot_caches
+            self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
+            return True
+
+    def retier_evidence_trust(
+        self,
+        tenant_id: str,
+        cid: str,
+        trust_tier: int,
+        branch: str = "main",
+        *,
+        expected_trust_tier: int,
+        actor: str,
+        source: str,
+        reason: str,
+    ) -> bool:
+        """Move one live row from ``expected_trust_tier`` to ``trust_tier``, audited; False if it moved meanwhile."""
+        target = validate_retier(trust_tier, expected_trust_tier)
+        with self._lock:
+            conn = self._connect(tenant_id)
+            with conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT capability_tags FROM evidence WHERE tenant_id = ? AND branch = ? AND cid = ? "
+                    "AND erased = 0 AND trust_tier = ?",
+                    (tenant_id, branch, cid, int(expected_trust_tier)),
+                ).fetchone()
+                if row is None:
+                    return False
+                conn.execute(
+                    "UPDATE evidence SET trust_tier = ? WHERE tenant_id = ? AND branch = ? AND cid = ? AND erased = 0",
+                    (target, tenant_id, branch, cid),
+                )
+                self._scrub_automatic_knowledge(conn, tenant_id, branch, {cid})
+                self._audit_row(conn, tenant_id, actor, "retier_evidence_trust", cid,
+                                retier_audit_diff(branch, expected_trust_tier, target, reason),
+                                source=source, trust_tier=target,
+                                capability_tags=json.loads(row[0] or "[]"))
             from mnemosyne.mental_model_sources import purge_source_snapshot_caches
             self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
             return True

@@ -301,6 +301,20 @@ def privacy_backfill_controls(
     }
 
 
+def validate_retier(trust_tier: int, expected_trust_tier: int) -> int:
+    """Both tiers must be real tiers (0..5) and differ: a re-tier that changes nothing is not audited."""
+    tiers = (trust_tier, expected_trust_tier)
+    if any(isinstance(tier, bool) or not isinstance(tier, int) or not 0 <= tier <= 5 for tier in tiers):
+        raise ValueError("trust tiers must be integers from 0 to 5")
+    if trust_tier == expected_trust_tier:
+        raise ValueError("re-tier must change the trust tier")
+    return trust_tier
+
+
+def retier_audit_diff(branch: str, from_tier: int, to_tier: int, reason: str) -> dict[str, Any]:
+    return {"branch": branch, "trust_tier_from": int(from_tier), "trust_tier_to": int(to_tier), "reason": reason}
+
+
 @dataclass(frozen=True, slots=True)
 class PrivacyBackfillPlan:
     tags: list[str]

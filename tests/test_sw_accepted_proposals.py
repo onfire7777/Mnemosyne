@@ -115,3 +115,18 @@ def test_forgetting_either_source_erases_the_ratified_proposal(memory, erased_ac
     assert not _ratified(memory)
     hits = memory.search("t", "What database did we pick for the Orion billing service?", user_id="u")["hits"]
     assert all(hit["id"] != derived for hit in hits)
+
+
+def test_a_yes_the_store_does_not_hold_as_the_users_own_words_ratifies_nothing(memory):
+    from mnemosyne.models import Evidence
+
+    memory.observe_turn("t", "u", "s", QUESTION, PROPOSAL)
+    # The same "yes" relayed by a host (a template or envelope it generated), not typed by the user.
+    relayed = memory.engine.append_evidence(Evidence(
+        tenant_id="t", user_id="u", session_id="s", actor="user", source_type="learning_turn",
+        content="Yes, let's go with that.", trust_tier=3,
+        metadata={"memory_role": "host_generated", "reality_class": "externally_suggested"},
+        access_policy={"tenant": "t", "allow_principals": ["u"]}))
+    memory._learning_runtime().observe_turn("t", "u", "s", "Yes, let's go with that.", "Great.",
+                                            source_cids=[relayed])
+    assert not _ratified(memory)

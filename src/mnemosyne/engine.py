@@ -200,6 +200,8 @@ from mnemosyne._engine_custody import (
     observation_lost_custody,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
+    retier_audit_diff,
+    validate_retier,
     privacy_backfill_access_policy as _privacy_backfill_access_policy,  # noqa: F401
     privacy_backfill_controls as _privacy_backfill_controls,  # noqa: F401
     privacy_backfill_metadata as _privacy_backfill_metadata,  # noqa: F401
@@ -985,6 +987,20 @@ class MemoryEngine(Protocol):
         actor: str = "privacy_backfill",
         source: str = "privacy_backfill",
         owner_principal: str | None = None,
+    ) -> bool:
+        raise NotImplementedError
+
+    def retier_evidence_trust(
+        self,
+        tenant_id: str,
+        cid: str,
+        trust_tier: int,
+        branch: str = "main",
+        *,
+        expected_trust_tier: int,
+        actor: str,
+        source: str,
+        reason: str,
     ) -> bool:
         raise NotImplementedError
 
@@ -5526,6 +5542,34 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 trust_tier=ev.trust_tier,
                 capability_tags=ev.capability_tags,
             )
+            self._scrub_automatic_knowledge(tenant_id, branch, {cid})
+            self._persist_source_change((tenant_id, "evidence", branch, cid))
+            from mnemosyne.mental_model_sources import purge_source_snapshot_caches
+            self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
+            return True
+
+    def retier_evidence_trust(
+        self,
+        tenant_id: str,
+        cid: str,
+        trust_tier: int,
+        branch: str = "main",
+        *,
+        expected_trust_tier: int,
+        actor: str,
+        source: str,
+        reason: str,
+    ) -> bool:
+        """Move one live row from ``expected_trust_tier`` to ``trust_tier``, audited; False if it moved meanwhile."""
+        target = validate_retier(trust_tier, expected_trust_tier)
+        with self._lock:
+            ev = self.evidence.get(self._evidence_key(tenant_id, branch, cid))
+            if ev is None or ev.erased or int(ev.trust_tier) != int(expected_trust_tier):
+                return False
+            ev.trust_tier = target
+            self._audit(tenant_id, actor, "retier_evidence_trust", cid,
+                        retier_audit_diff(branch, expected_trust_tier, target, reason),
+                        source=source, trust_tier=target, capability_tags=ev.capability_tags)
             self._scrub_automatic_knowledge(tenant_id, branch, {cid})
             self._persist_source_change((tenant_id, "evidence", branch, cid))
             from mnemosyne.mental_model_sources import purge_source_snapshot_caches
