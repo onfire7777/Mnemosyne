@@ -160,6 +160,7 @@ from mnemosyne.standing import (
 from mnemosyne.text import SparseCosine, cosine, tokenize
 from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
+    hold_assertion_closure,
     metadata_field_values,
     metadata_patch_affects_custody,
     MEDIA_LINEAGE_KEYS,
@@ -1009,7 +1010,7 @@ class MemoryEngine(Protocol):
     ) -> bool:
         raise NotImplementedError
 
-    def upsert_assertion(self, assertion: Assertion, branch: str = "main") -> str:
+    def upsert_assertion(self, assertion: Assertion, branch: str = "main", *, reopen: bool = False) -> str:
         raise NotImplementedError
 
     def add_relation(self, relation: Relation, branch: str = "main") -> str:
@@ -5612,10 +5613,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._after_source_commit(lambda: purge_source_snapshot_caches(self, tenant_id))
             return True
 
-    def upsert_assertion(self, assertion: Assertion, branch: str = "main") -> str:
+    def upsert_assertion(self, assertion: Assertion, branch: str = "main", *, reopen: bool = False) -> str:
+        """``reopen=True`` is the explicit un-supersede path: only it clears a stored row's end."""
         if self._overlays and branch in self._overlays:
-            return self._overlay_upsert_assertion(assertion, branch)
-        return self._upsert_assertion_core(assertion, branch)
+            return self._overlay_upsert_assertion(assertion, branch, reopen=reopen)
+        return self._upsert_assertion_core(assertion, branch, reopen=reopen)
 
     def _sync_relation_supersession(
         self,
@@ -5675,6 +5677,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         now: datetime | None = None,
         audit: bool = True,
         persist: bool = True,
+        reopen: bool = False,
     ) -> str:
         """The body of ``upsert_assertion``."""
         access_policy = validate_access_policy(
@@ -5687,6 +5690,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             incoming = _share_sources(copy.deepcopy(assertion))
             incoming.access_policy = access_policy
             incoming.branch = branch
+            hold_assertion_closure(incoming, self.assertions.get(
+                self._branch_key(incoming.tenant_id, branch, incoming.id)), reopen=reopen)
             holders = [
                 item
                 for item in self.assertions.peers(

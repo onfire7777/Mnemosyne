@@ -718,6 +718,22 @@ def relation_closed_with(item: Assertion, closed_at: datetime | None, relation: 
     )
 
 
+def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reopen: bool = False) -> None:
+    """Keep a stored row's end when ``incoming`` re-upserts its id (all three engines call this first).
+
+    An upsert may set or tighten ``valid_to`` / ``expired_at`` and close a row further, but a stale copy
+    never clears an end or revives a closed status: only ``reopen=True`` (the explicit un-supersede path) does.
+    """
+    if stored is None or reopen:
+        return
+    for name in ("valid_to", "expired_at"):
+        kept, new = _to_utc_opt(getattr(stored, name)), _to_utc_opt(getattr(incoming, name))
+        if kept is not None and (new is None or new > kept):
+            setattr(incoming, name, getattr(stored, name))
+    if stored.status not in {"candidate", "active", "contested"} and incoming.status in {"candidate", "active", "contested"}:
+        incoming.status, incoming.superseded_by = stored.status, stored.superseded_by
+
+
 def _rebalance_contested(items: list[Assertion]) -> None:
     total = sum(max(item.confidence, 0.01) for item in items)
     for item in items:

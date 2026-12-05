@@ -14,8 +14,10 @@ import pytest
 from mnemosyne.assertion_semantics import predicate_group_spellings
 from mnemosyne.consolidation import ConsolidationJob, _PreparedFact
 from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.gate import RegressionCase
 from mnemosyne.models import Assertion, Evidence, Relation, utc_now
 from mnemosyne.residue import _legacy_semantics, residue_cleanup
+from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.sqlite_engine import SqliteEngine
 
 T0 = datetime(2026, 11, 1, tzinfo=UTC)
@@ -106,18 +108,19 @@ def test_consolidation_revises_an_unowned_fact_under_another_spelling(store, see
 # --- residue repair of legacy semantics damage ----------------------------------------------------------
 
 
-def _say(engine, tenant, text, hours):
-    return engine.append_evidence(Evidence(tenant, "alice", "user", "chat", text, trust_tier=1,
+def _say(engine, tenant, text, hours, source_type="chat"):
+    return engine.append_evidence(Evidence(tenant, "alice", "user", source_type, text, trust_tier=1,
                                            created_at=T0 + timedelta(hours=hours), access_policy=_policy(tenant)))
 
 
 def _legacy(engine, tenant, subject, predicate, obj, cid, hours, **fields):
     """A row as the old rules wrote it, with the edge consolidation writes beside it."""
     calibration = fields.pop("calibration", {"projection_kind": "consolidated_fact"})
+    cids = [cid] if isinstance(cid, str) else list(cid)
     item = Assertion(tenant_id=tenant, subject=subject, predicate=predicate, object=obj, user_id="alice",
-                     source_evidence_cids=[cid], valid_from=T0 + timedelta(hours=hours), access_policy=_policy(tenant),
+                     source_evidence_cids=cids, valid_from=T0 + timedelta(hours=hours), access_policy=_policy(tenant),
                      calibration=calibration, **fields)
-    engine.add_relation(Relation(tenant, subject, predicate, obj, source_evidence_cids=[cid],
+    engine.add_relation(Relation(tenant, subject, predicate, obj, source_evidence_cids=cids,
                                  valid_from=item.valid_from, access_policy=_policy(tenant)))
     engine.upsert_assertion(item)
     return item
@@ -129,20 +132,32 @@ def _supersede(engine, loser, winner):
                                                  "valid_to": winner.valid_from.isoformat(), "superseded_by": winner.id}))
 
 
-def _repair(engine, tenant, kind, apply):
+def _repair(engine, tenant, kind, apply, state=None):
     """Postgres runs the per-tenant step: residue_cleanup walks every tenant of the shared test database."""
     if kind != "postgres":
-        return residue_cleanup(engine, apply=apply, skip_compaction=True)
-    counts = {"numbered_name_facts": 0, "person_run_supersessions": 0}
+        return residue_cleanup(engine, state, apply=apply, skip_compaction=True)
+    counts = {"numbered_name_facts": 0, "numbered_name_observations": 0, "person_run_supersessions": 0}
     samples: dict[str, list[str]] = {}
-    _legacy_semantics(engine, tenant, counts, samples, apply)
-    return {"counts": counts, "samples": samples}
+    _legacy_semantics(engine, tenant, counts, samples, apply,
+                      gate_cases=state.load_gate_cases() if state is not None else None)
+    refused = {key[:-len("_refused")]: samples.pop(key) for key in list(samples) if key.endswith("_refused")}
+    return {"counts": counts, "samples": samples, **({"refused": refused} if refused else {})}
+
+
+def _gate_state(tmp_path, *cases):
+    """Runtime state holding the promotion gate's cases, as the queue worker loads them."""
+    state = RuntimeState(tmp_path / "runtime.json")
+    state.save_gate_cases([RegressionCase(id=f"case-{query}", signature=query.lower(), query=query,
+                                          expected_substring=expected, protected=True) for query, expected in cases])
+    return state
 
 
 def _numbered_store(engine, tenant):
     perth, berlin, oslo = (_say(engine, tenant, f"Entity {n} lives in {city}.", hours)
                            for n, city, hours in ((5, "Perth", 0), (7, "Berlin", 1), (9, "Oslo", 2)))
-    first = _legacy(engine, tenant, "Entity", "lives in", "Perth", perth, 0)
+    # An independent second source: today's gate promotes only externally corroborated facts.
+    noted = _say(engine, tenant, "Entity 5 lives in Perth, as noted.", 0.5, source_type="episode")
+    first = _legacy(engine, tenant, "Entity", "lives in", "Perth", [perth, noted], 0)
     second = _legacy(engine, tenant, "Entity", "lives in", "Berlin", berlin, 1)  # revised the sibling's residence
     erased = _legacy(engine, tenant, "Entity", "lives in", "Oslo", oslo, 2)
     engine.forget(tenant, oslo, "main", requested_by="test")
@@ -158,8 +173,9 @@ def _audited(engine, monkeypatch):
     return events
 
 
-def test_numbered_name_facts_are_rederived_from_their_sources(store, monkeypatch):
+def test_numbered_name_facts_are_rederived_through_todays_gate(store, monkeypatch, tmp_path):
     engine, tenant, kind = store
+    state = _gate_state(tmp_path, ("Entity 5", "Perth"))
     first, second, erased, whole = _numbered_store(engine, tenant)
     before = {row["id"]: row["status"] for row in _rows(engine, tenant)}
     assert before[first.id] == "superseded" and before[second.id] == "active"
@@ -170,8 +186,11 @@ def test_numbered_name_facts_are_rederived_from_their_sources(store, monkeypatch
     assert {row["id"]: row["status"] for row in _rows(engine, tenant)} == before  # the scan changes nothing
 
     events = _audited(engine, monkeypatch)
-    _repair(engine, tenant, kind, apply=True)
+    report = _repair(engine, tenant, kind, apply=True, state=state)
     assert {("withdraw_assertion", first.id), ("withdraw_assertion", second.id)} <= set(events)
+    # "Entity 7 lives in Berlin" has one source: the corroboration rail refuses it, so it is reported, not written.
+    assert ("rederive_refused", second.id) in events and ("rederive_refused", first.id) not in events
+    assert report["refused"] == {"numbered_name_facts": [second.id]}
     rows = {row["id"]: row for row in _rows(engine, tenant)}
     for damaged in (first, second):  # kept with custody, never deleted
         assert rows[damaged.id]["status"] == "retracted"
@@ -179,15 +198,23 @@ def test_numbered_name_facts_are_rederived_from_their_sources(store, monkeypatch
     assert rows[whole.id]["status"] == "active"
     assert rows[erased.id]["status"] == "retracted"  # the forget retracted it; the repair never re-reads it
     current = {(row["subject"], row["object"]): row for row in rows.values() if row["status"] == "active"}
-    assert set(current) == {("Entity 5", "Perth"), ("Entity 7", "Berlin"), ("Apollo 11", "Moon")}
+    assert set(current) == {("Entity 5", "Perth"), ("Apollo 11", "Moon")}
     rederived = current[("Entity 5", "Perth")]
-    assert rederived["user_id"] == "alice" and rederived["source_evidence_cids"] == first.source_evidence_cids
+    assert rederived["user_id"] == "alice" and set(rederived["source_evidence_cids"]) == set(first.source_evidence_cids)
     assert rederived["calibration"]["projection_kind"] == "consolidated_fact"
-    assert not any(row["subject"].startswith("Entity 9") for row in rows.values())  # erased content stays erased
+    assert not any(row["subject"].startswith(("Entity 7", "Entity 9")) for row in rows.values())
     live = {(edge["source"], edge["target"]) for edge in engine.export_tenant(tenant)["relations"]
             if edge["valid_to"] is None and not (edge["access_policy"] or {}).get("expires_at")}
-    assert ("Entity", "Berlin") not in live and {("Entity 5", "Perth"), ("Entity 7", "Berlin")} <= live
-    assert _repair(engine, tenant, kind, apply=False)["counts"]["numbered_name_facts"] == 0
+    assert ("Entity", "Berlin") not in live and ("Entity 7", "Berlin") not in live and ("Entity 5", "Perth") in live
+    assert _repair(engine, tenant, kind, apply=False, state=state)["counts"]["numbered_name_facts"] == 0
+
+
+def test_numbered_name_facts_with_no_gate_case_are_withdrawn_and_reported(store):
+    engine, tenant, kind = store
+    first, second, _, _ = _numbered_store(engine, tenant)
+    report = _repair(engine, tenant, kind, apply=True)  # no gate cases: today's gate promotes nothing
+    assert sorted(report["refused"]["numbered_name_facts"]) == sorted([first.id, second.id])
+    assert not any(row["subject"].startswith("Entity ") and row["status"] == "active" for row in _rows(engine, tenant))
 
 
 def _run_store(engine, tenant):
@@ -268,3 +295,94 @@ def test_person_run_facts_the_user_replaced_on_purpose_stay_superseded(store):
     assert _repair(engine, tenant, kind, apply=True)["counts"]["person_run_supersessions"] == 0
     status = {row["id"]: row["status"] for row in _rows(engine, tenant)}
     assert status[newsletter.id] == status[club.id] == "superseded"
+
+
+def test_person_run_facts_a_more_trusted_sibling_superseded_stay_superseded(store):
+    engine, tenant, kind = store
+    direct = {"epistemic_class": "direct_user"}
+    stall = _legacy(engine, tenant, "user", "run", "a stall", _say(engine, tenant, "I run a stall.", 0), 0,
+                    calibration=direct, trust_tier=3)
+    kiosk = _legacy(engine, tenant, "user", "run", "a kiosk", _say(engine, tenant, "I run a kiosk.", 1), 1,
+                    calibration=direct, trust_tier=1)
+    _supersede(engine, stall, kiosk)  # the old exclusive rule, by a more trusted sibling
+    assert _repair(engine, tenant, kind, apply=True)["counts"]["person_run_supersessions"] == 0
+    assert {row["id"]: row["status"] for row in _rows(engine, tenant)}[stall.id] == "superseded"
+
+
+# --- an upsert never clears a stored row's end unless it reopens it ----------------------------------------
+
+
+def _row(engine, tenant, identifier):
+    return next(row for row in _rows(engine, tenant) if row["id"] == identifier)
+
+
+def _end(row, name):
+    from mnemosyne.models import parse_dt
+
+    moment = parse_dt(row[name])
+    return None if moment is None else moment.astimezone(UTC)
+
+
+def test_a_stale_copy_never_clears_an_end_and_only_reopen_does(store):
+    engine, tenant, _ = store
+    end = T0 + timedelta(days=2)
+    rows = {}
+    for subject in ("Ann", "Bob"):
+        item = Assertion(tenant_id=tenant, subject=subject, predicate="owns", object="a boat", user_id="alice",
+                         status="active", valid_from=T0, access_policy=_policy(tenant))
+        engine.upsert_assertion(item)
+        rows[subject] = item
+    stale_ann, stale_bob = (Assertion.from_dict(rows[key].to_dict()) for key in ("Ann", "Bob"))  # copies held open
+    engine.upsert_assertion(Assertion.from_dict({**stale_ann.to_dict(), "status": "retracted",
+                                                 "expired_at": end.isoformat()}))
+    engine.upsert_assertion(Assertion.from_dict({**stale_bob.to_dict(), "status": "superseded",
+                                                 "valid_to": end.isoformat(), "superseded_by": str(uuid4())}))
+
+    for stale in (stale_ann, stale_bob):  # re-upserting the open copies: the ends and closed statuses hold
+        engine.upsert_assertion(Assertion.from_dict({**stale.to_dict(), "confidence": 0.9}))
+    ann, bob = _row(engine, tenant, stale_ann.id), _row(engine, tenant, stale_bob.id)
+    assert (ann["status"], _end(ann, "expired_at"), ann["confidence"]) == ("retracted", end, 0.9)
+    assert (bob["status"], _end(bob, "valid_to")) == ("superseded", end) and bob["superseded_by"]
+
+    later, earlier = end + timedelta(days=1), end - timedelta(days=1)
+    engine.upsert_assertion(Assertion.from_dict({**stale_ann.to_dict(), "status": "retracted",
+                                                 "expired_at": later.isoformat()}))  # loosening is clearing too
+    engine.upsert_assertion(Assertion.from_dict({**stale_bob.to_dict(), "status": "superseded",
+                                                 "valid_to": earlier.isoformat()}))  # tightening is allowed
+    assert _end(_row(engine, tenant, stale_ann.id), "expired_at") == end
+    assert _end(_row(engine, tenant, stale_bob.id), "valid_to") == earlier
+
+    for stale in (stale_ann, stale_bob):  # the explicit un-supersede path
+        engine.upsert_assertion(stale, reopen=True)
+    for identifier in (stale_ann.id, stale_bob.id):
+        row = _row(engine, tenant, identifier)
+        assert (row["status"], row["valid_to"], row["expired_at"], row["superseded_by"]) == ("active", None, None, None)
+
+
+# --- synthesized observations filed under a numeral-less key --------------------------------------------
+
+
+def test_numbered_name_observations_are_resynthesized_under_the_numbered_key(store, tmp_path):
+    from mnemosyne.observations import Observation
+
+    engine, tenant, kind = store
+    perth = _say(engine, tenant, "Entity 5 lives in Perth.", 0)
+    apollo = _say(engine, tenant, "Apollo 11 landed on Moon.", 1)
+    old, whole = str(uuid4()), str(uuid4())
+    for identifier, subject, topic, content, cid in ((old, "entity", "lives_in", "Entity lives in Perth", perth),
+                                                     (whole, "apollo-11", "landed_on", "Apollo 11 landed on Moon", apollo)):
+        engine.observation_upsert(tenant, Observation(tenant_id=tenant, observation_id=identifier, user_id="alice",
+                                                      subject=subject, topic=topic, content=content,
+                                                      source_evidence_cids=[cid], access_policy=_policy(tenant)), "main")
+
+    dry = _repair(engine, tenant, kind, apply=False)
+    assert dry["counts"]["numbered_name_observations"] == 1 and dry["samples"]["numbered_name_observations"] == [old]
+    assert engine.observation_get(tenant, old).status == "active"  # dry run by default
+
+    _repair(engine, tenant, kind, apply=True)
+    assert engine.observation_get(tenant, old).status == "retracted"
+    assert engine.observation_get(tenant, old).source_evidence_cids == [perth]  # custody kept
+    assert engine.observation_get(tenant, whole).status == "active"
+    [rekeyed] = engine.observation_list(tenant, "main", subject="entity-5", topic="lives_in")
+    assert rekeyed.content.startswith("Entity 5 lives in Perth") and rekeyed.source_evidence_cids == [perth]
+    assert _repair(engine, tenant, kind, apply=False)["counts"]["numbered_name_observations"] == 0

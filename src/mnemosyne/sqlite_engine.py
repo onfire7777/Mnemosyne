@@ -115,6 +115,7 @@ from mnemosyne.engine import (
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
+    hold_assertion_closure,
     metadata_field_values,
     metadata_patch_affects_custody,
     _EngineCommonMixin,
@@ -7317,8 +7318,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             ),
         )
 
-    def upsert_assertion(self, assertion: Assertion, branch: str = "main") -> str:
-        """Replay/supersede/contest over SQL, byte-parity with Local."""
+    def upsert_assertion(self, assertion: Assertion, branch: str = "main", *, reopen: bool = False) -> str:
+        """Replay/supersede/contest over SQL, byte-parity with Local (``reopen`` as Local's)."""
         access_policy = validate_access_policy(
             assertion.access_policy,
             tenant_id=assertion.tenant_id,
@@ -7330,14 +7331,17 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
                 self._require_branch(conn, assertion.tenant_id, branch)
-                scope = self._assertion_oracle(conn, assertion.tenant_id, branch, assertion)
+                incoming = copy.deepcopy(assertion)
+                incoming.access_policy = access_policy
+                incoming.branch = branch
+                # Before the oracle: a held supersession still loads the edges it closes.
+                stored = self._rows_by_key(conn, "assertions", "id", assertion.tenant_id, branch, [assertion.id])
+                hold_assertion_closure(incoming, _assertion_from_row(stored[0]) if stored else None, reopen=reopen)
+                scope = self._assertion_oracle(conn, assertion.tenant_id, branch, incoming)
                 before = {item.id: item.to_dict() for item in scope.assertions.values()}
                 before_relations = {
                     item.id: item.to_dict() for item in scope.relations.values()
                 }
-                incoming = copy.deepcopy(assertion)
-                incoming.access_policy = access_policy
-                incoming.branch = branch
                 incoming_group = assertion_predicate_key(incoming.predicate)[0]
                 holders = [
                     item
