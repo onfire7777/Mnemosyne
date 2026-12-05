@@ -386,3 +386,19 @@ def test_numbered_name_observations_are_resynthesized_under_the_numbered_key(sto
     [rekeyed] = engine.observation_list(tenant, "main", subject="entity-5", topic="lives_in")
     assert rekeyed.content.startswith("Entity 5 lives in Perth") and rekeyed.source_evidence_cids == [perth]
     assert _repair(engine, tenant, kind, apply=False)["counts"]["numbered_name_observations"] == 0
+
+
+def test_reprojection_regenerates_a_retired_fact_under_its_own_id(store, monkeypatch):
+    from mnemosyne import semantic_memory
+    from mnemosyne.memory_formation import project_direct_user_memory, reproject_direct_user_memory
+
+    engine, tenant, _ = store
+    monkeypatch.setattr(semantic_memory, "DERIVATION_VERSION", "semantic-memory-v2")  # an older projection
+    cid = _say(engine, tenant, "I work at Globex.", 0)
+    project_direct_user_memory(engine, tenant, cid)
+    [old] = [row for row in _rows(engine, tenant) if row["status"] == "active"]
+    monkeypatch.undo()
+    assert reproject_direct_user_memory(engine, tenant, cid)["retired_assertion_ids"] == [old["id"]]
+    row = _row(engine, tenant, old["id"])  # the tombstone is reopened by its regeneration, not left retracted
+    assert (row["status"], row["expired_at"], row["object"]) == ("active", None, "Globex")
+    assert row["calibration"]["derivation_version"] == semantic_memory.DERIVATION_VERSION
