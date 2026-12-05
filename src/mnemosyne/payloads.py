@@ -133,7 +133,8 @@ def _registration_pending_marker(engine: Any) -> dict[str, Any] | None:
         return None
     from psycopg.conninfo import conninfo_to_dict
 
-    fields = {key: str(value) for key, value in conninfo_to_dict(dsn).items() if key != "password" and value}
+    # sslpassword too: no secret of any kind reaches the shared registry or a report label.
+    fields = {key: str(value) for key, value in conninfo_to_dict(dsn).items() if "password" not in key and value}
     fields.update({name: value for name in _LIBPQ_ENV if (value := os.environ.get(name, ""))})
     return {"backend": UNREGISTERED_POSTGRES, "connection": fields}
 
@@ -148,8 +149,9 @@ def _object_store_location(object_store: Any) -> Any:
 _MARKERS_CLEARED: set[tuple[Any, str]] = set()
 
 
-def register_store(engine: Any, object_store: Any) -> None:
-    """Record the engine's store in the object store's registry (once: an entry already there is kept).
+def register_store(engine: Any, object_store: Any) -> dict[str, Any] | None:
+    """Record the engine's store in the object store's registry (once: an entry already there is kept), and
+    return the entry recorded (None when there is none to record).
 
     A Postgres store whose connection cannot be identified now is recorded by a registration-pending marker
     instead, so the write that called this goes ahead and every sweep holds back (the marker is an unreadable
@@ -157,7 +159,7 @@ def register_store(engine: Any, object_store: Any) -> None:
     """
     register = getattr(object_store, "register_store", None)
     if register is None:
-        return
+        return None
     try:
         entry = store_identity(engine)
     except Exception:
@@ -167,15 +169,16 @@ def register_store(engine: Any, object_store: Any) -> None:
                        "pending, so sweeps hold back until it registers", exc_info=True)
         register(marker)
         _MARKERS_CLEARED.discard((_object_store_location(object_store), registry_id(marker)))
-        return
+        return None
     if entry is None:
-        return
+        return None
     register(entry)
     if (marker := _registration_pending_marker(engine)) is not None:
         memo = (_object_store_location(object_store), registry_id(marker))
         if memo not in _MARKERS_CLEARED and hasattr(object_store, "unregister_store"):
             object_store.unregister_store(_registry_key(marker)[0])  # deleting a key not there is a no-op
             _MARKERS_CLEARED.add(memo)
+    return entry
 
 
 def is_bucket(object_store: Any) -> bool:
@@ -189,6 +192,10 @@ def writer_id(engine: Any) -> str | None:
         entry = store_identity(engine)
     except Exception:  # noqa: BLE001 - unidentified: none of its writes counts as its alone
         return None
+    return _writer_of(entry)
+
+
+def _writer_of(entry: dict[str, Any] | None) -> str | None:
     # Without how it was reached (a drive's device appears once its folder exists): the same store, the same id.
     return registry_id({k: v for k, v in entry.items() if k not in _NOT_THE_STORE}) if entry is not None else None
 
@@ -199,14 +206,17 @@ def write_payload(engine: Any, object_store: Any, payload: bytes, **put: Any) ->
     Bytes this store alone created may be shredded on its erasure before the bucket's owner confirms every store
     sharing it is registered: a store the registry does not know could only name bytes it wrote itself.
     """
-    register_store(engine, object_store)
+    entry = register_store(engine, object_store)  # identified once: a failing identity costs one attempt, not two
     record_writer = getattr(object_store, "record_writer", None)
     if not is_bucket(object_store) or record_writer is None:
         return object_store.put_bytes(payload, **put)
     from mnemosyne.ids import bytes_cid
 
-    writer = writer_id(engine)
-    created = writer is not None and not object_store._object_exists(bytes_cid(payload))
+    writer = _writer_of(entry)
+    try:
+        created = writer is not None and not object_store._object_exists(bytes_cid(payload))
+    except Exception:  # noqa: BLE001 - unknown: counted as not ours alone (held), and the user's write goes ahead
+        created = False
     record = object_store.put_bytes(payload, **put)
     if writer is not None:
         try:
@@ -422,9 +432,19 @@ def other_store_references(engine: Any, object_store: Any) -> tuple[dict[str, di
     except Exception:  # noqa: BLE001 - an unreadable registry might list any store
         entries = {}
         unreadable.append("the object store's store registry")
+    own_marker = None
+    with suppress(Exception):  # no marker of its own to recognise: any marker is read as an unreadable store
+        own_marker = _registration_pending_marker(engine) if own is not None else None
     for key, entry in sorted(entries.items()):
         if own is not None and _same_store(entry, own):
             continue  # the engine's own rows are read through the engine
+        if own_marker is not None and entry == own_marker:
+            # This store's own marker (same DSN and libpq environment), now identified: registered in its place, so
+            # a marker left by a process that never wrote again does not hold every sweep back for good.
+            with suppress(Exception):
+                object_store.register_store(own)
+                object_store.unregister_store(key)
+            continue
         try:
             add(_label(entry), _registered_pointers(entry, own))
         except _Deleted:

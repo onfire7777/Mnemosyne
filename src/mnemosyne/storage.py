@@ -206,8 +206,10 @@ class LocalObjectStore:
 
     def record_writer(self, cid: str, writer: str, *, created: bool) -> None:
         """Note that the registered store ``writer`` wrote payload ``cid``, and whether its write created the bytes."""
-        self._write_key(f"{_WRITERS}/{_hex(cid, 64)}/{_hex(writer, 32)}.json",
-                        json.dumps({"created": bool(created)}).encode("utf-8"))
+        key = f"{_WRITERS}/{_hex(cid, 64)}/{_hex(writer, 32)}.json"
+        if not created and self._key_exists(key):
+            return  # the same store writing its own bytes again: its first write's record stands
+        self._write_key(key, json.dumps({"created": bool(created)}).encode("utf-8"))
 
     def object_writers(self, cid: str) -> dict[str, bool]:
         """Registry id -> whether that store's write created payload ``cid``; raises when an entry cannot be read."""

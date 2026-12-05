@@ -127,7 +127,8 @@ def test_a_local_folder_needs_no_acknowledgement_and_records_no_writers(tmp_path
 class _UnidentifiedPostgres(LocalMemoryEngine):
     """Writes like any store, but its identity connection fails (a DSN libpq cannot reach for a second session)."""
 
-    dsn = "host=/nonexistent-mnemosyne-socket port=1 dbname=elsewhere user=reader password=never-recorded"
+    dsn = ("host=/nonexistent-mnemosyne-socket port=1 dbname=elsewhere user=reader password=never-recorded "
+           "sslpassword=never-recorded-either")
 
 
 def test_an_unidentified_postgres_store_still_writes_and_every_sweep_holds_back_until_it_registers(
@@ -159,6 +160,35 @@ def test_an_unidentified_postgres_store_still_writes_and_every_sweep_holds_back_
     _ingest(pg, RUN + b"a later scan " * 300)
     entries = list(objects.registered_stores().values())
     assert identity in entries and sorted(entry["backend"] for entry in entries) == ["local", "postgres"]
+
+
+def test_a_sweep_by_the_identified_store_itself_replaces_its_own_pending_marker(tmp_path, monkeypatch):
+    """A process that wrote the marker and never wrote again must not hold every sweep back for good."""
+    pytest.importorskip("psycopg")
+    import mnemosyne.payloads as payloads
+
+    objects = LocalObjectStore(tmp_path / "data" / "objects")
+    objects.root.mkdir(parents=True)
+    pg = _tools(tmp_path, objects, "pg", _UnidentifiedPostgres)
+    assert [e["backend"] for e in objects.registered_stores().values()] == [payloads.UNREGISTERED_POSTGRES]
+    identity = {"backend": "postgres", "host": "/sock", "port": "5432", "dbname": "mnemo", "user": "reader",
+                "search_path": "public", "schema": "public"}
+    monkeypatch.setattr(payloads, "_engine_postgres_identity", lambda dsn: dict(identity))
+    _, unreadable = payloads.other_store_references(pg.engine, objects)
+    assert unreadable == [] and list(objects.registered_stores().values()) == [identity]
+
+
+def test_the_same_store_writing_its_own_bytes_again_keeps_them_its_own(tmp_path):
+    bucket = S3ObjectStore(_FakeS3())
+    tools = _tools(tmp_path, bucket)
+    payload = RUN + b"a scan ingested twice by one store " * 300
+    first = _ingest(tools, payload)
+    tools.branch("scratch", "operator", 0, tenant_id="t1")
+    _ingest(tools, payload, branch="scratch")
+    assert list(bucket.object_writers(hashlib.sha256(payload).hexdigest()).values()) == [True]
+    tools.discard("scratch", "operator", 0, tenant_id="t1")
+    result = tools.forget("t1", first)
+    assert "pending_unconfirmed_bucket" not in result and not bucket.exists(_uri(bucket, payload))
 
 
 # -- search_path drift ----------------------------------------------------------------------------------------
