@@ -140,9 +140,10 @@ def test_local_store_shape_is_pinned_to_its_format_version():
     from mnemosyne.engine import STORE_FORMAT_VERSION
 
     # A persisted field or store key changed: bump STORE_FORMAT_VERSION, then re-pin this hash.
-    # Re-pinned without a bump for two additive policy fields: an older release ignores
-    # relative_score_cutoff and refuses the unknown learning_ratified_proposals (from_dict).
-    assert (STORE_FORMAT_VERSION, _store_shape()) == (1, "3e744b6cd33db7122f0a46940ff743b33e4f7deb5c2c8625c1bf3c4b6106ae6a")
+    # Re-pinned without a bump for additive policy fields: an older release ignores
+    # relative_score_cutoff and currency_stale_after_days and refuses the unknown
+    # learning_ratified_proposals (from_dict).
+    assert (STORE_FORMAT_VERSION, _store_shape()) == (1, "fd0da18fa5b90222688a2071c2ee2d953eddb43cb44d63a364c1aad242e01e42")
 
 
 def test_local_store_refuses_newer_format_and_stamps_older(tmp_path):

@@ -50,7 +50,12 @@ from mnemosyne.models import (
     parse_dt,
     utc_now,
 )
-from mnemosyne.pipeline import run_retrieval_pipeline
+from mnemosyne.pipeline import (
+    currency_staleness_note,
+    owner_scope_read_note,
+    read_instant,
+    run_retrieval_pipeline,
+)
 from mnemosyne.retrieval import (
     GLOBAL_SENSEMAKING_MODE,
     MEMORY_CHANNELS,
@@ -1010,6 +1015,16 @@ class _EngineCommonMixin:
                 "selected": len(selected),
                 "used_tokens": used,
             }
+        if result.uncertainty_note is None:
+            result.uncertainty_note = currency_staleness_note(
+                query,
+                result.hits,
+                instant=read_instant(filt),
+                stale_after_days=self.policy.currency_stale_after_days,
+            )
+        access_note = owner_scope_read_note(filt)
+        if access_note:
+            result.explain["access_note"] = access_note
         return result
 
     def retrieve_with_route(

@@ -23,6 +23,7 @@
       "threshold": "0x1.ccccccccccccdp-2"
     },
     "explain_keys": [
+      "access_note",
       "activation",
       "adapters",
       "answer_grounding_floor",
@@ -133,6 +134,7 @@
       "threshold": "0x1.ccccccccccccdp-2"
     },
     "explain_keys": [
+      "access_note",
       "activation",
       "adapters",
       "answer_grounding_floor",
@@ -224,6 +226,7 @@
       "threshold": "0x1.ccccccccccccdp-2"
     },
     "explain_keys": [
+      "access_note",
       "activation",
       "adapters",
       "answer_grounding_floor",
@@ -328,6 +331,7 @@
       "threshold": "0x1.ccccccccccccdp-2"
     },
     "explain_keys": [
+      "access_note",
       "activation",
       "adapters",
       "answer_grounding_floor",

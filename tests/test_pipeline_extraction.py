@@ -233,6 +233,8 @@ def test_goldens_cover_expected_explain_keyset() -> None:
     """The explain dict's full key-set is pinned (R7 explain-parity checklist)."""
 
     expected = [
+        # These golden reads name no user_id, so they carry the owner-scope hint.
+        "access_note",
         "activation",
         "adapters",
         "answer_grounding_floor",

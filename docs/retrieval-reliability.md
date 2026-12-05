@@ -55,6 +55,25 @@ read can force the bridge on a question that has no relational cue. Deep and
   the certainty of the answer-or-abstain decision itself.
 - Date parsing normalizes supported date/datetime values and rejects unsupported
   types instead of silently treating them as missing timestamps.
+- Staleness note. For a question about the present (the whole words `current`,
+  `currently`, `latest`, `now`, `these days`, `still`) whose newest returned memory
+  is older than the `OperatingPolicy` field `currency_stale_after_days` (default
+  30; 0 turns it off), an answer without another uncertainty note gets
+  `uncertainty_note: "Newest supporting memory is dated YYYY-MM-DD; verify before
+  treating it as current."` A memory is dated by its event time, else its valid
+  time, else when it was recorded, measured against the read's `as_of` or
+  `evaluated_at` (else now). Hits, ranking, `confidence` and `abstained` do not
+  change, and all three engines apply it in their shared `retrieve`.
+  BurnOS and other MCP consumers: `uncertainty_note` can now be a string on a
+  result that did not abstain. It rides in the field `search`, `deep_search` and
+  lean responses already return; `prepare_context` still sets its own
+  `uncertainty_note` only for low-grounding support, so injected context is unchanged.
+- Owner-scope hint. Captures, ingests and observations are readable only by their
+  owner, so a read that names no reader (`user_id`, or a subject/principal in the
+  read context) cannot see them. Such a read's `explain.access_note` says so. It is
+  set from the request alone, never from what was filtered, so it reveals neither
+  whether owner-scoped memories exist nor how many. Lean responses omit `explain`;
+  signed MCP sessions always bind `user_id`, so they never carry it.
 
 ## Validation contract
 

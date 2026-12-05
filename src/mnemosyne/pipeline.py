@@ -2670,6 +2670,70 @@ def lean_retrieval_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     return lean
 
 
+# Word-bounded, so 'snowflake' and 'unknown' are not 'now' and 'concurrent' is not 'current'.
+_CURRENCY_QUESTION_RE = re.compile(r"\b(?:current|currently|latest|now|these days|still)\b", re.IGNORECASE)
+_READER_PRINCIPAL_KEYS = ("user_id", "subject", "principal", "source_identity")
+OWNER_SCOPE_READ_NOTE = (
+    "Owner-scoped memories are hidden from reads without user_id; pass user_id to read a person's own memories."
+)
+
+
+def _supporting_time(hit: Hit) -> datetime | None:
+    """When a hit's memory holds: its event time, else its valid time, else when it was recorded."""
+
+    interval = _event_time_interval(hit)
+    if interval is not None:
+        return interval[1]
+    for key in ("valid_from", "created_at"):
+        try:
+            value = parse_dt(hit.metadata.get(key))
+        except (TypeError, ValueError, OverflowError):
+            value = None
+        if value is not None:
+            return value
+    return None
+
+
+def currency_staleness_note(
+    query: str, hits: Sequence[Hit], *, instant: datetime, stale_after_days: int
+) -> str | None:
+    """A dated caution when a question about the present rests only on old memories.
+
+    Advisory only: ranking, hits, confidence and abstention are the caller's,
+    untouched. ``stale_after_days`` of 0 turns it off.
+    """
+
+    if stale_after_days <= 0 or not _CURRENCY_QUESTION_RE.search(query):
+        return None
+    times = [moment for moment in map(_supporting_time, hits) if moment is not None]
+    if not times or instant - max(times) <= timedelta(days=stale_after_days):
+        return None
+    return f"Newest supporting memory is dated {max(times).date().isoformat()}; verify before treating it as current."
+
+
+def owner_scope_read_note(filt: Mapping[str, Any] | None) -> str | None:
+    """Tell a reader with no principal that owner-scoped memories cannot reach it.
+
+    Keyed on the request alone, never on what was filtered, so it reveals
+    neither whether such memories exist nor how many there are.
+    """
+
+    context = filt or {}
+    return None if any(context.get(key) for key in _READER_PRINCIPAL_KEYS) else OWNER_SCOPE_READ_NOTE
+
+
+def read_instant(filt: Mapping[str, Any] | None) -> datetime:
+    """The instant a read is evaluated at: its ``as_of``, ``evaluated_at`` or working time, else now."""
+
+    context = filt or {}
+    return (
+        parse_dt(context.get("as_of"))
+        or parse_dt(context.get("evaluated_at"))
+        or parse_dt(context.get("working_evaluated_at"))
+        or utc_now()
+    )
+
+
 class RetrievalPipelineOps(Protocol):
     """Exactly the per-engine calls the shipped retrieve() bodies make.
 
@@ -3369,12 +3433,7 @@ def run_retrieval_pipeline(
     query_mode = require_supported_query_mode(query_mode_from_filter(effective_filter))
     resolve_query_timezone(effective_filter.get("query_timezone"))
     passage_mode = query_mode == "passages"
-    retrieval_instant = (
-        parse_dt(effective_filter.get("as_of"))
-        or parse_dt(effective_filter.get("evaluated_at"))
-        or parse_dt(effective_filter.get("working_evaluated_at"))
-        or utc_now()
-    )
+    retrieval_instant = read_instant(effective_filter)
     prospective_requested = isinstance(effective_filter.get("prospective_owner"), dict)
     working_requested = _working_route_requested(effective_filter)
     k = policy.deep_top_k if deep else policy.top_k
