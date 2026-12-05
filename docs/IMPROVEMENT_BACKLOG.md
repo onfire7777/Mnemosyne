@@ -1169,7 +1169,7 @@ No quality-gate or benchmark run is needed: eval/run_quality_gate.py and eval/ru
 
 6. **Stored rows: no new rewrite command.** Evidence is content-addressed, so it cannot be rewritten in place. Extend `_privacy_backfill_scan` in `cli.py` to add a `credential` tag when `redact_secrets` changes the content. The existing `privacy-backfill-report` then lists the rows by hash only, and `privacy-backfill-apply --confirm-apply` raises their sensitivity through the audited `backfill_evidence_privacy`. The owner removes flagged rows with the existing forget/erase path. Do not add the tag to `privacy.detect_pii_tags` globally; that would reclassify documents and could move retrieval.
 
-7. **Owner action.** Rotate the vendor key in the flagged live evidence row ([redacted id]) and forget that row, regardless of the code change.
+7. **Owner action.** Rotate the vendor key in the flagged live evidence row ([redacted id]) and forget that row, regardless of the code change. The id is withheld from this doc; `privacy-backfill-report` lists the row under the `credential` tag (step 6).
 
 Left out on purpose: default-on scrubbing for the MCP `capture`/ingest path. Signed provenance hashes the raw payload, and whether to scrub there is a separate product decision.
 
