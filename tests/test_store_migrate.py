@@ -401,6 +401,32 @@ def test_postgres_legacy_learning_table_rows_are_carried_to_their_tenant(pg_loca
         (TENANTS[1], "Prefer the staging DSN.")]
 
 
+def test_legacy_learning_rows_scrubbed_for_erasure_are_not_counted_as_carried(pg_local_store: Path, pg_dsn,
+                                                                               tmp_path: Path) -> None:
+    import psycopg
+
+    from mnemosyne.ids import stable_uuid
+    from mnemosyne.postgres_engine import _cid_list_to_bytes
+    from mnemosyne.store_migrate import _read_local
+
+    erased = next(row["evidence_cid"] for row in _read_local(pg_local_store)["deletion_log"]
+                  if row["tenant_id"] == TENANTS[1] and row["erasure_mode"] == "tombstone_recompute")
+    dsn = pg_dsn()
+    migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+    tenant = stable_uuid("tenant", TENANTS[1])
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("SELECT set_config('mnemosyne.tenant_id', %s, false)", (str(tenant),))
+        for content, cids in (("Prefer the staging DSN.", []), ("Built on the erased note.", [erased])):
+            conn.execute("INSERT INTO lessons(tenant_id, lesson_type, content, source_evidence_cids) "
+                         "VALUES (%s, 'tip', %s, %s)", (tenant, content, _cid_list_to_bytes(cids)))
+    out = tmp_path / "out" / "memory.json"
+
+    report = migrate_store(dsn, f"local:{out}", apply=True)
+
+    assert report["legacy_learning_table_rows"] == {"carried": {TENANTS[1]: 1}, "erased_rows_scrubbed": 1}
+    assert "Prefer the staging DSN." in out.read_text() and "erased note" not in out.read_text()
+
+
 # --- runtime side state (profile, learning pointer, gate cases, queue, metrics) ----------------------------------
 
 def _write_runtime(store: Path) -> None:
@@ -583,22 +609,41 @@ def test_store_wide_runtime_state_goes_to_the_system_scope_only() -> None:
     assert _runtime_join(split) == state  # and back into one store-wide document
 
 
-def test_tenant_gate_cases_never_widen_into_a_shared_local_suite(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
+def test_tenant_gate_cases_keep_to_their_tenant_in_a_shared_local_store(pg_local_store: Path, pg_dsn,
+                                                                         tmp_path: Path) -> None:
     from mnemosyne.gate import RegressionCase
     from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+    from mnemosyne.runtime_state import RuntimeState
 
     dsn = pg_dsn()
     migrate_store(f"local:{pg_local_store}", dsn, apply=True)
     PostgresRuntimeState(dsn, tenant_id=TENANTS[0], require_safe_role=False).save_gate_cases(
         [RegressionCase(id="mine", signature="sig", query="Where does alpha live?", expected_substring="Porto")])
+    PostgresRuntimeState(dsn, tenant_id="system", require_safe_role=False).save_gate_cases(
+        [RegressionCase(id="shared", signature="sig", query="Where is the office?", expected_substring="Lisbon")])
     out = tmp_path / "out" / "memory.json"
 
     report = migrate_store(dsn, f"local:{out}", apply=True)
 
-    # A Local store has one suite for every tenant: t-alpha's own case would reach t-beta, so it is counted, not carried.
-    assert report["not_carried"]["tenant_gate_cases"] == 1
-    runtime = out.parent / "memory.json.runtime.json"
-    assert not runtime.exists() or "Porto" not in runtime.read_text()
+    # A Local store has one store-wide suite: t-alpha's own case goes to its scope, never into that suite.
+    assert "tenant_gate_cases" not in report["not_carried"]
+    assert report["runtime_state"]["tenant_gate_cases"] == {TENANTS[0]: 1}
+    loaded = {tenant: [case.id for case in RuntimeState.from_store_path(out, tenant_id=tenant).load_gate_cases()]
+              for tenant in (*TENANTS, None)}
+    assert loaded == {TENANTS[0]: ["shared", "mine"], TENANTS[1]: ["shared"], None: ["shared"]}
+
+    alpha = RuntimeState.from_store_path(out, tenant_id=TENANTS[0])  # its own runtime edits its case in place
+    alpha.save_gate_cases([*alpha.load_gate_cases(), RegressionCase(id="new", signature="s", query="q",
+                                                                    expected_substring="x")])
+    assert [case.id for case in RuntimeState.from_store_path(out, tenant_id=TENANTS[1]).load_gate_cases()] == [
+        "shared", "new"]  # a new case joins the store-wide suite, as on any Local store
+    assert "Porto" not in json.dumps(json.loads((out.parent / "memory.json.runtime.json").read_text())["gate_cases"])
+
+    back = pg_dsn()  # and back to Postgres: each tenant's suite is its own again
+    migrate_store(f"local:{out}", back, apply=True)
+    cases = {tenant: [case.id for case in PostgresRuntimeState(back, tenant_id=tenant, require_safe_role=False)
+                      .load_gate_cases()] for tenant in (*TENANTS, "system")}
+    assert cases == {TENANTS[0]: ["mine"], TENANTS[1]: [], "system": ["shared", "new"]}
 
 
 def test_postgres_passthrough_never_restores_an_erasure_rekeyed_id() -> None:

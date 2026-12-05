@@ -142,6 +142,12 @@ revised each other, the w3/erasure-derived merge reconcile only lengthening the 
 entity keeps its own current residence (28 -> 54 active facts) and nothing is contested
 (19 -> 0 contradictions). No abstention changed; residence hits rank higher.
 
+On cl/provenance-and-reports the three synthetic fixtures were re-dumped (thin/full identical) for one
+deliberate change: every fact consolidation writes, owned or unowned, carries the provenance marker
+``calibration.derived_by = "consolidation"``. With that one key stripped before canonicalisation, all four
+scenarios in both canary modes reproduce the previous dumps exactly; only the content-hashed assertion labels
+moved with it. No decision, hit, score, standing, abstention or open relation changed.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
