@@ -35,7 +35,9 @@ MONITOR = "retention_monitor"
 OWNED = "retention_owned"
 BREAKER = "retention_breaker"
 EXAMPLES = "retention_examples"
-LEDGER_KEYS = (SUMMARY, BOUNDS, CHECKPOINT, CLASSES, SESSIONS, USERS, MONITOR, OWNED, BREAKER, EXAMPLES)
+# Folded stats rows by the digest of each cid whose erasure removes them.
+TARGETS = "retention_targets"
+LEDGER_KEYS = (SUMMARY, BOUNDS, CHECKPOINT, CLASSES, SESSIONS, USERS, MONITOR, OWNED, BREAKER, EXAMPLES, TARGETS)
 # Stats rows whose only contributors were folded carry their task class here.
 TAG = "retained_class"
 DROPPABLE = frozenset({"resolved", "unknown"})
@@ -114,7 +116,8 @@ def user_record(state: dict, user_id) -> dict:
 
 
 def owns_cid(state: dict, cid) -> bool:
-    return _cid_digest(cid) in _part(state, OWNED)
+    owned = _part(state, OWNED)
+    return bool(owned) and _cid_digest(cid) in owned
 
 
 def calibration_bins(state: dict) -> dict:
@@ -232,7 +235,18 @@ def episode_stat_keys(state: dict, episode: dict) -> list[str]:
 
 
 def scrub(state: dict, cid: str) -> None:
-    """Drop the folded identifiers an erasure of ``cid`` reaches; numbers carry no content."""
+    """Drop the folded identifiers and item rows an erasure of ``cid`` reaches.
+
+    Erasure rebuilds stats without the erased item, so its folded rows go too:
+    cids are content addresses, and a kept row would return with a re-capture.
+    Class-level numbers of folded outcomes carry no content and stay.
+    """
+    targets = state["policy"].get(TARGETS)
+    for key in (targets.pop(_cid_digest(cid), None) or []) if targets else []:
+        state["stats"].pop(key, None)
+        for name in (CHECKPOINT, BOUNDS):
+            if key in (state["policy"].get(name) or {}):
+                state["policy"][name].pop(key)
     owned = state["policy"].get(OWNED)
     if owned and _cid_digest(cid) in owned:
         owned.pop(_cid_digest(cid))
@@ -434,6 +448,25 @@ def _fold(runtime, state: dict, chosen: dict, *, days: int, now: datetime) -> di
             current[TAG] = task
     if not checkpoint:
         policy.pop(CHECKPOINT)
+
+    # An erasure no longer finds these receipts, so index the folded item rows by their cids.
+    from .runtime import stat_key
+
+    targets = policy.setdefault(TARGETS, {})
+    for episode in episodes:
+        for receipt_id in episode.get("receipt_ids", []):
+            receipt = receipts.get(receipt_id, {})
+            sources = receipt.get("item_sources", {})
+            for item in [*receipt.get("items", []), *receipt.get("eligible_targets", [])]:
+                key = stat_key(item["kind"], item["item_id"], item["revision"], episode["task_class"])
+                if key not in scratch["stats"] and key not in state["stats"]:
+                    continue
+                for cid in sorted({str(item["item_id"]), *map(str, sources.get(item["item_id"], []))}):
+                    rows = targets.setdefault(_cid_digest(cid), [])
+                    if key not in rows:
+                        rows.append(key)
+    if not targets:
+        policy.pop(TARGETS)
 
     bounds = policy.setdefault(BOUNDS, {})
     outcome, verified = _outcome_bounds(resolved, receipts)

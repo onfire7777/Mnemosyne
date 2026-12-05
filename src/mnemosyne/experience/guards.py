@@ -886,7 +886,7 @@ def _validate_artifacts(
 
 def _validate_retention(before: dict, after: dict, operation: str, changed=None) -> None:
     """Folded history only grows by what retention actually dropped, and never raises a ceiling."""
-    from .retention import BOUNDS, CHECKPOINT, DROPPABLE, LEDGER_KEYS, OWNED, SESSIONS, TAG, normalized
+    from .retention import BOUNDS, CHECKPOINT, DROPPABLE, LEDGER_KEYS, OWNED, SESSIONS, TAG, TARGETS, normalized
 
     old_policy, new_policy = before["policy"], after["policy"]
     if operation == "retention":
@@ -914,6 +914,11 @@ def _validate_retention(before: dict, after: dict, operation: str, changed=None)
     for name in names:
         old, new = old_policy.get(name) or {}, new_policy.get(name) or {}
         if old == new:
+            continue
+        if operation == "erasure" and name in {BOUNDS, CHECKPOINT, TARGETS}:
+            # Erasure may only forget the folded rows of an erased item, never alter one.
+            require(all(key in old and old[key] == row for key, row in new.items()),
+                    "X1", "erasure only drops folded rows")
             continue
         if name == CHECKPOINT and operation != "rollback":
             # A retained outcome may first snapshot a folded row, exactly as it stood.

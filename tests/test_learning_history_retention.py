@@ -270,8 +270,11 @@ def test_retained_store_keeps_serving_and_learning(engine, monkeypatch):
     cid = next(cid for row in current["episodes"].values()
                if row["status"] == "resolved" for cid in row["source_cids"])
     reached = {row["task_class"] for row in current["episodes"].values() if cid in row["source_cids"]}
+    # Rows of the erased item itself are forgotten in every class (covered by the test below).
+    forgotten = set(retention._part(current, retention.TARGETS).get(retention._cid_digest(cid), []))
     folded_rows = {key: copy.deepcopy(_to_plain(row)) for key, row in current["stats"].items()
-                   if (row.get(retention.TAG) or (checkpoint.get(key) or {}).get(retention.TAG))
+                   if key not in forgotten
+                   and (row.get(retention.TAG) or (checkpoint.get(key) or {}).get(retention.TAG))
                    not in reached | {None}}
     assert folded_rows
     runtime.erase(TENANT, cid)
@@ -371,3 +374,31 @@ def test_policy_and_cli_expose_retention(tmp_path):
         OperatingPolicy(learning_retention_days=-1)
     args = build_parser(learning_commands=False).parse_args(["learning-retention", "--tenant-id", "t"])
     assert args.days is None and args.apply is False and args.role == "reader"
+
+
+def test_erasure_after_retention_forgets_folded_rows_of_the_erased_item(engine):
+    """Cids are content addresses: a folded row left for a forgotten item would return with its re-capture."""
+    from mnemosyne.experience.runtime import stat_key
+
+    runtime = _history(engine)
+    state = runtime.writer.read(TENANT)
+    chosen = retention.plan(runtime, TENANT, state, days=90, now=LATER)
+    folded = {}
+    for episode_id in chosen["episodes"]:
+        episode = state["episodes"][episode_id]
+        for receipt_id in episode["receipt_ids"]:
+            for item in state["receipts"][receipt_id]["items"]:
+                key = stat_key(item["kind"], item["item_id"], item["revision"], episode["task_class"])
+                if key in state["stats"]:
+                    folded.setdefault(item["item_id"], set()).add(key)
+    assert folded
+    retention.run(runtime, TENANT, days=90, apply=True, now=LATER)
+    cid, keys = sorted(folded.items())[0]
+    runtime.erase(TENANT, cid)
+    after = runtime.writer.read(TENANT)
+    assert not after["policy"].get("frozen")
+    for name in ("stats",):
+        assert not keys & set(after[name])
+    for name in (retention.CHECKPOINT, retention.BOUNDS):
+        assert not keys & set(retention._part(after, name))
+    assert retention._cid_digest(cid) not in retention._part(after, retention.TARGETS)

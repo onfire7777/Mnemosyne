@@ -119,7 +119,7 @@ Before dropping anything, it folds what the runtime still derives from that hist
 
 `learning_status` and `learning_explain` report folded history under `retention`. The retention audit event records counts and a payload hash only, and the audit keys of dropped records are retired, so earlier audit copies of them become unreadable and their events cannot be rolled back; retention itself is immutable.
 
-Ledgers hold counts, digests and identifiers, never turn text. Erasure scrubs a forgotten cid from the folded session tails and ownership digests. Folded numbers cannot be attributed to a turn any more, so a later erasure does not subtract them.
+Ledgers hold counts, digests and identifiers, never turn text. Erasure scrubs a forgotten cid from the folded session tails and ownership digests, and drops the folded stats rows, checkpoints and ceilings of the item it names (indexed by cid digest in `retention_targets`), exactly as a rebuild without that item would; because cids are content addresses, a re-captured item therefore starts without its forgotten history. Task-class numbers of folded outcomes cannot be attributed to a turn any more, so a later erasure does not subtract them.
 
 Analyses that re-read raw episodes see retained episodes only: lesson, strategy, split and correction mining, paraphrase task matching, revalidation tests, and a session resumed after its turns were folded (its recent-turn exclusion). That raw history is what retention removes, so leave retention off if the store should keep mining it.
 
