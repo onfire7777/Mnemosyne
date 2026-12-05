@@ -525,3 +525,33 @@ def test_mcp_knowledge_pages_read_the_callers_own_page_at_a_shared_path(kind: st
     assert tools.knowledge_page_update("t", "alice", path="people/me", title="Mine")["page_id"] == alice
     assert [p["page_id"] for p in tools.knowledge_page_list("t", "alice", limit=1)] == [alice]
     assert engine.knowledge_page_get("t", page_id=bob).title == "Bob"
+
+
+def test_auto_memory_session_context_lists_only_the_callers_knowledge_pages() -> None:
+    from mnemosyne.frameworks import AutoMemorySession
+    from mnemosyne.knowledge_pages import KnowledgePage
+
+    engine = LocalMemoryEngine()
+    for user in ("alice", "bob"):
+        engine.knowledge_page_create(KnowledgePage(
+            tenant_id="t", user_id=user, path=f"people/{user}", title=user, content_markdown=f"{user} private notes"))
+    session = AutoMemorySession(engine, "t", "alice", session_id="s", auto_consolidate=False)
+    context = session.pre_turn_retrieve("private notes")["context_text"]
+    assert "alice private notes" in context and "bob private notes" not in context
+
+
+def test_hierarchical_page_layer_asks_the_engine_for_the_callers_pages_only() -> None:
+    from mnemosyne.answering import resolve_hierarchical_evidence
+
+    engine = LocalMemoryEngine()
+    seen: list[Any] = []
+    real = engine.knowledge_page_list
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("user_id"))
+        return real(*args, **kwargs)
+
+    engine.knowledge_page_list = spy  # type: ignore[method-assign]
+    resolve_hierarchical_evidence(engine, "deploy window", tenant_id="t", user_id="alice")
+    # The owner filter runs in the engine before its limit, not after it.
+    assert seen == ["alice"]
