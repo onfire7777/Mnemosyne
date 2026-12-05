@@ -333,12 +333,13 @@ def test_consolidation_preserves_owner_and_span_metadata(engine):
 
 def test_consolidation_revises_an_existing_tenant_level_fact(engine):
     # An owned fact would sit beside the unowned one instead of revising it.
+    # `runs` accumulates values, so use a single-valued predicate.
     engine.upsert_assertion(Assertion(
-        tenant_id="t", subject="Atlas", predicate="runs", object="Fedora", status="active",
+        tenant_id="t", subject="Atlas", predicate="operating_system", object="Fedora", status="active",
         trust_tier=3, valid_from=utc_now() - timedelta(days=1), access_policy={"tenant": "t"},
     ))
     cid = capture(engine, "Atlas runs Debian.")
-    job = ConsolidationJob("t", "signature", "Atlas operating system", "Atlas", "runs", "Debian", [cid], trust_tier=3)
+    job = ConsolidationJob("t", "signature", "Atlas operating system", "Atlas", "operating_system", "Debian", [cid], trust_tier=3)
     _PreparedFact(job, None, {"allow_principals": ["alice"]}).apply(engine, "main")
     state = {row["object"]: row for row in rows(engine)}
     assert state["Fedora"]["status"] == "superseded"
