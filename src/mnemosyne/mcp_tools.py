@@ -1445,9 +1445,11 @@ class MemoryTools:
         from mnemosyne.memory_formation import direct_user_clauses, restated_segment_id
         previous = self.engine.get_evidence(tenant_id, expected_cid, branch)
         # Identical words from another person get that person's own source, never a reference to the first row;
-        # a user restating another writer's words must not collapse into that writer's lower-trust row.
+        # a user restating another writer's words must not collapse into that writer's lower-trust row,
+        # and the same words captured again in another session keep that session's own row.
         if (actor == "user" and direct_user_clauses(content, include_directives=True)) or (
-            previous is not None and (previous.user_id != user_id or (actor == "user" and previous.actor != actor))
+            previous is not None and (previous.user_id != user_id or (actor == "user" and previous.actor != actor)
+                                      or (session_id and previous.session_id != session_id))
         ):
             # Preserve a compatible legacy capture, but never deduplicate one
             # person's first-person statement into another person's source.
@@ -6065,16 +6067,6 @@ class MemoryTools:
         owner = row.get("user_id") if isinstance(row, dict) else getattr(row, "user_id", None)
         return row if row is not None and owner in (None, "", user_id) else None
 
-    def _require_owned_page(
-        self, tenant_id: str, user_id: str, page_id: str | None, path: str | None, branch: str
-    ) -> None:
-        page = self.engine.knowledge_page_get(
-            tenant_id, page_id=page_id, path=path, branch=branch, validate_custody=False
-        )
-        if page is not None and self._owned(page, user_id) is None:
-            # Same message as the engine's missing-page error.
-            raise ValueError(f"KnowledgePage '{page_id or path}' not found")
-
     def observation_upsert(
         self,
         tenant_id: str,
@@ -6226,7 +6218,7 @@ class MemoryTools:
         if page_id:
             page.page_id = page_id
         created_id = self.engine.knowledge_page_create(page, branch=branch)
-        stored = self.engine.knowledge_page_get(tenant_id, page_id=created_id, branch=branch)
+        stored = self.engine.knowledge_page_get(tenant_id, page_id=created_id, branch=branch, user_id=user_id)
         return stored.to_dict() if hasattr(stored, "to_dict") else (stored or page.to_dict())
 
     def knowledge_page_update(
@@ -6250,9 +6242,7 @@ class MemoryTools:
         if not page_id and not path:
             raise ValueError("Either page_id or path must be provided")
         from mnemosyne.knowledge_pages import KnowledgePage
-        existing = self._owned(
-            self.engine.knowledge_page_get(tenant_id, page_id=page_id, path=path, branch=branch), user_id
-        )
+        existing = self.engine.knowledge_page_get(tenant_id, page_id=page_id, path=path, branch=branch, user_id=user_id)
         if existing is None:
             raise ValueError(f"KnowledgePage not found for {page_id or path}")
         if isinstance(existing, dict):
@@ -6285,9 +6275,7 @@ class MemoryTools:
         _require_text(user_id, field="user_id")
         if not page_id and not path:
             raise ValueError("Either page_id or path must be provided")
-        stored = self._owned(
-            self.engine.knowledge_page_get(tenant_id, page_id=page_id, path=path, branch=branch), user_id
-        )
+        stored = self.engine.knowledge_page_get(tenant_id, page_id=page_id, path=path, branch=branch, user_id=user_id)
         if stored is None:
             return None
         return stored.to_dict() if hasattr(stored, "to_dict") else stored
@@ -6306,8 +6294,6 @@ class MemoryTools:
     ) -> list[dict[str, Any]]:
         _require_text(tenant_id, field="tenant_id")
         _require_text(user_id, field="user_id")
-        # shortcut: loads all tenant pages, move the owner filter into the engines' knowledge_page_list
-        # (as observation_list already does) if a tenant gets many thousands of pages.
         items = self.engine.knowledge_page_list(
             tenant_id,
             branch=branch,
@@ -6315,9 +6301,9 @@ class MemoryTools:
             folder=folder,
             tags=tags,
             status=status,
-            limit=10**9,
+            limit=limit,
+            user_id=user_id,
         )
-        items = [item for item in items if self._owned(item, user_id) is not None][:limit]
         return [item.to_dict() if hasattr(item, "to_dict") else item for item in items]
 
     def knowledge_page_refresh(
@@ -6333,8 +6319,9 @@ class MemoryTools:
         _require_text(user_id, field="user_id")
         if not page_id and not path:
             raise ValueError("Either page_id or path must be provided")
-        self._require_owned_page(tenant_id, user_id, page_id, path, branch)
-        refreshed = self.engine.knowledge_page_refresh(tenant_id, page_id=page_id, path=path, branch=branch)
+        refreshed = self.engine.knowledge_page_refresh(
+            tenant_id, page_id=page_id, path=path, branch=branch, user_id=user_id
+        )
         return refreshed.to_dict() if hasattr(refreshed, "to_dict") else refreshed
 
     def knowledge_page_render_markdown(
@@ -6352,7 +6339,6 @@ class MemoryTools:
         _require_text(user_id, field="user_id")
         if not page_id and not path:
             raise ValueError("Either page_id or path must be provided")
-        self._require_owned_page(tenant_id, user_id, page_id, path, branch)
         rendered = self.engine.knowledge_page_render_markdown(
             tenant_id,
             page_id=page_id,
@@ -6360,6 +6346,7 @@ class MemoryTools:
             include_frontmatter=include_frontmatter,
             include_citations_ledger=include_citations_ledger,
             branch=branch,
+            user_id=user_id,
         )
         return {"markdown": rendered, "page_id": page_id, "path": path}
 

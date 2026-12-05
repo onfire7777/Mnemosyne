@@ -1410,6 +1410,7 @@ class MemoryEngine(Protocol):
         tags: list[str] | None = None,
         status: str = "active",
         limit: int = 100,
+        user_id: str | None = None,
     ) -> list[Any]:
         raise NotImplementedError
 
@@ -4246,6 +4247,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 row = self.knowledge_pages.get(
                     (tenant_id, actual_page_id, actual_branch)
                 )
+                # Another owner's page reads as missing; an unowned page is tenant-shared.
+                if row is not None and user_id is not None and row.get("user_id", "") not in (user_id, ""):
+                    row = None
             elif actual_path is not None:
                 norm = validate_knowledge_page_path(actual_path)
                 for (t, _, b), r in self.knowledge_pages.items():
@@ -4298,6 +4302,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         tags: list[str] | None = None,
         status: str = "active",
         limit: int = 100,
+        user_id: str | None = None,
     ) -> list[KnowledgePage]:
         with self._lock:
             items: list[KnowledgePage] = []
@@ -4305,6 +4310,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 if t != tenant_id or b != branch:
                     continue
                 if status != "all" and row.get("status") != status:
+                    continue
+                if user_id is not None and row.get("user_id", "") not in (user_id, ""):
                     continue
                 items.append(KnowledgePage.from_dict(row))
             items.sort(key=lambda p: p.path)
@@ -4458,7 +4465,12 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     and existing.modality == ev.modality
                     and existing.cid
                     and (
-                        existing.document_segment_id is None
+                        # An unsegmented tombstone fences every unsegmented replay and its owner's own
+                        # segments; another owner's segment is that owner's independent custody.
+                        (
+                            existing.document_segment_id is None
+                            and (ev.document_segment_id is None or existing.user_id in (ev.user_id, ""))
+                        )
                         or (
                             existing.document_segment_id == ev.document_segment_id
                             and existing.user_id == ev.user_id

@@ -251,3 +251,25 @@ def test_restating_a_fact_in_a_new_session_keeps_its_own_row(tmp_path, engine_ki
         assert later["created"] and later["cid"] != first["cid"]
         assert engine.get_evidence("t", later["cid"]).session_id == "s-b"
         assert capture(None)["cid"] == capture(None)["cid"]
+
+
+@pytest.mark.parametrize("engine_kind", ["local", "sqlite"])
+def test_same_users_non_first_person_capture_in_a_new_session_keeps_its_own_row(tmp_path, engine_kind):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine = LocalMemoryEngine() if engine_kind == "local" else SqliteEngine(tmp_path / "s")
+    with closing(engine):
+        tools = MemoryTools(engine)
+        text = "The deploy window for the billing service is Thursday at noon."
+
+        def capture(session=None):
+            return tools.capture("t", "u", "assistant", "chat", text, trust_tier=2, session_id=session)
+
+        first, retry, later = capture("s-a"), capture("s-a"), capture("s-b")
+        assert first["created"] and engine.get_evidence("t", first["cid"]).document_segment_id is None
+        assert retry["idempotent"] and retry["cid"] == first["cid"]
+        assert later["created"] and later["cid"] != first["cid"]
+        assert engine.get_evidence("t", later["cid"]).session_id == "s-b"
+        assert engine.get_evidence("t", first["cid"]).session_id == "s-a"
+        # Without a session a capture keeps today's unsegmented cid.
+        assert capture()["cid"] == first["cid"]

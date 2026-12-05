@@ -102,6 +102,20 @@ def test_legacy_tombstones_cannot_be_bypassed_with_new_segment_identity(engine, 
     assert engine.get_evidence(row.tenant_id, cid) is None
 
 
+def test_legacy_tombstone_does_not_block_another_owners_own_segment(engine):
+    alice = source(user_id="alice")
+    cid = engine.append_evidence(alice)
+    assert engine.forget(alice.tenant_id, cid)["erased"]
+    # Erasure is per owner: Bob's independent store under his own segment is his custody.
+    bob = engine.append_evidence(replace(alice, user_id="bob", document_segment_id="bob/segment"))
+    assert bob != cid
+    assert engine.get_evidence(alice.tenant_id, bob).user_id == "bob"
+    # Alice re-storing her forgotten words stays blocked, with or without a segment.
+    assert engine.append_evidence(replace(alice, document_segment_id="alice/segment")) == cid
+    assert engine.append_evidence(alice) == cid
+    assert engine.get_evidence(alice.tenant_id, cid) is None
+
+
 def test_local_serialization_keeps_legacy_shape_and_round_trips_segment(tmp_path):
     path = tmp_path / "memory.json"
     legacy = source(tenant_id="tenant")

@@ -3418,10 +3418,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             metadata = dict(row[2] or {})
             row_user_id = metadata.get("_external_user_id")
             row_segment_id = row[3]
-            # A legacy tombstone continues to fence all replays of the old
-            # bytes. A segment tombstone fences only that owner's segment.
+            # A legacy tombstone fences every unsegmented replay of the old bytes and
+            # its owner's own segments; another owner's segment is that owner's
+            # independent custody. A segment tombstone fences only that owner's segment.
             if row_segment_id is not None and (
                 row_segment_id != document_segment_id or row_user_id != user_id
+            ):
+                continue
+            if (
+                row_segment_id is None
+                and document_segment_id is not None
+                and isinstance(row_user_id, str)
+                and row_user_id
+                and row_user_id != user_id
             ):
                 continue
             if row_segment_id is None and row_cid in unscoped_cids:
@@ -12552,9 +12561,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     self._ensure_knowledge_pages_schema(cur)
                 row = None
                 if actual_page_id is not None:
+                    # Another owner's page reads as missing; an unowned page is tenant-shared.
+                    owner_sql, owner_args = ("", ()) if user_id is None else (" AND user_id IN (%s, '')", (user_id,))
                     cur.execute(
-                        "SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND page_id = %s",
-                        (db_tenant_id, actual_branch, actual_page_id),
+                        "SELECT * FROM knowledge_pages WHERE tenant_id = %s AND branch = %s AND page_id = %s"
+                        + owner_sql,
+                        (db_tenant_id, actual_branch, actual_page_id, *owner_args),
                     )
                     row = cur.fetchone()
                 elif actual_path is not None:
@@ -12610,6 +12622,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         tags: list[str] | None = None,
         status: str = "active",
         limit: int = 100,
+        user_id: str | None = None,
     ) -> list[KnowledgePage]:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
         inside_guard = self._active_mental_model_connection(tenant_id) is not None
@@ -12625,6 +12638,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 if status != "all":
                     query += " AND status = %s"
                     params.append(status)
+                if user_id is not None:
+                    query += " AND user_id IN (%s, '')"
+                    params.append(user_id)
                 # Filter before LIMIT so other pages never take the slots (Local parity).
                 if tags:
                     query += " AND tags @> %s::jsonb"
