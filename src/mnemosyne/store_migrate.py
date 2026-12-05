@@ -5,7 +5,14 @@ trust tiers, provenance, access policies and the audit log (order and bytes, so 
 chain still verifies) come across unchanged. The interchange is the Local store document: every
 collection the Local JSON store persists, plus SQLite's branch-copy ids. Evidence whose cid the
 deletion log records as erased is carried only as its tombstone, so a migration never brings back
-forgotten content. A store's side files (runtime state, object store, skill library) are copied too.
+forgotten content. A store's side files (object store, skill library) are copied too.
+
+Runtime side state (user profile, learning pointer, gate cases, queued jobs, metrics) goes through the
+document rather than as a file: Local and SQLite keep it in one ``<store>.runtime.json``, Postgres as
+``runtime_state`` rows per tenant with ``user_latent`` and ``eval_cases`` mirrors. It is scrubbed by the
+forget path's own profile erasure for every erased cid it cites, and jobs or legacy learning records citing
+one are dropped. Local state splits by each row's tenant (gate cases go to every tenant, metrics to the
+first); per-tenant state joins back into one file.
 
 Not copied, because the target rebuilds them: SQLite's lexical index, per-segment vectors,
 item vectors of assertions/observations/preferences, caches and change counters. Intention firing
@@ -16,11 +23,12 @@ PostgreSQL (a ``postgresql://`` DSN whose database already has sql/schema.sql) i
 through the same mapping, written in one transaction that is read back and checked before it commits.
 Evidence vectors and the temporal index are left for the engine to rebuild (on read and in retrieval
 maintenance). Audit and deletion rows keep their source record beside the columns, so the Postgres
-export, and an audit chain built over it, is byte-identical. Postgres keys assertions, relations,
+export, and an audit chain built over it, is byte-identical; a Postgres source's own rows keep their
+Postgres form (tenant UUID, table shape) into a Postgres target, and every tenant keeps its name, so a
+Postgres-to-Postgres copy exports as its source. Postgres keys assertions, relations,
 preferences, justifications, contradictions and entities by a UUID unique across branches: a store
 with other ids is refused. It keys users by UUID and recovers the external id from cited evidence;
-the plan counts rows where that would differ, and side files, which a database does not hold; from a
-Postgres source it counts the runtime side state (profile, learning, gate cases) it leaves behind.
+the plan counts rows where that would differ, and side files, which a database does not hold.
 """
 
 from __future__ import annotations
@@ -48,6 +56,8 @@ _BRANCHED = ("evidence", "assertions", "relations", "mental_models", "documents"
 _RECORD_TABLES = ("preferences", "justifications", "contradictions", "calibrations", "entities", "mental_models",
                   "documents", "intentions")
 _SIDE_NAMES = ("skills.sqlite", "frameworks.sqlite", "skill-sources", "framework-cache")
+_PROFILE_LISTS = ("entries", "latent_profiles", "mistake_events", "support_strategies")
+_LEGACY_LEARNING = ("trajectories", "attributions", "lessons", "procedures")
 _UNFINISHED_JOBS = ("queued", "running", "retry")
 
 
@@ -325,7 +335,7 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
 
 # --- PostgreSQL store (sql/schema.sql; tenants and users keyed by mnemosyne.ids.stable_uuid) -----
 
-# PostgresRuntimeState's tables: the Local/SQLite runtime side file's counterpart, not carried either way.
+# PostgresRuntimeState's tables: per tenant, what Local and SQLite keep in one ``<store>.runtime.json``.
 _PG_RUNTIME_TABLES = ("runtime_state", "user_latent", "eval_cases")
 # Collections whose row id is the table's UUID primary key.
 _PG_UUID_IDS = ("assertions", "relations", "preferences", "justifications", "contradictions", "entities")
@@ -350,7 +360,7 @@ def _pg_schema_missing(cur: Any) -> list[str]:
 
     tables = ("tenants", "branches", "evidence", "assertions", "relations", "preferences", "justifications",
               "contradictions", "conformal_calibration", "isotonic_calibrators", "entities", "entity_aliases",
-              "intentions", "intention_firing_receipts_v2", "working_memory", "mental_models", "documents",
+              "intentions", "intention_firing_receipts", "intention_firing_receipts_v2", "working_memory", "mental_models", "documents",
               "observations", "knowledge_pages", "audit_log", "deletion_log", "merges", "runtime_jobs",
               *_PG_RUNTIME_TABLES, *LEARNING.values())
     cur.execute("SELECT name FROM unnest(%s::text[]) AS name WHERE to_regclass(name) IS NULL", (list(tables),))
@@ -363,25 +373,45 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
     from mnemosyne.experience.store import TABLES as LEARNING
     from mnemosyne.models import dt_to_json
     from mnemosyne.postgres_engine import (
-        MIGRATED_RECORD_KEY, PostgresEngine, _bytes_list_to_cids, _bytes_to_cid, _json_safe, _row_to_assertion,
-        _row_to_audit_log, _row_to_evidence, _row_to_knowledge_page, _row_to_observation, _row_to_preference,
-        _row_to_relation,
+        AUDIT_EXPORT_SQL, MIGRATED_RECORD_KEY, PostgresEngine, _bytes_list_to_cids, _bytes_to_cid, _json_safe,
+        _row_to_assertion, _row_to_audit_log, _row_to_evidence, _row_to_knowledge_page, _row_to_observation,
+        _row_to_preference, _row_to_relation,
     )
+    from mnemosyne.postgres_runtime_state import gate_case_from_row
 
     missing = _pg_schema_missing(cur)
     if missing:
         raise ValueError(f"Not a Mnemosyne PostgreSQL store (missing {', '.join(missing)}); apply sql/schema.sql")
     doc: dict[str, Any] = {key: [] for key in LIST_KEYS}
-    doc["learning_state"], doc["runtime_rows"] = {}, 0
+    doc["learning_state"], doc["runtime_by_tenant"], doc["pg_records"] = {}, {}, {}
     cur.execute("SELECT id, name FROM tenants ORDER BY name")
     tenants = [(row["id"], row["name"]) for row in cur.fetchall()]
+    doc["tenant_names"] = [name for _, name in tenants]
     names = {str(db_id): name for db_id, name in tenants}
 
-    def audit_row(row: dict[str, Any]) -> dict[str, Any]:
-        record = _row_to_audit_log(row)
-        if not (isinstance(row.get("diff"), dict) and MIGRATED_RECORD_KEY in row["diff"]):
-            record["tenant_id"] = names.get(record.get("tenant_id"), record.get("tenant_id"))
+    def keep(record: dict[str, Any], exported: dict[str, Any]) -> dict[str, Any]:
+        """``record`` in the Local shape; a Postgres target stores ``exported`` (for a merge: its time), so its
+        export stays the source's. Keyed by object: the document's rows are never copied."""
+        if record is not exported:
+            doc["pg_records"][id(record)] = exported
         return record
+
+    def audit_row(row: dict[str, Any]) -> dict[str, Any]:
+        exported = _row_to_audit_log(row)
+        tenant = names.get(str(exported.get("tenant_id")))  # Postgres's own rows (and copies of them) name the UUID
+        return keep({**exported, "tenant_id": tenant} if tenant else exported, exported)
+
+    def deletion_row(row: dict[str, Any]) -> dict[str, Any]:
+        propagated = dict(row["propagated"] or {})
+        exported = copy.deepcopy(propagated[MIGRATED_RECORD_KEY]) if MIGRATED_RECORD_KEY in propagated \
+            else _json_safe(dict(row))
+        if "erasure_mode" in exported:  # already the Local shape (copied in from a Local or SQLite store)
+            return exported
+        native = dict(exported.get("propagated") or {})
+        mode = native.pop("erasure_mode", None)
+        return keep({"id": str(exported.get("id")), "tenant_id": names.get(str(exported.get("tenant_id")), name),
+                     "evidence_cid": exported.get("evidence_cid"), "requested_by": exported.get("requested_by"),
+                     "erasure_mode": mode, "propagated": native, "at": exported.get("at")}, exported)
 
     def rows(sql: str, *args: Any) -> list[dict[str, Any]]:
         cur.execute(sql, args)
@@ -394,8 +424,19 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
         if pending:
             raise ValueError(f"tenant {name!r} has {pending} unfinished background jobs; let the worker finish "
                              "them, then migrate")
-        doc["runtime_rows"] += sum(rows(f"SELECT count(*) AS n FROM {table} WHERE tenant_id = %s", db_id)[0]["n"]
-                                   for table in _PG_RUNTIME_TABLES)
+        state = {r["key"]: r["payload"] for r in rows(
+            "SELECT key, payload FROM runtime_state WHERE tenant_id = %s ORDER BY key", db_id)}
+        if "gate_cases" not in state:  # PostgresRuntimeState falls back to the eval_cases mirror
+            cases = [gate_case_from_row(r).to_dict() for r in rows(
+                "SELECT * FROM eval_cases WHERE tenant_id = %s AND origin = 'runtime_state' ORDER BY id", db_id)]
+            if cases:
+                state["gate_cases"] = cases
+        if isinstance(state.get("user_model"), dict):  # the runtime reads only its own tenant's profile rows
+            state["user_model"] = {key: [row for row in value if isinstance(row, dict) and row.get("tenant_id") == name]
+                                   if key in _PROFILE_LISTS and isinstance(value, list) else value
+                                   for key, value in state["user_model"].items()}
+        if state:
+            doc["runtime_by_tenant"][name] = state
         doc["branches"] += [{"tenant_id": name, "name": r["name"], "from_branch": r["from_branch"], "kind": r["kind"],
                              "created_at": dt_to_json(r["created_at"])}
                             for r in rows("SELECT * FROM branches WHERE tenant_id = %s ORDER BY name", db_id)]
@@ -450,19 +491,11 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
             "SELECT * FROM observations WHERE tenant_id = %s ORDER BY created_at, observation_id", db_id)]
         doc["knowledge_pages"] += [_row_to_knowledge_page(r, name).to_dict() for r in rows(
             "SELECT * FROM knowledge_pages WHERE tenant_id = %s ORDER BY path, branch", db_id)]
-        doc["audit_log"] += [audit_row(r) for r in rows(
-            "SELECT * FROM audit_log WHERE tenant_id = %s ORDER BY id", db_id)]
-        for r in rows("SELECT * FROM deletion_log WHERE tenant_id = %s ORDER BY id", db_id):
-            propagated = dict(r["propagated"] or {})
-            if MIGRATED_RECORD_KEY in propagated:
-                doc["deletion_log"].append(copy.deepcopy(propagated[MIGRATED_RECORD_KEY]))
-                continue
-            mode = propagated.pop("erasure_mode", None)
-            doc["deletion_log"].append({"id": str(r["id"]), "tenant_id": name, "evidence_cid": _json_safe(r["evidence_cid"]),
-                                        "requested_by": r["requested_by"], "erasure_mode": mode,
-                                        "propagated": propagated, "at": dt_to_json(r["at"])})
-        doc["merge_log"] += [dict(r["report"] or {}) for r in rows(
-            "SELECT report FROM merges WHERE tenant_id = %s ORDER BY id", db_id)]
+        doc["audit_log"] += [audit_row(r) for r in rows(AUDIT_EXPORT_SQL, db_id)]
+        doc["deletion_log"] += [deletion_row(r) for r in rows(
+            "SELECT * FROM deletion_log WHERE tenant_id = %s ORDER BY id", db_id)]
+        doc["merge_log"] += [keep(dict(r["report"] or {}), {"merged_at": dt_to_json(r["at"])}) for r in rows(
+            "SELECT report, at FROM merges WHERE tenant_id = %s ORDER BY id", db_id)]  # the export reads ``at``
         learning = {key: {r["record_key"]: r["payload"] for r in rows(
             f"SELECT record_key, payload FROM {table} WHERE tenant_id = %s ORDER BY record_key", db_id)}
             for key, table in LEARNING.items()}
@@ -524,6 +557,7 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
 
     from mnemosyne.access_policy import vector_partition_for_item
     from mnemosyne.experience.store import TABLES as LEARNING
+    from mnemosyne.gate import RegressionCase
     from mnemosyne.ids import stable_uuid, uuid_or_none
     from mnemosyne.knowledge_pages import KnowledgePage
     from mnemosyne.models import Assertion, Contradiction, Evidence, Justification, Preference, Relation, parse_dt, utc_now
@@ -531,7 +565,9 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
     from mnemosyne.postgres_engine import (
         MIGRATED_RECORD_KEY, PostgresEngine, _cid_list_to_bytes, _cid_to_bytes, _vector_literal,
     )
+    from mnemosyne.postgres_runtime_state import _gate_case_db_id
     from mnemosyne.sqlite_engine import Intention, WorkingMemoryItem
+    from mnemosyne.user_model import LatentUserProfile
 
     def put(sql: str, values: list[tuple[Any, ...]]) -> None:
         if values:
@@ -545,6 +581,7 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
     merge_owners = _merge_owners(doc, home)
     branch_meta = {(row.get("tenant_id"), row["name"]): row for row in doc["branches"]}
     by_name = {row["name"]: row for row in doc["branches"]}
+    exported = doc.get("pg_records") or {}
     for tenant in tenants:
         db = stable_uuid("tenant", tenant)
         mine = {key: [row for row in doc[key] if row.get("tenant_id") == tenant] for key in LIST_KEYS}
@@ -683,16 +720,40 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
              for k in map(KnowledgePage.from_dict, mine["knowledge_pages"])])
         put("INSERT INTO deletion_log (tenant_id, evidence_cid, requested_by, propagated, at) VALUES (%s, %s, %s, %s, %s)",
             [(db, _cid_to_bytes(row["evidence_cid"]) if row.get("evidence_cid") else None, row.get("requested_by"),
-              Jsonb({**(row.get("propagated") or {}), "erasure_mode": row.get("erasure_mode"), MIGRATED_RECORD_KEY: row}),
+              Jsonb({**(row.get("propagated") or {}), "erasure_mode": row.get("erasure_mode"),
+                     MIGRATED_RECORD_KEY: exported.get(id(row), row)}),
               at(row.get("at")))
              for row in mine["deletion_log"]])
         put("INSERT INTO merges (tenant_id, frm, into_, report, at) VALUES (%s, %s, %s, %s, %s)",
-            [(db, row.get("from_branch"), row.get("into_branch"), Jsonb(row), at(row.get("merged_at")))
+            [(db, row.get("from_branch"), row.get("into_branch"), Jsonb(row),
+              at((exported.get(id(row)) or row).get("merged_at")))
              for row in mine["merge_log"]])
         for key, table in LEARNING.items():
             put(f"INSERT INTO {table} (tenant_id, record_key, payload) VALUES (%s, %s, %s)",
                 [(db, record_key, Jsonb(payload)) for record_key, payload in
                  ((doc.get("learning_state") or {}).get(tenant) or {}).get(key, {}).items()])
+    runtime = doc.get("runtime_by_tenant") or {}
+    for tenant in sorted(set(doc.get("tenant_names") or []) | set(runtime)):
+        if tenant not in tenants:  # a tenant with no memory rows: runtime state only, or nothing (kept by name)
+            cur.execute("INSERT INTO tenants(id, name) VALUES (%s, %s)", (stable_uuid("tenant", tenant), tenant))
+    for tenant, state in sorted(runtime.items()):
+        db = stable_uuid("tenant", tenant)
+        _pg_set_tenant(cur, db)
+        put("INSERT INTO runtime_state (tenant_id, key, payload) VALUES (%s, %s, %s)",
+            [(db, key, Jsonb(payload)) for key, payload in sorted(state.items())])
+        # The mirrors PostgresRuntimeState keeps beside the payloads (its preferences mirror is a memory row).
+        profiles = [LatentUserProfile.from_dict(row) for row in (state.get("user_model") or {}).get("latent_profiles", [])]
+        put("INSERT INTO user_latent (tenant_id, user_id, embedding, summary, updated_at) "
+            "VALUES (%s, %s, %s::vector, %s, %s) ON CONFLICT (tenant_id, user_id) DO UPDATE SET "
+            "embedding = EXCLUDED.embedding, summary = EXCLUDED.summary, updated_at = EXCLUDED.updated_at", [
+                (db, stable_uuid("user", p.user_id), _vector_literal(p.embedding) if len(p.embedding) == 1024 else None,
+                 p.summary, p.updated_at) for p in profiles])
+        put("INSERT INTO eval_cases (id, tenant_id, origin, signature, query, expected, tier, protected) "
+            "VALUES (%s, %s, 'runtime_state', %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING", [
+                (_gate_case_db_id(db, c.id), db, c.signature, c.query,
+                 Jsonb({"case_id": c.id, "expected_substring": c.expected_substring, "case_origin": c.origin,
+                        "case_mode": c.mode}), c.tier, c.protected)
+                for c in map(RegressionCase.from_dict, state.get("gate_cases") or [])])
     # Audit rows last and in source order: ids follow insertion, so the exported chain keeps its order.
     for row in doc["audit_log"]:
         tenant = _tenant(row.get("tenant_id"))
@@ -707,7 +768,8 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
             "INSERT INTO audit_log (event_id, tenant_id, actor, op, target_id, trust_tier, capability_tags, diff, at) "
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (row.get("id"), db, row.get("actor"), row["op"], uuid_or_none(str(target)) if target else None,
-             row.get("trust_tier"), list(row.get("capability_tags") or []), Jsonb({**diff, MIGRATED_RECORD_KEY: row}),
+             row.get("trust_tier"), list(row.get("capability_tags") or []),
+             Jsonb({**diff, MIGRATED_RECORD_KEY: exported.get(id(row), row)}),
              at(row.get("at"))))
 
 
@@ -718,6 +780,16 @@ def _pg_is_empty(cur: Any) -> bool:
 
 # --- planning and applying ----------------------------------------------------------------------
 
+def _erased(doc: dict[str, Any]) -> set[tuple[Any, Any]]:
+    """(tenant, cid) of every evidence row the deletion log erased, derived evidence included."""
+    erased: set[tuple[Any, Any]] = set()
+    for row in doc["deletion_log"]:
+        propagated = row.get("propagated") if isinstance(row.get("propagated"), dict) else {}
+        for cid in (row.get("evidence_cid"), *(propagated.get("erased_derived_evidence") or [])):
+            erased.add((row.get("tenant_id"), cid))
+    return erased
+
+
 def _drop_erased(doc: dict[str, Any]) -> int:
     """Drop live evidence the deletion log erased; tombstones are kept, blanked, as the replay blocklist.
 
@@ -725,11 +797,7 @@ def _drop_erased(doc: dict[str, Any]) -> int:
     branch was never erased and is kept. A deletion-logged cid with no tombstone anywhere is erased
     content that should not be live, so it is dropped wherever it appears.
     """
-    erased: set[tuple[Any, Any]] = set()
-    for row in doc["deletion_log"]:
-        propagated = row.get("propagated") if isinstance(row.get("propagated"), dict) else {}
-        for cid in (row.get("evidence_cid"), *(propagated.get("erased_derived_evidence") or [])):
-            erased.add((row.get("tenant_id"), cid))
+    erased = _erased(doc)
     tombstoned = {(row.get("tenant_id"), row.get("cid")) for row in doc["evidence"] if row.get("erased")}
     kept = []
     for row in doc["evidence"]:
@@ -741,6 +809,136 @@ def _drop_erased(doc: dict[str, Any]) -> int:
     dropped = len(doc["evidence"]) - len(kept)
     doc["evidence"] = kept
     return dropped
+
+
+# --- runtime side state: Local/SQLite keep one <store>.runtime.json; Postgres a row set per tenant -----
+
+def _scrub_runtime(state: dict[str, Any], erased: set[tuple[Any, Any]]) -> int:
+    """Run the forget path's profile erasure over ``state`` for every erased cid it cites; drop queue jobs and
+    legacy learning records that cite one. Returns how many profile rows, jobs and records changed."""
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.runtime_state import user_model_from_payload, user_model_payload
+
+    def cites(value: Any, cids: set[str]) -> bool:
+        text = json.dumps(value, sort_keys=True, default=str)
+        return any(cid in text for cid in cids)
+
+    cids = {cid for _, cid in erased if isinstance(cid, str) and cid}
+    changed = 0
+    profile = state.get("user_model")
+    text = json.dumps(profile, sort_keys=True, default=str) if isinstance(profile, dict) else ""
+    cited = sorted(((tenant, cid) for tenant, cid in erased if cid in cids and cid in text), key=str)
+    if cited:
+        model = user_model_from_payload(profile)
+        before = user_model_payload(model)
+        for tenant, cid in cited:
+            MemoryTools._erase_profile_model(model, None, tenant, cid)
+        after = user_model_payload(model)
+        if after != before:
+            changed += sum(1 for key in _PROFILE_LISTS for row in before[key] if row not in after[key])
+            state["user_model"] = after
+    queue = state.get("queue")
+    if isinstance(queue, dict) and isinstance(queue.get("jobs"), list):
+        jobs = [job for job in queue["jobs"] if not cites(job, cids)]
+        if len(jobs) != len(queue["jobs"]):
+            changed += len(queue["jobs"]) - len(jobs)
+            kept = {job.get("id") for job in jobs}
+            state["queue"] = {**queue, "jobs": jobs, "order": [i for i in queue.get("order") or [] if i in kept]}
+    learning = state.get("learning")
+    if isinstance(learning, dict):
+        for key in _LEGACY_LEARNING:
+            if isinstance(learning.get(key), list):
+                rows = [row for row in learning[key] if not cites(row, cids)]
+                changed += len(learning[key]) - len(rows)
+                learning[key] = rows
+    return changed
+
+
+def _runtime_split(state: dict[str, Any], tenants: list[str]) -> dict[str, dict[str, Any]]:
+    """One Local runtime document as Postgres's per-tenant payloads (what PostgresRuntimeState(tenant) loads)."""
+    owners = set(tenants)
+    profile = state.get("user_model") if isinstance(state.get("user_model"), dict) else None
+    for key in _PROFILE_LISTS:
+        owners |= {row["tenant_id"] for row in (profile or {}).get(key, []) if _tenant(row.get("tenant_id"))}
+    home = sorted(owners)[0] if owners else "system"  # PostgresRuntimeState's default tenant
+    out: dict[str, dict[str, Any]] = {}
+    if profile is not None:
+        for tenant in sorted(owners) or [home]:
+            part = {key: [row for row in profile.get(key, []) if row.get("tenant_id") == tenant]
+                    for key in _PROFILE_LISTS}
+            if any(part.values()) or (tenant == home and profile.get("support_strategy_threshold", 2) != 2):
+                part["support_strategy_threshold"] = profile.get("support_strategy_threshold", 2)
+                out.setdefault(tenant, {})["user_model"] = part
+    learning = state.get("learning") if isinstance(state.get("learning"), dict) else {}
+    if "engine_tenants" in learning:  # a pointer: the records themselves are the store's learning state
+        for tenant in learning["engine_tenants"]:
+            out.setdefault(tenant, {})["learning"] = {"engine_tenants": [tenant]}
+    else:
+        for tenant in sorted({row.get("tenant_id") or home for key in _LEGACY_LEARNING
+                              for row in learning.get(key) or []}):
+            out.setdefault(tenant, {})["learning"] = {key: [row for row in learning.get(key) or []
+                                                            if (row.get("tenant_id") or home) == tenant]
+                                                      for key in _LEGACY_LEARNING}
+    queue = state.get("queue") if isinstance(state.get("queue"), dict) else {}
+    by_tenant: dict[str, list[dict[str, Any]]] = {}
+    for job in queue.get("jobs") or []:
+        owner = (job.get("payload") or {}).get("tenant_id")
+        by_tenant.setdefault(owner if owner in owners else home, []).append(job)
+    for tenant, jobs in by_tenant.items():
+        ids = {job.get("id") for job in jobs}
+        out.setdefault(tenant, {})["queue"] = {"order": [i for i in queue.get("order") or [] if i in ids], "jobs": jobs}
+    metrics = state.get("metrics")
+    if isinstance(metrics, dict) and any(metrics.values()):  # advisory telemetry: kept once, on the first tenant
+        out.setdefault(home, {})["metrics"] = metrics
+    if state.get("gate_cases"):  # the Local gate suite guards every tenant
+        for tenant in sorted(owners) or [home]:
+            out.setdefault(tenant, {})["gate_cases"] = state["gate_cases"]
+    return out
+
+
+def _runtime_join(by_tenant: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Postgres's per-tenant payloads as one Local runtime document."""
+    from mnemosyne.runtime_state import _merge_metrics
+
+    state: dict[str, Any] = {}
+    for tenant, part in sorted(by_tenant.items()):
+        profile = part.get("user_model")
+        if isinstance(profile, dict):
+            joined = state.setdefault("user_model", {**{key: [] for key in _PROFILE_LISTS},
+                                                     "support_strategy_threshold": 2})
+            for key in _PROFILE_LISTS:
+                joined[key] += profile.get(key) or []
+            joined["support_strategy_threshold"] = max(joined["support_strategy_threshold"],
+                                                       profile.get("support_strategy_threshold", 2))
+        learning = part.get("learning")
+        if isinstance(learning, dict):
+            joined = state.setdefault("learning", {"engine_tenants": []})
+            if "engine_tenants" in learning and "engine_tenants" in joined:
+                joined["engine_tenants"] = sorted(set(joined["engine_tenants"]) | set(learning["engine_tenants"]))
+            elif "engine_tenants" not in learning:  # an unmigrated legacy payload: Local imports it on load
+                joined.pop("engine_tenants", None)
+                for key in _LEGACY_LEARNING:
+                    joined[key] = joined.get(key, []) + [{"tenant_id": tenant, **row} for row in learning.get(key) or []]
+        queue = part.get("queue")
+        if isinstance(queue, dict):
+            joined = state.setdefault("queue", {"order": [], "jobs": []})
+            joined["order"] += queue.get("order") or []
+            joined["jobs"] += queue.get("jobs") or []
+        if isinstance(part.get("metrics"), dict):  # counters add up, samples append
+            state["metrics"] = _merge_metrics({}, part["metrics"], state["metrics"]) if "metrics" in state \
+                else part["metrics"]
+        if isinstance(part.get("gate_cases"), list):
+            joined = state.setdefault("gate_cases", [])
+            known = {case.get("id") for case in joined}
+            joined += [case for case in part["gate_cases"] if case.get("id") not in known]
+    return state
+
+
+def _write_runtime(path: Path, state: dict[str, Any]) -> None:
+    from mnemosyne.storage import _atomic_write_bytes
+
+    _atomic_write_bytes(path, json.dumps(state, indent=2, sort_keys=True).encode("utf-8"))  # RuntimeState's format
+    path.chmod(0o600)
 
 
 def _sidecars(backend: str, store: Path) -> dict[str, Path]:
@@ -796,24 +994,34 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
         raise ValueError(f"Target {dst} is not empty; migrate only into a new store")
     src_side = _sidecars(src_backend, src) if src_backend != "postgres" else {}
     dst_side = _sidecars(dst_backend, dst) if dst_backend != "postgres" else {}
+    # Runtime state goes through the document (scrubbed, and per tenant on Postgres), not as a file copy.
+    src_runtime, dst_runtime = src_side.pop("runtime_state", None), dst_side.pop("runtime_state", None)
     present = {name: path for name, path in src_side.items() if path.exists()}
     sides = {name: (path, dst_side[name]) for name, path in present.items()
              if dst_side and path.resolve() != dst_side[name].resolve()}
     taken = [str(dst_path) for _, dst_path in sides.values() if not _is_empty(dst_path)]
-    if dst_side and "runtime_state" not in sides and not _is_empty(dst_side["runtime_state"]):
-        taken.append(str(dst_side["runtime_state"]))  # per-store: a stale one would be adopted as the target's
+    if dst_runtime is not None and not _is_empty(dst_runtime):
+        taken.append(str(dst_runtime))  # per-store: a stale one would be adopted as the target's
     if taken:
         raise ValueError(f"Target side files already exist: {', '.join(taken)}")
 
     readers = {"local": _read_local, "sqlite": _read_sqlite, "postgres": _read_postgres}
     doc = readers[src_backend](src)
+    if src_runtime is not None and src_runtime.exists():
+        doc["runtime"] = json.loads(src_runtime.read_text(encoding="utf-8"))  # published by atomic replace
     erased = _drop_erased(doc)
     tenants = _tenants(doc)
+    scrubbed = sum(_scrub_runtime(state, _erased(doc))
+                   for state in ([doc["runtime"]] if "runtime" in doc else []) + list(doc.get("runtime_by_tenant", {}).values()))
+    if dst_backend == "postgres" and "runtime" in doc:
+        doc["runtime_by_tenant"] = _runtime_split(doc.pop("runtime"), tenants)
+    elif dst_backend != "postgres" and doc.get("runtime_by_tenant"):
+        doc["runtime"] = _runtime_join(doc.pop("runtime_by_tenant"))
+    runtime = doc.get("runtime") or doc.get("runtime_by_tenant")
     not_carried: dict[str, Any] = {}
     if dst_backend != "sqlite":
         not_carried["branch_copy_ids"] = len(doc.get("branch_copies") or [])
         not_carried["profile_owner_bindings"] = len(doc.get("profile_owners") or {})
-    not_carried["runtime_state_rows"] = doc.get("runtime_rows", 0)  # a Postgres source's profile/learning side state
     if dst_backend != "local":
         not_carried["tenantless_branches"] = sum(1 for row in doc["branches"]
                                                  if not _tenant(row.get("tenant_id")) and row["name"] != "main")
@@ -828,7 +1036,7 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
         if blocked:
             raise ValueError(f"PostgreSQL keys these rows by a UUID unique across branches; rows with another id or "
                              f"one id on several branches cannot move as stored: {blocked}")
-        not_carried["side_files"] = sorted(present)  # runtime state, objects and skills stay file-based
+        not_carried["side_files"] = sorted(present)  # objects and skills stay file-based
         not_carried["user_ids_resolved_from_evidence"] = _pg_lost_owners(doc)
     location = {"local": str, "sqlite": str, "postgres": _redact}
     report: dict[str, Any] = {
@@ -838,6 +1046,12 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
         "side_files": sorted(sides), "not_carried": {k: v for k, v in not_carried.items() if v},
         "applied": False,
     }
+    if runtime:
+        report["runtime_state"] = {"tenants": sorted(runtime) if "runtime_by_tenant" in doc else None,
+                                   "sections": sorted({key for part in (doc["runtime_by_tenant"].values()
+                                                                         if "runtime_by_tenant" in doc else [runtime])
+                                                       for key in part}),
+                                   "erased_rows_scrubbed": scrubbed}
     if not apply:
         report["next"] = "Stop every client of the source store, then re-run with --apply"
         return report
@@ -847,6 +1061,9 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
                            for counts in (report["rows"], _counts(written)))
         if tenants and found != expected:
             raise RuntimeError(f"Migrated store does not match the plan: {found} != {expected}")
+        if dst_backend == "postgres" and written["runtime_by_tenant"] != json.loads(json.dumps(
+                doc.get("runtime_by_tenant") or {})):
+            raise RuntimeError("Migrated runtime state does not read back as written")
 
     if dst_backend == "postgres":
         with _pg_connect(dst) as conn, conn.cursor() as cur:  # one transaction: written and verified, or nothing
@@ -871,6 +1088,9 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
             created.append(dst_path)
             _copy_tree(src_path, dst_path)
         created.append(dst)
+        if runtime:
+            created.append(dst_runtime)
+            _write_runtime(dst_runtime, runtime)
         if staging:
             _write_sqlite(staging, doc)
             if dst.exists():

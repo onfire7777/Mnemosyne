@@ -474,20 +474,7 @@ class PostgresRuntimeState:
                     "SELECT * FROM eval_cases WHERE tenant_id = %s AND origin = 'runtime_state'",
                     (self.db_tenant_id,),
                 )
-                return [
-                    RegressionCase(
-                        id=str(expected.get("case_id") or row["id"]),
-                        signature=row["signature"],
-                        query=row["query"],
-                        expected_substring=expected.get("expected_substring", ""),
-                        tier=row["tier"],
-                        protected=row["protected"],
-                        origin=expected.get("case_origin", "curated"),
-                        mode=expected.get("case_mode", "active"),
-                    )
-                    for row in cur.fetchall()
-                    for expected in [dict(row["expected"] or {})]
-                ]
+                return [gate_case_from_row(row) for row in cur.fetchall()]
 
     def _mirror_user_model(self, entries: list[UserModelEntry], latent_profiles: list[LatentUserProfile], *, connection: Any) -> None:
         with nullcontext(connection) as conn:
@@ -570,6 +557,21 @@ class PostgresRuntimeState:
                         ),
                     )
 
+
+
+def gate_case_from_row(row: dict[str, Any]) -> RegressionCase:
+    """A gate case from its ``eval_cases`` mirror row (read when no ``gate_cases`` payload was saved)."""
+    expected = dict(row["expected"] or {})
+    return RegressionCase(
+        id=str(expected.get("case_id") or row["id"]),
+        signature=row["signature"],
+        query=row["query"],
+        expected_substring=expected.get("expected_substring", ""),
+        tier=row["tier"],
+        protected=row["protected"],
+        origin=expected.get("case_origin", "curated"),
+        mode=expected.get("case_mode", "active"),
+    )
 
 
 def _preference_category(entry: UserModelEntry) -> str:
