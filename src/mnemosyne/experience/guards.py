@@ -886,7 +886,8 @@ def _validate_artifacts(
 
 def _validate_retention(before: dict, after: dict, operation: str, changed=None) -> None:
     """Folded history only grows by what retention actually dropped, and never raises a ceiling."""
-    from .retention import BOUNDS, CHECKPOINT, DROPPABLE, LEDGER_KEYS, OWNED, SESSIONS, TAG, TARGETS, normalized
+    from .retention import (BOUNDS, CHECKPOINT, DROPPABLE, LEDGER_KEYS, OWNED, RETRACTABLE, SESSIONS, TAG, TARGETS,
+                            normalized)
 
     old_policy, new_policy = before["policy"], after["policy"]
     if operation == "retention":
@@ -911,6 +912,9 @@ def _validate_retention(before: dict, after: dict, operation: str, changed=None)
         )
         return
     names = LEDGER_KEYS if changed is None else [name for name in LEDGER_KEYS if name in changed["policy"]]
+    if operation == "erasure":
+        _validate_retraction(old_policy, new_policy)
+        names = [name for name in names if name not in RETRACTABLE]
     for name in names:
         old, new = old_policy.get(name) or {}, new_policy.get(name) or {}
         if old == new:
@@ -931,6 +935,27 @@ def _validate_retention(before: dict, after: dict, operation: str, changed=None)
         require(operation in ({"rollback"} if name == CHECKPOINT else
                               {"erasure"} if name in {OWNED, SESSIONS} else set()),
                 "X1", "folded learning history changes only through retention")
+
+
+def _validate_retraction(old_policy: dict, new_policy: dict) -> None:
+    """Erasure changes folded counters only by retracting recorded episode shares, exactly."""
+    import copy
+
+    from .retention import CONTRIBUTIONS, RETRACTABLE, RETRACTED, retract
+    from .store import _to_plain
+
+    old = {name: _to_plain(old_policy.get(name)) for name in RETRACTABLE}
+    new = {name: _to_plain(new_policy.get(name)) for name in RETRACTABLE}
+    if old == new:
+        return
+    old = copy.deepcopy(old)
+    before, after = old[CONTRIBUTIONS] or {}, new[CONTRIBUTIONS] or {}
+    require(before.keys() == after.keys() and all(after[key] in (row, RETRACTED) for key, row in before.items()),
+            "X1", "erasure only retracts folded contributions")
+    expected = {name: value for name, value in old.items() if value is not None}
+    retract(expected, [(key, before[key]) for key in sorted(before) if after[key] != before[key]])
+    for name in RETRACTABLE[1:]:
+        require(expected.get(name) == new[name], "X1", "erasure only retracts recorded folded shares")
 
 
 def _validate_replay(before: dict, after: dict) -> None:

@@ -57,7 +57,7 @@ Without `--yes` the command only describes what it would do. With it, the model 
 
 ## Import ChatGPT and Claude.ai history
 
-Request a data export from ChatGPT (Settings → Data controls → Export data) or Claude.ai (Settings → Privacy → Export data), then point the importer at the zip, the unpacked folder or its `conversations.json`:
+Request a data export from ChatGPT (Settings → Data controls → Export data) or Claude.ai (Settings → Privacy → Export data), then point the importer at the zip, the unpacked folder or its `conversations.json`. Exports that split conversations across `conversations-000.json`-style shards are read whole, at any depth, and a conversation found in more than one file is imported once (its most recently updated copy):
 
 ```sh
 mneme profile import ~/Downloads/chatgpt-export.zip            # dry run: counts only, writes nothing
@@ -69,7 +69,7 @@ Each user and assistant message becomes one capture through the same path as a c
 
 Only the conversation you see is imported: for ChatGPT the branch ending at `current_node`, so edited prompts and regenerated replies you moved away from are left out; for Claude.ai the branch ending at the current leaf when the export carries message parents. System, tool and hidden messages, code-interpreter calls, reasoning and thinking blocks, and empty messages are skipped. Attachments and images are never imported (the report counts them). Conversations are imported oldest first, so a later statement supersedes an earlier one.
 
-Re-running the import adds nothing: messages whose `import_message_id` is already stored are skipped, a message you have since revised stays revised, and one you have forgotten stays forgotten. Assistant replies count against the self-generation budget like any other assistant capture, so a large export can report some as `not_stored`; run the import again later to add the deferred ones.
+Re-running the import adds nothing: messages whose `import_message_id` is already stored are skipped (a message whose exact words were already stored records its key in `import_message_ids` on that memory), a message you have since revised stays revised, and one you have forgotten stays forgotten. Assistant replies count against the self-generation budget like any other assistant capture, so a large export can report some as `not_stored`; run the import again later to add the deferred ones.
 
 ## Backups
 

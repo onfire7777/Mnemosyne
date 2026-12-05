@@ -159,6 +159,7 @@ from mnemosyne.standing import (
 from mnemosyne.text import SparseCosine, cosine, tokenize
 from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
+    metadata_field_values,
     metadata_patch_affects_custody,
     MEDIA_LINEAGE_KEYS,
     RoutePlan as RoutePlan,
@@ -1510,6 +1511,12 @@ class MemoryEngine(Protocol):
     def main_evidence(self, tenant_id: str) -> list[Evidence]:
         raise NotImplementedError
 
+    def evidence_metadata_values(
+        self, tenant_id: str, user_id: str, fields: Sequence[str], branch: str = "main"
+    ) -> set[str]:
+        """Values of metadata ``fields`` (list items flattened) over a user's unerased rows, retired included."""
+        raise NotImplementedError
+
     def retrieve_with_route(
         self,
         query: str,
@@ -2095,6 +2102,18 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 and not ev.erased
                 and ev.retired_at is None
             ]
+
+    def evidence_metadata_values(
+        self, tenant_id: str, user_id: str, fields: Sequence[str], branch: str = "main"
+    ) -> set[str]:
+        """Values of metadata ``fields`` (list items flattened) over a user's unerased rows, retired included."""
+        with self._source_operation(tenant_id, branch):
+            return metadata_field_values(
+                (ev.metadata for ev in self.evidence.in_branch(tenant_id, branch).values()
+                 if ev.tenant_id == tenant_id and ev.branch == branch and ev.user_id == user_id
+                 and not ev.erased and any(name in ev.metadata for name in fields)),
+                fields,
+            )
 
     def _retrieval_result_cache_token(
         self, tenant_id: str, branch: str, effective_filter: dict[str, Any]
@@ -5490,7 +5509,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
     ) -> bool:
         """Close a live source's transaction time; its text stays readable as history."""
-        with self._source_operation(tenant_id, branch), self._lock:
+        with self._source_operation(tenant_id, branch):
             key = self._evidence_key(tenant_id, branch, cid)
             ev = self.evidence.get(key)
             if ev is None or ev.erased or ev.retired_at is not None:

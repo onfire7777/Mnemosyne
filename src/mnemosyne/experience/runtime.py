@@ -1700,7 +1700,7 @@ class LearningRuntime:
                         "erased": existing["status"] == "erased",
                         "memory_formation": self._project_episode_memory(tenant_id, existing)}
             if folded_episode(state, session_id, observation_key):
-                return self._folded_observation(observation_key)
+                return self._folded_observation(tenant_id, state, observation_key, source_cids)
         supplied = []
         for cid in source_cids or []:
             source = self.engine.get_evidence(tenant_id, cid)
@@ -2067,7 +2067,7 @@ class LearningRuntime:
 
         episode_id, feedback_id, already_observed = self.writer.apply(tenant_id, "observe", observe)
         if already_observed is None:
-            return self._folded_observation(episode_id)
+            return self._folded_observation(tenant_id, self.writer.read(tenant_id), episode_id, source_cids)
         if feedback_id is not None:
             self.resolve(tenant_id, feedback_id)
         stored = self.episode(tenant_id, episode_id)
@@ -2079,10 +2079,17 @@ class LearningRuntime:
                     "erased": stored["status"] == "erased", "memory_formation": formation}
         return {"episode_id": episode_id, "memory_formation": formation}
 
-    @staticmethod
-    def _folded_observation(episode_id: str) -> dict:
-        """A replayed observation whose episode learning-history retention already folded."""
-        return {"episode_id": episode_id, "already_observed": True, "erased": False,
+    def _folded_observation(self, tenant_id: str, state: dict, episode_id: str, source_cids=None) -> dict:
+        """A replayed observation whose episode learning-history retention already folded.
+
+        It reports erased as the raw episode would have: its share was retracted, or (for
+        history folded before shares were recorded) a source the host names is forgotten.
+        """
+        from .retention import retracted_episode
+
+        erased = retracted_episode(state, episode_id) or any(
+            isinstance(cid, str) and self.engine.evidence_is_erased(tenant_id, cid) for cid in source_cids or [])
+        return {"episode_id": episode_id, "already_observed": True, "erased": erased,
                 "memory_formation": [], "retained": True}
 
     def _project_episode_memory(self, tenant_id: str, episode: dict, *, provider_cids: set[str] | None = None,
@@ -3447,8 +3454,11 @@ class LearningRuntime:
                         for name, row in values.items()
                         if row.get("episode_id") not in affected
                     }
+            # Folded turns the erasure reaches are retracted from the folded counters too.
+            from .retention import rebuild_base, scrub as scrub_folded
+            retracted = scrub_folded(state, cid)
             # These hold weights, counts and artifact states only; keep them when no turn was retracted.
-            if affected:
+            if affected or retracted:
                 for key in ("last_good", "active_policy_variants", "policy_gate_evidence"):
                     state["policy"].pop(key, None)
             for tracking in state["policy"].get("host_consolidation", {}).values():
@@ -3461,8 +3471,6 @@ class LearningRuntime:
                         tracking.pop("pending", None)
             # Rebuild sufficient statistics without reissuing credit or learning again.
             # Rows folded by learning-history retention start from their folded prefix.
-            from .retention import rebuild_base, scrub as scrub_folded
-            scrub_folded(state, cid)
             state["stats"] = rebuild_base(state, state["stats"])
             for row in sorted(
                 state["episodes"].values(), key=lambda e: (e["created_at"], e["id"])
@@ -3515,7 +3523,7 @@ class LearningRuntime:
                 if artifact["id"] in erasure_targets and artifact["state"] in {"active", "labile"} and not activation_supported(self, state, artifact):
                     artifact["state"] = "probation"
             _homeostasis(state)
-            if affected:
+            if affected or retracted:
                 state["policy"].pop("routes", None)
                 state["policy"].pop("route_daily", None)
                 state["policy"].pop("calibration_bins", None)

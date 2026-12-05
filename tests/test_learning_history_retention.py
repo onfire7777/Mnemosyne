@@ -481,3 +481,76 @@ def test_copy_on_write_rows_compare_unequal_to_a_missing_sentinel():
     sentinel = object()
     assert _CowDict({"a": 1}) != sentinel and _CowList([1]) != sentinel
     assert not _CowDict({"a": 1}) != {"a": 1} and not _CowList([1]) != [1]
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_erasing_a_folded_turn_retracts_its_share_as_erasing_it_before_folding_would(backend, tmp_path, monkeypatch):
+    """Twin stores from one history: forgetting a turn after retention folded it leaves the class,
+    calibration, monitor, cadence and progress counters exactly where forgetting it first would."""
+    import shutil
+
+    def open_engine(path):
+        return LocalMemoryEngine(path / "memory.json") if backend == "local" else SqliteEngine(path / "sqlite")
+
+    global TENANT
+    TENANT = f"retention-retract-{backend}-{os.urandom(4).hex()}"
+    source = open_engine(tmp_path / "a")
+    runtime = _history(source)
+    state = runtime.writer.read(TENANT)
+    chosen = retention.plan(runtime, TENANT, state, days=90, now=LATER)
+    # A graded, host-identified turn: it feeds every folded counter and a host can replay it.
+    episode, observation = next(
+        (row, f"turn-{index}") for key in chosen["episodes"] for index in range(30)
+        if (row := state["episodes"][key])["status"] == "resolved" and row["receipt_ids"]
+        and any(s["kind"] in {"verifier", "tests"} for s in row["signals"])
+        and digest(["host_observation", TENANT, "u", row["session_id"], f"turn-{index}"]) == key)
+    cid = next(cid for cid in episode["source_cids"] if runtime.engine.get_evidence(TENANT, cid).actor == "user")
+    targets = _targets(state)
+    sessions = sorted({row["session_id"] for row in state["episodes"].values()})
+    source.close()
+    shutil.copytree(tmp_path / "a", tmp_path / "b")
+
+    first = LearningRuntime(open_engine(tmp_path / "a"))
+    first.erase(TENANT, cid)  # forgotten while the turn is still a raw episode
+    expected = _derived(first, monkeypatch, targets, sessions)
+
+    folded = LearningRuntime(open_engine(tmp_path / "b"))
+    retention.run(folded, TENANT, days=90, apply=True, now=LATER)
+    assert episode["id"] not in folded.writer.read(TENANT)["episodes"]
+    replay = folded.observe_turn(TENANT, "u", episode["session_id"], "x", "y", observation_id=observation)
+    assert replay["erased"] is False and replay["retained"] is True  # not yet forgotten
+    unerased = _derived(folded, monkeypatch, targets, sessions)
+    folded.erase(TENANT, cid)
+    after = folded.writer.read(TENANT)
+    assert not after["policy"].get("frozen")
+    assert retention.retracted_episode(after, episode["id"])
+    actual = _derived(folded, monkeypatch, targets, sessions)
+    for name in ("calibration", "cadence", "classes", "replay_counts", "examples",
+                 "monitor_resolved", "turns", "owners", "tails", "seed_receipts"):
+        _same(expected[name], actual[name], name)
+    counted = ("captured_episodes", "resolved_episodes", "applied_memory_episodes", "verified_memory_episodes")
+    _same({key: expected["progress"][key] for key in counted}, {key: actual["progress"][key] for key in counted})
+    assert actual["progress"]["resolved_episodes"] == unerased["progress"]["resolved_episodes"] - 1
+    assert actual["calibration"] != unerased["calibration"] and actual["examples"] != unerased["examples"]
+    monitored = {"X5", "X7", "X4"}
+    _same([row for row in expected["diagnostics"] if row.get("class") in monitored],
+          [row for row in actual["diagnostics"] if row.get("class") in monitored], "diagnostics")
+
+    # The host replays the forgotten turn: reported erased, as before folding, and nothing re-created.
+    count = len(after["episodes"])
+    replay = folded.observe_turn(TENANT, "u", episode["session_id"], "x", "y", observation_id=observation)
+    assert replay == {"episode_id": episode["id"], "already_observed": True, "erased": True,
+                      "memory_formation": [], "retained": True}
+    assert len(folded.writer.read(TENANT)["episodes"]) == count
+    # A second erasure of the same turn retracts nothing twice.
+    folded.erase(TENANT, cid)
+    again = _derived(folded, monkeypatch, targets, sessions)
+    _same({key: actual["progress"][key] for key in counted}, {key: again["progress"][key] for key in counted})
+
+    # Erasure may not touch a folded counter beyond the shares it retracts.
+    def inflate(current):
+        current["policy"][retention.SUMMARY]["progress"]["captured"] += 1
+
+    with pytest.raises(LearningGuardError) as raised:
+        folded.writer.apply(TENANT, "erasure", inflate)
+    assert raised.value.code == "X1"
