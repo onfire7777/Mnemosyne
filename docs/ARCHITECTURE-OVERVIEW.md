@@ -26,7 +26,7 @@ validation. The older counts and milestone snapshot below describe their stated 
 
 - **Package:** `mnemosyne-memory` v1.7.0 · Python ≥3.12 · Apache-2.0
 - **Entry points:** `mneme` (CLI, 201 subcommands) · `mneme-mcp` (MCP server, 118 tools)
-- **Source:** ~71,822 lines across 73 `.py` files in `src/mnemosyne/` (including the `providers/` subpackage)
+- **Source:** ~231,788 lines across 172 `.py` files in `src/mnemosyne/` (including the `providers/`, `experience/` and `hosts/` subpackages)
 - **Wiki:** [Home](https://github.com/onfire7777/Mnemosyne/wiki) ·
   [Data Model](https://github.com/onfire7777/Mnemosyne/wiki/Data-Model) ·
   [Consolidation](https://github.com/onfire7777/Mnemosyne/wiki/Memory-Pipelines) ·
