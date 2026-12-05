@@ -542,6 +542,14 @@ def test_erasing_a_folded_turn_retracts_its_share_as_erasing_it_before_folding_w
     assert replay == {"episode_id": episode["id"], "already_observed": True, "erased": True,
                       "memory_formation": [], "retained": True}
     assert len(folded.writer.read(TENANT)["episodes"]) == count
+    # History folded before shares were recorded: the sources the host names decide; a recorded share decides alone.
+    # (runtime.erase scrubs learning state only; engine.forget is what tombstones the source row.)
+    with monkeypatch.context() as patch:
+        patch.setattr(folded.engine, "evidence_is_erased", lambda tenant_id, value, *rest: value == cid)
+        assert folded._folded_observation(TENANT, {"policy": {}}, episode["id"], [cid])["erased"] is True
+        assert folded._folded_observation(TENANT, {"policy": {}}, episode["id"], ["unknown"])["erased"] is False
+        live = {"policy": {retention.CONTRIBUTIONS: {"e:" + episode["id"]: {"cids": [], "captured": 1}}}}
+        assert folded._folded_observation(TENANT, live, episode["id"], [cid])["erased"] is False
     # A second erasure of the same turn retracts nothing twice.
     folded.erase(TENANT, cid)
     again = _derived(folded, monkeypatch, targets, sessions)

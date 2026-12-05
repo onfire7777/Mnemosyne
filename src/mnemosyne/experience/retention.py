@@ -113,9 +113,11 @@ def folded_episode(state: dict, session_id, episode_id) -> bool:
     return episode_id in session_record(state, session_id).get("ids", [])
 
 
-def retracted_episode(state: dict, episode_id) -> bool:
-    """A folded episode an erasure retracted, as an erased episode would have been."""
-    return _part(state, CONTRIBUTIONS).get(_key("e", episode_id)) == RETRACTED
+def retracted_episode(state: dict, episode_id) -> bool | None:
+    """Whether an erasure retracted this folded episode, as an erased episode would have been;
+    None when it was folded before per-episode shares were recorded."""
+    share = _part(state, CONTRIBUTIONS).get(_key("e", episode_id))
+    return None if share is None else share == RETRACTED
 
 
 def session_tail(state: dict, user_id, session_id) -> list[str]:
@@ -365,13 +367,13 @@ def retract(policy: dict, entries) -> None:
                                    "failures": [value for value in user.get("failures", []) if value != key[2:]]}
 
 
-def scrub(state: dict, cid: str) -> int:
+def scrub(state: dict, cid: str) -> list[str]:
     """Drop the folded identifiers and item rows an erasure of ``cid`` reaches.
 
     Erasure rebuilds stats without the erased item, so its folded rows go too:
     cids are content addresses, and a kept row would return with a re-capture.
     Folded episodes the erasure reaches are retracted from the class, calibration,
-    monitor, cadence and progress counters. Returns how many were retracted.
+    monitor, cadence and progress counters. Returns the retracted episode ids.
     """
     contributions = state["policy"].get(CONTRIBUTIONS)
     reached = sorted(key for key, part in (contributions or {}).items()
@@ -394,7 +396,7 @@ def scrub(state: dict, cid: str) -> int:
             kept = [group for group in groups if cid not in group]
             if len(kept) != len(groups):
                 record["users"][user] = kept
-    return len(reached)
+    return [key[2:] for key in reached]
 
 
 # ------------------------------------------------------------- planning

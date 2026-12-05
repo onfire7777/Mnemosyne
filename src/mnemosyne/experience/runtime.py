@@ -2087,8 +2087,10 @@ class LearningRuntime:
         """
         from .retention import retracted_episode
 
-        erased = retracted_episode(state, episode_id) or any(
-            isinstance(cid, str) and self.engine.evidence_is_erased(tenant_id, cid) for cid in source_cids or [])
+        erased = retracted_episode(state, episode_id)
+        if erased is None:  # folded without a recorded share: the host's named sources decide
+            erased = any(isinstance(cid, str) and self.engine.evidence_is_erased(tenant_id, cid)
+                         for cid in source_cids or [])
         return {"episode_id": episode_id, "already_observed": True, "erased": erased,
                 "memory_formation": [], "retained": True}
 
@@ -3457,12 +3459,13 @@ class LearningRuntime:
             # Folded turns the erasure reaches are retracted from the folded counters too.
             from .retention import rebuild_base, scrub as scrub_folded
             retracted = scrub_folded(state, cid)
+            erasure_terms.extend(retracted)  # defects and audit keys naming a retracted turn go as for a raw one
             # These hold weights, counts and artifact states only; keep them when no turn was retracted.
             if affected or retracted:
                 for key in ("last_good", "active_policy_variants", "policy_gate_evidence"):
                     state["policy"].pop(key, None)
             for tracking in state["policy"].get("host_consolidation", {}).values():
-                removed = {"failure:" + key for key in affected}
+                removed = {"failure:" + key for key in [*affected, *retracted]}
                 tracking["completed"] = [key for key in tracking.get("completed", []) if key not in removed]
                 pending = tracking.get("pending")
                 if pending:
