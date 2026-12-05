@@ -198,6 +198,10 @@ uv run --locked mneme --backend postgres search --tenant demo --user demo-user -
 Each example selects its own storage backend; data is not automatically copied between them.
 `mneme backup` and `mneme restore BACKUP` copy and restore a whole Local or SQLite store (see
 [backups](docs/shared-profiles.md#backups)); use `pg_dump` or point-in-time recovery for PostgreSQL.
+`mneme store migrate --from local:PATH --to sqlite:DIR` (or the reverse) plans a copy of a whole store
+into a new, empty store on the other backend; stop its clients and add `--apply` to write it. Rows move
+as stored, with their times, provenance and audit log; erased content stays erased. PostgreSQL is not
+supported yet.
 The PostgreSQL credentials above belong to the development compose configuration.
 
 ## Skills and books
