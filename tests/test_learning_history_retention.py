@@ -361,6 +361,10 @@ def test_retention_is_off_by_default_and_opt_in_by_policy(engine):
     count = len(runtime.writer.read(TENANT)["episodes"])
     engine.policy.learning_retention_days = 1
     assert retention.due(runtime, TENANT) is True
+    runtime.writer.apply(TENANT, "freeze", lambda state: state["policy"].__setitem__("frozen", True))
+    assert retention.due(runtime, TENANT) is False  # a frozen store keeps its history for the defect
+    runtime.writer.apply(TENANT, "unfreeze", lambda state: state["policy"].pop("frozen"))
+    assert retention.due(runtime, TENANT) is True
     result = runtime.consolidate(TENANT)
     assert result["retention"]["applied"] is True
     assert len(runtime.writer.read(TENANT)["episodes"]) == count  # nothing is a day old yet
@@ -446,3 +450,34 @@ def test_folded_breaker_window_matches_raw_history_for_every_installed_behaviour
         after = LearningRuntime._breaker_window(None, after_state, "c", "u", *case)
         assert (len(after) >= 40) == (len(before[case]) >= 40), case
         assert after[-40:] == before[case][-40:], case
+
+
+def test_session_handoff_survives_when_the_newest_sessions_cannot_hand_off(engine):
+    """The next session's handoff skips sessions without a live turn, so retention keeps every
+    session up to the second one that can still hand off, not just the newest two."""
+    runtime = _history(engine)
+    state = runtime.writer.read(TENANT)
+    for row in list(state["episodes"].values()):
+        if row["session_id"] in {"late1", "late2"}:
+            for cid in row.get("source_cids", []):
+                runtime.erase(TENANT, cid)
+    before = runtime.last_session_handoff(TENANT, "u", "next", None)
+    assert before is not None
+    keep = {row["session_id"] for row in runtime.writer.read(TENANT)["episodes"].values()}
+    retention.run(runtime, TENANT, days=90, apply=True, now=LATER)
+    after_state = runtime.writer.read(TENANT)
+    assert len(after_state["episodes"]) < sum(1 for _ in state["episodes"])  # something was folded
+    assert runtime.last_session_handoff(TENANT, "u", "next", None) == before
+    # The caller resuming the session that hands off sees the next older one, unchanged too.
+    resumed = before.get("session_id")
+    if resumed in keep:
+        assert runtime.last_session_handoff(TENANT, "u", resumed, None) is not None
+
+
+def test_copy_on_write_rows_compare_unequal_to_a_missing_sentinel():
+    """Erasure diffs policy rows against a missing-value sentinel; that must not raise."""
+    from mnemosyne.experience.store import _CowDict, _CowList
+
+    sentinel = object()
+    assert _CowDict({"a": 1}) != sentinel and _CowList([1]) != sentinel
+    assert not _CowDict({"a": 1}) != {"a": 1} and not _CowList([1]) != [1]

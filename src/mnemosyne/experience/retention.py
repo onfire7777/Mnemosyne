@@ -391,17 +391,38 @@ def plan(runtime, tenant_id: str, state: dict, *, days: int, now: datetime) -> d
             continue
         candidates.add(episode_id)
 
-    # The newest sessions of each workspace feed the next session's handoff.
-    newest = defaultdict(dict)
+    # The newest sessions of each workspace feed the next session's handoff, which skips the
+    # caller's own session and any session without a live turn: keep every session newer than
+    # the second one that can still hand off (and at least the newest two).
+    newest, session_rows = defaultdict(dict), defaultdict(list)
     for episode in episodes.values():
         if episode.get("feedback_for_episode_id"):
             continue
         group = newest[(episode.get("user_id"), _workspace(state, episode))]
         group[episode["session_id"]] = max(group.get(episode["session_id"], ""), episode.get("created_at", ""))
-    protected_sessions = {
-        session for group in newest.values()
-        for session in sorted(group, key=lambda name: group[name], reverse=True)[:NEWEST_SESSIONS_KEPT]
-    }
+        session_rows[(episode.get("user_id"), _workspace(state, episode), episode["session_id"])].append(episode)
+
+    def hands_off(user, workspace, session) -> bool:
+        for episode in session_rows[(user, workspace, session)]:
+            for cid in episode.get("source_cids") or []:
+                source = lookup(cid)
+                if (source is not None and source.source_type == "learning_turn"
+                        and source.session_id == session and source.actor in {"user", "assistant"}
+                        and (source.metadata or {}).get("memory_role") not in {"host_generated", "phatic"}
+                        and runtime._sources_live(tenant_id, [cid], user)):
+                    return True
+        return False
+
+    protected_sessions = set()
+    for (user, workspace), group in newest.items():
+        ordered = sorted(group, key=lambda name: group[name], reverse=True)
+        found, last = 0, NEWEST_SESSIONS_KEPT
+        for index, session in enumerate(ordered):
+            if hands_off(user, workspace, session):
+                found, last = found + 1, max(last, index + 1)
+                if found >= NEWEST_SESSIONS_KEPT:
+                    break
+        protected_sessions.update(ordered[:last])
     by_session, by_class = defaultdict(list), defaultdict(list)
     for episode in episodes.values():
         by_session[episode["session_id"]].append(episode["id"])
@@ -698,5 +719,8 @@ def due(runtime, tenant_id: str, now: datetime | None = None) -> bool:
     """Automatic retention runs at most daily, and only when the operating policy opts in."""
     if configured_days(runtime.engine) <= 0:
         return False
-    last = _parse(_part(runtime.writer.read(tenant_id), SUMMARY).get("checked_at"))
+    state = runtime.writer.read(tenant_id)
+    if state["policy"].get("frozen"):
+        return False  # never drop history automatically while a guard defect holds learning frozen
+    last = _parse(_part(state, SUMMARY).get("checked_at"))
     return last is None or (now or datetime.now(UTC)) - last >= timedelta(days=1)
