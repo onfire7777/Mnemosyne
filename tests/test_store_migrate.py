@@ -373,19 +373,32 @@ def test_postgres_migrated_audit_records_cannot_be_forged(pg_local_store: Path, 
         pg.close()
 
 
-def test_postgres_legacy_learning_table_rows_are_counted(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
+def test_postgres_legacy_learning_table_rows_are_carried_to_their_tenant(pg_local_store: Path, pg_dsn,
+                                                                        tmp_path: Path) -> None:
     import psycopg
 
     from mnemosyne.ids import stable_uuid
+    from mnemosyne.learning import LearningSystem
 
     dsn = pg_dsn()
     migrate_store(f"local:{pg_local_store}", dsn, apply=True)
-    tenant = stable_uuid("tenant", TENANTS[1])
-    with psycopg.connect(dsn, autocommit=True) as conn:  # a pre-payload lesson PostgresRuntimeState never imported
-        conn.execute("SELECT set_config('mnemosyne.tenant_id', %s, false)", (str(tenant),))
-        conn.execute("INSERT INTO lessons(tenant_id, lesson_type, content) VALUES (%s, 'tip', 'x')", (tenant,))
-    plan = migrate_store(dsn, f"local:{tmp_path / 'out' / 'memory.json'}")
-    assert plan["not_carried"]["legacy_learning_table_rows"] == 1
+    tenant, stray = stable_uuid("tenant", TENANTS[1]), uuid4()
+    with psycopg.connect(dsn, autocommit=True) as conn:  # pre-payload lessons PostgresRuntimeState never imported
+        conn.execute("INSERT INTO tenants(id, name) VALUES (%s, 'renamed')", (stray,))  # no runtime maps to it
+        for db, content in ((tenant, "Prefer the staging DSN."), (stray, "stray lesson")):
+            conn.execute("SELECT set_config('mnemosyne.tenant_id', %s, false)", (str(db),))
+            conn.execute("INSERT INTO lessons(tenant_id, lesson_type, content) VALUES (%s, 'tip', %s)", (db, content))
+    out = tmp_path / "out" / "memory.json"
+
+    report = migrate_store(dsn, f"local:{out}", apply=True)
+
+    assert report["legacy_learning_table_rows"]["carried"] == {TENANTS[1]: 1}
+    assert report["not_carried"]["legacy_learning_rows_without_a_tenant"] == 1  # skipped, never guessed
+    assert "stray lesson" not in out.read_text()
+    learning = LearningSystem(LocalMemoryEngine(store_path=out, read_only=True))
+    learning.load_native(list(TENANTS))  # the target's learning writer upgrades the pending payload on read
+    assert [(lesson.tenant_id, lesson.content) for lesson in learning.lessons.values()] == [
+        (TENANTS[1], "Prefer the staging DSN.")]
 
 
 # --- runtime side state (profile, learning pointer, gate cases, queue, metrics) ----------------------------------
@@ -490,21 +503,25 @@ def test_runtime_state_round_trips_through_postgres(pg_local_store: Path, pg_dsn
     _write_runtime(pg_local_store)
     dsn = pg_dsn()
     report = migrate_store(f"local:{pg_local_store}", dsn, apply=True)
-    assert report["runtime_state"]["tenants"] == list(TENANTS) and "runtime_state" not in report["not_carried"]
+    assert report["runtime_state"]["tenants"] == sorted([*TENANTS, "system"])
+    assert "runtime_state" not in report["not_carried"]
     assert "runtime_state" not in report["not_carried"].get("side_files", [])
-    # Each tenant's PostgresRuntimeState loads its own profile, the shared gate suite and its own jobs.
-    assert _view([PostgresRuntimeState(dsn, tenant_id=t, require_safe_role=False) for t in TENANTS]) == \
-        _expected_view([["g1"], ["g1"]])
+    # Each tenant's PostgresRuntimeState loads its own profile and jobs; the store-wide gate suite and metrics
+    # are the system scope's alone, never copied into a tenant.
+    assert _view([PostgresRuntimeState(dsn, tenant_id=t, require_safe_role=False) for t in (*TENANTS, "system")]) \
+        == _expected_view([[], [], ["g1"]])
     assert _pg_count(dsn, f"SELECT count(*) FROM runtime_state WHERE payload::text LIKE '%{SECRET}%'") == 0
     assert _pg_count(dsn, "SELECT count(*) FROM user_latent WHERE embedding IS NOT NULL") == len(TENANTS)
-    assert _pg_count(dsn, "SELECT count(*) FROM eval_cases WHERE origin = 'runtime_state'") == len(TENANTS)
+    assert _pg_count(dsn, "SELECT count(*) FROM eval_cases WHERE origin = 'runtime_state'") == 1
+    assert _pg_count(dsn, "SELECT count(*) FROM runtime_state r JOIN tenants t ON t.id = r.tenant_id "
+                          "WHERE r.key IN ('gate_cases', 'metrics') AND t.name <> 'system'") == 0
 
     for target in (f"sqlite:{tmp_path / 'out' / 'memory'}", f"local:{tmp_path / 'back' / 'memory.json'}"):
         migrate_store(dsn, target, apply=True)
         assert _view([_local_runtime(Path(target.split(":", 1)[1]))]) == _expected_view([["g1"]])
 
 
-def test_postgres_to_postgres_exports_identically(pg_local_store: Path, pg_dsn) -> None:
+def test_postgres_to_postgres_exports_identically(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
     from mnemosyne.gate import RegressionCase
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.postgres_runtime_state import PostgresRuntimeState
@@ -526,9 +543,17 @@ def test_postgres_to_postgres_exports_identically(pg_local_store: Path, pg_dsn) 
 
     migrate_store(first, second, apply=True)
     migrate_store(second, third, apply=True)
+    # Through a Local store too: Postgres's own audit, deletion and merge rows come back in their Postgres form.
+    local = tmp_path / "via" / "memory.json"
+    migrate_store(first, f"local:{local}", apply=True)
+    fourth = pg_dsn()
+    migrate_store(f"local:{local}", fourth, apply=True)
+    passthrough = [row["_postgres_native"] for key in ("audit_log", "deletion_log", "merge_log")
+                   for row in json.loads(local.read_text())[key] if "_postgres_native" in row]
+    assert passthrough and all(set(overlay) <= {"tenant_id", "id", "merged_at"} for overlay in passthrough)
     source = PostgresEngine(first)
     try:
-        for dsn in (second, third):
+        for dsn in (second, third, fourth):
             target = PostgresEngine(dsn)
             try:
                 assert [t["tenant_id"] for t in target.export_all()["tenants"]] == sorted([*TENANTS, "system"])
@@ -539,3 +564,113 @@ def test_postgres_to_postgres_exports_identically(pg_local_store: Path, pg_dsn) 
             assert PostgresRuntimeState(dsn, require_safe_role=False).load_gate_cases()[0].id == "g1"
     finally:
         source.close()
+
+
+def test_store_wide_runtime_state_goes_to_the_system_scope_only() -> None:
+    from mnemosyne.store_migrate import _runtime_join, _runtime_split
+
+    gate = {"id": "g1", "signature": "sig", "query": "Where do I live?", "expected_substring": "Lisbon"}
+    mine, unowned = {"id": "a", "payload": {"tenant_id": TENANTS[0]}}, {"id": "b", "payload": {"tenant_id": "gone"}}
+    state = {"gate_cases": [gate], "metrics": {"counters": {"captures": 3}, "gauges": {}, "samples": {}},
+             "queue": {"order": ["b", "a"], "jobs": [unowned, mine]}}
+
+    split = _runtime_split(copy.deepcopy(state), list(TENANTS))
+
+    # The gate suite, metrics and a job of no known tenant: the system scope's, not the first tenant's.
+    assert split == {TENANTS[0]: {"queue": {"order": ["a"], "jobs": [mine]}},
+                     "system": {"gate_cases": [gate], "metrics": state["metrics"],
+                                "queue": {"order": ["b"], "jobs": [unowned]}}}
+    assert _runtime_join(split) == state  # and back into one store-wide document
+
+
+def test_tenant_gate_cases_never_widen_into_a_shared_local_suite(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
+    from mnemosyne.gate import RegressionCase
+    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+
+    dsn = pg_dsn()
+    migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+    PostgresRuntimeState(dsn, tenant_id=TENANTS[0], require_safe_role=False).save_gate_cases(
+        [RegressionCase(id="mine", signature="sig", query="Where does alpha live?", expected_substring="Porto")])
+    out = tmp_path / "out" / "memory.json"
+
+    report = migrate_store(dsn, f"local:{out}", apply=True)
+
+    # A Local store has one suite for every tenant: t-alpha's own case would reach t-beta, so it is counted, not carried.
+    assert report["not_carried"]["tenant_gate_cases"] == 1
+    runtime = out.parent / "memory.json.runtime.json"
+    assert not runtime.exists() or "Porto" not in runtime.read_text()
+
+
+def test_postgres_passthrough_never_restores_an_erasure_rekeyed_id() -> None:
+    from mnemosyne.store_migrate import PG_NATIVE_KEY, _pg_native
+
+    row = {"id": "fresh", "tenant_id": "t", "op": "working_promote", PG_NATIVE_KEY: {"tenant_id": "uuid-t", "id": 7}}
+    assert _pg_native("audit_log", row) == {"id": "fresh", "tenant_id": "uuid-t", "op": "working_promote"}
+    assert _pg_native("audit_log", {**row, "id": "7"})["id"] == 7  # unchanged: the native id comes back exactly
+
+
+def _checkpointed_store(tmp_path: Path) -> tuple[Path, str]:
+    """A Local store whose runtime state keeps its learning in the ``<runtime>.learning.json`` checkpoint."""
+    from mnemosyne.learning import LearningSystem, Trajectory
+    from mnemosyne.runtime_state import RuntimeState
+
+    store = tmp_path / "src" / "memory.json"
+    engine = LocalMemoryEngine(store_path=store)
+    engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat", content="Hi."))
+    engine.close()
+    learning = LearningSystem(LocalMemoryEngine())  # an ephemeral engine: saving it creates the checkpoint
+    trajectory = learning.log_trajectory(Trajectory(tenant_id="t", user_id="u", session_id="s", task="Deploy.",
+                                                    steps=[], outcome="success", reward=1.0, memory_version="v"))
+    RuntimeState.from_store_path(store).save_learning(learning)
+    learning.engine.close()
+    assert set(json.loads((store.parent / "memory.json.runtime.json").read_text())["learning"]) == {
+        "engine_tenants", "engine_path"}
+    return store, trajectory
+
+
+def test_learning_checkpoint_moves_with_the_runtime_state(tmp_path: Path) -> None:
+    from mnemosyne.learning import LearningSystem
+    from mnemosyne.runtime_state import RuntimeState
+
+    store, trajectory = _checkpointed_store(tmp_path)
+    for target in (f"sqlite:{tmp_path / 'sq' / 'memory'}", f"local:{tmp_path / 'lo' / 'memory.json'}"):
+        report = migrate_store(f"local:{store}", target, apply=True)
+        assert report["runtime_state"]["learning_checkpoint"] == "copied"
+        runtime = RuntimeState.from_store_path(target.split(":", 1)[1])
+        loaded = runtime.load_learning(LearningSystem(LocalMemoryEngine()))
+        assert list(loaded.trajectories) == [trajectory] and loaded.trajectories[trajectory].task == "Deploy."
+        loaded.engine.close()
+        with pytest.raises(ValueError, match="side files already exist"):  # a stale checkpoint is never adopted
+            (runtime.path.parent / "other.json.runtime.json.learning.json").write_text("{}")
+            migrate_store(f"local:{store}", f"local:{runtime.path.parent / 'other.json'}")
+
+
+def test_missing_learning_checkpoint_fails_soft(tmp_path: Path, caplog) -> None:
+    from mnemosyne.learning import LearningSystem
+    from mnemosyne.runtime_state import RuntimeState
+
+    store, _ = _checkpointed_store(tmp_path)
+    (store.parent / "memory.json.runtime.json.learning.json").unlink()
+    target = tmp_path / "dst" / "memory"
+
+    report = migrate_store(f"local:{store}", f"sqlite:{target}", apply=True)
+
+    assert "missing" in report["not_carried"]["learning_checkpoint"]
+    with caplog.at_level("ERROR"):
+        loaded = RuntimeState.from_store_path(target).load_learning(LearningSystem(LocalMemoryEngine()))
+    assert loaded.trajectories == {} and "memory.runtime.json.learning.json" in caplog.text
+
+
+def test_learning_checkpoint_merges_into_postgres(tmp_path: Path, pg_dsn) -> None:
+    from mnemosyne.learning import LearningSystem
+    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+
+    store, trajectory = _checkpointed_store(tmp_path)
+    dsn = pg_dsn()
+
+    report = migrate_store(f"local:{store}", dsn, apply=True)
+
+    assert report["runtime_state"]["learning_checkpoint"] == "merged"
+    loaded = PostgresRuntimeState(dsn, tenant_id="t", require_safe_role=False).load_learning(
+        LearningSystem(LocalMemoryEngine()))
+    assert list(loaded.trajectories) == [trajectory]

@@ -11,8 +11,13 @@ Runtime side state (user profile, learning pointer, gate cases, queued jobs, met
 document rather than as a file: Local and SQLite keep it in one ``<store>.runtime.json``, Postgres as
 ``runtime_state`` rows per tenant with ``user_latent`` and ``eval_cases`` mirrors. It is scrubbed by the
 forget path's own profile erasure for every erased cid it cites (unless, as for forget, a live copy remains
-on another branch), and jobs or legacy learning records citing one are dropped. Local state splits by each row's tenant (gate cases go to every tenant, metrics to the
-first); per-tenant state joins back into one file.
+on another branch), and jobs or legacy learning records citing one are dropped. Local state splits by each row's
+tenant; store-wide state (the gate suite, metrics, and jobs or legacy records of no known tenant) goes to the
+``system`` scope only (PostgresRuntimeState's default tenant), never into a memory tenant. Per-tenant state joins
+back into one file; a tenant's own gate cases join its store-wide suite only when no other tenant is there to see
+them (otherwise they are counted, not carried). A learning checkpoint the runtime names (``<runtime>.learning.json``, a Local store of its own)
+is copied beside a Local or SQLite target's runtime state, with its own erasures applied, or merged into a
+Postgres target.
 
 Not copied, because the target rebuilds them: SQLite's lexical index, per-segment vectors,
 item vectors of assertions/observations/preferences, caches and change counters. Intention firing
@@ -25,12 +30,17 @@ Evidence vectors and the temporal index are left for the engine to rebuild (on r
 maintenance). Audit and deletion rows keep their source record beside the columns, so the Postgres
 export, and an audit chain built over it, is byte-identical; a Postgres source's own rows keep their
 Postgres form (tenant UUID, table shape) into a Postgres target, and every tenant keeps its name, so a
-Postgres-to-Postgres copy exports as its source. Postgres keys assertions, relations,
+Postgres-to-Postgres copy exports as its source. Through a Local or SQLite store they keep it too: each such row
+carries a ``_postgres_native`` field with only the structural values (tenant UUID, row id, merge time) that rebuild
+its Postgres record from the row, never content, so a forget's redaction of the row still covers what returns.
+Postgres keys assertions, relations,
 preferences, justifications, contradictions and entities by a UUID unique across branches: a store
 with other ids is refused. It keys users by UUID and recovers the external id from cited evidence;
 the plan counts rows where that would differ, and side files, which a database does not hold. From a
-Postgres source it counts rows left in the pre-payload learning tables (trajectories, lessons, procedures),
-which PostgresRuntimeState imports on its next learning load.
+Postgres source, rows left in the pre-payload learning tables (trajectories, lessons, procedures), which
+PostgresRuntimeState imports on its next learning load, are carried as the native layout's pending legacy
+payload (upgraded, with its evidence guards, on the target's first learning read) under the tenant whose
+runtime would import them; a row whose tenant cannot be resolved is skipped and counted.
 """
 
 from __future__ import annotations
@@ -61,6 +71,8 @@ _SIDE_NAMES = ("skills.sqlite", "frameworks.sqlite", "skill-sources", "framework
 _PROFILE_LISTS = ("entries", "latent_profiles", "mistake_events", "support_strategies")
 _LEGACY_LEARNING = ("trajectories", "attributions", "lessons", "procedures")
 _UNFINISHED_JOBS = ("queued", "running", "retry")
+SYSTEM_TENANT = "system"  # PostgresRuntimeState's default tenant: the store-wide runtime scope
+PG_NATIVE_KEY = "_postgres_native"  # on Local/SQLite audit, deletion and merge rows of a Postgres source
 
 
 def parse_location(text: str) -> tuple[str, Any]:
@@ -183,16 +195,32 @@ def _tenants(doc: dict[str, Any]) -> list[str]:
     return sorted(found - {None})
 
 
-def _merge_owners(doc: dict[str, Any], home: str) -> list[str]:
+def _merge_owners(doc: dict[str, Any], home: str | None) -> list[str | None]:
     """The tenant each merge record belongs to: the one whose ``merge`` audit row names its branch."""
-    audits = [row for row in doc["audit_log"] if row.get("op") == "merge" and _tenant(row.get("tenant_id"))]
-    owners = []
-    for record in doc["merge_log"]:
-        match = next((row for row in audits if row.get("target_id") == record.get("from_branch")), None)
-        if match is not None:
-            audits.remove(match)
-        owners.append(match["tenant_id"] if match is not None else home)
-    return owners
+    return [audit["tenant_id"] if audit is not None and _tenant(audit.get("tenant_id")) else home
+            for audit in _merge_audits(doc)]
+
+
+def _merge_time(record: dict[str, Any], audit: dict[str, Any] | None) -> Any:
+    """When a merge happened: its report's time, else its audit row's (a Postgres target keeps it as ``at``)."""
+    return record.get("merged_at") or (audit or {}).get("at")
+
+
+def _merge_audits(doc: dict[str, Any]) -> list[dict[str, Any] | None]:
+    """Each merge record's own ``merge`` audit row (Local merge reports carry no time; their audit row does).
+
+    A tenant's row first; else an all-tenant one, which gives the time but no owner."""
+    found: list[dict[str, Any] | None] = [None] * len(doc["merge_log"])
+    for scoped in (True, False):
+        audits = [row for row in doc["audit_log"]
+                  if row.get("op") == "merge" and bool(_tenant(row.get("tenant_id"))) == scoped]
+        for index, record in enumerate(doc["merge_log"]):
+            match = None if found[index] is not None else next(
+                (row for row in audits if row.get("target_id") == record.get("from_branch")), None)
+            if match is not None:
+                audits.remove(match)
+                found[index] = match
+    return found
 
 
 def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
@@ -358,6 +386,34 @@ def _pg_set_tenant(cur: Any, db_tenant: Any) -> None:
     cur.execute("SELECT set_config('mnemosyne.tenant_id', %s, true)", (str(db_tenant),))
 
 
+def _pg_legacy_learning(cur: Any, db_tenant: Any, name: str, pointer: Any) -> tuple[str | None, dict[str, list], int]:
+    """One tenant's pre-payload learning rows as a legacy payload, and the tenant they belong to.
+
+    PostgresRuntimeState(T) imports the rows of tenant UUID stable_uuid(T); its learning pointer names T in
+    ``engine_tenants``. The owner is that one name (the tenant's own name when it has no pointer) when it maps back
+    to this tenant's UUID; otherwise (no name, several, or another UUID) it is None and nothing is carried."""
+    from mnemosyne.ids import stable_uuid
+    from mnemosyne.postgres_engine import _bytes_list_to_cids
+    from mnemosyne.postgres_runtime_state import legacy_learning_from_tables
+
+    cur.execute("SELECT " + ", ".join(f"(SELECT count(*) FROM {table} WHERE tenant_id = %s) AS {table}"
+                                      for table in _PG_LEGACY_LEARNING_TABLES), (db_tenant,) * 3)
+    found = sum(cur.fetchone().values())
+    if not found:
+        return name, {}, 0
+    names = pointer.get("engine_tenants") if isinstance(pointer, dict) and "engine_tenants" in pointer else [name]
+    owner = names[0] if isinstance(names, list) and len(names) == 1 and isinstance(names[0], str) else None
+    if owner is None or str(stable_uuid("tenant", owner)) != str(db_tenant):
+        return None, {}, found
+    items = legacy_learning_from_tables(cur, db_tenant, owner)
+    for table in ("lessons", "procedures"):  # their source evidence, so the target's guard drops erased-sourced ones
+        cur.execute(f"SELECT id, source_evidence_cids FROM {table} WHERE tenant_id = %s", (db_tenant,))
+        for row in cur.fetchall():
+            items[table][str(row["id"])].source_cids = _bytes_list_to_cids(row["source_evidence_cids"])
+    return owner, {key: [item.to_dict() for _, item in sorted(found_items.items())]
+                   for key, found_items in items.items()}, found
+
+
 def _pg_schema_missing(cur: Any) -> list[str]:
     from mnemosyne.experience.store import TABLES as LEARNING
 
@@ -387,6 +443,7 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
         raise ValueError(f"Not a Mnemosyne PostgreSQL store (missing {', '.join(missing)}); apply sql/schema.sql")
     doc: dict[str, Any] = {key: [] for key in LIST_KEYS}
     doc["learning_state"], doc["runtime_by_tenant"], doc["pg_records"] = {}, {}, {}
+    doc["legacy_learning"], doc["legacy_learning_unresolved"] = {}, 0
     cur.execute("SELECT id, name FROM tenants ORDER BY name")
     tenants = [(row["id"], row["name"]) for row in cur.fetchall()]
     doc["tenant_names"] = [name for _, name in tenants]
@@ -440,10 +497,11 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
                                    for key, value in state["user_model"].items()}
         if state:
             doc["runtime_by_tenant"][name] = state
-        # Pre-payload learning tables PostgresRuntimeState imports on its next load: counted, not carried.
-        doc["legacy_learning_rows"] = doc.get("legacy_learning_rows", 0) + sum(
-            rows(f"SELECT count(*) AS n FROM {table} WHERE tenant_id = %s", db_id)[0]["n"]
-            for table in _PG_LEGACY_LEARNING_TABLES)
+        owner, legacy, found = _pg_legacy_learning(cur, db_id, name, state.get("learning"))
+        if owner is None:
+            doc["legacy_learning_unresolved"] += found
+        elif found:
+            doc["legacy_learning"][owner] = legacy
         doc["branches"] += [{"tenant_id": name, "name": r["name"], "from_branch": r["from_branch"], "kind": r["kind"],
                              "created_at": dt_to_json(r["created_at"])}
                             for r in rows("SELECT * FROM branches WHERE tenant_id = %s ORDER BY name", db_id)]
@@ -502,12 +560,18 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
         doc["deletion_log"] += [deletion_row(r) for r in rows(
             "SELECT * FROM deletion_log WHERE tenant_id = %s ORDER BY id", db_id)]
         doc["merge_log"] += [keep(dict(r["report"] or {}), {"merged_at": dt_to_json(r["at"])}) for r in rows(
-            "SELECT report, at FROM merges WHERE tenant_id = %s ORDER BY id", db_id)]  # the export reads ``at``
+            # As the export orders them (``id`` is a random UUID); the export also reads the time from ``at``.
+            "SELECT report, at FROM merges WHERE tenant_id = %s ORDER BY at, id", db_id)]
         learning = {key: {r["record_key"]: r["payload"] for r in rows(
             f"SELECT record_key, payload FROM {table} WHERE tenant_id = %s ORDER BY record_key", db_id)}
             for key, table in LEARNING.items()}
         if any(learning.values()):
             doc["learning_state"][name] = learning
+    for tenant, payload in doc["legacy_learning"].items():  # after the loop: the owner may be read after its rows
+        policy = doc["learning_state"].setdefault(tenant, {key: {} for key in LEARNING})["policy"]
+        pending = policy.get("legacy_learning")
+        pending = json.loads(pending) if isinstance(pending, str) else dict(pending or {})
+        policy["legacy_learning"] = {key: (pending.get(key) or []) + payload[key] for key in payload}
     # Operations on no single tenant (audit only); visible under every tenant setting.
     doc["audit_log"] += [audit_row(r) for r in rows("SELECT * FROM audit_log WHERE tenant_id IS NULL ORDER BY id")]
     return doc
@@ -586,9 +650,15 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
     tenants = _tenants(doc)
     home = tenants[0] if tenants else None
     merge_owners = _merge_owners(doc, home)
+    merge_times = {id(row): _merge_time(row, audit) for row, audit in zip(doc["merge_log"], _merge_audits(doc))}
     branch_meta = {(row.get("tenant_id"), row["name"]): row for row in doc["branches"]}
     by_name = {row["name"]: row for row in doc["branches"]}
     exported = doc.get("pg_records") or {}
+
+    def source_record(key: str, row: dict[str, Any]) -> dict[str, Any]:
+        """What the target's export shows for ``row``: its Postgres record when it came from one, else the row."""
+        return exported.get(id(row)) or _pg_native(key, row) or _without_native(row)
+
     for tenant in tenants:
         db = stable_uuid("tenant", tenant)
         mine = {key: [row for row in doc[key] if row.get("tenant_id") == tenant] for key in LIST_KEYS}
@@ -728,12 +798,13 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
         put("INSERT INTO deletion_log (tenant_id, evidence_cid, requested_by, propagated, at) VALUES (%s, %s, %s, %s, %s)",
             [(db, _cid_to_bytes(row["evidence_cid"]) if row.get("evidence_cid") else None, row.get("requested_by"),
               Jsonb({**(row.get("propagated") or {}), "erasure_mode": row.get("erasure_mode"),
-                     MIGRATED_RECORD_KEY: exported.get(id(row), row)}),
+                     MIGRATED_RECORD_KEY: source_record("deletion_log", row)}),
               at(row.get("at")))
              for row in mine["deletion_log"]])
         put("INSERT INTO merges (tenant_id, frm, into_, report, at) VALUES (%s, %s, %s, %s, %s)",
-            [(db, row.get("from_branch"), row.get("into_branch"), Jsonb(row),
-              at((exported.get(id(row)) or row).get("merged_at")))
+            [(db, row.get("from_branch"), row.get("into_branch"), Jsonb(_without_native(row)),
+              at((exported.get(id(row)) or _pg_native("merge_log", row) or {"merged_at": merge_times[id(row)]})
+                 .get("merged_at")))
              for row in mine["merge_log"]])
         for key, table in LEARNING.items():
             put(f"INSERT INTO {table} (tenant_id, record_key, payload) VALUES (%s, %s, %s)",
@@ -776,8 +847,85 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (row.get("id"), db, row.get("actor"), row["op"], uuid_or_none(str(target)) if target else None,
              row.get("trust_tier"), list(row.get("capability_tags") or []),
-             Jsonb({**diff, MIGRATED_RECORD_KEY: exported.get(id(row), row)}),
+             Jsonb({**diff, MIGRATED_RECORD_KEY: source_record("audit_log", row)}),
              at(row.get("at"))))
+
+
+def _without_native(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in row.items() if key != PG_NATIVE_KEY}
+
+
+def _pg_native(key: str, row: dict[str, Any]) -> dict[str, Any] | None:
+    """The Postgres record a Local-shape ``row`` of ``key`` stands for, rebuilt from its passthrough; else None.
+
+    Content always comes from the row itself, so whatever a later forget redacted there stays redacted."""
+    overlay = row.get(PG_NATIVE_KEY)
+    if not isinstance(overlay, dict):
+        return None
+    if key == "merge_log":  # the export takes a merge's time from its row, the rest from the report
+        return dict(overlay)
+    native = _without_native(row)
+    if key == "deletion_log":  # Postgres keeps the erasure mode inside ``propagated``
+        mode = native.pop("erasure_mode", None)
+        native["propagated"] = {**(native.get("propagated") or {}), **({"erasure_mode": mode} if mode else {})}
+    rebuilt = {**native, **overlay}
+    if str(overlay.get("id")) != str(native.get("id")):  # re-keyed by a later erasure: its old id must not return
+        rebuilt["id"] = native.get("id")
+    return rebuilt
+
+
+def _attach_pg_native(doc: dict[str, Any]) -> None:
+    """Give the Local-shape rows read from a Postgres source the passthrough that rebuilds their record exactly.
+
+    Only structural values (tenant UUID, row id, merge time) go in it, only where the row alone would not rebuild
+    the record, and only when the rebuild is exact."""
+    from mnemosyne.models import parse_dt
+
+    def instant(value: Any) -> Any:
+        return parse_dt(value) if isinstance(value, str) else value
+
+    exported = doc.get("pg_records") or {}
+    merge_times = {id(row): _merge_time(row, audit) for row, audit in zip(doc["merge_log"], _merge_audits(doc))}
+    for key in ("audit_log", "deletion_log", "merge_log"):
+        for row in doc[key]:
+            source = exported.get(id(row))
+            if source is None or (key == "merge_log" and instant(merge_times[id(row)]) == instant(source["merged_at"])):
+                continue
+            overlay = dict(source) if key == "merge_log" else {name: source.get(name) for name in ("tenant_id", "id")}
+            if _pg_native(key, {**row, PG_NATIVE_KEY: overlay}) == source:
+                row[PG_NATIVE_KEY] = overlay
+
+
+def _inline_checkpoint(doc: dict[str, Any], checkpoint: dict[str, Any]) -> None:
+    """Merge a learning checkpoint (a Local store of its own) into ``doc`` for a target that keeps no side store.
+
+    Evidence both hold is kept once (a tombstone wins); learning records both hold differently are refused."""
+    def evidence_key(row: dict[str, Any]) -> tuple[Any, ...]:
+        return row.get("tenant_id"), row.get("branch") or "main", row.get("cid")
+
+    index = {evidence_key(row): position for position, row in enumerate(doc["evidence"])}
+    for row in checkpoint["evidence"]:
+        position = index.get(evidence_key(row))
+        if position is None:
+            index[evidence_key(row)] = len(doc["evidence"])
+            doc["evidence"].append(row)
+        elif row.get("erased"):
+            doc["evidence"][position] = row
+    branches = {(row.get("tenant_id"), row["name"]) for row in doc["branches"]}
+    doc["branches"] += [row for row in checkpoint["branches"] if (row.get("tenant_id"), row["name"]) not in branches]
+    for key in LIST_KEYS:
+        if key not in ("evidence", "branches"):
+            doc[key] += checkpoint[key]
+    for tenant, state in (checkpoint.get("learning_state") or {}).items():
+        mine = doc.setdefault("learning_state", {}).setdefault(tenant, {})
+        for table, records in state.items():
+            held = mine.setdefault(table, {})
+            for record_key, payload in records.items():
+                if held.get(record_key, payload) != payload:
+                    raise ValueError(f"The store and its learning checkpoint both hold learning record "
+                                     f"{table}/{record_key} of tenant {tenant!r}, differently; load the checkpoint "
+                                     "into the store first, then migrate")
+                held[record_key] = payload
 
 
 def _pg_is_empty(cur: Any) -> bool:
@@ -861,16 +1009,35 @@ def _scrub_runtime(state: dict[str, Any], erased: set[tuple[Any, Any]]) -> int:
     return changed
 
 
+def _scrub_legacy_learning(doc: dict[str, Any], erased: set[tuple[Any, Any]]) -> int:
+    """Drop records of a pending legacy learning payload (native layout) that cite their tenant's erased evidence."""
+    dropped = 0
+    for tenant, state in (doc.get("learning_state") or {}).items():
+        pending = (state.get("policy") or {}).get("legacy_learning")
+        pending = json.loads(pending) if isinstance(pending, str) else pending
+        cids = {cid for owner, cid in erased if owner == tenant and isinstance(cid, str) and cid}
+        if not isinstance(pending, dict) or not cids:
+            continue
+        for key in _LEGACY_LEARNING:
+            rows = [row for row in pending.get(key) or []
+                    if not any(cid in json.dumps(row, sort_keys=True, default=str) for cid in cids)]
+            dropped += len(pending.get(key) or []) - len(rows)
+            if key in pending:
+                pending[key] = rows
+        state["policy"]["legacy_learning"] = pending
+    return dropped
+
+
 def _runtime_split(state: dict[str, Any], tenants: list[str]) -> dict[str, dict[str, Any]]:
     """One Local runtime document as Postgres's per-tenant payloads (what PostgresRuntimeState(tenant) loads)."""
     owners = set(tenants)
     profile = state.get("user_model") if isinstance(state.get("user_model"), dict) else None
     for key in _PROFILE_LISTS:
         owners |= {row["tenant_id"] for row in (profile or {}).get(key, []) if _tenant(row.get("tenant_id"))}
-    home = sorted(owners)[0] if owners else "system"  # PostgresRuntimeState's default tenant
+    home = SYSTEM_TENANT  # what belongs to no known tenant: never a memory tenant's, which would expose it
     out: dict[str, dict[str, Any]] = {}
     if profile is not None:
-        for tenant in sorted(owners) or [home]:
+        for tenant in sorted(owners | {home}):
             part = {key: [row for row in profile.get(key, []) if row.get("tenant_id") == tenant]
                     for key in _PROFILE_LISTS}
             if any(part.values()) or (tenant == home and profile.get("support_strategy_threshold", 2) != 2):
@@ -895,11 +1062,10 @@ def _runtime_split(state: dict[str, Any], tenants: list[str]) -> dict[str, dict[
         ids = {job.get("id") for job in jobs}
         out.setdefault(tenant, {})["queue"] = {"order": [i for i in queue.get("order") or [] if i in ids], "jobs": jobs}
     metrics = state.get("metrics")
-    if isinstance(metrics, dict) and any(metrics.values()):  # advisory telemetry: kept once, on the first tenant
+    if isinstance(metrics, dict) and any(metrics.values()):  # store-wide telemetry
         out.setdefault(home, {})["metrics"] = metrics
-    if state.get("gate_cases"):  # the Local gate suite guards every tenant
-        for tenant in sorted(owners) or [home]:
-            out.setdefault(tenant, {})["gate_cases"] = state["gate_cases"]
+    if state.get("gate_cases"):  # the store-wide gate suite (queries and expected answers): system scope only
+        out.setdefault(home, {})["gate_cases"] = state["gate_cases"]
     return out
 
 
@@ -1006,32 +1172,63 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
     present = {name: path for name, path in src_side.items() if path.exists()}
     sides = {name: (path, dst_side[name]) for name, path in present.items()
              if dst_side and path.resolve() != dst_side[name].resolve()}
+    # RuntimeState's learning checkpoint: the file beside its runtime state, named by the learning pointer.
+    src_ckpt, dst_ckpt = (None if path is None else path.with_suffix(path.suffix + ".learning.json")
+                          for path in (src_runtime, dst_runtime))
     taken = [str(dst_path) for _, dst_path in sides.values() if not _is_empty(dst_path)]
-    if dst_runtime is not None and not _is_empty(dst_runtime):
-        taken.append(str(dst_runtime))  # per-store: a stale one would be adopted as the target's
-    if taken:
+    taken += [str(path) for path in (dst_runtime, dst_ckpt) if path is not None and not _is_empty(path)]
+    if taken:  # per-store: a stale runtime state or checkpoint would be adopted as the target's
         raise ValueError(f"Target side files already exist: {', '.join(taken)}")
 
     readers = {"local": _read_local, "sqlite": _read_sqlite, "postgres": _read_postgres}
     doc = readers[src_backend](src)
     if src_runtime is not None and src_runtime.exists():
         doc["runtime"] = json.loads(src_runtime.read_text(encoding="utf-8"))  # published by atomic replace
-    erased = _drop_erased(doc)
+    pointer = (doc.get("runtime") or {}).get("learning")
+    checkpoint, checkpoint_state = None, None
+    if isinstance(pointer, dict) and "engine_tenants" in pointer and pointer.get("engine_path") is not None:
+        if pointer["engine_path"] != src_ckpt.name:
+            raise ValueError("The runtime state's learning checkpoint must be adjacent to it; it names "
+                             f"{pointer['engine_path']!r}")
+        if not src_ckpt.is_file():
+            checkpoint_state = "missing"  # the target fails soft on it, as the source does
+        elif dst_backend == "postgres":
+            _inline_checkpoint(doc, _read_local(src_ckpt))  # before erasure: its deletion log covers its rows too
+            pointer.pop("engine_path")
+            checkpoint_state = "merged"
+        else:
+            checkpoint, checkpoint_state = _read_local(src_ckpt), "copied"
+        if dst_ckpt is not None and "engine_path" in pointer:
+            pointer["engine_path"] = dst_ckpt.name  # RuntimeState accepts only its own adjacent name
+    erased = _drop_erased(doc) + (_drop_erased(checkpoint) if checkpoint is not None else 0)
     tenants = _tenants(doc)
     # As forget does: state built on evidence still live on another branch (a branch-scoped forget) is kept.
     gone = _erased(doc) - {(row.get("tenant_id"), row.get("cid")) for row in doc["evidence"] if not row.get("erased")}
     scrubbed = sum(_scrub_runtime(state, gone)
                    for state in ([doc["runtime"]] if "runtime" in doc else []) + list(doc.get("runtime_by_tenant", {}).values()))
+    legacy_scrubbed = _scrub_legacy_learning(doc, gone)
+    withheld_gate_cases = 0
     if dst_backend == "postgres" and "runtime" in doc:
         doc["runtime_by_tenant"] = _runtime_split(doc.pop("runtime"), tenants)
     elif dst_backend != "postgres" and doc.get("runtime_by_tenant"):
-        doc["runtime"] = _runtime_join(doc.pop("runtime_by_tenant"))
+        by_tenant = doc.pop("runtime_by_tenant")
+        # Local keeps one store-wide gate suite: a tenant's own cases join it only when no other tenant would see them.
+        if len((set(tenants) | set(by_tenant)) - {SYSTEM_TENANT}) > 1:
+            withheld_gate_cases = sum(len(part.pop("gate_cases", None) or [])
+                                      for tenant, part in by_tenant.items() if tenant != SYSTEM_TENANT)
+        doc["runtime"] = _runtime_join(by_tenant)
     runtime = doc.get("runtime") or doc.get("runtime_by_tenant")
+    if dst_backend != "postgres":
+        _attach_pg_native(doc)
     not_carried: dict[str, Any] = {}
     if dst_backend != "sqlite":
         not_carried["branch_copy_ids"] = len(doc.get("branch_copies") or [])
         not_carried["profile_owner_bindings"] = len(doc.get("profile_owners") or {})
-    not_carried["legacy_learning_table_rows"] = doc.get("legacy_learning_rows", 0)
+    # Legacy learning rows of a tenant no runtime would import them under: skipped, never guessed.
+    not_carried["legacy_learning_rows_without_a_tenant"] = doc.get("legacy_learning_unresolved", 0)
+    not_carried["tenant_gate_cases"] = withheld_gate_cases  # would widen to every tenant of the target
+    if checkpoint_state == "missing":
+        not_carried["learning_checkpoint"] = f"{src_ckpt.name} is named by the runtime state but missing"
     if dst_backend != "local":
         not_carried["tenantless_branches"] = sum(1 for row in doc["branches"]
                                                  if not _tenant(row.get("tenant_id")) and row["name"] != "main")
@@ -1062,6 +1259,12 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
                                                                          if "runtime_by_tenant" in doc else [runtime])
                                                        for key in part}),
                                    "erased_rows_scrubbed": scrubbed}
+        if checkpoint_state:
+            report["runtime_state"]["learning_checkpoint"] = checkpoint_state
+    carried = {tenant: sum(len(rows) for rows in payload.values())
+               for tenant, payload in (doc.get("legacy_learning") or {}).items()}
+    if any(carried.values()) or legacy_scrubbed:
+        report["legacy_learning_table_rows"] = {"carried": carried, "erased_rows_scrubbed": legacy_scrubbed}
     if not apply:
         report["next"] = "Stop every client of the source store, then re-run with --apply"
         return report
@@ -1098,6 +1301,9 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
             created.append(dst_path)
             _copy_tree(src_path, dst_path)
         created.append(dst)
+        if checkpoint is not None:
+            created.append(dst_ckpt)
+            _write_local(dst_ckpt, checkpoint)
         if runtime:
             created.append(dst_runtime)
             _write_runtime(dst_runtime, runtime)
