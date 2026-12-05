@@ -61,7 +61,7 @@ Without `--yes` the command only describes what it would do. With it, the model 
 
 `mneme profile restore BACKUP_DIR` checks every hash and SQLite file first, and refuses while any client still has the store open: close your agents and `mneme profile serve` processes. The store you replace becomes `backups/pre-restore-<time>/`, so a restore can itself be undone. Erasures made after the backup stay erased: restore re-applies every `forget` and branch discard the current store records, and keeps the current payload store, so shredded payloads stay shredded. A store too damaged to read cannot supply that record; `--skip-erasure-replay` restores anyway.
 
-Forgetting a memory also erases it from every backup in `backups/`, and its report counts them (`"backups": {"scrubbed": n, "failed": n}`). A backup you copied somewhere else is outside that reach, so delete such copies when you erase something from memory.
+Forgetting a memory also erases it from every backup in `backups/`, and its report counts them (`"backups": {"scrubbed": n, "failed": n}`). Only backups that hold the memory are rewritten; the rest are checked with a keyed lookup and counted as scrubbed, so a forget stays cheap as backups accumulate. A backup you copied somewhere else is outside that reach, so delete such copies when you erase something from memory.
 
 ## More than one account
 

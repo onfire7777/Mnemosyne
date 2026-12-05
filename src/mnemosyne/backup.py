@@ -383,9 +383,44 @@ def _swap(backend: str, store: Path, paths: list[Path], staging: Path, owner: di
     return _seal(aside, backend, store, owner, stamp, files)["backup"]
 
 
+def _holds(backend: str, backup: Path, store_name: str, tenant_id: str, cid: str, branches: list[str]) -> bool:
+    """Whether ``backup`` may hold anything of ``cid``; one that cannot is already clean of it.
+
+    Conservative, never a false "no": a JSON store or runtime file naming the cid anywhere, an evidence
+    row of it on an erased branch (tombstoned or not), or a tenant database that cannot be read all count.
+    """
+    needle = cid.encode()
+    for name in (store_name, store_name + ".runtime.json"):
+        path = backup / name
+        if path.is_file() and needle in path.read_bytes():
+            return True
+    if backend != "sqlite":
+        return False
+    from mnemosyne.journal import safe_tenant_filename
+
+    db = backup / store_name / safe_tenant_filename(tenant_id, ".db")
+    if not db.is_file():
+        return False
+    try:
+        # immutable: no lock or side file, so the sealed copy's hash is untouched; the scrub lock is held.
+        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)
+        try:
+            marks = ", ".join("?" * len(branches))
+            return conn.execute(f"SELECT 1 FROM evidence WHERE tenant_id = ? AND branch IN ({marks}) AND cid = ? "
+                                "LIMIT 1", (tenant_id, *branches, cid)).fetchone() is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return True
+
+
 def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], erasure_mode: str,
                   requested_by: str) -> dict[str, int] | None:
-    """Apply one erasure to every backup of the engine's store; None when it has none."""
+    """Apply one erasure to every backup of the engine's store; None when it has none.
+
+    Only backups that may hold the cid open an engine and are resealed (see ``_holds``); the others
+    already lack it and count as scrubbed, so a forget costs a keyed lookup per backup, not a scrub.
+    """
     root = getattr(engine, "root_dir", None)
     backend, store = ("sqlite", root) if root is not None else ("local", getattr(engine, "store_path", None))
     if store is None:
@@ -399,6 +434,9 @@ def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], er
         try:
             with exclusive_file_lock(backup / _SCRUB_LOCK):
                 manifest = json.loads((backup / MANIFEST).read_text(encoding="utf-8"))
+                if not _holds(backend, backup, store.name, tenant_id, cid, branches):
+                    report["scrubbed"] += 1
+                    continue
                 try:
                     if (backup / store.name).exists():
                         server = _tools(backend, backup / store.name, backup / "objects")
