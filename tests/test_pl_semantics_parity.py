@@ -16,7 +16,7 @@ from mnemosyne.consolidation import ConsolidationJob, _PreparedFact
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.gate import RegressionCase
 from mnemosyne.models import Assertion, Evidence, Relation, utc_now
-from mnemosyne.residue import _legacy_semantics, residue_cleanup
+from mnemosyne.residue import CATEGORIES, _legacy_semantics, _rederive, residue_cleanup
 from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.sqlite_engine import SqliteEngine
 
@@ -136,12 +136,15 @@ def _repair(engine, tenant, kind, apply, state=None):
     """Postgres runs the per-tenant step: residue_cleanup walks every tenant of the shared test database."""
     if kind != "postgres":
         return residue_cleanup(engine, state, apply=apply, skip_compaction=True)
-    counts = {"numbered_name_facts": 0, "numbered_name_observations": 0, "person_run_supersessions": 0}
+    counts = dict.fromkeys(CATEGORIES, 0)
     samples: dict[str, list[str]] = {}
+    _rederive(engine, tenant, counts, samples, apply)
     _legacy_semantics(engine, tenant, counts, samples, apply,
                       gate_cases=state.load_gate_cases() if state is not None else None)
+    listed = samples.pop("unmarked_consolidated_facts_candidates", None)
     refused = {key[:-len("_refused")]: samples.pop(key) for key in list(samples) if key.endswith("_refused")}
-    return {"counts": counts, "samples": samples, **({"refused": refused} if refused else {})}
+    return {"counts": counts, "samples": samples, **({"refused": refused} if refused else {}),
+            **({"candidates": {"unmarked_consolidated_facts": listed}} if listed else {})}
 
 
 def _gate_state(tmp_path, *cases):
@@ -580,3 +583,120 @@ def test_a_reopen_merges_up_through_nested_branches_onto_the_original_row(store)
     engine.merge(outer, "main", tenant_id=tenant)
     assert (_on(engine, tenant, "main", "Ivy")["status"], _on(engine, tenant, "main", "Ivy")["id"]) == (
         "active", item.id)
+
+
+# --- consolidation provenance: every fact carries derived_by, and the legacy repair judges by it ----------------
+
+
+def _consolidated_rows(engine, tenant):
+    return {row["object"]: row for row in _rows(engine, tenant) if row["subject"] == "Atlas"}
+
+
+def test_consolidation_marks_owned_and_unowned_facts(store):
+    engine, tenant, _ = store
+    _consolidate(engine, tenant, "the wiki", "serves")  # owned: alice's source, no tenant fact to continue
+    _unowned(engine, tenant, "Debian", predicate="runs")
+    _consolidate(engine, tenant, "Fedora", "runs")  # continues the tenant-level fact: unowned
+    rows = _consolidated_rows(engine, tenant)
+    owned, unowned = rows["the wiki"], rows["Fedora"]
+    assert owned["user_id"] == "alice" and owned["calibration"]["projection_kind"] == "consolidated_fact"
+    assert unowned["user_id"] is None and "projection_kind" not in unowned["calibration"]
+    assert owned["calibration"]["derived_by"] == unowned["calibration"]["derived_by"] == "consolidation"
+    assert "derived_by" not in rows["Debian"]["calibration"]  # another writer's row stays unmarked
+
+
+def test_the_legacy_repair_judges_a_marked_unowned_fact(store):
+    engine, tenant, kind = store
+    ids = {}
+    for name, calibration in (("response", {"derived_by": "consolidation"}), ("result", {})):
+        code = engine.append_evidence(Evidence(tenant, "alice", "tool", "learning_tool_result",
+                                               f"assert {name} is not None", trust_tier=3, access_policy=_policy(tenant)))
+        item = Assertion(tenant_id=tenant, subject=f"assert {name}", predicate="is", object="not None",
+                         source_evidence_cids=[code], status="active", valid_from=T0, calibration=calibration,
+                         access_policy=_policy(tenant))
+        engine.upsert_assertion(item)
+        ids[name] = item.id
+
+    dry = _repair(engine, tenant, kind, apply=False)  # the unmarked one is no fact consolidation is known to have written
+    assert dry["counts"]["stale_extractions"] == 1 and dry["samples"]["stale_extractions"] == [ids["response"]]
+    _repair(engine, tenant, kind, apply=True)
+    assert _row(engine, tenant, ids["response"])["status"] == "superseded"  # withdrawn, custody kept
+    assert _row(engine, tenant, ids["result"])["status"] == "active"
+
+
+def _legacy_unowned(engine, tenant, monkeypatch, obj):
+    """An unowned fact as consolidation wrote it before facts carried the marker."""
+    from mnemosyne import consolidation
+
+    with monkeypatch.context() as patch:
+        patch.setattr(consolidation, "CONSOLIDATION_PROVENANCE", {})
+        _consolidate(engine, tenant, obj, "runs")
+    return _consolidated_rows(engine, tenant)[obj]
+
+
+def test_unmarked_unowned_facts_consolidation_rederives_are_listed_and_only_marked(store, monkeypatch):
+    engine, tenant, kind = store
+    _unowned(engine, tenant, "Debian", predicate="runs")
+    legacy = _legacy_unowned(engine, tenant, monkeypatch, "Fedora")
+    assert legacy["user_id"] is None and "derived_by" not in legacy["calibration"]
+    # Exact or nothing: a spelling the extractor does not read, an extra source that does not state it,
+    # another writer's calibration, an owner, or an erased source each keep a row out.
+    other = _say(engine, tenant, "Nothing to see here.", 1)
+    stated = _say(engine, tenant, "Orion runs Fedora.", 2)
+    gone = _say(engine, tenant, "Orion runs Fedora.", 3)
+    kept = []
+    for fields in ({"object": "fedora", "source_evidence_cids": [stated]},
+                   {"source_evidence_cids": [stated, other]},
+                   {"source_evidence_cids": [stated], "calibration": {"epistemic_class": "direct_user"}},
+                   {"source_evidence_cids": [stated], "user_id": "alice"},
+                   {"source_evidence_cids": [gone]}):
+        item = Assertion(**{"tenant_id": tenant, "subject": "Orion", "predicate": "runs", "object": "Fedora",
+                            "status": "superseded", "valid_from": T0, "valid_to": T0 + timedelta(hours=1),
+                            "access_policy": _policy(tenant), **fields})
+        engine.upsert_assertion(item)
+        kept.append(item.id)
+    engine.forget(tenant, gone, "main", requested_by="test")
+    before = {row["id"]: row for row in _rows(engine, tenant)}
+
+    dry = _repair(engine, tenant, kind, apply=False)
+    assert dry["counts"]["unmarked_consolidated_facts"] == 1
+    assert dry["candidates"]["unmarked_consolidated_facts"] == [{"tenant_id": tenant, "branch": "main",
+                                                                 "id": legacy["id"]}]
+    assert {row["id"]: row for row in _rows(engine, tenant)} == before  # the report changes nothing
+
+    events = _audited(engine, monkeypatch)
+    report = _repair(engine, tenant, kind, apply=True)
+    assert report["counts"]["stale_extractions"] == report["counts"]["numbered_name_facts"] == 0
+    assert ("mark_consolidated_fact", legacy["id"]) in events
+    after = {row["id"]: row for row in _rows(engine, tenant)}
+    marked = after.pop(legacy["id"])
+    expected = before.pop(legacy["id"])
+    # Only the marker moved: status, times (transaction time included), sources and owner are as stored.
+    assert marked == {**expected, "calibration": {**expected["calibration"], "derived_by": "consolidation"}}
+    assert after == before
+    assert _repair(engine, tenant, kind, apply=False)["counts"]["unmarked_consolidated_facts"] == 0
+
+
+def test_a_marked_row_the_same_run_reopens_keeps_its_marker(store):
+    engine, tenant, kind = store
+    sister = _say(engine, tenant, "My sister is Sarah.", 0)
+    rows = []
+    for hours, (text, obj) in enumerate((("Sarah runs Acme Bakery.", "Acme Bakery"),
+                                         ("Sarah runs Beta Bakery.", "Beta Bakery")), start=1):
+        cid = _say(engine, tenant, text, hours)
+        item = Assertion(tenant_id=tenant, subject="Sarah", predicate="runs", object=obj, source_evidence_cids=[cid],
+                         valid_from=T0 + timedelta(hours=hours), access_policy={"tenant": tenant})
+        engine.upsert_assertion(item)
+        rows.append(item)
+    # Unowned and unmarked, as older consolidation wrote them; the old exclusive rule closed the first.
+    engine.upsert_assertion(Assertion(tenant_id=tenant, subject="user", predicate="has_family", object="Sarah",
+                                      source_evidence_cids=[sister], valid_from=T0, access_policy={"tenant": tenant},
+                                      scope={"relation": "sister"}, calibration={"entity_kind": "person"}))
+    _supersede(engine, *rows)
+    dry = _repair(engine, tenant, kind, apply=False)
+    assert dry["counts"]["person_run_supersessions"] == 1 and dry["counts"]["unmarked_consolidated_facts"] == 2
+
+    _repair(engine, tenant, kind, apply=True)
+    found = {row["id"]: row for row in _rows(engine, tenant)}
+    assert [found[row.id]["status"] for row in rows] == ["active", "active"]  # reopened beside its sibling
+    assert all(found[row.id]["calibration"]["derived_by"] == "consolidation" for row in rows)

@@ -349,10 +349,10 @@ class MnemosyneMcpServer:
                 # store_path doubles as the per-tenant SQLite root (enforced non-None
                 # in __init__); runtime state stays the file-based JSON lane.
                 engine = SqliteEngine(self.store_path)
-                runtime_state = RuntimeState.from_store_path(self.store_path)
+                runtime_state = RuntimeState.from_store_path(self.store_path, tenant_id=queue_tenant or self.queue_tenant)
             else:
                 engine = LocalMemoryEngine(store_path=self.store_path)
-                runtime_state = RuntimeState.from_store_path(self.store_path)
+                runtime_state = RuntimeState.from_store_path(self.store_path, tenant_id=queue_tenant or self.queue_tenant)
             if getattr(engine, "adapters", None) is not None:
                 from mnemosyne.retrieval import configure_runtime_retrieval
 

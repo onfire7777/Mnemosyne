@@ -886,7 +886,7 @@ def load_runtime_state(args: argparse.Namespace) -> RuntimeState | PostgresRunti
             require_safe_role=bool(getattr(args, "postgres_require_safe_role", False)),
         )
     _hold_local_store(args)
-    return RuntimeState.from_store_path(Path(args.store))
+    return RuntimeState.from_store_path(Path(args.store), tenant_id=runtime_state_tenant(args))
 
 
 def _local_store_lock(args: argparse.Namespace) -> Any:

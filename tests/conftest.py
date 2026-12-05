@@ -82,3 +82,101 @@ if sys.platform == "win32":
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(item):
         return (yield from _skip_posix_only())
+
+
+# --- Postgres lane: one fresh database per test session ----------------------------------------------------------
+# Tests create tenants freely (a fresh one per test); in a shared database they piled up across runs and made every
+# export_all parity test slower. Each session now gets its own database, built as CI builds the lane's (sql/schema.sql,
+# then infra/postgres/roles.sql), and dropped at the end. MNEMOSYNE_TEST_SHARED_POSTGRES=1 keeps the configured one.
+_PG_DSN_VARS = ("MNEMOSYNE_POSTGRES_ADMIN_DSN", "MNEMOSYNE_POSTGRES_DSN", "MNEMOSYNE_POSTGRES_TEST_DSN",
+                "MNEMOSYNE_POSTGRES_APP_DSN", "MNEMOSYNE_POSTGRES_APP_TEST_DSN", "MNEMOSYNE_POSTGRES_CONSOLIDATOR_DSN",
+                "MNEMOSYNE_POSTGRES_READONLY_DSN", "MNEMOSYNE_QUEUE_TEST_DSN")
+_SESSION_DB_PREFIX = "mnemo_session_"
+_session_db: dict[str, str] = {}
+_session_env: dict[str, str] = {}  # the configured DSNs, restored when the session ends
+
+
+def _with_dbname(dsn: str, name: str) -> str:
+    from urllib.parse import urlsplit
+
+    from psycopg.conninfo import make_conninfo
+
+    if dsn.startswith(("postgres://", "postgresql://")):  # stay a URL: some callers only take one
+        return urlsplit(dsn)._replace(path=f"/{name}").geturl()
+    return make_conninfo(dsn, dbname=name)
+
+
+def _sweep_dead_session_databases(conn, admin: str) -> None:
+    """Databases of sessions on this machine that were killed before they could drop theirs."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    host = conninfo_to_dict(admin).get("host") or ""
+    if not all(part.startswith("/") or part in {"localhost", "127.0.0.1", "::1"} for part in host.split(",")):
+        return  # a pid only means something on this machine
+    for (name,) in conn.execute("SELECT datname FROM pg_database WHERE datname LIKE %s",
+                                (_SESSION_DB_PREFIX + "%",)).fetchall():
+        pid = name[len(_SESSION_DB_PREFIX):].split("_", 1)[0]
+        if not pid.isdigit():
+            continue
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        except OSError:
+            pass  # alive under another user
+
+
+def pytest_configure(config):
+    admin = os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")
+    if not admin or os.environ.get("MNEMOSYNE_TEST_SHARED_POSTGRES") == "1" or _session_db:
+        return
+    try:
+        import psycopg
+        from psycopg.conninfo import conninfo_to_dict
+    except ImportError:
+        return
+    import re
+    from pathlib import Path
+    from uuid import uuid4
+
+    root = Path(__file__).resolve().parents[1]
+    shared = conninfo_to_dict(admin).get("dbname")
+    name = f"{_SESSION_DB_PREFIX}{os.getpid()}_{uuid4().hex[:8]}"
+    try:
+        with psycopg.connect(admin, autocommit=True) as conn:
+            _sweep_dead_session_databases(conn, admin)
+            conn.execute(f'CREATE DATABASE "{name}" TEMPLATE template0')
+        _session_db.update(admin=admin, name=name)
+        # Roles are cluster-wide and already exist; their grants are per database, so re-run those.
+        roles = re.sub(r"^CREATE ROLE ([^;]+);",
+                       r"DO $$ BEGIN CREATE ROLE \1; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+                       (root / "infra" / "postgres" / "roles.sql").read_text(encoding="utf-8"), flags=re.M)
+        with psycopg.connect(_with_dbname(admin, name), autocommit=True) as conn:
+            conn.execute((root / "sql" / "schema.sql").read_text(encoding="utf-8"))
+            conn.execute(roles)
+    except psycopg.Error as error:
+        _drop_session_database()
+        print(f"conftest: Postgres tests use the configured database ({type(error).__name__}: {error})",
+              file=sys.stderr)
+        return
+    for var in _PG_DSN_VARS:
+        dsn = os.environ.get(var)
+        if dsn and conninfo_to_dict(dsn).get("dbname") == shared:
+            _session_env[var] = dsn
+            os.environ[var] = _with_dbname(dsn, name)
+
+
+def _drop_session_database() -> None:
+    if not _session_db:
+        return
+    import psycopg
+
+    admin, name = _session_db.pop("admin"), _session_db.pop("name")
+    with psycopg.connect(admin, autocommit=True) as conn:
+        conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def pytest_unconfigure(config):
+    os.environ.update(_session_env)
+    _session_env.clear()
+    _drop_session_database()

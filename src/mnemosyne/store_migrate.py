@@ -15,7 +15,7 @@ on another branch), and jobs or legacy learning records citing one are dropped. 
 tenant; store-wide state (the gate suite, metrics, and jobs or legacy records of no known tenant) goes to the
 ``system`` scope only (PostgresRuntimeState's default tenant), never into a memory tenant. Per-tenant state joins
 back into one file; a tenant's own gate cases join its store-wide suite only when no other tenant is there to see
-them (otherwise they are counted, not carried). A learning checkpoint the runtime names (``<runtime>.learning.json``, a Local store of its own)
+them (otherwise they go to its ``tenant_gate_cases`` scope, which only a runtime bound to that tenant reads). A learning checkpoint the runtime names (``<runtime>.learning.json``, a Local store of its own)
 is copied beside a Local or SQLite target's runtime state, with its own erasures applied, or merged into a
 Postgres target.
 
@@ -1010,7 +1010,10 @@ def _scrub_runtime(state: dict[str, Any], erased: set[tuple[Any, Any]]) -> int:
 
 
 def _scrub_legacy_learning(doc: dict[str, Any], erased: set[tuple[Any, Any]]) -> int:
-    """Drop records of a pending legacy learning payload (native layout) that cite their tenant's erased evidence."""
+    """Drop records of a pending legacy learning payload (native layout) that cite their tenant's erased evidence.
+
+    The Postgres table rows merged into that payload (``doc["legacy_learning"]``, which the report counts as carried)
+    lose the same records, so a scrubbed row is never also counted as carried."""
     dropped = 0
     for tenant, state in (doc.get("learning_state") or {}).items():
         pending = (state.get("policy") or {}).get("legacy_learning")
@@ -1018,13 +1021,19 @@ def _scrub_legacy_learning(doc: dict[str, Any], erased: set[tuple[Any, Any]]) ->
         cids = {cid for owner, cid in erased if owner == tenant and isinstance(cid, str) and cid}
         if not isinstance(pending, dict) or not cids:
             continue
+
+        def kept(rows: list[Any]) -> list[Any]:
+            return [row for row in rows or [] if not any(cid in json.dumps(row, sort_keys=True, default=str) for cid in cids)]
+
         for key in _LEGACY_LEARNING:
-            rows = [row for row in pending.get(key) or []
-                    if not any(cid in json.dumps(row, sort_keys=True, default=str) for cid in cids)]
+            rows = kept(pending.get(key))
             dropped += len(pending.get(key) or []) - len(rows)
             if key in pending:
                 pending[key] = rows
         state["policy"]["legacy_learning"] = pending
+        tables = (doc.get("legacy_learning") or {}).get(tenant) or {}
+        for key in tables:
+            tables[key] = kept(tables[key])
     return dropped
 
 
@@ -1066,6 +1075,11 @@ def _runtime_split(state: dict[str, Any], tenants: list[str]) -> dict[str, dict[
         out.setdefault(home, {})["metrics"] = metrics
     if state.get("gate_cases"):  # the store-wide gate suite (queries and expected answers): system scope only
         out.setdefault(home, {})["gate_cases"] = state["gate_cases"]
+    scoped = state.get("tenant_gate_cases")
+    for tenant, cases in sorted((scoped if isinstance(scoped, dict) else {}).items()):  # a tenant's own suite: its scope
+        joined = out.setdefault(tenant, {}).get("gate_cases") or []
+        known = {case.get("id") for case in joined}
+        out[tenant]["gate_cases"] = joined + [case for case in cases or [] if case.get("id") not in known]
     return out
 
 
@@ -1207,16 +1221,19 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
     scrubbed = sum(_scrub_runtime(state, gone)
                    for state in ([doc["runtime"]] if "runtime" in doc else []) + list(doc.get("runtime_by_tenant", {}).values()))
     legacy_scrubbed = _scrub_legacy_learning(doc, gone)
-    withheld_gate_cases = 0
+    scoped_gate_cases: dict[str, list[dict[str, Any]]] = {}
     if dst_backend == "postgres" and "runtime" in doc:
         doc["runtime_by_tenant"] = _runtime_split(doc.pop("runtime"), tenants)
     elif dst_backend != "postgres" and doc.get("runtime_by_tenant"):
         by_tenant = doc.pop("runtime_by_tenant")
-        # Local keeps one store-wide gate suite: a tenant's own cases join it only when no other tenant would see them.
+        # Local keeps one store-wide gate suite: a tenant's own cases join it only when no other tenant would see them;
+        # otherwise they keep to the tenant's scope, which only a runtime bound to that tenant reads.
         if len((set(tenants) | set(by_tenant)) - {SYSTEM_TENANT}) > 1:
-            withheld_gate_cases = sum(len(part.pop("gate_cases", None) or [])
-                                      for tenant, part in by_tenant.items() if tenant != SYSTEM_TENANT)
+            scoped_gate_cases = {tenant: cases for tenant, part in sorted(by_tenant.items())
+                                 if tenant != SYSTEM_TENANT and (cases := part.pop("gate_cases", None))}
         doc["runtime"] = _runtime_join(by_tenant)
+        if scoped_gate_cases:
+            doc["runtime"]["tenant_gate_cases"] = scoped_gate_cases
     runtime = doc.get("runtime") or doc.get("runtime_by_tenant")
     if dst_backend != "postgres":
         _attach_pg_native(doc)
@@ -1226,7 +1243,6 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
         not_carried["profile_owner_bindings"] = len(doc.get("profile_owners") or {})
     # Legacy learning rows of a tenant no runtime would import them under: skipped, never guessed.
     not_carried["legacy_learning_rows_without_a_tenant"] = doc.get("legacy_learning_unresolved", 0)
-    not_carried["tenant_gate_cases"] = withheld_gate_cases  # would widen to every tenant of the target
     if checkpoint_state == "missing":
         not_carried["learning_checkpoint"] = f"{src_ckpt.name} is named by the runtime state but missing"
     if dst_backend != "local":
@@ -1261,6 +1277,8 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
                                    "erased_rows_scrubbed": scrubbed}
         if checkpoint_state:
             report["runtime_state"]["learning_checkpoint"] = checkpoint_state
+        if scoped_gate_cases:
+            report["runtime_state"]["tenant_gate_cases"] = {tenant: len(cases) for tenant, cases in scoped_gate_cases.items()}
     carried = {tenant: sum(len(rows) for rows in payload.values())
                for tenant, payload in (doc.get("legacy_learning") or {}).items()}
     if any(carried.values()) or legacy_scrubbed:

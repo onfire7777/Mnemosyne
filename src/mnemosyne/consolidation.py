@@ -468,6 +468,10 @@ def _valid_to_expired_at(valid_to: datetime | str | None, now: datetime) -> bool
     return now >= end.astimezone(UTC)
 
 
+# The calibration marker on every fact consolidation writes (additive provenance; no reader ranks by it).
+CONSOLIDATION_PROVENANCE = {"derived_by": "consolidation"}
+
+
 @dataclass(slots=True)
 class ConsolidationJob:
     tenant_id: str
@@ -567,8 +571,9 @@ class _PreparedFact:
         # A fact holds from when its sources stated it, not from when consolidation ran,
         # so a late or backfilled pass cannot supersede facts stated after it.
         stated = {"valid_from": min(item.created_at for item in sources)} if sources else {}
-        if event_time := _source_event_time(job.candidate_object, sources):
-            ownership = {**ownership, "calibration": {**ownership.get("calibration", {}), **event_time}}
+        # Provenance on every fact, owned or not, so residue-cleanup can judge it; nothing ranks or classifies by it.
+        ownership = {**ownership, "calibration": {**ownership.get("calibration", {}), **CONSOLIDATION_PROVENANCE,
+                                                  **_source_event_time(job.candidate_object, sources)}}
         engine.upsert_assertion(
             Assertion(
                 tenant_id=job.tenant_id,

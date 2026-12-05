@@ -29,8 +29,8 @@ from mnemosyne.assertion_semantics import (
 )
 from mnemosyne.episodic_facts import _STATE_ADVERB_TAIL
 from mnemosyne.consolidation import (
-    _FACT_ENTITY, ConsolidationJob, ConsolidationWorker, _deterministic_candidates, _entity_key,
-    _observation_candidate_grounded,
+    CONSOLIDATION_PROVENANCE, _FACT_ENTITY, ConsolidationJob, ConsolidationWorker, _deterministic_candidates,
+    _entity_key, _observation_candidate_grounded,
 )
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
@@ -85,10 +85,14 @@ CATEGORIES = (
     "numbered_name_observations",
     # person "run" facts the old exclusive rule superseded with a sibling value ("run a blog" by "run a podcast"): reopened
     "person_run_supersessions",
+    # unowned facts written before consolidation marked its facts, that today's consolidation re-derives exactly from
+    # their own sources: listed under ``candidates``; apply only marks them (``derived_by``), never retracts
+    "unmarked_consolidated_facts",
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
 _SCRUBBED_CALIBRATION = {"dependency_erased": True}
+_UNMARKED_LISTING = "unmarked_consolidated_facts_candidates"
 _PROPAGATED = {"assertions": "retracted_assertions", "relations": "expired_relations", "preferences": "retracted_preferences"}
 
 
@@ -106,14 +110,18 @@ def residue_cleanup(
                            and not every_bucket_store_registered)
     counts, file_bytes, samples = _run(engine, runtime_state, apply=False, object_store=object_store)
     report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "samples": samples, "ok": True}
+    if listed := samples.pop(_UNMARKED_LISTING, None):  # every candidate, not a sample: the owner reviews them all
+        report["candidates"] = {"unmarked_consolidated_facts": listed}
     if apply:
         _, report["file_bytes_after"], applied = _run(engine, runtime_state, apply=True, skip_compaction=skip_compaction,
                                                       object_store=object_store, shred_orphans=not orphans_report_only)
+        applied.pop(_UNMARKED_LISTING, None)
         # Re-derivations today's consolidation refused: their damaged rows are withdrawn, nothing written in their place.
         if refused := {category: applied[key] for category in ("numbered_name_facts", "numbered_name_observations")
                        if (key := f"{category}_refused") in applied}:
             report["refused"] = refused
-        report["after"], _, _ = _run(engine, runtime_state, apply=False, object_store=object_store)
+        report["after"], _, after = _run(engine, runtime_state, apply=False, object_store=object_store)
+        after.pop(_UNMARKED_LISTING, None)
         # Without compaction free pages are reported, not fixed.
         report["ok"] = not any(value for key, value in report["after"].items()
                                if not (skip_compaction and key == "sqlite_free_pages")
@@ -394,7 +402,7 @@ def _rederive(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict
                    if (shape := _synthesized(obs)) and not _observation_candidate_grounded(*shape)]
         facts = [row for row in _scan(engine, tenant_id, branch, "assertions")
                  if row["status"] in {"active", "contested"}
-                 and (row.get("calibration") or {}).get("projection_kind") == "consolidated_fact"
+                 and _consolidated(row)
                  and _stale_extraction((row["subject"], row["predicate"], row["object"]),
                                        row["source_evidence_cids"], source, _fact_produced(row))]
         observations = [obs for obs in engine.observation_list(tenant_id, branch, limit=2**62)
@@ -444,6 +452,16 @@ def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], sampl
         observations = [(obs, found) for obs in engine.observation_list(tenant_id, branch, limit=2**62)
                         if (found := _numbered_observation_rederivation(obs, source))]
         reopen = _person_run_reopenings(rows, source)
+        unmarked = [row for row in rows if _rederived_unmarked(row, source)]
+        _sample("unmarked_consolidated_facts", [row["id"] for row in unmarked], counts, samples)
+        samples.setdefault(_UNMARKED_LISTING, []).extend(
+            {"tenant_id": tenant_id, "branch": branch, "id": row["id"]} for row in unmarked)
+        if apply and unmarked:  # disjoint from numbered_name_facts (rows today's extractor no longer yields)
+            _mark_consolidated(engine, tenant_id, branch, unmarked)
+            # A person "run" row can also be reopened below: its rewrite keeps the marker just added in place.
+            marked = {row["id"] for row in unmarked}
+            reopen = [(row, {**calibration, **CONSOLIDATION_PROVENANCE} if row["id"] in marked else calibration)
+                      for row, calibration in reopen]
         _sample("numbered_name_facts", [row["id"] for row, _ in numbered], counts, samples)
         _sample("numbered_name_observations", [obs.observation_id for obs, _ in observations], counts, samples)
         _sample("person_run_supersessions", [row["id"] for row, _ in reopen], counts, samples)
@@ -511,6 +529,76 @@ def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], sampl
                                       source=REQUESTED_BY, trust_tier=row["trust_tier"])
 
 
+def _consolidated(row: dict[str, Any]) -> bool:
+    """A fact consolidation wrote: owned ones carry ``projection_kind``, and every one written today ``derived_by``."""
+    calibration = row.get("calibration") or {}
+    return (calibration.get("projection_kind") == "consolidated_fact"
+            or calibration.get("derived_by") == CONSOLIDATION_PROVENANCE["derived_by"])
+
+
+# What the engines' own write adds to an unowned consolidated fact's calibration (reality monitoring, the schema fast
+# path, contested odds) and the source event time consolidation records: a row with any other key had another writer.
+_UNOWNED_FACT_CALIBRATION = {"reality_monitoring", "reality_class", "schema_fast_path", "hypothesis_prob",
+                             "qualifiers", "event_time"}
+
+
+def _rederived_unmarked(row: dict[str, Any], source: Any) -> bool:
+    """An unowned, unmarked fact today's consolidation re-derives exactly from its own sources.
+
+    Exact, never a resemblance: today's deterministic extractor reads this very triple (as stored) from every cited
+    source, and from nothing else it cites; the row has no owner, no scope and only calibration the engines add to
+    an unowned consolidated write. A source that is missing or erased leaves the row to custody handling.
+    """
+    calibration = row.get("calibration") or {}
+    if (row["status"] not in {"active", "contested", "superseded"} or row.get("user_id") is not None
+            or row.get("scope") or not row["source_evidence_cids"] or not set(calibration) <= _UNOWNED_FACT_CALIBRATION):
+        return False
+    sources = [source(cid) for cid in row["source_evidence_cids"]]
+    if None in sources:
+        return False
+    triple = (row["subject"], row["predicate"], row["object"])
+    stating = {cid for candidate in _deterministic_candidates({}, sources)
+               if (candidate["candidate_subject"], candidate["candidate_predicate"], candidate["candidate_object"]) == triple
+               for cid in candidate["source_evidence_cids"]}
+    return stating == set(row["source_evidence_cids"])
+
+
+def _mark_consolidated(engine: Any, tenant_id: str, branch: str, rows: list[dict[str, Any]]) -> None:
+    """Add the provenance marker in place, audited: no re-upsert, so times, status, edges and custody stay as stored."""
+    ids = [row["id"] for row in rows]
+    kind = type(engine).__name__
+    if kind == "SqliteEngine":
+        with engine._lock:
+            conn = engine._connect(tenant_id)
+            with conn:
+                conn.executemany(
+                    "UPDATE assertions SET calibration = json_patch(calibration, ?) "
+                    "WHERE tenant_id = ? AND branch = ? AND id = ?",
+                    [(json_text(CONSOLIDATION_PROVENANCE), tenant_id, branch, item) for item in ids])
+    elif kind == "PostgresEngine":
+        from mnemosyne.ids import stable_uuid
+
+        db_tenant_id = str(stable_uuid("tenant", tenant_id))
+        with engine.connect() as conn, conn.cursor() as cur:
+            engine._set_tenant(cur, db_tenant_id)
+            cur.execute("UPDATE assertions SET calibration = calibration || %s "
+                        "WHERE tenant_id = %s AND branch = %s AND id::text = ANY(%s)",
+                        (engine._jsonb(CONSOLIDATION_PROVENANCE), db_tenant_id, branch, ids))
+    else:
+        with engine._lock:
+            for item in ids:
+                key = engine._branch_key(tenant_id, branch, item)
+                found = engine.assertions[key]
+                found.calibration = {**found.calibration, **CONSOLIDATION_PROVENANCE}
+                engine.assertions[key] = found
+            engine._persist()
+    for row in rows:
+        engine.record_audit_event(tenant_id, "consolidation", "mark_consolidated_fact", row["id"],
+                                  {"branch": branch, "reason": "rederived_by_consolidation",
+                                   "source_evidence_cids": row["source_evidence_cids"]},
+                                  source=REQUESTED_BY, trust_tier=row["trust_tier"])
+
+
 def _numbered_name_rederivation(row: dict[str, Any], source: Any) -> list[ConsolidationJob]:
     """The fact jobs today's extractor reads in place of a consolidated row that lost a name's numeral.
 
@@ -519,7 +607,7 @@ def _numbered_name_rederivation(row: dict[str, Any], source: Any) -> list[Consol
     row's owner, trust and access policy as the gate's reader and write.
     """
     if (row["status"] not in {"active", "contested", "superseded"} or not row["source_evidence_cids"]
-            or (row.get("calibration") or {}).get("projection_kind") != "consolidated_fact"
+            or not _consolidated(row)
             or (row.get("calibration") or {}).get("dependency_erased")):
         return []
     sources = [source(cid) for cid in row["source_evidence_cids"]]
@@ -885,8 +973,11 @@ def _withdraw_prose_claims(
     for tenant_id, branch, row in rows:
         valid_from = parse_dt(row["valid_from"])
         valid_to = max(now, valid_from + timedelta(microseconds=1))
+        # A stable pointer to no row, naming the withdrawal (the audit event carries the reason); a UUID, which
+        # Postgres's superseded_by column requires.
         engine.upsert_assertion(Assertion.from_dict({**row, "status": "superseded", "valid_to": valid_to.isoformat(),
-                                                     "superseded_by": f"{REQUESTED_BY}:{reason}"}), branch=branch)
+                                                     "superseded_by": str(uuid5(NAMESPACE_URL, f"{REQUESTED_BY}:{reason}"))}),
+                                branch=branch)
         engine.record_audit_event(tenant_id, "consolidation", "withdraw_assertion", row["id"],
                                   {"branch": branch, "reason": reason, "source_evidence_cids": row["source_evidence_cids"]},
                                   source=REQUESTED_BY, trust_tier=row["trust_tier"])

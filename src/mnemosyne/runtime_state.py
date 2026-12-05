@@ -146,8 +146,10 @@ class RuntimeState:
     for the local CLI/MCP process without changing the canonical schema.
     """
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, tenant_id: str | None = None):
         self.path = Path(path).expanduser()
+        # The tenant this runtime serves (as PostgresRuntimeState's): only it reads its own ``tenant_gate_cases``.
+        self.tenant_id = tenant_id
         self.data: dict[str, Any] = {
             "user_model": {
                 "entries": [],
@@ -168,11 +170,11 @@ class RuntimeState:
         self._metrics_save_lock = threading.RLock()
 
     @classmethod
-    def from_store_path(cls, store_path: str | Path | None) -> "RuntimeState | None":
+    def from_store_path(cls, store_path: str | Path | None, tenant_id: str | None = None) -> "RuntimeState | None":
         if not store_path:
             return None
         path = Path(store_path).expanduser()
-        return cls(path.with_suffix(path.suffix + ".runtime.json"))
+        return cls(path.with_suffix(path.suffix + ".runtime.json"), tenant_id=tenant_id)
 
     def save(self) -> dict[str, Any]:
         # Merge independent writers under a short file lock; provider work has
@@ -184,8 +186,9 @@ class RuntimeState:
             current = {**self._baseline, **json.loads(self.path.read_text())} if self.path.exists() else self._baseline
             merged = _merge_state(self._baseline, self.data, current)
             self._publish(merged)
-            if "gate_cases" in merged:  # read lazily from self.data, no live owner: keep seeing other writers' cases
-                self.data["gate_cases"] = merged["gate_cases"]
+            for key in ("gate_cases", "tenant_gate_cases"):  # read lazily from self.data, no live owner:
+                if key in merged:  # keep seeing other writers' cases
+                    self.data[key] = merged[key]
             # Baseline = what THIS process wrote. The other sections are rebuilt from live objects that never
             # saw other writers' rows; adopting the merged file here would turn "never saw" into "deleted".
             self._baseline = copy.deepcopy(self.data)
@@ -332,11 +335,29 @@ class RuntimeState:
             # Retain deltas/journal for a subsequent save; never log source data.
             _LOG.warning("Advisory metrics persistence deferred", exc_info=False)
 
+    def _own_gate_cases(self) -> list[dict[str, Any]] | None:
+        """This runtime's tenant's own cases (a multi-tenant store migrated from Postgres keeps them apart)."""
+        scoped = self.data.get("tenant_gate_cases")
+        return scoped.get(self.tenant_id) if isinstance(scoped, dict) and self.tenant_id is not None else None
+
     def load_gate_cases(self) -> list[RegressionCase]:
-        return [RegressionCase.from_dict(row) for row in self.data.get("gate_cases", [])]
+        rows = list(self.data.get("gate_cases", []))
+        known = {row.get("id") for row in rows}
+        rows += [row for row in self._own_gate_cases() or [] if row.get("id") not in known]
+        return [RegressionCase.from_dict(row) for row in rows]
 
     def save_gate_cases(self, cases: list[RegressionCase]) -> None:
-        self.data["gate_cases"] = [case.to_dict() for case in cases]
+        rows = [case.to_dict() for case in cases]
+        own = self._own_gate_cases()
+        if own is not None:  # a tenant's case stays in its scope, never joins the store-wide suite
+            # An id the store-wide suite also holds is served from that suite: it stays there for every tenant, and
+            # the tenant's shadowed copy stays as stored.
+            shared = {row.get("id") for row in self.data.get("gate_cases", [])}
+            ids = {row.get("id") for row in own} - shared
+            self.data["tenant_gate_cases"] = {**self.data["tenant_gate_cases"], self.tenant_id: [
+                *(row for row in own if row.get("id") in shared), *(row for row in rows if row["id"] in ids)]}
+            rows = [row for row in rows if row["id"] not in ids]
+        self.data["gate_cases"] = rows
         self.save()
 
 
