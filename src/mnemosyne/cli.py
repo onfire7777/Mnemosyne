@@ -3328,6 +3328,7 @@ def cmd_forget(args: argparse.Namespace) -> None:
             source_trust_tier=args.source_trust_tier,
             erasure_mode=args.erasure_mode,
             all_branches=args.all_branches,
+            user_id=args.user,
         )
     )
 
@@ -22018,6 +22019,7 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     forget = sub.add_parser("forget")
     forget.add_argument("--tenant", required=True)
     forget.add_argument("--cid", required=True)
+    forget.add_argument("--user", help="Owner of the hit id to resolve: preferences are visible only to their owner")
     forget.add_argument("--branch", default="main")
     forget.add_argument("--requested-by", default="user")
     forget.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])

@@ -111,7 +111,8 @@ def test_mcp_only_requests_indexing_for_created_evidence(pipeline, monkeypatch):
     duplicate = tools.ingest(**kwargs)
     pipeline.engine.forget(request.tenant_id, created["cid"])
     rejected = tools.ingest(**kwargs)
-    assert indexed == [(request.tenant_id, "main")]
+    # Owner-scoped passages are indexed for their owner (4be62cbe).
+    assert indexed == [(request.tenant_id, "main", request.user_id)]
     assert created["created"] and duplicate["idempotent"] and not rejected["stored"]
 
 

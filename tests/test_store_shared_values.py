@@ -6,13 +6,14 @@ import json
 from pathlib import Path
 
 from mnemosyne.cid_lists import CidList, SharedMap
-from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.engine import STORE_FORMAT_VERSION, LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence, Relation
 
 
 def _legacy_payload(engine: LocalMemoryEngine) -> str:
     """Current native schema with the original, unshared row.to_dict() encoding."""
     data = {
+        "format_version": STORE_FORMAT_VERSION,
         "policy": engine.policy.to_dict(),
         "learning_state": engine._learning_data,
         "branches": engine.branches,
