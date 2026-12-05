@@ -53,6 +53,7 @@ from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit,
 from mnemosyne.models import Assertion, Evidence, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.parametric import ParametricTier, protected_suite_is_gating, protected_suite_report
+from mnemosyne.payloads import discard_branch, shred_unneeded_payload
 from mnemosyne.pipeline import lean_retrieval_payload
 from mnemosyne.prefetch import AnticipatoryPrefetcher, PrefetchCandidate
 from mnemosyne.privacy import ErasureMode
@@ -3257,7 +3258,7 @@ class MemoryTools:
         confirmed_id = self._resolve_confirmed_id(id, report)
         # A proposal branch copies the whole store (SQLite/PG); once merged it only adds storage and forget fan-out.
         if proposal_branch.startswith("proposal-"):
-            self._engine_discard(proposal_branch, tenant_id=tenant_id)
+            discard_branch(self.engine, proposal_branch, tenant_id, self.ingestion.object_store)
         return {
             # Preserve the submitted id for backward compatibility, and ADD the
             # explicit source/confirmed identity resolved from the merge's
@@ -3655,8 +3656,8 @@ class MemoryTools:
                     continue
                 report = shred_reports.get(pointer)
                 if report is None:
-                    report = shred_reports[pointer] = self._shred_unneeded_payload(pointer, tenant_id,
-                                                                                   unneeded_pointers)
+                    report = shred_reports[pointer] = shred_unneeded_payload(
+                        self.engine, self.ingestion.object_store, pointer, tenant_id, unneeded_pointers)
                 per_branch[name]["object_shred"] = report
         primary = per_branch[branch]
         if erased_branches and not primary.get("erased"):
@@ -3874,54 +3875,6 @@ class MemoryTools:
         except TypeError:
             return self.engine.merge(frm=from_branch, into=into)
 
-    def _shred_unneeded_payload(self, pointer: str, tenant_id: str | None, unneeded: list[str]) -> dict[str, Any]:
-        """Shred an object payload unless a live row still needs it; an unneeded pointer joins ``unneeded``."""
-        # Objects are keyed by plaintext sha256 alone, so another live row
-        # (any tenant, branch or cid) may still need the same bytes.
-        if self.engine.has_live_pointer_reference(pointer):
-            return {"shredded": False, "reason": "shared_live_reference"}
-        unneeded.append(pointer)
-        try:
-            return self.ingestion.object_store.shred(pointer, tenant_id=tenant_id)
-        except ValueError:  # a caller-supplied pointer this store does not own
-            return {"shredded": False, "reason": "not_an_object_store_pointer"}
-
-    def _branch_pointers(self, branch: str, tenant_id: str | None) -> set[str]:
-        """Object payload pointers of the rows on ``branch`` (every tenant when ``tenant_id`` is None)."""
-        if tenant_id is None:  # only the Local engine discards across tenants
-            rows = [ev.to_dict() for ev in getattr(self.engine, "evidence", {}).values() if ev.branch == branch]
-        else:
-            rows, after = [], ""
-            # shortcut: a whole-tenant branch copy (SQLite/Postgres) is read in full;
-            # add a keyed content_pointer query if discarding such branches gets slow.
-            while batch := self.engine.knowledge_source_batch(tenant_id, branch, collection="evidence",
-                                                              after=after, limit=512):
-                after = batch[-1]["cid"]
-                rows += batch
-        return {row["content_pointer"] for row in rows
-                if row.get("content_pointer") and row.get("branch", "main") == branch}
-
-    def _engine_discard(self, branch: str, tenant_id: str | None = None) -> None:
-        try:
-            self.engine.discard(branch, tenant_id=tenant_id)
-        except TypeError:
-            self.engine.discard(branch)
-
-    def _discard_with_payloads(self, branch: str, tenant_id: str | None = None) -> dict[str, Any]:
-        """Discard the branch, then shred the payloads of its rows that no surviving row needs, here and in backups.
-
-        The engine deletes the rows outright, so after it nothing records which payloads they held."""
-        pointers = self._branch_pointers(branch, tenant_id) if branch != "main" else set()
-        self._engine_discard(branch, tenant_id=tenant_id)
-        unneeded: list[str] = []
-        reports = [self._shred_unneeded_payload(pointer, None, unneeded) for pointer in sorted(pointers)]
-        report: dict[str, Any] = {"payloads": len(pointers), "shredded": sum(bool(r.get("shredded")) for r in reports)}
-        if unneeded:
-            from mnemosyne.backup import scrub_discarded_objects
-
-            report["backup_copies_removed"] = scrub_discarded_objects(self.engine, unneeded)
-        return report
-
     def _find_candidate_branch(self, id: str, tenant_id: str | None) -> str:
         branches = getattr(self.engine, "branches", {})
         if isinstance(branches, dict) and id in branches:
@@ -4012,7 +3965,7 @@ class MemoryTools:
             destructive=True,
             target_sink="branch_promotion",
         )
-        payloads = self._discard_with_payloads(branch, tenant_id=tenant_id)
+        payloads = discard_branch(self.engine, branch, tenant_id, self.ingestion.object_store)
         return {"discarded": branch, "tenant_id": tenant_id, "object_shred": payloads, "security": decision}
 
     def profile_add(

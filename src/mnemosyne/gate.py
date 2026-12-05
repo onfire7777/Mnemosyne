@@ -7,6 +7,7 @@ from hashlib import sha256
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.payloads import discard_branch
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.standing import standing
 
@@ -533,7 +534,4 @@ class PromotionGate:
             self._discard(branch, tenant_id)
 
     def _discard(self, branch: str, tenant_id: str) -> None:
-        try:
-            self.engine.discard(branch, tenant_id=tenant_id)
-        except TypeError:
-            self.engine.discard(branch)
+        discard_branch(self.engine, branch, tenant_id)  # shreds what only the canary's rows held
