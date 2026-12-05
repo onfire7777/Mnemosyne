@@ -137,16 +137,47 @@ def test_duplicate_identical_spans_are_rejected() -> None:
         "1e3",
         "NaN",
         "Infinity",
-        "1,000",
         "True",
         ".5",
         "01",
         "--1",
+        # Thousands grouping is accepted only in the strict 1,234(.5) form.
+        "1,00",
+        "1,0000",
+        "1, 000",
+        "1.000,5",
+        "1,000.",
+        ",100",
+        "0,100",
+        "1,000,00",
+        "$$1",
+        "$-1",
+        "1$",
+        "USD 1",
     ],
 )
 def test_unsafe_or_ambiguous_decimal_text_is_rejected(quote: str) -> None:
     with pytest.raises(DeterministicSynthesisError):
         DeterministicSynthesizer().synthesize(_payload("add", quote, "1"))
+
+
+@pytest.mark.parametrize(
+    ("operation", "quotes", "answer"),
+    [
+        ("add", ("1,200", "$45"), "1245"),
+        ("add", ("$1,234,567.50", "0.5"), "1234568"),
+        ("subtract", ("-€1,000", "1"), "-1001"),
+        ("multiply", ("£12", "3"), "36"),
+        ("add", ("$1,000", "$2,000"), "3000"),
+    ],
+)
+def test_grouped_and_currency_values_are_parsed(operation: str, quotes: tuple[str, ...], answer: str) -> None:
+    assert DeterministicSynthesizer().synthesize(_payload(operation, *quotes))["answer"] == answer
+
+
+def test_mixed_currency_symbols_are_rejected() -> None:
+    with pytest.raises(DeterministicSynthesisError):
+        DeterministicSynthesizer().synthesize(_payload("add", "$1", "€1"))
 
 
 @pytest.mark.parametrize("value", [True, False, 1, 1.0, float("nan"), float("inf")])
