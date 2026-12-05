@@ -134,6 +134,14 @@ ids that the summary-derived-gist links point at move, and sw/perf-leftovers, wh
 parts of snake_case predicates. Active facts, statuses and every non-gist open relation equal the
 sw/reader-providers dumps; no abstention and no query's top hit text changed.
 
+On fx/semantics growth was re-dumped (thin/full and a repeated run identical) for one deliberate
+extraction fix: the deterministic fact extractor keeps a numbered name whole, so "Entity 5 lives
+in Perth" is filed under "Entity 5", not "Entity". The 19 open contradictions were all false:
+every numbered entity's residence and its observation chained under one subject ("entity") and
+revised each other, the w3/erasure-derived merge reconcile only lengthening the chain. Now each
+entity keeps its own current residence (28 -> 54 active facts) and nothing is contested
+(19 -> 0 contradictions). No abstention changed; residence hits rank higher.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json

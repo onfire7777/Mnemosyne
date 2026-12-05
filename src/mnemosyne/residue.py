@@ -25,7 +25,7 @@ from mnemosyne._engine_custody import erased_metadata, observation_lost_custody
 from mnemosyne.assertion_semantics import assertion_predicate_key, assertions_conflict, assertions_same_value
 from mnemosyne.episodic_facts import _STATE_ADVERB_TAIL
 from mnemosyne.consolidation import (
-    _SALIENT_ENTITY, _deterministic_candidates, _entity_key, _observation_candidate_grounded,
+    _FACT_ENTITY, _deterministic_candidates, _entity_key, _observation_candidate_grounded,
 )
 from mnemosyne.memory_formation import is_host_envelope
 from mnemosyne.models import Assertion, Preference, Relation, parse_dt, utc_now
@@ -370,7 +370,7 @@ def _regex_read(triple: tuple[str, str, str], text: str) -> bool:
     if predicate.casefold() in _COPULAS:
         pattern = re.compile(r"(?:the\s+)?{}\s+{}\s+{}[.!?]?".format(*words), re.IGNORECASE)
         return any(pattern.fullmatch(sentence) for sentence in sentences)
-    if not (_SALIENT_ENTITY.fullmatch(subject) and _SALIENT_ENTITY.fullmatch(obj)):
+    if not (_FACT_ENTITY.fullmatch(subject) and _FACT_ENTITY.fullmatch(obj)):
         return False
     pattern = re.compile(r"(?<!\w){}(?:['’]s?)?\W+{}\W+{}".format(*words), re.IGNORECASE)
     return any(pattern.search(sentence) for sentence in sentences)

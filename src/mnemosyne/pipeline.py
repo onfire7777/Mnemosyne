@@ -1715,7 +1715,7 @@ def _state_in_force_hits(
     in_force: dict[str, Any] = {}
     other: dict[str, Any] = {}
     for item in lookup(tenant_id, sorted(top_ids), branch):
-        if assertion_is_additive(item.predicate):
+        if assertion_is_additive(item.predicate, item.subject, getattr(item, "calibration", None)):
             continue
         valid_from, valid_to = _parse_utc_dt(item.valid_from), _parse_utc_dt(item.valid_to)
         if valid_from is None:
