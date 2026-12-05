@@ -483,18 +483,66 @@ def test_copy_on_write_rows_compare_unequal_to_a_missing_sentinel():
     assert not _CowDict({"a": 1}) != {"a": 1} and not _CowList([1]) != [1]
 
 
-@pytest.mark.parametrize("backend", ["local", "sqlite"])
-def test_erasing_a_folded_turn_retracts_its_share_as_erasing_it_before_folding_would(backend, tmp_path, monkeypatch):
-    """Twin stores from one history: forgetting a turn after retention folded it leaves the class,
-    calibration, monitor, cadence and progress counters exactly where forgetting it first would."""
+def _twin_stores(backend, tmp_path, request):
+    """``open_engine(name)`` and ``twin(source, target)``, a byte-for-byte copy of a closed store.
+
+    PostgreSQL copies a fresh database with CREATE DATABASE ... TEMPLATE (needs MNEMOSYNE_POSTGRES_ADMIN_DSN)."""
     import shutil
 
-    def open_engine(path):
-        return LocalMemoryEngine(path / "memory.json") if backend == "local" else SqliteEngine(path / "sqlite")
+    if backend != "postgres":
+        def open_local(name):
+            path = tmp_path / name
+            return LocalMemoryEngine(path / "memory.json") if backend == "local" else SqliteEngine(path / "sqlite")
 
+        return open_local, lambda source, target: shutil.copytree(tmp_path / source, tmp_path / target)
+    admin_dsn = os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")
+    if not admin_dsn:
+        pytest.skip("MNEMOSYNE_POSTGRES_ADMIN_DSN is not set (twin databases need CREATEDB)")
+    psycopg = pytest.importorskip("psycopg")
+    from pathlib import Path
+
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    from mnemosyne.postgres_engine import PostgresEngine
+
+    prefix, made = f"mnemo_retention_{os.urandom(4).hex()}_", []
+
+    def admin(sql, *params):
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute(sql, params)
+
+    def dsn(name):
+        return make_conninfo(**{**conninfo_to_dict(admin_dsn), "dbname": prefix + name})
+
+    request.addfinalizer(lambda: [admin(f'DROP DATABASE IF EXISTS "{prefix + name}" WITH (FORCE)') for name in made])
+
+    def open_postgres(name):
+        if name not in made:
+            admin(f'CREATE DATABASE "{prefix + name}"')
+            made.append(name)
+            with psycopg.connect(dsn(name), autocommit=True) as conn:
+                conn.execute((Path(__file__).resolve().parents[1] / "sql" / "schema.sql").read_text(encoding="utf-8"))
+        return PostgresEngine(dsn(name))
+
+    def twin(source, target):
+        # A template must have no other sessions; the closed engine's pool may still hold one.
+        admin("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+              prefix + source)
+        admin(f'CREATE DATABASE "{prefix + target}" TEMPLATE "{prefix + source}"')
+        made.append(target)
+
+    return open_postgres, twin
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite", "postgres"])
+def test_erasing_a_folded_turn_retracts_its_share_as_erasing_it_before_folding_would(backend, tmp_path, monkeypatch,
+                                                                                     request):
+    """Twin stores from one history: forgetting a turn after retention folded it leaves the class,
+    calibration, monitor, cadence and progress counters exactly where forgetting it first would."""
+    open_engine, twin = _twin_stores(backend, tmp_path, request)
     global TENANT
     TENANT = f"retention-retract-{backend}-{os.urandom(4).hex()}"
-    source = open_engine(tmp_path / "a")
+    source = open_engine("a")
     runtime = _history(source)
     state = runtime.writer.read(TENANT)
     chosen = retention.plan(runtime, TENANT, state, days=90, now=LATER)
@@ -508,13 +556,13 @@ def test_erasing_a_folded_turn_retracts_its_share_as_erasing_it_before_folding_w
     targets = _targets(state)
     sessions = sorted({row["session_id"] for row in state["episodes"].values()})
     source.close()
-    shutil.copytree(tmp_path / "a", tmp_path / "b")
+    twin("a", "b")
 
-    first = LearningRuntime(open_engine(tmp_path / "a"))
+    first = LearningRuntime(open_engine("a"))
     first.erase(TENANT, cid)  # forgotten while the turn is still a raw episode
     expected = _derived(first, monkeypatch, targets, sessions)
 
-    folded = LearningRuntime(open_engine(tmp_path / "b"))
+    folded = LearningRuntime(open_engine("b"))
     retention.run(folded, TENANT, days=90, apply=True, now=LATER)
     assert episode["id"] not in folded.writer.read(TENANT)["episodes"]
     replay = folded.observe_turn(TENANT, "u", episode["session_id"], "x", "y", observation_id=observation)

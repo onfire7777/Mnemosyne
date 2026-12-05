@@ -1,6 +1,6 @@
 """Cardinality and explicit replacement shared by assertion writers."""
 
-from collections.abc import Mapping, Collection
+from collections.abc import Collection, Iterable, Mapping
 from functools import lru_cache
 import re
 from typing import Any
@@ -65,6 +65,13 @@ def assertion_predicate_key(predicate: str) -> tuple[str, bool]:
     normalized = _NEGATION.sub("", normalized)
     key = _PREDICATE_ALIASES.get(normalized, normalized)
     return ("like" if key in _SENTIMENT else key), negative
+
+
+def predicate_group_spellings(predicate: str, spellings: Iterable[str]) -> list[str]:
+    """The stored ``spellings`` in ``predicate``'s peer group ('hosts', 'host', 'does_not_host')."""
+    group = assertion_predicate_key(predicate)[0]
+    return [item for item in dict.fromkeys(spellings)
+            if item == predicate or assertion_predicate_key(item)[0] == group]
 
 
 def sentiment_degree(predicate: str) -> int | None:

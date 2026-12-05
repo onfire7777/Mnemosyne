@@ -74,6 +74,8 @@ from mnemosyne import text as text_kernels
 from mnemosyne.assertion_semantics import (
     _PREDICATE_ALIASES,
     assertion_predicate_key,
+    predicate_group_spellings,
+    tenant_fact_holds,
 )
 from mnemosyne._temporal_anchors import (
     TEMPORAL_ANCHOR_VERSION,
@@ -7764,6 +7766,21 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             item.valid_from.astimezone(UTC) if item.valid_from.tzinfo else item.valid_from.replace(tzinfo=UTC),
             str(item.id),
         ))
+
+    def tenant_fact_is_current(self, tenant_id: str, branch: str, subject: str, predicate: str,
+                               obj: str | None = None) -> bool:
+        """Local's keyed read: a current unowned, unscoped fact in the whole predicate group."""
+        with self._lock:
+            conn = self._connect(tenant_id)
+            current = "WHERE tenant_id = ? AND branch = ? AND subject = ? AND user_id IS NULL " \
+                      "AND status IN ('active', 'contested')"
+            params = (tenant_id, branch, subject)
+            spellings = predicate_group_spellings(predicate, (
+                row["predicate"] for row in conn.execute(f"SELECT DISTINCT predicate FROM assertions {current}", params)))
+            rows = [] if not spellings else conn.execute(
+                f"SELECT * FROM assertions {current} AND predicate IN ({','.join('?' * len(spellings))})",
+                (*params, *spellings)).fetchall()
+            return any(tenant_fact_holds(_assertion_from_row(row), predicate, obj) for row in rows)
 
     def set_calibration(self, calibration: CalibrationSet) -> None:
         """Store the conformal calibration set at PK(tenant_id, memory_type),

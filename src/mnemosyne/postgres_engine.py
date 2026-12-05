@@ -21,6 +21,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from mnemosyne.assertion_semantics import (
     assertion_predicate_key, assertion_replacement_id, assertions_same_value, assertions_conflict,
+    predicate_group_spellings, tenant_fact_holds,
 )
 from mnemosyne.access_policy import (
     ROLE_RANK,
@@ -5543,10 +5544,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         db_user_id,
                     ),
                 )
-                peers = [row for row in cur.fetchall()
-                         if incoming.status in {"active", "contested"}
-                         and assertion_predicate_key(row["predicate"])[0]
-                         == assertion_predicate_key(incoming.predicate)[0]]
+                holders = [row for row in cur.fetchall()
+                           if assertion_predicate_key(row["predicate"])[0]
+                           == assertion_predicate_key(incoming.predicate)[0]]
+                peers = holders if incoming.status in {"active", "contested"} else []
                 replacement_id = assertion_replacement_id(
                     incoming.calibration, {str(row["id"]) for row in peers},
                     replayed_calibration=next(
@@ -5624,6 +5625,21 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             source_evidence_cids=incoming.source_evidence_cids if db_user_id is not None else None,
                             cur=cur,
                         )
+
+                # Mirrors upsert_assertion_transition: an explicitly superseded row closes its edge.
+                if (requested_status == "superseded" and incoming.valid_to is not None
+                        and not any(str(row["id"]) != incoming.id and assertions_same_value(row, incoming)
+                                    for row in holders)):
+                    self._sync_relation_supersession(
+                        tenant_id=incoming.tenant_id,
+                        branch=branch,
+                        subject=incoming.subject,
+                        predicate=incoming.predicate,
+                        obj=incoming.object,
+                        valid_to=incoming.valid_to,
+                        source_evidence_cids=incoming.source_evidence_cids if db_user_id is not None else None,
+                        cur=cur,
+                    )
 
                 if same and (replacement_id is None or incoming.status != "superseded"):
                     winner = same[0]
@@ -5779,6 +5795,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         calibration = EXCLUDED.calibration,
                         source_evidence_cids = EXCLUDED.source_evidence_cids,
                         status = EXCLUDED.status,
+                        valid_to = EXCLUDED.valid_to,
+                        superseded_by = EXCLUDED.superseded_by,
+                        expired_at = EXCLUDED.expired_at,
                         trust_tier = EXCLUDED.trust_tier,
                         sensitivity = EXCLUDED.sensitivity,
                         access_policy = EXCLUDED.access_policy,
@@ -8565,6 +8584,25 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (db_tenant_id, branch, subject, predicate, moment, moment),
                 )
                 return [_row_to_assertion(row) for row in cur.fetchall()]
+
+    def tenant_fact_is_current(self, tenant_id: str, branch: str, subject: str, predicate: str,
+                               obj: str | None = None) -> bool:
+        """Local's keyed read: a current unowned, unscoped fact in the whole predicate group."""
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        current = ("FROM assertions a JOIN tenants t ON t.id = a.tenant_id "
+                   "WHERE a.tenant_id = %s AND a.branch = %s AND a.subject = %s AND a.user_id IS NULL "
+                   "AND a.status IN ('active', 'contested')")
+        params = (db_tenant_id, branch, subject)
+        with self.connect() as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                self._set_tenant(cur, db_tenant_id)
+                cur.execute(f"SELECT DISTINCT a.predicate {current}", params)
+                spellings = predicate_group_spellings(predicate, (row["predicate"] for row in cur.fetchall()))
+                if not spellings:
+                    return False
+                cur.execute(f"SELECT a.*, t.name AS tenant_name {current} AND a.predicate = ANY(%s)",
+                            (*params, spellings))
+                return any(tenant_fact_holds(_row_to_assertion(row), predicate, obj) for row in cur.fetchall())
 
     #: explain["channels"] key names consumed by the shared pipeline.
     retrieval_explain_channel_keys: tuple[str, str, str] = (

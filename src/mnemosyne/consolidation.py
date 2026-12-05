@@ -542,7 +542,8 @@ class _PreparedFact:
         obj = job.candidate_object
         keyed = getattr(engine, "tenant_fact_is_current", None)
         if callable(keyed):
-            # The in-memory engine answers by group key without settling a thin canary.
+            # Local, SQLite and Postgres read the whole predicate group (Local without settling a
+            # thin canary); the one-spelling as_of below only serves other MemoryEngine implementations.
             return keyed(job.tenant_id, branch, job.candidate_subject, job.candidate_predicate, obj)
         return any(
             tenant_fact_holds(item, job.candidate_predicate, obj)
