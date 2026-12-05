@@ -140,7 +140,7 @@ def test_local_store_shape_is_pinned_to_its_format_version():
     from mnemosyne.engine import STORE_FORMAT_VERSION
 
     # A persisted field or store key changed: bump STORE_FORMAT_VERSION, then re-pin this hash.
-    assert (STORE_FORMAT_VERSION, _store_shape()) == (2, "3e744b6cd33db7122f0a46940ff743b33e4f7deb5c2c8625c1bf3c4b6106ae6a")
+    assert (STORE_FORMAT_VERSION, _store_shape()) == (2, "fd0da18fa5b90222688a2071c2ee2d953eddb43cb44d63a364c1aad242e01e42")
 
 
 def test_format_1_store_upgrades_and_a_format_1_reader_refuses_it_cleanly(tmp_path):
@@ -153,7 +153,7 @@ def test_format_1_store_upgrades_and_a_format_1_reader_refuses_it_cleanly(tmp_pa
     from mnemosyne.policy import OperatingPolicy
 
     added = ("learning_ratified_proposals", "host_injection_byte_budget", "workspace_mismatch_factor",
-             "relative_score_cutoff")
+             "relative_score_cutoff", "currency_stale_after_days")
     store = tmp_path / "store.json"
     engine = LocalMemoryEngine(store_path=store)
     engine.append_evidence(_evidence("I went to the dentist yesterday.", "seed"))

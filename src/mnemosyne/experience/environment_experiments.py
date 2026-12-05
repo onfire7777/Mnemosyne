@@ -381,6 +381,8 @@ def environment_proposals(runtime, tenant, episodes, limit=2, misses=None):
         for event, environment in _failed_environments(episode):
             miss_key = _miss_key(episode, environment)
             miss = recorded.get(miss_key, {})
+            if callable(proposer) and miss.get("reason") == "no_proposer":
+                miss = {}  # recorded while no proposer was configured: the provider was never asked
             if miss.get("n", 0) >= MAX_MISSES or miss.get("next_attempt", 0) > timestamp:
                 continue
             for cid in episode.get("source_cids", []):
@@ -428,6 +430,11 @@ def environment_proposals(runtime, tenant, episodes, limit=2, misses=None):
                     alternatives = proposed.get("alternatives", []) if isinstance(proposed, dict) else []
                 alternatives = [row for row in alternatives if valid_alternative(environment, row)
                                 and _alternative_key(row) not in attempted][:min(2, MAX_ATTEMPTS - len(attempts))]
+                if not alternatives and not callable(proposer):
+                    # Waiting cannot add alternatives without a proposer (MNEMOSYNE_ENVIRONMENT_EXPERIMENTS
+                    # off): stop scheduling retries; configuring one later reopens it above.
+                    misses[miss_key] = {"n": MAX_MISSES, "next_attempt": timestamp, "reason": "no_proposer"}
+                    break
                 if not alternatives:
                     # Nothing new to test is not proof of an unlearnable
                     # failure, so retry later, but never without bound.

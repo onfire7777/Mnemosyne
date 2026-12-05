@@ -12,7 +12,9 @@ from operator import add, mul, sub
 _ARITHMETIC = {"add", "subtract", "multiply", "divide"}
 _OPERATIONS = _ARITHMETIC | {"compose_date", "count", "date_diff"}
 _ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.([0-9]+))?")
+# A plain decimal, or the strict comma-grouped form 1,234,567(.89); either may carry one
+# leading currency symbol after the sign. '1,00', '1,0000', '1, 000' and '1.000,5' stay ambiguous.
+_DECIMAL = re.compile(r"(-?)([$€£¥]?)((?:0|[1-9][0-9]*)|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.([0-9]+))?")
 _YEAR = re.compile(r"[0-9]{4}")
 _MONTH = re.compile(r"[0-9]{2}")
 _DAY = re.compile(r"[0-9]{2}")
@@ -77,15 +79,17 @@ def _validate_spans(value: object) -> list[dict[str, str]]:
     return spans
 
 
-def _parse_decimal(value: str) -> Fraction:
+def _parse_decimal(value: str) -> tuple[Fraction, str]:
+    """The quoted value and its currency symbol ('' when it has none)."""
     match = _DECIMAL.fullmatch(value)
     if match is None:
         raise _fail()
-    digits = value.removeprefix("-").replace(".", "")
-    scale = len(match.group(1) or "")
+    sign, symbol, integer, fraction = match.groups()
+    digits = integer.replace(",", "") + (fraction or "")
+    scale = len(fraction or "")
     if len(digits) > _MAX_DIGITS or scale > _MAX_SCALE:
         raise _fail()
-    return Fraction(int(digits) * (-1 if value.startswith("-") else 1), 10**scale)
+    return Fraction(int(digits) * (-1 if sign else 1), 10**scale), symbol
 
 
 def _canonical_decimal(value: Fraction) -> str:
@@ -117,7 +121,10 @@ def _canonical_decimal(value: Fraction) -> str:
 
 
 def _arithmetic(operation: str, spans: list[dict[str, str]]) -> str:
-    values = [_parse_decimal(span["quote"]) for span in spans]
+    parsed = [_parse_decimal(span["quote"]) for span in spans]
+    if len({symbol for _, symbol in parsed if symbol}) > 1:
+        raise _fail()  # dollars plus euros has no deterministic answer
+    values = [value for value, _ in parsed]
     if operation == "add":
         result = reduce(add, values)
     elif operation == "subtract":

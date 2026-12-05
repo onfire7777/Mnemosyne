@@ -129,6 +129,10 @@ class OperatingPolicy:
     # None keeps every hit; explain["score_cliff"] always reports where the cliff falls.
     relative_score_cutoff: float | None = None
     mmr_lambda: float = 0.72
+    # A question about the present ("current", "latest", "still", ...) whose newest supporting
+    # memory is older than this many days gets a dated uncertainty_note; 0 turns it off.
+    # Advisory only: hits, ranking, confidence and abstention are unchanged.
+    currency_stale_after_days: int = 30
     abstention_threshold: float = 0.45
     max_trust_tier: int = 4
     max_sensitivity: int = 3
@@ -299,6 +303,7 @@ class OperatingPolicy:
             ("learning_trace_tau_minutes", 1, 1440),
             ("learning_resolution_window_minutes", 1, 1440),
             ("learning_contingency_min_samples", 8, 1000000),
+            ("currency_stale_after_days", 0, 36500),
         ):
             value = getattr(self, name)
             if type(value) is not int or not minimum <= value <= maximum:

@@ -172,7 +172,13 @@ deterministically over the quoted values: `add`, `subtract`, `multiply`,
 operations `recorded_date` (the cited record's day) and `days_between_records`
 (days between two cited records' days), which read the records' own dates rather
 than quoted text; a saved mental-model answer revalidates them against the
-records' current dates. Unsupported operations, unknown CIDs, fabricated text, ambiguous
+records' current dates. Arithmetic quotes are plain decimals or the strict
+thousands-grouped form (`1,200`, `1,234,567.50`), either with at most one leading
+currency symbol (`$`, `€`, `£`, `¥`, after any minus sign); the answer is a plain
+decimal. Ambiguous groupings (`1,00`, `1,0000`, `1, 000`, `1.000,5`) and an
+operation that mixes two different currency symbols fail closed, and so does an
+arithmetic quote cut from a longer number in its record (`1,250` of `1,250,000`,
+`25` of `250`). Unsupported operations, unknown CIDs, fabricated text, ambiguous
 synthesis quotes, or invalid spans fail closed. This reader protocol
 (`phase12-candidate-v21`) changes the reader's prompt and serializer digests, so
 an installed command runtime must be reinstalled from a matching commit.

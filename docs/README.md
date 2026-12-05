@@ -9,6 +9,7 @@ One-screen map of `docs/`. Lane discipline applies throughout: each document own
 | [ARCHITECTURE-OVERVIEW.md](ARCHITECTURE-OVERVIEW.md) | As-built system map generated from the source tree: components, schema, write/read data flows |
 | [ENGINE-CONTRACT.md](ENGINE-CONTRACT.md) | Normative `MemoryEngine` storage contract; conformance defined by the shared-contract + parity suites |
 | [reflect.md](reflect.md) | Bounded evidence gathering, cited grounded answers, provider setup and current limits |
+| [retrieval-reliability.md](retrieval-reliability.md) | Read-result semantics for clients: dates, confidence, the staleness note and the owner-scope hint |
 | [mental-models.md](mental-models.md) | Private maintained answers, source freshness, explicit refresh, revisions and backend limits |
 | [SELF-HOSTED-PRODUCTION-ARCHITECTURE.md](SELF-HOSTED-PRODUCTION-ARCHITECTURE.md) | Self-hosted-first production architecture (two profiles, one codebase; no gate weakened) |
 | [Mnemosyne-Privacy-and-Access-Control-Policy.md](Mnemosyne-Privacy-and-Access-Control-Policy.md) | Access-control policy statement |
