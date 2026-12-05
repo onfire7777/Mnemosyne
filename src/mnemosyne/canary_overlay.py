@@ -225,16 +225,17 @@ class CanaryOverlayMixin:
         self.overlay_stats["group_flushes"] += 1
 
     def _overlay_replay(self, source: Any, into: str, *, now: datetime | None, audit: bool = True,
-                        persist: bool = True, owned: bool = False) -> str:
+                        persist: bool = True, owned: bool = False, forked_at: Any = None) -> str:
         """Exactly the legacy merge's replay of one assertion: copy, re-branch, upsert.
 
         ``owned`` means ``source`` is already a private copy nobody else holds.
         """
-        from mnemosyne._engine_common import merge_carries_reopen
+        from mnemosyne._engine_common import keep_target_reopen, merge_carries_reopen
 
         cloned = source if owned else copy.deepcopy(source)
         cloned.branch = into
         stored = dict.get(self._assertion_items, self._branch_key(cloned.tenant_id, into, cloned.id))
+        keep_target_reopen(cloned, stored, forked_at)
         return self._upsert_assertion_core(cloned, into, now=now, audit=audit, persist=persist,
                                            reopen=merge_carries_reopen(cloned, stored))
 
@@ -493,7 +494,8 @@ class CanaryOverlayMixin:
 
             def replay(source: Any, owned: bool = False) -> None:
                 before = len(assertions)
-                actual = self._overlay_replay(source, into, now=now, owned=owned)
+                actual = self._overlay_replay(source, into, now=now, owned=owned,
+                                              forked_at=self.branches.get(frm, {}).get("created_at"))
                 id_map[source.id] = actual
                 if len(assertions) > before:
                     report.assertions_added += 1

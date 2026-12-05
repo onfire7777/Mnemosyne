@@ -14,7 +14,7 @@ import weakref
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
+from hashlib import md5, sha256
 from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -67,7 +67,9 @@ from mnemosyne.engine import (
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
+    assertion_closure,
     hold_assertion_closure,
+    keep_target_reopen,
     merge_carries_reopen,
     metadata_field_values,
     metadata_patch_affects_custody,
@@ -2843,6 +2845,99 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
 
     @classmethod
+    def _ensure_branch_origin_schema(cls, cur: Any) -> bool:
+        """Whether branch copies record their origin row (added on demand; without it merge derives md5 ids)."""
+        if cls._column_exists(cur, "assertions", "branch_origin_id") and cls._column_exists(
+                cur, "branches", "copy_origins_recorded"):
+            return True
+        if not (cls._apply_optional_ddl(cur, "ALTER TABLE assertions ADD COLUMN IF NOT EXISTS branch_origin_id UUID",
+                                        description="assertions.branch_origin_id column")
+                and cls._apply_optional_ddl(
+                    cur, "ALTER TABLE branches ADD COLUMN IF NOT EXISTS copy_origins_recorded BOOLEAN NOT NULL "
+                    "DEFAULT false", description="branches.copy_origins_recorded column")):
+            return False
+        cls._apply_optional_ddl(
+            cur, "CREATE INDEX IF NOT EXISTS assertions_branch_origin ON assertions (tenant_id, branch, "
+            "branch_origin_id) WHERE branch_origin_id IS NOT NULL", description="index assertions_branch_origin")
+        return True
+
+    def _branch_copy_origins(
+        self, cur: Any, db_tenant_id: Any, frm: str, into: str, rows: list[dict[str, Any]]
+    ) -> dict[str, str]:
+        """{``frm`` row id: ``into`` row id} for the rows branch() copied from ``into`` when it forked ``frm``.
+
+        Copies record their origin (``branch_origin_id``). A branch made before that is resolved once
+        and recorded: md5 copy ids, then older random-id copies (inserted with the branch row, so
+        ``recorded_time = created_at``) matched one-to-one on the content branch() copied verbatim.
+        """
+        has_origin = self._ensure_branch_origin_schema(cur)
+        cur.execute(
+            "SELECT created_at" + (", copy_origins_recorded" if has_origin else "")
+            + " FROM branches WHERE tenant_id = %s AND name = %s AND from_branch = %s",
+            (db_tenant_id, frm, into),
+        )
+        branch_row = cur.fetchone()
+        if branch_row is None or not rows:
+            return {}
+        origins = {str(row["id"]): str(row["branch_origin_id"]) for row in rows if row.get("branch_origin_id")}
+        if not (has_origin and branch_row["copy_origins_recorded"]):
+            found: dict[str, str] = {}
+            if unresolved := [row["id"] for row in rows if str(row["id"]) not in origins]:
+                cur.execute(
+                    f"SELECT {_BRANCH_COPY_ID_SQL} AS copy_id, id FROM assertions "
+                    f"WHERE tenant_id = %s AND branch = %s AND {_BRANCH_COPY_ID_SQL} = ANY(%s)",
+                    (frm, db_tenant_id, into, frm, unresolved),
+                )
+                found = {str(row["copy_id"]): str(row["id"]) for row in cur.fetchall()}
+            legacy = [row for row in rows if str(row["id"]) not in origins and str(row["id"]) not in found
+                      and row.get("recorded_time") == branch_row["created_at"]]
+            if legacy:
+                cur.execute(
+                    "SELECT id, user_id, subject, predicate, object, scope, valid_from FROM assertions "
+                    "WHERE tenant_id = %s AND branch = %s AND recorded_time <= %s AND subject = ANY(%s)",
+                    (db_tenant_id, into, branch_row["created_at"], sorted({row["subject"] for row in legacy})),
+                )
+                found.update(_match_legacy_copies(legacy, cur.fetchall(), taken={*origins.values(), *found.values()}))
+            origins.update(found)
+            if has_origin:
+                cur.execute(
+                    "UPDATE assertions a SET branch_origin_id = m.origin FROM unnest(%s::uuid[], %s::uuid[]) "
+                    "AS m(id, origin) WHERE a.tenant_id = %s AND a.branch = %s AND a.id = m.id",
+                    (list(found), list(found.values()), db_tenant_id, frm),
+                )
+                cur.execute(
+                    "UPDATE branches SET copy_origins_recorded = true WHERE tenant_id = %s AND name = %s",
+                    (db_tenant_id, frm),
+                )
+        if not origins:
+            return {}
+        # Only origins still on ``into``; and a copy an older merge already cloned keeps its clone.
+        clones = {copy_id: _merge_clone_assertion_id(copy_id, into) for copy_id in origins}
+        cur.execute(
+            "SELECT id FROM assertions WHERE tenant_id = %s AND branch = %s AND id = ANY(%s::uuid[])",
+            (db_tenant_id, into, sorted({*origins.values(), *clones.values()})),
+        )
+        present = {str(row["id"]) for row in cur.fetchall()}
+        return {copy_id: origin for copy_id, origin in origins.items()
+                if origin in present and clones[copy_id] not in present}
+
+    def _own_branch_assertion_id(self, cur: Any, db_tenant_id: Any, stored: dict[str, Any], branch: str) -> str:
+        """The id ``branch`` holds another branch's row under: its copy of it, else a new one (never that row)."""
+        if str(stored["tenant_id"]) != str(db_tenant_id):
+            raise ValueError(f"assertion id {stored['id']} belongs to another tenant")
+        origin = str(stored["id"])
+        if self._ensure_branch_origin_schema(cur):
+            cur.execute(
+                "SELECT id FROM assertions WHERE tenant_id = %s AND branch = %s AND branch_origin_id = %s "
+                "ORDER BY id LIMIT 1",
+                (db_tenant_id, branch, origin),
+            )
+            if (own := cur.fetchone()) is not None:
+                return str(own["id"])
+        # Local holds the id on every branch; Postgres names this branch's row as branch() names a copy.
+        return _branch_copy_id(origin, branch)
+
+    @classmethod
     def _ensure_evidence_document_schema(cls, cur: Any) -> None:
         cls._ensure_required_column(
             cur,
@@ -5549,8 +5644,18 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._set_tenant(cur, db_tenant_id)
                 # The row ON CONFLICT (id) would overwrite: a stale copy keeps its end and closed status.
                 cur.execute("SELECT * FROM assertions WHERE id = %s FOR UPDATE", (incoming.id,))
+                stored = cur.fetchone()
+                origin_id = None
+                if stored is not None and (str(stored["tenant_id"]) != str(db_tenant_id) or stored["branch"] != branch):
+                    # Ids are global here, so another branch's id names this branch's own row, never that one.
+                    origin_id, incoming.id = str(stored["id"]), self._own_branch_assertion_id(
+                        cur, db_tenant_id, stored, branch)
+                    cur.execute("SELECT * FROM assertions WHERE id = %s FOR UPDATE", (incoming.id,))
+                    stored = cur.fetchone()
+                    if stored is not None and (str(stored["tenant_id"]) != str(db_tenant_id) or stored["branch"] != branch):
+                        raise ValueError(f"assertion id {incoming.id} is held by another branch; refusing to rewrite it")
                 status = incoming.status
-                if (stored := cur.fetchone()) is not None:
+                if stored is not None:
                     hold_assertion_closure(incoming, _row_to_assertion(stored), reopen=reopen)
                 cited: dict[str, Any] = {}
                 if incoming.source_evidence_cids:
@@ -5889,6 +5994,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         incoming.access_count,
                     ),
                 )
+                if origin_id is not None and self._ensure_branch_origin_schema(cur):
+                    cur.execute(
+                        "UPDATE assertions SET branch_origin_id = %s WHERE id = %s AND branch_origin_id IS NULL",
+                        (origin_id, incoming.id),
+                    )
                 self._audit(
                     cur,
                     db_tenant_id,
@@ -10385,15 +10495,15 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._ensure_evidence_vector_schema(cur)
                 self._ensure_evidence_document_schema(cur)
                 self._ensure_evidence_temporal_lexeme_schema(cur)
+                has_origin = self._ensure_branch_origin_schema(cur)
                 for db_tenant_id in [db_tenant_id]:
+                    # The fork time is the app clock's, as a reopen's ``reopened_at`` is (merge compares them).
                     cur.execute(
-                        """
-                        INSERT INTO branches(tenant_id, name, from_branch, kind)
-                        VALUES (%s, %s, %s, %s)
-                        ON CONFLICT (tenant_id, name) DO NOTHING
-                        RETURNING name
-                        """,
-                        (db_tenant_id, name, frm, kind),
+                        "INSERT INTO branches(tenant_id, name, from_branch, kind, created_at"
+                        + (", copy_origins_recorded" if has_origin else "")
+                        + ") VALUES (%s, %s, %s, %s, %s" + (", true" if has_origin else "")
+                        + ") ON CONFLICT (tenant_id, name) DO NOTHING RETURNING name",
+                        (db_tenant_id, name, frm, kind, utc_now()),
                     )
                     if not cur.fetchone():
                         continue
@@ -10420,6 +10530,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     a_space = (
                         ", embedding_space" if self._column_exists(cur, "assertions", "embedding_space") else ""
                     )
+                    a_origin, origin_of = (", branch_origin_id", ", id") if has_origin else ("", "")
                     cur.execute(
                         f"""
                         INSERT INTO assertions (
@@ -10427,13 +10538,14 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                           confidence, calibration, valid_from, valid_to, transaction_time,
                           expired_at, justification_id, source_evidence_cids, status, version,
                           superseded_by, trust_tier, sensitivity, access_policy, embedding,
-                          embedding_partition, lexeme, last_accessed, access_count{a_space}
+                          embedding_partition, lexeme, last_accessed, access_count{a_space}{a_origin}
                         )
                         SELECT {_BRANCH_COPY_ID_SQL}, tenant_id, user_id, %s, subject, predicate,
                           object, scope, confidence, calibration, valid_from, valid_to,
                           transaction_time, expired_at, justification_id, source_evidence_cids,
                           status, version, superseded_by, trust_tier, sensitivity,
-                          access_policy, embedding, embedding_partition, lexeme, last_accessed, access_count{a_space}
+                          access_policy, embedding, embedding_partition, lexeme, last_accessed,
+                          access_count{a_space}{origin_of}
                         FROM assertions
                         WHERE tenant_id = %s AND branch = %s
                         """,
@@ -10515,18 +10627,10 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     source_assertion_rows = list(cur.fetchall())
                     # A copy branch() made of an ``into`` row replays onto that row, as on Local
                     # and SQLite, so its closure holds and only an explicit reopen clears it.
-                    origins: dict[str, str] = {}
-                    cur.execute(
-                        "SELECT 1 FROM branches WHERE tenant_id = %s AND name = %s AND from_branch = %s",
-                        (db_tenant_id, frm, into),
-                    )
-                    if cur.fetchone() is not None and source_assertion_rows:
-                        cur.execute(
-                            f"SELECT {_BRANCH_COPY_ID_SQL} AS copy_id, id FROM assertions "
-                            f"WHERE tenant_id = %s AND branch = %s AND {_BRANCH_COPY_ID_SQL} = ANY(%s)",
-                            (frm, db_tenant_id, into, frm, [row["id"] for row in source_assertion_rows]),
-                        )
-                        origins = {str(row["copy_id"]): str(row["id"]) for row in cur.fetchall()}
+                    origins = self._branch_copy_origins(cur, db_tenant_id, frm, into, source_assertion_rows)
+                    cur.execute("SELECT created_at FROM branches WHERE tenant_id = %s AND name = %s",
+                                (db_tenant_id, frm))
+                    forked_at = (cur.fetchone() or {}).get("created_at")
                     assertion_id_map = {
                         str(row["id"]): origins.get(str(row["id"])) or _merge_clone_assertion_id(str(row["id"]), into)
                         for row in source_assertion_rows
@@ -10545,15 +10649,17 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         cloned.branch = into
                         inserted_id = cloned.id
                         stored = None
-                        if cloned.calibration.get("reopened_closure"):
-                            cur.execute("SELECT * FROM assertions WHERE id = %s", (cloned.id,))
+                        if cloned.calibration.get("reopened_closure") or assertion_closure(cloned):
+                            cur.execute("SELECT * FROM assertions WHERE id = %s AND branch = %s", (cloned.id, into))
                             stored = cur.fetchone()
+                            stored = None if stored is None else _row_to_assertion(stored)
+                        keep_target_reopen(cloned, stored, forked_at)
                         merged_id = self._upsert_assertion_with_cursor(
                             cloned,
                             into,
                             cur,
                             db_user_id=row["user_id"],
-                            reopen=merge_carries_reopen(cloned, None if stored is None else _row_to_assertion(stored)),
+                            reopen=merge_carries_reopen(cloned, stored),
                         )
                         actual_assertion_ids[str(row["id"])] = merged_id
                         if merged_id == inserted_id and str(row["id"]) not in origins:
@@ -13128,6 +13234,29 @@ def _trim_metadata_source_cids(
 
 # The id branch() gives its copy of an assertion (bound to the branch name), so merge can find the original.
 _BRANCH_COPY_ID_SQL = "md5(id::text || '/' || %s)::uuid"
+
+
+def _branch_copy_id(origin_id: str, branch: str) -> str:
+    """``_BRANCH_COPY_ID_SQL`` in Python."""
+    return str(UUID(md5(f"{origin_id}/{branch}".encode()).hexdigest()))
+
+
+def _match_legacy_copies(
+    copies: list[dict[str, Any]], originals: list[dict[str, Any]], *, taken: set[str]
+) -> dict[str, str]:
+    """Pair random-id branch copies with their originals on what branch() copied verbatim, one-to-one only."""
+    def key(row: dict[str, Any]) -> tuple[Any, ...]:
+        return (str(row["user_id"]), row["subject"], row["predicate"], row["object"],
+                json.dumps(row["scope"] or {}, sort_keys=True), _to_utc_opt(parse_dt(row["valid_from"])))
+
+    by_key: dict[tuple[Any, ...], list[str]] = {}
+    for row in originals:
+        if str(row["id"]) not in taken:
+            by_key.setdefault(key(row), []).append(str(row["id"]))
+    copy_keys: dict[tuple[Any, ...], list[str]] = {}
+    for row in copies:
+        copy_keys.setdefault(key(row), []).append(str(row["id"]))
+    return {ids[0]: by_key[k][0] for k, ids in copy_keys.items() if len(ids) == 1 and len(by_key.get(k, ())) == 1}
 
 
 def _merge_clone_assertion_id(source_assertion_id: str, into_branch: str) -> str:

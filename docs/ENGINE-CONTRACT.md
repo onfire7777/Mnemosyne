@@ -250,9 +250,21 @@ merge converges through `ON CONFLICT (id)` instead of duplicating rows. Destinat
 values need not be unique — several sources may absorb into one existing peer.
 A row `branch()` copied from the merge target replays onto the row it was copied
 from on every engine (Local shares ids, Sqlite records `branch_copies`, Postgres
-derives the copy id as `md5(origin id || '/' || branch)`; branches Postgres made
-before that keep the clone path), so the target's closures hold against stale
-copies.
+derives the copy id as `md5(origin id || '/' || branch)` and records the origin in
+`assertions.branch_origin_id`, so merge reads it by index), so the target's closures
+hold against stale copies. A Postgres branch made before origins were recorded is
+resolved once on its first merge and recorded (`branches.copy_origins_recorded`):
+md5 copy ids, then the random-id copies of still older branches, matched one-to-one
+on the content `branch()` copied verbatim (they were inserted with the branch row,
+so `recorded_time = created_at`). A copy an older merge already cloned keeps
+landing on its clone.
+
+An upsert never touches another branch's row. Local and Sqlite key rows by branch;
+on Postgres, where ids are global, an id held by another branch names this
+branch's own row: its copy of that row (Sqlite does the same through
+`branch_copies`), else a new row with the copy id `branch()` would have given it,
+which a merge back lands on the original as Local's shared id does. An id held by
+another tenant is refused.
 
 Re-upserting an existing id replaces the stored row's content on all three
 engines (Postgres's `ON CONFLICT (id)` sets every column Sqlite's update sets),
@@ -265,6 +277,13 @@ with no live source left the row becomes forget's dependency-erased tombstone).
 that reopen only while the target still holds exactly that closure and has not
 already taken the same reopen (`merge_carries_reopen`), so a closure the target
 made after the branch forked or reopened is kept, even an identical re-closure.
+The marker records when (`reopened_at`); a merge carrying the branch's reopen keeps
+the branch's marker. The other way round, a stale branch copy never re-closes a row
+the target reopened after the branch forked: while the copy holds exactly the
+reopened closure and never saw that reopen, it takes the target's open state
+(`keep_target_reopen`, all merges, fork time = the branch's `created_at`). A
+closure the branch made after its fork differs from it and still merges. Markers
+written before `reopened_at` existed carry no time and keep the old behaviour.
 
 The other derived writers apply the same rule on all three engines. `add_relation`
 drops cids tombstoned on its branch (`strip_erased_relation_sources`); an edge with
