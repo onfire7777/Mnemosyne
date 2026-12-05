@@ -571,6 +571,10 @@ def _normalize_embedding_env():
         os.environ['MNEMOSYNE_EMBEDDING_PROVIDER'] = 'local'
 
 
+def environment_experiments_enabled():
+    return os.environ.get('MNEMOSYNE_ENVIRONMENT_EXPERIMENTS', '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
 def open_facade():
     _normalize_embedding_env()
     configure_reader_environment()
@@ -610,7 +614,10 @@ def open_facade():
         source_timezone=default_source_timezone(),
         semantic_contract_proposer=lambda **payload: _shared_provider().propose_task_contract(payload),
         experiment_proposer=lambda **payload: _shared_provider().propose_experiment(payload),
-        environment_experiment_proposer=lambda **payload: _shared_provider().propose_environment_experiment(payload))
+        # Opt-in: the only learner that sends whole captured file closures (up to 2 MB) to the provider.
+        environment_experiment_proposer=(
+            (lambda **payload: _shared_provider().propose_environment_experiment(payload))
+            if environment_experiments_enabled() else None))
     from parametric import LocalMemoryTrainer
     facade.tools.parametric.trainer = LocalMemoryTrainer(
         facade.engine, ROOT / 'parametric/models', facade.runtime_state.load_gate_cases)

@@ -86,6 +86,15 @@ exit codes and actual test output. A standalone pytest invocation can provide
 test counts. Arbitrary shell output, compound commands, and a zero exit code
 alone do not establish a successful task outcome.
 
+The Codex runtime wires every provider-backed learner except environment
+experiments. Repairing a captured failing environment is the only learner that
+sends whole captured file closures (up to 2 MB) to the configured provider, so it
+is opt-in: set `MNEMOSYNE_ENVIRONMENT_EXPERIMENTS=1` (`true`, `yes` and `on` also
+work) in the environment of the processes that open the runtime facade (the MCP
+host, the hooks and the maintenance LaunchAgent's `EnvironmentVariables`). Unset,
+consolidation still replays alternatives the capture already carries, locally,
+but asks the provider for none.
+
 The `integrations/codex/automatic_learning.py` entry point advances consolidation
 when recorded outcomes, artifact state, learning controls, or protected cases
 change. Successful passes record their resulting input fingerprint. Trainer
