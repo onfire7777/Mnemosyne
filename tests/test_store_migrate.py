@@ -224,7 +224,7 @@ def test_sqlite_to_sqlite_keeps_the_profile_owner_binding(local_store: Path, tmp
         bind_sqlite_owner(second, TENANTS[0], "someone-else")
 
 
-# --- PostgreSQL (needs MNEMOSYNE_POSTGRES_DSN with CREATEDB; each test gets a fresh database) ---
+# --- PostgreSQL (each test gets a fresh database from MNEMOSYNE_POSTGRES_ADMIN_DSN, else _DSN; needs CREATEDB) ---
 
 def _uuid_ids(ops: list[dict]) -> list[dict]:
     """Postgres keys assertions and relations by UUID; the chaos workload pins readable ids."""
@@ -268,7 +268,7 @@ def pg_dsn():
     psycopg = pytest.importorskip("psycopg")
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-    base = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    base = os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN") or os.environ.get("MNEMOSYNE_POSTGRES_DSN")
     if not base:
         pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
     made = []
@@ -276,7 +276,10 @@ def pg_dsn():
     def fresh() -> str:
         name = f"mnemo_migrate_{uuid4().hex[:12]}"
         with psycopg.connect(base, autocommit=True) as admin:
-            admin.execute(f'CREATE DATABASE "{name}"')
+            try:
+                admin.execute(f'CREATE DATABASE "{name}"')
+            except psycopg.errors.InsufficientPrivilege:
+                pytest.skip("the Postgres test role cannot create databases (set MNEMOSYNE_POSTGRES_ADMIN_DSN)")
         made.append(name)
         dsn = make_conninfo(**{**conninfo_to_dict(base), "dbname": name})
         with psycopg.connect(dsn, autocommit=True) as conn:

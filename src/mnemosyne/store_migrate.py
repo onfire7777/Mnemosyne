@@ -329,10 +329,11 @@ _PG_UUID_IDS = ("assertions", "relations", "preferences", "justifications", "con
 
 
 def _pg_connect(dsn: str) -> Any:
-    from mnemosyne.postgres_engine import _require_psycopg
+    from mnemosyne.postgres_engine import _read_naive_datetimes_as_local_time, _require_psycopg
 
     psycopg, _ = _require_psycopg()
     conn = psycopg.connect(dsn, row_factory=psycopg.rows.dict_row)
+    _read_naive_datetimes_as_local_time(conn)
     conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ  # every read sees one snapshot
     return conn
 

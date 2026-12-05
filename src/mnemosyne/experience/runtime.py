@@ -3689,8 +3689,15 @@ class LearningRuntime:
 
     def consolidate(self, tenant_id: str) -> dict:
         from .sleep import consolidate
+        from .writer import LearningRevisionConflict
 
-        result = consolidate(self, tenant_id)
+        for attempt in range(3):  # optimistic: recompute from a fresh snapshot when another worker won
+            try:
+                result = consolidate(self, tenant_id)
+                break
+            except LearningRevisionConflict:
+                if attempt == 2:
+                    raise
         self._flush_skill_revision_outbox(tenant_id)
         self._sync_library_revision_states(tenant_id)
         from .monitors import run_monitors

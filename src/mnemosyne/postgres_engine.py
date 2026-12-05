@@ -251,6 +251,31 @@ class _ExistingCursorConnection:
         return nullcontext(self._cursor)
 
 
+def _read_naive_datetimes_as_local_time(conn: Any) -> None:
+    """Send a naive datetime as the process's local time, as dt_to_json and the other engines read it.
+
+    psycopg otherwise sends it as ``timestamp`` and the server applies its own TimeZone, so a
+    server and a process in different zones would store the same instant hours apart.
+    """
+    from psycopg.types.datetime import DatetimeBinaryDumper, DatetimeDumper
+
+    def local(base: type) -> type:
+        class _LocalDumper(base):  # type: ignore[misc, valid-type]
+            def get_key(self, obj: datetime, format: Any) -> Any:
+                return self.cls
+
+            def upgrade(self, obj: datetime, format: Any) -> Any:
+                return self
+
+            def dump(self, obj: datetime) -> Any:
+                return super().dump(obj if obj.tzinfo else obj.astimezone())
+
+        return _LocalDumper
+
+    conn.adapters.register_dumper(datetime, local(DatetimeDumper))
+    conn.adapters.register_dumper(datetime, local(DatetimeBinaryDumper))
+
+
 def _require_psycopg() -> tuple[Any, Any]:
     try:
         import psycopg  # type: ignore[import-not-found]
@@ -593,6 +618,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
 
     def _new_connection(self) -> Any:
         conn = self._psycopg.connect(self.dsn)
+        _read_naive_datetimes_as_local_time(conn)
         if self.require_safe_role:
             assert_postgres_safe_role(conn, surface="PostgresEngine")
         try:
@@ -10539,14 +10565,19 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 self._ensure_observations_schema(cur)
                 self._ensure_knowledge_pages_schema(cur)
-                cur.execute(
-                    "DELETE FROM observations WHERE tenant_id = %s AND branch = %s",
-                    (db_tenant_id, branch),
-                )
-                cur.execute(
-                    "DELETE FROM knowledge_pages WHERE tenant_id = %s AND branch = %s",
-                    (db_tenant_id, branch),
-                )
+                # Both tables are zero-DELETE (trigger, and no DELETE grant for runtime
+                # roles), and Postgres checks the grant even when no row matches: only
+                # a branch that actually holds such rows needs, and is refused, a delete.
+                for table in ("observations", "knowledge_pages"):
+                    cur.execute(
+                        f"SELECT EXISTS (SELECT 1 FROM {table} WHERE tenant_id = %s AND branch = %s)",
+                        (db_tenant_id, branch),
+                    )
+                    if cur.fetchone()[0]:
+                        raise ValueError(
+                            f"branch {branch!r} holds {table.replace('_', ' ')}, which Postgres never "
+                            "deletes, so it cannot be discarded"
+                        )
                 cur.execute(
                     "DELETE FROM assertions WHERE tenant_id = %s AND branch = %s",
                     (db_tenant_id, branch),
