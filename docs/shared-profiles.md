@@ -69,7 +69,7 @@ Each user and assistant message becomes one capture through the same path as a c
 
 Only the conversation you see is imported: for ChatGPT the branch ending at `current_node`, so edited prompts and regenerated replies you moved away from are left out; for Claude.ai the branch ending at the current leaf when the export carries message parents. System, tool and hidden messages, code-interpreter calls, reasoning and thinking blocks, and empty messages are skipped. Attachments and images are never imported (the report counts them). Conversations are imported oldest first, so a later statement supersedes an earlier one.
 
-Re-running the import adds nothing: messages whose `import_message_id` is already stored are skipped, and a message you have since forgotten stays forgotten. Assistant replies count against the self-generation budget like any other assistant capture, so a large export can report some as `not_stored`; run the import again later to add the deferred ones.
+Re-running the import adds nothing: messages whose `import_message_id` is already stored are skipped, a message you have since revised stays revised, and one you have forgotten stays forgotten. Assistant replies count against the self-generation budget like any other assistant capture, so a large export can report some as `not_stored`; run the import again later to add the deferred ones.
 
 ## Backups
 

@@ -9,6 +9,7 @@ import zipfile
 import pytest
 
 from mnemosyne.chat_export_import import plan_import
+from mnemosyne.mcp_server import MnemosyneMcpServer
 from mnemosyne.profile_cli import _run, add_arguments
 from mnemosyne.shared_profile import initialize_profile
 from mnemosyne.sqlite_engine import SqliteEngine
@@ -152,6 +153,24 @@ def test_erased_import_is_not_restored_by_reimport(tmp_path, profile):
     again = run_import(path, export, "--apply")
     assert again["imported"] == 0 and again["not_stored"] == 1
     assert "claude.ai:m4" not in {row.metadata["import_message_id"] for row in stored(record)}
+
+
+def test_revised_import_is_not_restored_by_reimport(tmp_path, profile):
+    path, record = profile
+    export = tmp_path / "conversations.json"
+    export.write_text(json.dumps([claude_conversation()]), encoding="utf-8")
+    run_import(path, export, "--apply")
+    target = next(row for row in stored(record) if row.metadata["import_message_id"] == "claude.ai:m1")
+    facade = MnemosyneMcpServer(backend="sqlite", store_path=record.store)
+    try:  # the owner revises the imported memory, which retires the original row
+        facade.call_tool("supersede", facade._bind_session_identity(
+            "supersede", {"id": target.cid, "content": "I prefer aisle seats."}, record.session("cli")))
+    finally:
+        facade.close()
+
+    again = run_import(path, export, "--apply")
+    assert again["already_imported"] == 3 and again["imported"] == 0
+    assert "I prefer window seats." not in {row.content for row in stored(record)}
 
 
 def test_claude_branches_follow_the_current_leaf():

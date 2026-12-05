@@ -171,6 +171,21 @@ def plan_import(conversations: list[Any], since: datetime | None = None) -> tupl
     return [row for _started, _conversation, rows in planned for row in rows], stats
 
 
+def _imported_keys(engine: Any, tenant_id: str, user_id: str) -> set[str]:
+    """The owner's stored import keys, retired rows included: a message revised after import stays revised.
+
+    main_evidence leaves retired rows out, so a re-import would capture the original text again. Erased rows
+    stay out here too; the engine's erased-replay guard keeps them from coming back."""
+    # Profile stores are always SQLite (see shared_profile.bound_proposal_owner for the same read).
+    with engine._source_operation(tenant_id, "main", writable=False):
+        rows = engine._connect(tenant_id).execute(
+            "SELECT metadata FROM evidence WHERE tenant_id = ? AND branch = 'main' AND erased = 0 "
+            "AND user_id = ? AND metadata LIKE ?", (tenant_id, user_id, f'%"{_MESSAGE_KEY}"%'),
+        ).fetchall()
+    return {str(metadata[_MESSAGE_KEY]) for (raw,) in rows
+            if _MESSAGE_KEY in (metadata := json.loads(raw or "{}"))}
+
+
 def import_export(profile: Any, path: Path, *, apply: bool = False, since: datetime | None = None) -> dict:
     """Dry run by default: report what would be captured; with apply, capture each new message."""
     from dataclasses import replace
@@ -187,8 +202,7 @@ def import_export(profile: Any, path: Path, *, apply: bool = False, since: datet
     outcome: Counter = Counter()
     rejected: list[dict] = []
     try:
-        known = {str(row.metadata[_MESSAGE_KEY]) for row in facade.engine.main_evidence(profile.tenant_id)
-                 if row.user_id == profile.user_id and _MESSAGE_KEY in row.metadata}
+        known = _imported_keys(facade.engine, profile.tenant_id, profile.user_id)
         identities = {source: profile.session(agent) for source, agent in _AGENTS.items()}
         for row in rows:
             if row["key"] in known:
