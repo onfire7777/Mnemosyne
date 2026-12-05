@@ -317,6 +317,20 @@ def test_prefetch_and_preference_accept_the_added_arguments(tmp_path: Path, caps
         ])
 
 
+def test_forget_resolves_a_preference_hit_id_only_for_its_owner(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    store = tmp_path / "store.json"
+    cid = _run(capsys, store, "capture", "--tenant", TENANT, "--user", USER, "--source-type", "cli",
+               "--content", "Parity likes tea.")["cid"]
+    pref = _run(capsys, store, "preference", "--tenant", TENANT, "--user", USER, "--category", "tone",
+                "--statement", "Be brief.", "--explicit", "--evidence-cid", cid)["id"]
+
+    # Preferences are visible only to their owner, so without --user the hit id stays unresolved.
+    assert not _run(capsys, store, "forget", "--tenant", TENANT, "--cid", pref)["erased"]
+    erased = _run(capsys, store, "forget", "--tenant", TENANT, "--cid", pref, "--user", USER)
+    assert erased["erased"] and erased["erased_cids"] == [cid]
+    assert erased["resolved_from"] == {"kind": "preference", "id": pref}
+
+
 def test_assert_fact_alias_writes_a_fact(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     store = tmp_path / "store.json"
     captured = _run(capsys, store, "capture", "--tenant", TENANT, "--user", USER, "--source-type", "cli", "--content", "Parity likes tea.")
