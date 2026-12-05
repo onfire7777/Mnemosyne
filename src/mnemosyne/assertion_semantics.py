@@ -19,7 +19,8 @@ ADDITIVE_PREDICATES = frozenset({
     "has_application", "depends_on", "hosts", "supports", "requires",
     "plan_to", "intend_to", "committed_to", "promised_to", "decided_to",
     "believes", "conclusion",
-    "love", "hate", "avoid", "maintain", "follow", "run", "study", "build",
+    # "run" stays exclusive: "Atlas runs Fedora" replaces "Atlas runs Debian"; projects use has_project.
+    "love", "hate", "avoid", "maintain", "follow", "study", "build",
     "deploy", "host", "store", "require", "depend_on", "always_use",
     "prefers_tool", "uses_stack", "owns_repo", "project_goal", "workflow_rule",
     "decision", "constraint",

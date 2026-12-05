@@ -121,9 +121,7 @@ def test_case_variants_of_a_known_name_update_one_entity(engine):
     capture(engine, "Atlas runs Debian.", hour=1)
     capture(engine, "ATLAS runs Ubuntu.", hour=2)
     capture(engine, "atlas runs Fedora.", hour=3)
-    # "runs" is additive since w3/belief-semantics, so all three stay; the point is one subject.
-    assert {(row["subject"], row["object"]) for row in active(engine) if row["predicate"] == "runs"} == {
-        ("Atlas", "Debian"), ("Atlas", "Ubuntu"), ("Atlas", "Fedora")}
+    assert {(row["subject"], row["object"]) for row in active(engine) if row["predicate"] == "runs"} == {("Atlas", "Fedora")}
 
 
 def test_entity_unmerge_withdraws_a_capture_time_rename_and_rehomes_its_facts(engine):
