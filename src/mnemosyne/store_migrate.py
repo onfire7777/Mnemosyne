@@ -10,8 +10,8 @@ forgotten content. A store's side files (object store, skill library) are copied
 Runtime side state (user profile, learning pointer, gate cases, queued jobs, metrics) goes through the
 document rather than as a file: Local and SQLite keep it in one ``<store>.runtime.json``, Postgres as
 ``runtime_state`` rows per tenant with ``user_latent`` and ``eval_cases`` mirrors. It is scrubbed by the
-forget path's own profile erasure for every erased cid it cites, and jobs or legacy learning records citing
-one are dropped. Local state splits by each row's tenant (gate cases go to every tenant, metrics to the
+forget path's own profile erasure for every erased cid it cites (unless, as for forget, a live copy remains
+on another branch), and jobs or legacy learning records citing one are dropped. Local state splits by each row's tenant (gate cases go to every tenant, metrics to the
 first); per-tenant state joins back into one file.
 
 Not copied, because the target rebuilds them: SQLite's lexical index, per-segment vectors,
@@ -28,7 +28,9 @@ Postgres form (tenant UUID, table shape) into a Postgres target, and every tenan
 Postgres-to-Postgres copy exports as its source. Postgres keys assertions, relations,
 preferences, justifications, contradictions and entities by a UUID unique across branches: a store
 with other ids is refused. It keys users by UUID and recovers the external id from cited evidence;
-the plan counts rows where that would differ, and side files, which a database does not hold.
+the plan counts rows where that would differ, and side files, which a database does not hold. From a
+Postgres source it counts rows left in the pre-payload learning tables (trajectories, lessons, procedures),
+which PostgresRuntimeState imports on its next learning load.
 """
 
 from __future__ import annotations
@@ -337,6 +339,7 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
 
 # PostgresRuntimeState's tables: per tenant, what Local and SQLite keep in one ``<store>.runtime.json``.
 _PG_RUNTIME_TABLES = ("runtime_state", "user_latent", "eval_cases")
+_PG_LEGACY_LEARNING_TABLES = ("trajectories", "lessons", "procedures")
 # Collections whose row id is the table's UUID primary key.
 _PG_UUID_IDS = ("assertions", "relations", "preferences", "justifications", "contradictions", "entities")
 
@@ -362,7 +365,7 @@ def _pg_schema_missing(cur: Any) -> list[str]:
               "contradictions", "conformal_calibration", "isotonic_calibrators", "entities", "entity_aliases",
               "intentions", "intention_firing_receipts", "intention_firing_receipts_v2", "working_memory", "mental_models", "documents",
               "observations", "knowledge_pages", "audit_log", "deletion_log", "merges", "runtime_jobs",
-              *_PG_RUNTIME_TABLES, *LEARNING.values())
+              *_PG_RUNTIME_TABLES, *_PG_LEGACY_LEARNING_TABLES, *LEARNING.values())
     cur.execute("SELECT name FROM unnest(%s::text[]) AS name WHERE to_regclass(name) IS NULL", (list(tables),))
     return [row["name"] for row in cur.fetchall()]
 
@@ -437,6 +440,10 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
                                    for key, value in state["user_model"].items()}
         if state:
             doc["runtime_by_tenant"][name] = state
+        # Pre-payload learning tables PostgresRuntimeState imports on its next load: counted, not carried.
+        doc["legacy_learning_rows"] = doc.get("legacy_learning_rows", 0) + sum(
+            rows(f"SELECT count(*) AS n FROM {table} WHERE tenant_id = %s", db_id)[0]["n"]
+            for table in _PG_LEGACY_LEARNING_TABLES)
         doc["branches"] += [{"tenant_id": name, "name": r["name"], "from_branch": r["from_branch"], "kind": r["kind"],
                              "created_at": dt_to_json(r["created_at"])}
                             for r in rows("SELECT * FROM branches WHERE tenant_id = %s ORDER BY name", db_id)]
@@ -1011,7 +1018,9 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
         doc["runtime"] = json.loads(src_runtime.read_text(encoding="utf-8"))  # published by atomic replace
     erased = _drop_erased(doc)
     tenants = _tenants(doc)
-    scrubbed = sum(_scrub_runtime(state, _erased(doc))
+    # As forget does: state built on evidence still live on another branch (a branch-scoped forget) is kept.
+    gone = _erased(doc) - {(row.get("tenant_id"), row.get("cid")) for row in doc["evidence"] if not row.get("erased")}
+    scrubbed = sum(_scrub_runtime(state, gone)
                    for state in ([doc["runtime"]] if "runtime" in doc else []) + list(doc.get("runtime_by_tenant", {}).values()))
     if dst_backend == "postgres" and "runtime" in doc:
         doc["runtime_by_tenant"] = _runtime_split(doc.pop("runtime"), tenants)
@@ -1022,6 +1031,7 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
     if dst_backend != "sqlite":
         not_carried["branch_copy_ids"] = len(doc.get("branch_copies") or [])
         not_carried["profile_owner_bindings"] = len(doc.get("profile_owners") or {})
+    not_carried["legacy_learning_table_rows"] = doc.get("legacy_learning_rows", 0)
     if dst_backend != "local":
         not_carried["tenantless_branches"] = sum(1 for row in doc["branches"]
                                                  if not _tenant(row.get("tenant_id")) and row["name"] != "main")

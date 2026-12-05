@@ -71,15 +71,20 @@ def _folder_conversations(folder: Path) -> list[Path]:
     for depth in range(2):
         below = []
         for directory in level:
-            for item in directory.iterdir():
-                scanned += 1
-                if scanned > MAX_SCANNED_ENTRIES:
-                    raise ValueError(f"{folder} holds more than {MAX_SCANNED_ENTRIES} entries in its top two levels; "
-                                     "pass the export folder, its conversations.json or the export zip")
-                if item.is_file() and _is_conversations_file(item.name):
-                    found.append(item)
-                elif depth == 0 and item.is_dir() and not item.is_symlink():
-                    below.append(item)
+            try:
+                for item in directory.iterdir():
+                    scanned += 1
+                    if scanned > MAX_SCANNED_ENTRIES:
+                        raise ValueError(f"{folder} holds more than {MAX_SCANNED_ENTRIES} entries in its top two "
+                                         "levels; pass the export folder, its conversations.json or the export zip")
+                    if item.is_file() and _is_conversations_file(item.name):
+                        found.append(item)
+                    elif depth == 0 and item.is_dir() and not item.is_symlink():
+                        below.append(item)
+            except PermissionError:
+                if depth == 0:
+                    raise
+                # an unreadable subfolder is skipped, as the unbounded search did
         level = below
     if not found:
         raise ValueError("The folder has no conversations.json (searched it and its direct subfolders)")

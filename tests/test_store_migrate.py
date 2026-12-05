@@ -373,6 +373,21 @@ def test_postgres_migrated_audit_records_cannot_be_forged(pg_local_store: Path, 
         pg.close()
 
 
+def test_postgres_legacy_learning_table_rows_are_counted(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
+    import psycopg
+
+    from mnemosyne.ids import stable_uuid
+
+    dsn = pg_dsn()
+    migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+    tenant = stable_uuid("tenant", TENANTS[1])
+    with psycopg.connect(dsn, autocommit=True) as conn:  # a pre-payload lesson PostgresRuntimeState never imported
+        conn.execute("SELECT set_config('mnemosyne.tenant_id', %s, false)", (str(tenant),))
+        conn.execute("INSERT INTO lessons(tenant_id, lesson_type, content) VALUES (%s, 'tip', 'x')", (tenant,))
+    plan = migrate_store(dsn, f"local:{tmp_path / 'out' / 'memory.json'}")
+    assert plan["not_carried"]["legacy_learning_table_rows"] == 1
+
+
 # --- runtime side state (profile, learning pointer, gate cases, queue, metrics) ----------------------------------
 
 def _write_runtime(store: Path) -> None:
@@ -447,6 +462,26 @@ def test_runtime_state_moves_between_local_and_sqlite_without_erased_state(local
 
     migrate_store(f"sqlite:{sqlite_dir}", f"local:{back}", apply=True)
     assert _view([_local_runtime(back)]) == _expected_view([["g1"]])
+
+
+def test_runtime_state_built_on_evidence_live_on_another_branch_is_kept(tmp_path: Path) -> None:
+    from mnemosyne.runtime_state import RuntimeState
+    from mnemosyne.user_model import UserMemoryKind, UserModel, UserModelEntry
+
+    store = tmp_path / "src" / "memory.json"
+    engine = LocalMemoryEngine(store_path=store)
+    cid = engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                          content="I live in Lisbon."))
+    engine.branch("exp", tenant_id="t")
+    engine.forget("t", cid, branch="exp")  # forget scoped to one branch: main still holds the evidence
+    engine.close()
+    model = UserModel()
+    model.add_entry(UserModelEntry(tenant_id="t", user_id="u", kind=UserMemoryKind.IDENTITY,
+                                   statement="Lives in Lisbon.", source_evidence_cids=[cid]))
+    RuntimeState.from_store_path(store).save_user_model(model)
+
+    plan = migrate_store(f"local:{store}", f"sqlite:{tmp_path / 'dst' / 'memory'}")
+    assert plan["runtime_state"]["erased_rows_scrubbed"] == 0  # as forget: the entry is still supported
 
 
 def test_runtime_state_round_trips_through_postgres(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:

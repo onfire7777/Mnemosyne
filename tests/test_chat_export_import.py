@@ -297,6 +297,14 @@ def test_folder_search_is_bounded(tmp_path, monkeypatch):
     (folder / "one" / "conversations-000.json").write_text(json.dumps([claude_conversation()]), encoding="utf-8")
     assert [c["uuid"] for c in importer.load_conversations(folder)] == ["conv-claude"]
 
+    locked = folder / "locked"
+    locked.mkdir(mode=0o000)  # an unreadable subfolder is skipped, not fatal
+    try:
+        assert [c["uuid"] for c in importer.load_conversations(folder)] == ["conv-claude"]
+    finally:
+        locked.chmod(0o700)
+        locked.rmdir()
+
     monkeypatch.setattr(importer, "MAX_SCANNED_ENTRIES", 2)
     (folder / "noise.txt").write_text("", encoding="utf-8")
     with pytest.raises(ValueError, match="more than 2 entries"):
