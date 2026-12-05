@@ -66,6 +66,9 @@ CATEGORIES = (
     # payloads no evidence row names at all (older branch discards deleted their rows and kept them): shredded
     "orphaned_objects",
     "backup_orphaned_objects",  # backup copies of payloads only rows on since-discarded branches name: removed
+    # payloads a forget or discard could not shred yet (another store sharing the object store unreadable, a
+    # failed shred): shredded once no live row of any store names them, else cleared from the list
+    "pending_shreds",
     # Still written, as a cache: an older forget left erased text in it. Deleted; rebuilt on the next query.
     "passage_sidecars",
     # configuration.* claims the structural leaf rule no longer tracks (list items, deep or wide-table leaves)
@@ -91,13 +94,21 @@ _PROPAGATED = {"assertions": "retracted_assertions", "relations": "expired_relat
 
 def residue_cleanup(
     engine: Any, runtime_state: Any = None, *, apply: bool = False, skip_compaction: bool = False,
-    object_store: Any = None,
+    object_store: Any = None, every_bucket_store_registered: bool = False,
 ) -> dict[str, Any]:
+    """Count (and with ``apply`` remove) what older versions left in the store.
+
+    A bucket has no neighbour scan: a store sharing it that has not opened since stores registered themselves is
+    invisible, so unnamed bucket payloads are only counted unless ``every_bucket_store_registered`` says the
+    caller checked that every store sharing the bucket has opened with this version.
+    """
+    orphans_report_only = (object_store is not None and getattr(object_store, "root", None) is None
+                           and not every_bucket_store_registered)
     counts, file_bytes, samples = _run(engine, runtime_state, apply=False, object_store=object_store)
     report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "samples": samples, "ok": True}
     if apply:
         _, report["file_bytes_after"], applied = _run(engine, runtime_state, apply=True, skip_compaction=skip_compaction,
-                                                      object_store=object_store)
+                                                      object_store=object_store, shred_orphans=not orphans_report_only)
         # Re-derivations today's consolidation refused: their damaged rows are withdrawn, nothing written in their place.
         if refused := {category: applied[key] for category in ("numbered_name_facts", "numbered_name_observations")
                        if (key := f"{category}_refused") in applied}:
@@ -105,7 +116,12 @@ def residue_cleanup(
         report["after"], _, _ = _run(engine, runtime_state, apply=False, object_store=object_store)
         # Without compaction free pages are reported, not fixed.
         report["ok"] = not any(value for key, value in report["after"].items()
-                               if not (skip_compaction and key == "sqlite_free_pages"))
+                               if not (skip_compaction and key == "sqlite_free_pages")
+                               and not (orphans_report_only and key == "orphaned_objects"))
+    if orphans_report_only and counts["orphaned_objects"]:
+        report["orphaned_objects_report_only"] = (
+            "unnamed bucket payloads are counted, not shredded: pass --every-bucket-store-registered once every "
+            "store sharing the bucket has opened with this version")
     if unreadable := samples.pop("unreadable_object_stores", None):
         # Stores sharing the object store this run could not read: no unnamed payload was shredded meanwhile.
         report["unreadable_object_stores"] = unreadable
@@ -118,7 +134,8 @@ def residue_cleanup(
 
 
 def _run(
-    engine: Any, runtime_state: Any, *, apply: bool, skip_compaction: bool = False, object_store: Any = None
+    engine: Any, runtime_state: Any, *, apply: bool, skip_compaction: bool = False, object_store: Any = None,
+    shred_orphans: bool = True,
 ) -> tuple[dict[str, int], dict[str, int], dict[str, list[str]]]:
     counts = dict.fromkeys(CATEGORIES, 0)
     files: dict[str, int] = {}
@@ -146,8 +163,17 @@ def _run(
         _runtime_queue(runtime_state, counts, apply)
     _stale_temp_files(engine, runtime_state, counts, files, apply)
     if object_store is not None:
-        _erased_objects(engine, object_store, counts, apply)
-        if unreadable := _orphaned_objects(engine, object_store, counts, apply):
+        from mnemosyne.payloads import live_elsewhere, other_store_references
+
+        # Read once: stores sharing the object store, and whether a live row of theirs names each payload.
+        named, unreadable = (other_store_references(engine, object_store)
+                             if hasattr(object_store, "registered_stores") else ({}, []))
+        live_others = set(live_elsewhere(named))
+        _erased_objects(engine, object_store, counts, apply, live_others, unreadable)
+        _pending_shreds(engine, object_store, counts, apply, live_others, unreadable)
+        _orphaned_objects(engine, object_store, counts, apply, {cid for cids in named.values() for cid in cids},
+                          unreadable, shred=apply and shred_orphans)
+        if unreadable:
             samples["unreadable_object_stores"] = unreadable
     counts["passage_sidecars"] = purge_passage_sidecars(engine) if apply else len(passage_sidecar_files(engine))
     return counts, files, samples
@@ -713,8 +739,11 @@ def _erased_pointers(engine: Any, *, erased_only: bool = True) -> set[str]:
     return found
 
 
-def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool) -> None:
-    from mnemosyne.backup import _engine_backups, scrub_backup_objects
+def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool, live_others: set[str],
+                    unreadable: list[str]) -> None:
+    """Erased payloads still readable. Bytes another store sharing the object store holds live stay; while one
+    of those stores cannot be read they are counted, not shredded. This store's backups lose them either way."""
+    from mnemosyne.backup import _engine_backups, _object_cid, scrub_backup_objects
 
     backed_up = _engine_backups(engine) is not None
     unneeded: list[str] = []
@@ -727,43 +756,60 @@ def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], appl
         if not (present or backed_up) or engine.has_live_pointer_reference(pointer):
             continue
         unneeded.append(pointer)
-        if present:
+        if present and _object_cid(pointer) not in live_others:
             counts["erased_objects"] += 1
-            if apply:
+            if apply and not unreadable:
                 object_store.shred(pointer)
     counts["backup_erased_objects"] += scrub_backup_objects(engine, unneeded, apply=apply)
+
+
+def _pending_shreds(engine: Any, object_store: Any, counts: dict[str, int], apply: bool, live_others: set[str],
+                    unreadable: list[str]) -> None:
+    """Retry the pending-shred list: shred what no live row of any store names; a payload one names leaves the
+    list unshredded. While a store sharing the object store cannot be read every entry stays (and is counted)."""
+    from mnemosyne.backup import _object_cid
+
+    pending = getattr(object_store, "pending_shreds", None)
+    for key, pointer in sorted(pending().items()) if pending is not None else ():
+        counts["pending_shreds"] += 1
+        if not apply or unreadable:
+            continue
+        try:
+            present = object_store.exists(pointer)
+        except ValueError:
+            continue  # another kind of store's payload (encrypted or not) in this folder: left, counted, for its own
+        if present and not (engine.has_live_pointer_reference(pointer) or _object_cid(pointer) in live_others):
+            object_store.shred(pointer)
+        object_store.clear_pending_shred(key)
 
 
 _ORPHAN_GRACE_SECONDS = 3600  # ingestion writes the payload before its row: a young unnamed payload may be in flight
 
 
-def _orphaned_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool) -> list[str]:
+def _orphaned_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool, others: set[str],
+                      unreadable: list[str], *, shred: bool) -> None:
     """Payloads in the object store (a directory or an S3 bucket) that no store sharing it names.
 
-    Erased ones belong to erased_objects. Returns the stores sharing the object store that could not be read:
-    while there is one, any payload might be its, so none is shredded.
+    Erased ones belong to erased_objects. ``others`` are the cids other stores name; while one of them cannot be
+    read (``unreadable``) any payload might be its, so none is counted or shredded.
     """
     from mnemosyne.backup import _object_cid, scrub_discarded_objects
-    from mnemosyne.payloads import other_store_cids
 
     referenced = {cid for pointer in _erased_pointers(engine, erased_only=False) if (cid := _object_cid(pointer))}
     orphans: list[str] = []
-    unreadable: list[str] = []
-    if hasattr(object_store, "object_cids"):
-        others, unreadable = other_store_cids(engine, object_store)
+    if hasattr(object_store, "object_cids") and not unreadable:
         now = time.time()
-        for cid, modified in [] if unreadable else object_store.object_cids():
+        for cid, modified in object_store.object_cids():
             if cid in referenced or cid in others or now - modified <= _ORPHAN_GRACE_SECONDS:
                 continue
             uri = object_store.uri_prefix + cid
             if object_store.exists(uri):  # an encrypted payload whose key is shredded is already unreadable
                 orphans.append(uri)
     counts["orphaned_objects"] += len(orphans)
-    if apply:
+    if shred:  # a bucket's orphans only with every_bucket_store_registered: no neighbour scan backs its registry
         for uri in orphans:
             object_store.shred(uri)
     counts["backup_orphaned_objects"] += scrub_discarded_objects(engine, referenced=referenced, apply=apply)
-    return unreadable
 
 
 def _stale_temp_files(engine: Any, runtime_state: Any, counts: dict[str, int], files: dict, apply: bool) -> None:

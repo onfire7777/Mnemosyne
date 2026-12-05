@@ -3872,6 +3872,7 @@ def cmd_residue_cleanup(args: argparse.Namespace) -> None:
     report = residue_cleanup(
         load_engine(args), load_runtime_state(args), apply=bool(args.apply),
         skip_compaction=bool(args.skip_compaction), object_store=load_object_store(args),
+        every_bucket_store_registered=bool(args.every_bucket_store_registered),
     )
     emit(report)
     if not report["ok"]:
@@ -22187,6 +22188,10 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     residue_cleanup.add_argument(
         "--skip-compaction", action="store_true",
         help="With --apply, skip the SQLite FTS rebuild, VACUUM and WAL truncate (free pages stay reported)")
+    residue_cleanup.add_argument(
+        "--every-bucket-store-registered", action="store_true",
+        help="With --apply on an S3 object store, also shred payloads no registered store names: you confirm "
+             "every store sharing the bucket has opened with this version (a bucket has no neighbour scan)")
     residue_cleanup.set_defaults(func=cmd_residue_cleanup)
 
     assistant_retier = sub.add_parser(

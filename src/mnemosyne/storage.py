@@ -57,6 +57,15 @@ class ObjectRecord:
 
 # Inside an object store: one small file per store whose rows point into it (never a credential).
 _STORE_REGISTRY = ".stores"
+# Payloads an erasure or discard could not shred yet (another store unreadable, a failed shred); residue retries.
+_PENDING_SHREDS = ".pending-shred"
+# (bucket, registry key) pairs this process has seen in place: a write registers itself without a HEAD each time.
+_REGISTERED_IN_BUCKET: set[tuple[Any, str]] = set()
+
+
+def _registry_key(entry: dict[str, Any]) -> tuple[str, bytes]:
+    data = json.dumps(entry, sort_keys=True).encode("utf-8")
+    return f"{_STORE_REGISTRY}/{hashlib.sha256(data).hexdigest()[:32]}.json", data
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -132,8 +141,7 @@ class LocalObjectStore:
     # -- store registry and listing (see mnemosyne.payloads) ----------------
     def register_store(self, entry: dict[str, Any]) -> None:
         """Record a store whose rows point into this object store, so another store's sweep keeps its payloads."""
-        data = json.dumps(entry, sort_keys=True).encode("utf-8")
-        key = f"{_STORE_REGISTRY}/{hashlib.sha256(data).hexdigest()[:32]}.json"
+        key, data = _registry_key(entry)
         if not self._key_exists(key):
             self._write_key(key, data)
 
@@ -150,6 +158,22 @@ class LocalObjectStore:
     def unregister_store(self, key: str) -> None:
         if not key.startswith(_STORE_REGISTRY + "/"):
             raise ValueError("not a store registry key")
+        self._delete_key(key)
+
+    def record_pending_shreds(self, pointers: Sequence[str]) -> None:
+        """Remember payloads still to shred (the pointer only, never content); residue-cleanup retries them."""
+        for pointer in pointers:
+            digest = hashlib.sha256(pointer.encode("utf-8")).hexdigest()[:32]
+            self._write_key(f"{_PENDING_SHREDS}/{digest}.json", json.dumps({"pointer": pointer}).encode("utf-8"))
+
+    def pending_shreds(self) -> dict[str, str]:
+        """Every pending payload pointer by its key; raises when an entry cannot be read."""
+        return {key: str(json.loads(self._read_key(key).decode("utf-8"))["pointer"])
+                for key, _ in self._list_keys(_PENDING_SHREDS + "/")}
+
+    def clear_pending_shred(self, key: str) -> None:
+        if not key.startswith(_PENDING_SHREDS + "/"):
+            raise ValueError("not a pending-shred key")
         self._delete_key(key)
 
     def object_cids(self) -> list[tuple[str, float]]:
@@ -773,6 +797,14 @@ class _S3ByteBackend:
 
     def _list_keys(self, prefix: str) -> list[tuple[str, float]]:
         return self._s3.list_objects(prefix)
+
+    def register_store(self, entry: dict[str, Any]) -> None:
+        config = getattr(self._s3, "config", None)
+        memo = ((config.endpoint, config.bucket) if isinstance(config, S3ObjectStoreConfig) else self._s3,
+                _registry_key(entry)[0])
+        if memo not in _REGISTERED_IN_BUCKET:
+            super().register_store(entry)  # type: ignore[misc]
+            _REGISTERED_IN_BUCKET.add(memo)
 
 
 class S3ObjectStore(_S3ByteBackend, LocalObjectStore):
