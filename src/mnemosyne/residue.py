@@ -63,6 +63,9 @@ CATEGORIES = (
     "unnamed_prose_claims",  # tool-prose "facts" whose subject is no name ("if the cache", "Do not"): superseded
     "erased_objects",  # externalized payloads only tombstones reference (older forgets kept them): shredded
     "backup_erased_objects",  # copies of such payloads in the store's backups (older forgets left them): removed
+    # payloads no evidence row names at all (older branch discards deleted their rows and kept them): shredded
+    "orphaned_objects",
+    "backup_orphaned_objects",  # backup copies of payloads only rows on since-discarded branches name: removed
     # Still written, as a cache: an older forget left erased text in it. Deleted; rebuilt on the next query.
     "passage_sidecars",
     # configuration.* claims the structural leaf rule no longer tracks (list items, deep or wide-table leaves)
@@ -96,6 +99,11 @@ def residue_cleanup(
         # Without compaction free pages are reported, not fixed.
         report["ok"] = not any(value for key, value in report["after"].items()
                                if not (skip_compaction and key == "sqlite_free_pages"))
+    from mnemosyne.backup import _engine_backups
+
+    if (found := _engine_backups(engine)) and found[3]:
+        # Registered backups this run could not reach: whatever they hold was neither counted nor removed.
+        report["unreachable_backups"] = found[3]
     return report
 
 
@@ -127,6 +135,7 @@ def _run(
     _stale_temp_files(engine, runtime_state, counts, files, apply)
     if object_store is not None:
         _erased_objects(engine, object_store, counts, apply)
+        _orphaned_objects(engine, object_store, counts, apply)
     counts["passage_sidecars"] = purge_passage_sidecars(engine) if apply else len(passage_sidecar_files(engine))
     return counts, files, samples
 
@@ -598,8 +607,8 @@ def _untracked_config_leaf(row: dict[str, Any], source: Any) -> bool:
     return True
 
 
-def _erased_pointers(engine: Any) -> set[str]:
-    """Distinct ``content_pointer`` values on tombstoned evidence, every tenant."""
+def _erased_pointers(engine: Any, *, erased_only: bool = True) -> set[str]:
+    """Distinct ``content_pointer`` values on tombstoned evidence (any evidence without ``erased_only``), every tenant."""
     kind = type(engine).__name__
     found: set[str] = set()
     if kind == "SqliteEngine":
@@ -607,7 +616,8 @@ def _erased_pointers(engine: Any) -> set[str]:
             conn = sqlite3.connect(path)
             try:
                 found.update(row[0] for row in conn.execute(
-                    "SELECT DISTINCT content_pointer FROM evidence WHERE erased = 1 AND COALESCE(content_pointer, '') != ''"))
+                    f"SELECT DISTINCT content_pointer FROM evidence WHERE {'erased = 1 AND ' * erased_only}"
+                    "COALESCE(content_pointer, '') != ''"))
             except sqlite3.OperationalError:
                 continue  # not a store file
             finally:
@@ -617,11 +627,12 @@ def _erased_pointers(engine: Any) -> set[str]:
             cur.execute("SELECT id FROM tenants")
             for (db_tenant_id,) in cur.fetchall():
                 engine._set_tenant(cur, db_tenant_id)
-                cur.execute("SELECT DISTINCT content_pointer FROM evidence WHERE tenant_id = %s AND erased "
+                cur.execute(f"SELECT DISTINCT content_pointer FROM evidence WHERE tenant_id = %s {'AND erased ' * erased_only}"
                             "AND COALESCE(content_pointer, '') <> ''", (db_tenant_id,))
                 found.update(row[0] for row in cur.fetchall())
     else:
-        found.update(ev.content_pointer for ev in engine.evidence.values() if ev.erased and ev.content_pointer)
+        found.update(ev.content_pointer for ev in engine.evidence.values()
+                     if (ev.erased or not erased_only) and ev.content_pointer)
     return found
 
 
@@ -644,6 +655,73 @@ def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], appl
             if apply:
                 object_store.shred(pointer)
     counts["backup_erased_objects"] += scrub_backup_objects(engine, unneeded, apply=apply)
+
+
+_ORPHAN_GRACE_SECONDS = 3600  # ingestion writes the payload before its row: a young unnamed payload may be in flight
+
+
+def _sibling_store_cids(root: Path) -> set[str] | None:
+    """Payload cids named by any Local or SQLite store beside the object store; None when one cannot be read.
+
+    Every store in a directory shares ``<dir>/objects`` by default (a JSON store and a SQLite root side by
+    side, or a Postgres engine run with the default --store), so a payload this engine does not name may
+    still be another store's. shortcut: a Postgres database sharing the directory cannot be seen from here;
+    read its evidence too if Postgres and a file store ever share one object directory.
+    """
+    from mnemosyne.backup import _object_cid
+
+    pointers: set[str] = set()
+    try:
+        for path in sorted(root.parent.iterdir()):
+            if path.is_file() and path.suffix == ".json":
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("evidence"), list):
+                    pointers.update(row.get("content_pointer") for row in data["evidence"] if isinstance(row, dict))
+            elif path.is_dir():
+                for db in sorted(path.glob("*.db")):
+                    conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)  # live read: rows still in the WAL count
+                    try:
+                        pointers.update(row[0] for row in conn.execute(
+                            "SELECT DISTINCT content_pointer FROM evidence WHERE COALESCE(content_pointer, '') != ''"))
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" not in str(exc):
+                            raise
+                    finally:
+                        conn.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return None  # an unreadable neighbour might name any payload: shred none
+    return {cid for pointer in pointers if isinstance(pointer, str) and (cid := _object_cid(pointer))}
+
+
+def _orphaned_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool) -> None:
+    """Payloads in a filesystem object store that no evidence row names (erased ones belong to erased_objects).
+
+    shortcut: S3 object stores are not listed; add a bucket listing if discards ever ran against one.
+    """
+    from mnemosyne.backup import _is_cid, _object_cid, scrub_discarded_objects
+    from mnemosyne.storage import _S3ByteBackend
+
+    referenced = {cid for pointer in _erased_pointers(engine, erased_only=False) if (cid := _object_cid(pointer))}
+    orphans: list[str] = []
+    root = getattr(object_store, "root", None)
+    others = _sibling_store_cids(Path(root)) if root is not None else None
+    if others is not None and not isinstance(object_store, _S3ByteBackend):
+        now = time.time()
+        for path in sorted(Path(root).glob("??/*")):
+            try:
+                if (not _is_cid(path.name) or path.name in referenced or path.name in others
+                        or now - path.stat().st_mtime <= _ORPHAN_GRACE_SECONDS):
+                    continue
+            except FileNotFoundError:
+                continue
+            uri = object_store.uri_prefix + path.name
+            if object_store.exists(uri):  # an encrypted payload whose key is shredded is already unreadable
+                orphans.append(uri)
+    counts["orphaned_objects"] += len(orphans)
+    if apply:
+        for uri in orphans:
+            object_store.shred(uri)
+    counts["backup_orphaned_objects"] += scrub_discarded_objects(engine, referenced=referenced, apply=apply)
 
 
 def _stale_temp_files(engine: Any, runtime_state: Any, counts: dict[str, int], files: dict, apply: bool) -> None:

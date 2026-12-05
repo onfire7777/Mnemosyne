@@ -27,6 +27,8 @@ from mnemosyne.storage import _atomic_write_bytes
 SCHEMA = "mnemosyne.backup.v1"
 MANIFEST = "manifest.json"
 _SCRUB_LOCK = "scrub.lock"
+# Inside <store dir>/backups: every backup this store made, --to targets included, so forget reaches them all.
+_REGISTRY = "registry.json"
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _OBJECT_PREFIXES = ("local-object://sha256/", "local-object+aesgcm://sha256/")
 _OBJECT_KEYS = ".keys.json"  # JsonKeyManager's default file inside the object store
@@ -83,17 +85,17 @@ def _is_cid(name: str) -> bool:
     return len(name) == 64 and all(ch in "0123456789abcdef" for ch in name)
 
 
-def _live_object_cids(backend: str, store_copy: Path) -> set[str] | None:
-    """Payload cids the copied store's non-erased evidence points at; None when it cannot be read."""
-    pointers: set[str] = set()
+def _object_refs(backend: str, store_copy: Path) -> dict[str, set[tuple[str, str]]] | None:
+    """Payload cid -> (tenant, branch) of the copied store's non-erased rows pointing at it; None when unreadable."""
+    rows: list[tuple[Any, Any, Any]] = []
     try:
         if backend == "sqlite":
             for db in sorted(store_copy.glob("*.db")):
                 conn = sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)
                 try:
-                    pointers.update(row[0] for row in conn.execute(
-                        "SELECT DISTINCT content_pointer FROM evidence WHERE erased = 0 "
-                        "AND COALESCE(content_pointer, '') != ''"))
+                    rows += conn.execute(
+                        "SELECT DISTINCT tenant_id, branch, content_pointer FROM evidence WHERE erased = 0 "
+                        "AND COALESCE(content_pointer, '') != ''").fetchall()
                 except sqlite3.OperationalError as exc:
                     if "no such table" not in str(exc):
                         raise
@@ -101,11 +103,21 @@ def _live_object_cids(backend: str, store_copy: Path) -> set[str] | None:
                     conn.close()
         elif store_copy.is_file():
             data = json.loads(store_copy.read_text(encoding="utf-8"))
-            pointers.update(row.get("content_pointer") for row in data.get("evidence", [])
-                            if isinstance(row, dict) and not row.get("erased"))
+            rows += [(row.get("tenant_id"), row.get("branch") or "main", row.get("content_pointer"))
+                     for row in data.get("evidence", []) if isinstance(row, dict) and not row.get("erased")]
     except (OSError, ValueError, AttributeError, sqlite3.Error):
         return None
-    return {cid for pointer in pointers if (cid := _object_cid(pointer))}
+    refs: dict[str, set[tuple[str, str]]] = {}
+    for tenant, branch, pointer in rows:
+        if cid := _object_cid(pointer):
+            refs.setdefault(cid, set()).add((tenant, branch))
+    return refs
+
+
+def _live_object_cids(backend: str, store_copy: Path) -> set[str] | None:
+    """Payload cids the copied store's non-erased evidence points at; None when it cannot be read."""
+    refs = _object_refs(backend, store_copy)
+    return None if refs is None else set(refs)
 
 
 def _copy_objects(source: Path, target: Path, keep: set[str] | None) -> list[Path]:
@@ -219,6 +231,7 @@ def backup_store(backend: str, store: Path, destination: Path | None = None, *,
         try:
             _write_manifest(target, {"schema": SCHEMA, "backend": backend, "store": str(store),
                                      "created_at": created_at.isoformat(), "files": {}})
+            _register(backend, store, target)
             for path in paths:
                 if path.name == "objects":
                     # Only what the store copy's live rows point at: a payload written after the store
@@ -246,18 +259,79 @@ def backup_store(backend: str, store: Path, destination: Path | None = None, *,
             raise
 
 
-def list_backups(backend: str, store: Path) -> list[Path]:
-    """This store's backups beside it, oldest first."""
+def _registry(store: Path) -> Path:
+    return store.parent / "backups" / _REGISTRY
+
+
+def _registry_entries(path: Path) -> list[dict[str, str]]:
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except ValueError:  # damaged: start over rather than lose every later registration
+        return []
+    return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
+def _register(backend: str, store: Path, target: Path) -> None:
+    """Record ``target`` as a backup of ``store``, wherever it was written."""
+    path = _registry(store)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # The device tells a deleted backup from one on a drive not mounted now (its empty mount point remains).
+    entry = {"backend": backend, "store": str(store), "path": str(target), "device": target.stat().st_dev}
+    with exclusive_file_lock(path.with_suffix(".lock")):
+        entries = _registry_entries(path)
+        if entry not in entries:
+            _atomic_write_bytes(path, json.dumps([*entries, entry], indent=2).encode("utf-8"))
+
+
+def backup_locations(backend: str, store: Path) -> tuple[list[Path], list[str]]:
+    """This store's backups, oldest first, and the registered ones that cannot be reached now.
+
+    A backup is found beside the store (``backups/``) or through the registry, which also lists the
+    ``--to`` targets. A registered folder that is gone from a parent on the device it was written to was
+    deleted by its owner and leaves the registry; one under a missing parent or a parent on another device
+    (an unmounted drive, or its empty mount point) or without a readable manifest is unreachable, reported
+    rather than assumed clean.
+    """
     store = Path(store).expanduser().resolve()
+    candidates = {manifest.parent for manifest in (store.parent / "backups").glob(f"*/{MANIFEST}")}
+    unreachable: list[str] = []
+    registry = _registry(store)
+    if registry.is_file():
+        with exclusive_file_lock(registry.with_suffix(".lock")):
+            entries = _registry_entries(registry)
+            kept = []
+            for entry in entries:
+                ours = entry.get("backend") == backend and entry.get("store") == str(store)
+                target = Path(str(entry.get("path")))
+                try:
+                    if ours and not (target / MANIFEST).is_file():
+                        if (target.parent.is_dir() and not target.exists()
+                                and target.parent.stat().st_dev == entry.get("device", target.parent.stat().st_dev)):
+                            continue
+                        unreachable.append(str(target))
+                    elif ours:
+                        candidates.add(target)
+                except OSError:
+                    unreachable.append(str(target))
+                kept.append(entry)
+            if kept != entries:
+                _atomic_write_bytes(registry, json.dumps(kept, indent=2).encode("utf-8"))
     found = []
-    for manifest in (store.parent / "backups").glob(f"*/{MANIFEST}"):
+    for directory in candidates:
         try:
-            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data = json.loads((directory / MANIFEST).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if isinstance(data, dict) and data.get("backend") == backend and Path(str(data.get("store"))).name == store.name:
-            found.append((str(data.get("created_at")), manifest.parent))
-    return [path for _, path in sorted(found)]
+            found.append((str(data.get("created_at")), directory))
+    return [path for _, path in sorted(found)], sorted(unreachable)
+
+
+def list_backups(backend: str, store: Path) -> list[Path]:
+    """This store's reachable backups, beside it or registered elsewhere, oldest first."""
+    return backup_locations(backend, store)[0]
 
 
 def verify_backup(directory: Path) -> dict[str, Any]:
@@ -514,15 +588,15 @@ def _holds(backend: str, backup: Path, store_name: str, tenant_id: str, cid: str
         return True
 
 
-def _engine_backups(engine: Any) -> tuple[str, Path, list[Path]] | None:
-    """The engine's backend, store and backups beside it; None for a store that has none."""
+def _engine_backups(engine: Any) -> tuple[str, Path, list[Path], list[str]] | None:
+    """The engine's backend, store, reachable backups and unreachable registered ones; None when it has none."""
     root = getattr(engine, "root_dir", None)
     backend, store = ("sqlite", root) if root is not None else ("local", getattr(engine, "store_path", None))
     if store is None:
         return None
     store = Path(store).expanduser().resolve()
-    backups = list_backups(backend, store)
-    return (backend, store, backups) if backups else None
+    backups, unreachable = backup_locations(backend, store)
+    return (backend, store, backups, unreachable) if backups or unreachable else None
 
 
 def _reseal(backup: Path, manifest: dict[str, Any]) -> None:
@@ -537,8 +611,8 @@ def _reseal(backup: Path, manifest: dict[str, Any]) -> None:
 
 
 def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], erasure_mode: str,
-                  requested_by: str, pointers: Iterable[str] = ()) -> dict[str, int] | None:
-    """Apply one erasure to every backup of the engine's store; None when it has none.
+                  requested_by: str, pointers: Iterable[str] = ()) -> dict[str, Any] | None:
+    """Apply one erasure to every reachable backup of the engine's store; None when it has none.
 
     Only backups that may hold the cid open an engine and are resealed (see ``_holds``); the others
     already lack it and count as scrubbed, so a forget costs a cheap check per backup, not a scrub.
@@ -550,9 +624,11 @@ def scrub_backups(engine: Any, tenant_id: str, cid: str, branches: list[str], er
     found = _engine_backups(engine)
     if found is None:
         return None
-    backend, store, backups = found
+    backend, store, backups, unreachable = found
     cids = {object_cid for pointer in pointers if (object_cid := _object_cid(pointer))}
-    report = {"scrubbed": 0, "failed": 0}
+    report: dict[str, Any] = {"scrubbed": 0, "failed": 0}
+    if unreachable:  # registered elsewhere and not reachable now: the erasure did not reach them
+        report["unreachable"] = unreachable
     for backup in backups:
         try:
             with exclusive_file_lock(backup / _SCRUB_LOCK):
@@ -608,6 +684,54 @@ def scrub_backup_objects(engine: Any, pointers: Iterable[str], *, apply: bool = 
                 held = {cid for cid in cids if (backup / "objects" / cid[:2] / cid).is_file()}
                 count += len(held)
                 if apply and _drop_objects(backup, cids):
+                    _reseal(backup, json.loads((backup / MANIFEST).read_text(encoding="utf-8")))
+        except (OSError, ValueError):  # a backup removed or damaged meanwhile: its copies are not counted
+            continue
+    return count
+
+
+def scrub_discarded_objects(engine: Any, unneeded: Iterable[str] | None = None, *,
+                            referenced: set[str] | None = None, apply: bool = True) -> int:
+    """Payloads no live row needs that a backup keeps only for rows on branches since discarded.
+
+    Pass the discarded payloads as ``unneeded`` pointers, or, to sweep, every payload cid some live row
+    names as ``referenced``. A payload a backup row on ``main`` or on a branch the store still has points
+    at stays: that row may be one the current store lost, and the backup its only copy. Returns how many
+    payload copies were found; removed (and the backup resealed) with ``apply``.
+    """
+    found = _engine_backups(engine)
+    if found is None:
+        return 0
+    backend, store, backups, _ = found
+    wanted = None if unneeded is None else {cid for pointer in unneeded if (cid := _object_cid(pointer))}
+    if wanted is not None and not wanted:
+        return 0
+    live_tenants = getattr(engine, "_all_tenant_ids", None)
+    known = set(live_tenants()) if live_tenants is not None else None
+    branches: dict[Any, set[str]] = {}
+
+    def gone(tenant: Any, branch: Any) -> bool:
+        if tenant not in branches:
+            if known is not None:  # never _connect an unknown SQLite tenant: that would create its file
+                branches[tenant] = {"main", *(engine.list_branches(tenant) if tenant in known else ())}
+            else:  # Local lists every tenant's branches; a tenant-scoped discard only drops it from "tenants"
+                branches[tenant] = {"main"} | {name for name, meta in engine.branches.items()
+                                             if tenant in ((meta or {}).get("tenants") or [tenant])}
+        return branch not in branches[tenant]
+
+    count = 0
+    for backup in backups:
+        try:
+            with exclusive_file_lock(backup / _SCRUB_LOCK):
+                held = {path.name for path in (backup / "objects").glob("??/*")
+                        if _is_cid(path.name) and path.is_file()}
+                held = held & wanted if wanted is not None else held - (referenced or set())
+                refs = _object_refs(backend, backup / store.name) if held else {}
+                if refs is None:
+                    continue  # an unreadable copy cannot show its payloads unneeded
+                drop = {cid for cid in held if all(gone(*holder) for holder in refs.get(cid, ()))}
+                count += len(drop)
+                if apply and _drop_objects(backup, drop):
                     _reseal(backup, json.loads((backup / MANIFEST).read_text(encoding="utf-8")))
         except (OSError, ValueError):  # a backup removed or damaged meanwhile: its copies are not counted
             continue
