@@ -534,4 +534,6 @@ class PromotionGate:
             self._discard(branch, tenant_id)
 
     def _discard(self, branch: str, tenant_id: str) -> None:
-        discard_branch(self.engine, branch, tenant_id)  # shreds what only the canary's rows held
+        # Shreds what only the canary's rows held; a failed payload query or shred never keeps the canary
+        # (or fails the evaluation): its payloads wait on the pending-shred list, and it is logged.
+        discard_branch(self.engine, branch, tenant_id, always_discard=True)

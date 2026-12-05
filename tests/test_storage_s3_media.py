@@ -197,13 +197,43 @@ def test_residue_sweeps_an_s3_bucket_and_keeps_every_registered_stores_payloads(
         if young.cid not in key:
             fake.modified[key] -= 7200
 
+    # A bucket has no neighbour scan: unnamed payloads are only counted until the caller vouches for its registry.
     report = residue_cleanup(tools["a"].engine, apply=True, skip_compaction=True, object_store=bucket)
+    assert report["counts"]["orphaned_objects"] == 1 and report["after"]["orphaned_objects"] == 1
+    assert report["ok"] and "orphaned_objects_report_only" in report and bucket.exists(orphan.uri)
+
+    report = residue_cleanup(tools["a"].engine, apply=True, skip_compaction=True, object_store=bucket,
+                             every_bucket_store_registered=True)
 
     assert report["counts"]["orphaned_objects"] == 1 and report["after"]["orphaned_objects"] == 0
     assert not bucket.exists(orphan.uri) and bucket.exists(young.uri)
     assert sum(1 for key in fake.objects if not key.startswith(".stores/")) == 3
     assert sorted(entry["store"] for entry in bucket.registered_stores().values()) == [
         str((tmp_path / name / "store.json").resolve()) for name in ("a", "b")]
+
+
+def test_a_store_opening_a_bucket_registers_at_open_with_one_head_per_process(tmp_path) -> None:
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.ingestion import IngestionPipeline
+    from mnemosyne.mcp_tools import MemoryTools
+
+    class _CountingS3(_FakeS3):
+        heads = 0
+
+        def head_object(self, key: str) -> bool:
+            self.heads += key.startswith(".stores/")
+            return super().head_object(key)
+
+    fake = _CountingS3()
+    bucket = S3ObjectStore(fake)
+    engine = LocalMemoryEngine(store_path=tmp_path / "store.json")
+    tools = MemoryTools(engine, ingestion=IngestionPipeline(engine, object_store=bucket))
+    # Recorded before it writes anything: a sweep from another store sharing the bucket sees it now.
+    assert [entry["store"] for entry in bucket.registered_stores().values()] == [str((tmp_path / "store.json").resolve())]
+    for n in range(3):
+        tools.ingest("t1", "u", "user", "file", data=f"scan {n} ".encode() * 3000,
+                     media_type="application/octet-stream", modality="file")
+    assert fake.heads == 1
 
 
 # --- embedded media text ------------------------------------------------------

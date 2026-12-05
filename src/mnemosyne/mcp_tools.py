@@ -53,7 +53,7 @@ from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit,
 from mnemosyne.models import Assertion, Evidence, Preference, Relation, parse_dt, utc_now
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.parametric import ParametricTier, protected_suite_is_gating, protected_suite_report
-from mnemosyne.payloads import discard_branch, shred_unneeded_payload
+from mnemosyne.payloads import discard_branch, shred_erased_payloads
 from mnemosyne.pipeline import lean_retrieval_payload
 from mnemosyne.prefetch import AnticipatoryPrefetcher, PrefetchCandidate
 from mnemosyne.privacy import ErasureMode
@@ -3648,17 +3648,17 @@ class MemoryTools:
             per_branch[erased_branches[0]]["passage_index_purge"] = passage_graph.purge(tenant_id, [cid])
         # Every erasure mode shreds: a tombstone blanks the inline text, so leaving
         # an externalized payload readable would make forgetting depend on size.
-        unneeded_pointers: list[str] = []  # shredded here, so removed from every backup too
+        unneeded_pointers: list[str] = []  # no live row here needs them, so removed from every backup too
+        # Bytes another store sharing the object store holds live stay (reported, no content); those it cannot
+        # yet judge wait on the object store's pending-shred list for residue-cleanup.
+        payload_report: dict[str, Any] = {}
         if live_pointers and all(per_branch[name].get("erased") for name in live_pointers):
-            shred_reports: dict[str, Any] = {}
+            shred_reports, payload_report = shred_erased_payloads(
+                self.engine, self.ingestion.object_store, [p for p in live_pointers.values() if p], tenant_id,
+                unneeded_pointers)
             for name, pointer in live_pointers.items():
-                if not pointer:
-                    continue
-                report = shred_reports.get(pointer)
-                if report is None:
-                    report = shred_reports[pointer] = shred_unneeded_payload(
-                        self.engine, self.ingestion.object_store, pointer, tenant_id, unneeded_pointers)
-                per_branch[name]["object_shred"] = report
+                if pointer:
+                    per_branch[name]["object_shred"] = shred_reports[pointer]
         primary = per_branch[branch]
         if erased_branches and not primary.get("erased"):
             # The requested branch held no live copy but another branch did, so the
@@ -3698,6 +3698,7 @@ class MemoryTools:
         result["branches_erased"] = erased_branches
         result["reprojected_sources"] = reprojected_sources
         result["branch_results"] = per_branch
+        result.update(payload_report)
         if erased_branches:
             from mnemosyne.backup import scrub_backups
 
