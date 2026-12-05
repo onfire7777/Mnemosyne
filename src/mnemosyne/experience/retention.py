@@ -37,7 +37,14 @@ BREAKER = "retention_breaker"
 EXAMPLES = "retention_examples"
 # Folded stats rows by the digest of each cid whose erasure removes them.
 TARGETS = "retention_targets"
-LEDGER_KEYS = (SUMMARY, BOUNDS, CHECKPOINT, CLASSES, SESSIONS, USERS, MONITOR, OWNED, BREAKER, EXAMPLES, TARGETS)
+# Each folded episode's content-free share of the counters, by episode id, with the digests of the
+# cids whose erasure retracts it; a retracted episode keeps only RETRACTED.
+CONTRIBUTIONS = "retention_contributions"
+RETRACTED = {"retracted": 1}
+LEDGER_KEYS = (SUMMARY, BOUNDS, CHECKPOINT, CLASSES, SESSIONS, USERS, MONITOR, OWNED, BREAKER, EXAMPLES, TARGETS,
+               CONTRIBUTIONS)
+# Ledgers an erasure may change only by retracting recorded contributions.
+RETRACTABLE = (CONTRIBUTIONS, SUMMARY, CLASSES, MONITOR, EXAMPLES, USERS)
 # Stats rows whose only contributors were folded carry their task class here.
 TAG = "retained_class"
 DROPPABLE = frozenset({"resolved", "unknown"})
@@ -104,6 +111,13 @@ def session_users(state: dict, session_id) -> list[str]:
 
 def folded_episode(state: dict, session_id, episode_id) -> bool:
     return episode_id in session_record(state, session_id).get("ids", [])
+
+
+def retracted_episode(state: dict, episode_id) -> bool | None:
+    """Whether an erasure retracted this folded episode, as an erased episode would have been;
+    None when it was folded before per-episode shares were recorded."""
+    share = _part(state, CONTRIBUTIONS).get(_key("e", episode_id))
+    return None if share is None else share == RETRACTED
 
 
 def session_tail(state: dict, user_id, session_id) -> list[str]:
@@ -279,13 +293,94 @@ def episode_stat_keys(state: dict, episode: dict) -> list[str]:
 # ------------------------------------------------------- erasure scrub
 
 
-def scrub(state: dict, cid: str) -> None:
+def _retracting_cids(episode: dict, receipts: dict) -> list[str]:
+    """Digests of the cids whose erasure retracts ``episode``, mirroring the runtime's erase."""
+    cids = set(map(str, episode.get("source_cids") or []))
+    for receipt_id in episode.get("receipt_ids", []):
+        receipt = receipts.get(receipt_id) or {}
+        cids.update(map(str, receipt.get("source_cids") or []))
+        sources = receipt.get("item_sources", {})
+        eligible = {str(item["item_id"]) for item in receipt.get("eligible_targets", receipt.get("items", []))}
+        used = {str(value) for item in receipt.get("items", [])
+                for value in [item["item_id"], *sources.get(item["item_id"], [])]}
+        cids.update(eligible & used)  # erase retracts a turn only through an eligible item it served
+    return sorted({_cid_digest(cid) for cid in cids})
+
+
+def _minus(table: dict, key: str, values, *, drop: bool = True) -> None:
+    row = table.get(key)
+    if row is None:
+        return
+    row = [left - right for left, right in zip(row, values)]
+    if drop and row[0] <= 0:
+        table.pop(key)
+    else:
+        table[key] = row
+
+
+def retract(policy: dict, entries) -> None:
+    """Take folded episodes' recorded shares back out of the counters, in the given order.
+
+    Erasing an episode before folding drops it from resolved classes, calibration,
+    monitors, cadence and progress; this does the same for one already folded.
+    Class episode counts keep it, as they keep erased episodes.
+    """
+    summary = policy.get(SUMMARY)
+    for key, part in entries:
+        if summary is not None and part.get("captured"):
+            summary["progress"] = {name: value - part.get(name, 0)
+                                   for name, value in summary.get("progress", {}).items()}
+            summary["resolved"] = summary.get("resolved", 0) - part.get("resolved", 0)
+            bins = summary.get("calibration", {})
+            if "calibration" in part and (row := bins.get(part["calibration"][0])) is not None:
+                if row["n"] <= 1:
+                    bins.pop(part["calibration"][0])
+                else:
+                    bins[part["calibration"][0]] = {"n": row["n"] - 1,
+                                                    "successes": row["successes"] - part["calibration"][1]}
+        if not part.get("resolved"):
+            continue
+        if CLASSES in policy:
+            _minus(policy[CLASSES], part["task"], (0, 1), drop=False)
+        monitor = policy.get(MONITOR)
+        for task, name, prediction, probability, gap in part.get("x5", []) if monitor is not None else []:
+            if (bins := monitor.get("x5:" + task)) is not None:
+                _minus(bins, name, (1, prediction, probability, gap))
+                if not bins:
+                    monitor.pop("x5:" + task)
+        for task, gap in part.get("proxy", []) if monitor is not None else []:
+            _minus(monitor, "proxy:" + task, (1, gap))
+        if monitor is not None and not monitor:
+            policy.pop(MONITOR)
+        examples = policy.get(EXAMPLES)
+        if examples is not None and part.get("example") in examples:
+            label = part["example"]
+            if examples[label] <= 1:
+                examples.pop(label)
+            else:
+                examples[label] = examples[label] - 1
+            if not examples:
+                policy.pop(EXAMPLES)
+        users = policy.get(USERS)
+        if users is not None and (user := users.get(part["user"])) is not None:
+            users[part["user"]] = {**user, "resolved": user.get("resolved", 0) - 1,
+                                   "failures": [value for value in user.get("failures", []) if value != key[2:]]}
+
+
+def scrub(state: dict, cid: str) -> list[str]:
     """Drop the folded identifiers and item rows an erasure of ``cid`` reaches.
 
     Erasure rebuilds stats without the erased item, so its folded rows go too:
     cids are content addresses, and a kept row would return with a re-capture.
-    Class-level numbers of folded outcomes carry no content and stay.
+    Folded episodes the erasure reaches are retracted from the class, calibration,
+    monitor, cadence and progress counters. Returns the retracted episode ids.
     """
+    contributions = state["policy"].get(CONTRIBUTIONS)
+    reached = sorted(key for key, part in (contributions or {}).items()
+                     if _cid_digest(cid) in part.get("cids", ()))
+    retract(state["policy"], [(key, contributions[key]) for key in reached])
+    for key in reached:
+        contributions[key] = dict(RETRACTED)
     targets = state["policy"].get(TARGETS)
     for key in (targets.pop(_cid_digest(cid), None) or []) if targets else []:
         state["stats"].pop(key, None)
@@ -301,6 +396,7 @@ def scrub(state: dict, cid: str) -> None:
             kept = [group for group in groups if cid not in group]
             if len(kept) != len(groups):
                 record["users"][user] = kept
+    return [key[2:] for key in reached]
 
 
 # ------------------------------------------------------------- planning
@@ -553,13 +649,17 @@ def _fold(runtime, state: dict, chosen: dict, *, days: int, now: datetime) -> di
     users = policy.setdefault(USERS, {})
     breaker = policy.setdefault(BREAKER, {})
     counts = row.setdefault("progress", {"captured": 0, "resolved": 0, "applied": 0, "verified": 0})
+    contributions = policy.setdefault(CONTRIBUTIONS, {})
     completed = {user: set(tracking.get("completed", []))
                  for user, tracking in policy.get("host_consolidation", {}).items()}
     for episode in episodes:
         counts["captured"] += 1
+        part = {"cids": _retracting_cids(episode, receipts), "captured": 1}
+        contributions[_key("e", episode["id"])] = part
         if episode["status"] != "resolved":
             continue
         counts["resolved"] += 1
+        part.update(resolved=1, task=_key("c", episode["task_class"]), user=_key("u", episode["user_id"]))
         applied = {value for name in ("cited_cids", "used_lessons", "used_skills") for value in episode.get(name) or ()}
         applied.update(
             target for event in episode.get("tool_events") or () if isinstance(event, dict) and event.get("source") == "tool"
@@ -567,11 +667,15 @@ def _fold(runtime, state: dict, chosen: dict, *, days: int, now: datetime) -> di
             if state["artifacts"].get(target, {}).get("kind") in {"procedure", "skill", "chunk"})
         if applied:
             counts["applied"] += 1
-            counts["verified"] += bool(applied & set(episode.get("target_outcomes") or {}))
+            part["applied"] = 1
+            if applied & set(episode.get("target_outcomes") or {}):
+                counts["verified"] += 1
+                part["verified"] = 1
         if (observed := _calibration_row(state, episode)) is not None:
             _bin = calibration.setdefault(observed[0], {"n": 0, "successes": 0.0})
             _bin["n"] += 1
             _bin["successes"] += observed[1]
+            part["calibration"] = list(observed)
         signals = episode.get("signals", [])
         checked = any(signal.get("kind") in {"verifier", "tests"} for signal in signals)
         owned = [receipts.get(key) for key in episode.get("receipt_ids", [])]
@@ -583,8 +687,10 @@ def _fold(runtime, state: dict, chosen: dict, *, days: int, now: datetime) -> di
                                                if episode.get("user_id") and checked else [])
             for task in tasks:
                 bins = monitor.setdefault("x5:" + task, {})
-                _add(bins, str(min(4, int(episode["prediction"] * 5))),
-                     (1, episode["prediction"], probability, episode["prediction"] - probability))
+                share = [str(min(4, int(episode["prediction"] * 5))), episode["prediction"], probability,
+                         episode["prediction"] - probability]
+                _add(bins, share[0], (1, *share[1:]))
+                part.setdefault("x5", []).append([task, *share])
         acceptance = [signal["value"] for signal in signals if signal["kind"] == "acceptance"]
         verified_values = [signal["value"] for signal in signals if signal["kind"] in {"verifier", "tests"}]
         if acceptance and verified_values:
@@ -593,11 +699,13 @@ def _fold(runtime, state: dict, chosen: dict, *, days: int, now: datetime) -> di
                                                if episode.get("user_id") and checked else [])
             for task in tasks:
                 _add(monitor, "proxy:" + task, (1, gap))
+                part.setdefault("proxy", []).append([task, gap])
         if checked:
             correct = int(sum(signal["value"] * signal["weight"] for signal in signals
                               if signal["kind"] in {"verifier", "tests"}) > 0)
             label = "p:" + repr(float(episode["prediction"])) + ":" + str(correct)
             examples[label] = examples.get(label, 0) + 1
+            part["example"] = label
         user = users.setdefault(_key("u", episode["user_id"]), {"resolved": 0, "failures": []})
         user["resolved"] += 1
         trigger = "failure:" + episode["id"]
@@ -613,7 +721,7 @@ def _fold(runtime, state: dict, chosen: dict, *, days: int, now: datetime) -> di
         receipt = receipts[key]
         if "exploration" in receipt and receipt.get("eligible_targets") and _active_component(receipt, "exploration"):
             _add(monitor, "x4:" + receipt["task_class"], (1, int(receipt["exploration"] is True)))
-    for name in (MONITOR, EXAMPLES, USERS, BREAKER):
+    for name in (MONITOR, EXAMPLES, USERS, BREAKER, CONTRIBUTIONS):
         if not policy[name]:
             policy.pop(name)
 

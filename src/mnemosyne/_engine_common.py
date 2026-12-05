@@ -185,12 +185,23 @@ def route(query: str, ctx: dict[str, Any] | None = None) -> RoutePlan:
     return RoutePlan("fast", "current-truth fast path; no deep signals", signals)
 
 
-_NON_CUSTODY_METADATA_KEYS = frozenset({"retrieval_index_retry", "lifecycle"})
+# import_message_ids: chat-export import keys an idempotent re-capture notes on the existing row.
+_NON_CUSTODY_METADATA_KEYS = frozenset({"retrieval_index_retry", "lifecycle", "import_message_ids"})
 
 
 def metadata_patch_affects_custody(patch: Mapping[str, Any]) -> bool:
     # Unknown keys scrub, so a new revoking key can never leave plaintext pages behind.
     return not patch or not set(map(str, patch)) <= _NON_CUSTODY_METADATA_KEYS
+
+
+def metadata_field_values(metadatas: Iterable[Mapping[str, Any]], fields: Sequence[str]) -> set[str]:
+    """Values of the given metadata fields, list items flattened, for ``evidence_metadata_values``."""
+    found: set[str] = set()
+    for metadata in metadatas:
+        for name in fields:
+            value = metadata.get(name)
+            found.update(str(item) for item in (value if isinstance(value, list) else [value]) if item is not None)
+    return found
 
 
 def graph_ppr_seed_hash(seed_set: set[str]) -> str:

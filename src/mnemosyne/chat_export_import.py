@@ -7,6 +7,7 @@ redacted like the automatic turn hooks. Re-imports skip messages whose export id
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import zipfile
 from collections import Counter
@@ -14,37 +15,79 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-# shortcut: conversations.json is parsed whole in memory; stream it if real exports outgrow this cap.
-MAX_EXPORT_BYTES = 2 << 30
+# shortcut: each conversations file is parsed whole in memory; stream them if real exports outgrow this cap.
+MAX_EXPORT_BYTES = 2 << 30  # across every conversations file of one export
 _CHATGPT_ROLES = {"user": "user", "assistant": "assistant"}
 _CLAUDE_SENDERS = {"human": "user", "assistant": "assistant"}
 _AGENTS = {"chatgpt": "chatgpt-export", "claude.ai": "claude-ai-export"}
 _MESSAGE_KEY = "import_message_id"
+# A message whose exact text was already stored (capture is idempotent) records its import key here.
+_MESSAGE_KEYS = "import_message_ids"
+
+
+def _is_conversations_file(name: str) -> bool:
+    """conversations.json, or a shard of a split ChatGPT export such as conversations-000.json."""
+    name = name.rsplit("/", 1)[-1]
+    return name == "conversations.json" or fnmatch.fnmatchcase(name, "conversations-*.json")
+
+
+def _conversation_id(conversation: Any) -> str | None:
+    if not isinstance(conversation, dict):
+        return None
+    value = conversation.get("conversation_id") or conversation.get("id") or conversation.get("uuid")
+    return value if isinstance(value, str) and value else None
+
+
+def _merge(files: list[tuple[str, Any]]) -> list[Any]:
+    """Every shard's conversations, each id once: a copy in several files keeps its latest update."""
+    merged: dict[str, Any] = {}
+    anonymous = []
+    for name, data in files:
+        if not isinstance(data, list):
+            raise ValueError(f"{name} must hold a list of conversations")
+        for conversation in data:
+            key = _conversation_id(conversation)
+            if key is None:
+                anonymous.append(conversation)
+            elif key not in merged or _updated(conversation) > _updated(merged[key]):
+                merged[key] = conversation
+    return [*merged.values(), *anonymous]
+
+
+def _updated(conversation: dict) -> datetime:
+    return (_when(conversation.get("update_time")) or _when(conversation.get("updated_at"))
+            or datetime.min.replace(tzinfo=UTC))
 
 
 def load_conversations(path: Path) -> list[Any]:
-    """The conversation list from a conversations.json, a directory holding one, or a zip containing one."""
+    """The conversations of an export: a conversations file, a directory or a zip holding conversations.json
+    and/or conversations-*.json shards at any depth."""
     path = path.expanduser()
     if path.is_dir():
-        path = path / "conversations.json"
-    if zipfile.is_zipfile(path):
+        found = sorted(item for item in path.rglob("conversations*.json")
+                       if item.is_file() and _is_conversations_file(item.name))
+        if not found:
+            raise ValueError("The folder has no conversations.json")
+        path_files = found
+    elif zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
-            found = [info for info in archive.infolist()
-                     if not info.is_dir() and info.filename.rsplit("/", 1)[-1] == "conversations.json"]
-            if not found:
+            infos = sorted((info for info in archive.infolist()
+                            if not info.is_dir() and _is_conversations_file(info.filename)),
+                           key=lambda item: item.filename)
+            if not infos:
                 raise ValueError("The archive has no conversations.json")
-            info = min(found, key=lambda item: item.filename.count("/"))
-            if info.file_size > MAX_EXPORT_BYTES:
-                raise ValueError("conversations.json is larger than the 2 GiB import limit")
-            with archive.open(info) as handle:  # read in place: nothing in the archive is extracted
-                data = json.load(handle)
+            if sum(info.file_size for info in infos) > MAX_EXPORT_BYTES:
+                raise ValueError("The export's conversations are larger than the 2 GiB import limit")
+            files = []
+            for info in infos:
+                with archive.open(info) as handle:  # read in place: nothing in the archive is extracted
+                    files.append((info.filename, json.load(handle)))
+        return _merge(files)
     else:
-        if path.stat().st_size > MAX_EXPORT_BYTES:
-            raise ValueError("conversations.json is larger than the 2 GiB import limit")
-        data = json.loads(path.read_bytes())
-    if not isinstance(data, list):
-        raise ValueError("conversations.json must hold a list of conversations")
-    return data
+        path_files = [path]
+    if sum(item.stat().st_size for item in path_files) > MAX_EXPORT_BYTES:
+        raise ValueError("The export's conversations are larger than the 2 GiB import limit")
+    return _merge([(item.name, json.loads(item.read_bytes())) for item in path_files])
 
 
 def _when(value: Any) -> datetime | None:
@@ -176,14 +219,19 @@ def _imported_keys(engine: Any, tenant_id: str, user_id: str) -> set[str]:
 
     main_evidence leaves retired rows out, so a re-import would capture the original text again. Erased rows
     stay out here too; the engine's erased-replay guard keeps them from coming back."""
-    # Profile stores are always SQLite (see shared_profile.bound_proposal_owner for the same read).
-    with engine._source_operation(tenant_id, "main", writable=False):
-        rows = engine._connect(tenant_id).execute(
-            "SELECT metadata FROM evidence WHERE tenant_id = ? AND branch = 'main' AND erased = 0 "
-            "AND user_id = ? AND metadata LIKE ?", (tenant_id, user_id, f'%"{_MESSAGE_KEY}"%'),
-        ).fetchall()
-    return {str(metadata[_MESSAGE_KEY]) for (raw,) in rows
-            if _MESSAGE_KEY in (metadata := json.loads(raw or "{}"))}
+    return engine.evidence_metadata_values(tenant_id, user_id, (_MESSAGE_KEY, _MESSAGE_KEYS))
+
+
+def _record_key(engine: Any, tenant_id: str, user_id: str, cid: str, key: str) -> None:
+    """Note an import key on the row an idempotent capture matched, so a re-run skips the message."""
+    row = engine.get_evidence(tenant_id, cid)
+    if row is None or row.erased or row.user_id != user_id:
+        return
+    keys = row.metadata.get(_MESSAGE_KEYS)
+    keys = [value for value in keys if isinstance(value, str)] if isinstance(keys, list) else []
+    if key != row.metadata.get(_MESSAGE_KEY) and key not in keys:
+        engine.update_evidence_metadata(tenant_id, cid, {_MESSAGE_KEYS: sorted({*keys, key})},
+                                        actor="import", source="chat_export_import")
 
 
 def import_export(profile: Any, path: Path, *, apply: bool = False, since: datetime | None = None) -> dict:
@@ -228,6 +276,8 @@ def import_export(profile: Any, path: Path, *, apply: bool = False, since: datet
                     rejected.append({"message": row["key"], "error": type(exc).__name__})
                 continue
             known.add(row["key"])
+            if result["idempotent"] and not result["created"]:
+                _record_key(facade.engine, profile.tenant_id, profile.user_id, result["cid"], row["key"])
             outcome["imported" if result["created"] else "unchanged" if result["idempotent"] else "not_stored"] += 1
     finally:
         facade.close()

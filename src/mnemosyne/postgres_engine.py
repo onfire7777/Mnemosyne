@@ -58,6 +58,7 @@ from mnemosyne._temporal_anchors import (
 )
 from mnemosyne.engine import _candidate_time_metadata, _check_knowledge_source_scan, trimmed_calibration
 from mnemosyne._engine_common import (
+    metadata_field_values,
     metadata_patch_affects_custody,
     MEDIA_LINEAGE_KEYS,
     _EngineCommonMixin,
@@ -3898,6 +3899,24 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
         row = cur.fetchone()
         return _row_to_evidence(row, cid) if row else None
+
+    def evidence_metadata_values(
+        self, tenant_id: str, user_id: str, fields: Sequence[str], branch: str = "main"
+    ) -> set[str]:
+        """Values of metadata ``fields`` (list items flattened) over a user's unerased rows, retired included."""
+        if not fields:
+            return set()
+        db_tenant_id = _stable_uuid("tenant", tenant_id)
+        with self._source_operation_scope(tenant_id, branch):
+            with self._source_connection(tenant_id, branch, read=True) as conn:
+                with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                    self._set_tenant(cur, db_tenant_id)
+                    cur.execute(
+                        "SELECT metadata FROM evidence WHERE tenant_id = %s AND branch = %s "
+                        "AND erased = false AND user_id = %s AND metadata ?| %s",
+                        (db_tenant_id, branch, _stable_uuid("user", user_id), list(fields)),
+                    )
+                    return metadata_field_values((dict(row["metadata"] or {}) for row in cur.fetchall()), fields)
 
     def evidence_metadata_many(
         self, tenant_id: str, cids: Sequence[str], branch: str = "main"

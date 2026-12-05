@@ -113,6 +113,7 @@ from mnemosyne.engine import (
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
+    metadata_field_values,
     metadata_patch_affects_custody,
     _EngineCommonMixin,
     _to_utc_opt,
@@ -2527,6 +2528,21 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 (tenant_id,),
             ).fetchall()
         return [_evidence_from_row(row) for row in rows]
+
+    def evidence_metadata_values(
+        self, tenant_id: str, user_id: str, fields: Sequence[str], branch: str = "main"
+    ) -> set[str]:
+        """Values of metadata ``fields`` (list items flattened) over a user's unerased rows, retired included."""
+        if not fields:
+            return set()
+        like = " OR ".join("metadata LIKE ?" for _ in fields)  # prefilter; the JSON decides below
+        with self._source_operation(tenant_id, branch, writable=False):
+            rows = self._connect(tenant_id).execute(
+                "SELECT metadata FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
+                f"AND user_id = ? AND ({like})",
+                (tenant_id, branch, user_id, *(f'%"{name}"%' for name in fields)),
+            ).fetchall()
+        return metadata_field_values((json.loads(raw or "{}") for (raw,) in rows), fields)
 
     # --- MemoryEngine Protocol surface (stubs name their implementing task) --
 
