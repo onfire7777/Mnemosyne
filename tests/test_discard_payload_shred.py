@@ -384,3 +384,24 @@ def test_confirm_discards_the_proposal_branch_through_the_shredding_path(tmp_pat
     server.close()
 
     assert calls == [proposal["branch"]]
+
+
+def test_discard_keeps_a_payload_another_store_sharing_the_object_store_holds(tmp_path):
+    # Content-addressed: a draft on one store's branch and a memory on another store's main share the bytes.
+    shared = tmp_path / "shared-objects"
+    payload = b"a scan both stores hold " * 300
+    first = MnemosyneMcpServer(backend="local", store_path=str(tmp_path / "a" / "store.json"), object_store=str(shared))
+    _ingest(first.tools, TENANT, payload)
+    first.close()
+    second = MnemosyneMcpServer(backend="sqlite", store_path=str(tmp_path / "b" / "memory"), object_store=str(shared))
+    tools = second.tools
+    tools.branch("scratch", "operator", 0, tenant_id=TENANT)
+    _ingest(tools, TENANT, payload, branch="scratch")
+    unregistered = b"a draft only the branch held " * 300
+    _ingest(tools, TENANT, unregistered, branch="scratch")
+
+    result = tools.discard("scratch", "operator", 0, tenant_id=TENANT)
+    second.close()
+
+    assert _object(tools, payload).is_file() and not _object(tools, unregistered).exists()
+    assert result["object_shred"]["shredded"] == 1 and "unreadable_object_stores" not in result["object_shred"]

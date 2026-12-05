@@ -16,7 +16,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-_PG_FIELDS = ("host", "hostaddr", "port", "dbname", "user")
+# "service" names a pg_service.conf entry: without it a sweep would reach libpq's default database instead.
+_PG_FIELDS = ("service", "host", "hostaddr", "port", "dbname", "user")
 _NOT_THE_STORE = ("user", "device")  # how a store was reached, not which store it is
 
 
@@ -263,15 +264,24 @@ def discard_branch(engine: Any, branch: str, tenant_id: str | None = None,
     engine deletes the rows outright, so after it nothing records which payloads they held. ``object_store``
     defaults to the one the engine was opened with; an engine without one has no payloads to shred.
     """
-    from mnemosyne.backup import _engine_backups, scrub_discarded_objects
+    from mnemosyne.backup import _engine_backups, _object_cid, scrub_discarded_objects
 
     object_store = object_store if object_store is not None else getattr(engine, "object_store", None)
     pointers = (_branch_only_pointers(engine, branch, tenant_id)
                 if branch != "main" and object_store is not None else set())
     _engine_discard(engine, branch, tenant_id)
+    # A discard is no erasure: bytes another store sharing the object store names stay, and while one of those
+    # stores cannot be read none is shredded (the residue sweep takes what nobody names later).
+    others, unreadable = (other_store_cids(engine, object_store)
+                          if pointers and hasattr(object_store, "registered_stores") else (set(), []))
     unneeded: list[str] = []
-    reports = [shred_unneeded_payload(engine, object_store, pointer, None, unneeded) for pointer in sorted(pointers)]
+    reports = [{"shredded": False, "reason": "unreadable_object_store"} if unreadable
+               else {"shredded": False, "reason": "shared_with_another_store"} if _object_cid(pointer) in others
+               else shred_unneeded_payload(engine, object_store, pointer, None, unneeded)
+               for pointer in sorted(pointers)]
     report: dict[str, Any] = {"payloads": len(pointers), "shredded": sum(bool(r.get("shredded")) for r in reports)}
+    if unreadable:
+        report["unreadable_object_stores"] = unreadable
     if unneeded:
         report["backup_copies_removed"] = scrub_discarded_objects(engine, unneeded)
     if (found := _engine_backups(engine)) and found[3]:
