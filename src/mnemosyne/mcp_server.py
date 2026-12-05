@@ -770,6 +770,8 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "metadata": ("Optional key/value metadata stored with the memory; event_start/event_end (ISO 8601) "
                  "date the event it describes."),
     "mirror_turn": "Also mirror this content into the session's working memory.",
+    "fresh_user_statement": ("The user is saying this now (actor=user, live, not a backfill or import): words "
+                             "they had asked to forget are stored as a new memory instead of being blocked."),
     "mentioned_at": ("ISO 8601 time with offset when imported or backfilled content was originally said or "
                      "written; relative dates in it resolve against this. Now when omitted; never in the future."),
     "subject": "Who or what the corrected fact is about.",

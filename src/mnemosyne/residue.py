@@ -88,6 +88,9 @@ CATEGORIES = (
     # unowned facts written before consolidation marked its facts, that today's consolidation re-derives exactly from
     # their own sources: listed under ``candidates``; apply only marks them (``derived_by``), never retracts
     "unmarked_consolidated_facts",
+    # gate cases whose expected answer was an erased source's whole text, which no live evidence still holds
+    # (older forgets left them in the runtime gate suite): dropped. ``forget`` drops new ones by substring.
+    "erased_gate_cases",
 )
 REQUESTED_BY = "residue-cleanup"
 _CADENCE_REFUSAL = re.compile(r"consolidation pass refused: \d+ step\(s\) since last pass < \d+-step .*cadence lower bound")
@@ -169,6 +172,11 @@ def _run(
         _local(engine, counts, apply)
     if runtime_state is not None:
         _runtime_queue(runtime_state, counts, apply)
+        erased_cases = erased_gate_case_ids(engine, runtime_state.load_gate_cases())
+        _sample("erased_gate_cases", erased_cases, counts, samples)
+        if apply and erased_cases:
+            runtime_state.save_gate_cases([case for case in runtime_state.load_gate_cases()
+                                           if case.id not in set(erased_cases)])
     _stale_temp_files(engine, runtime_state, counts, files, apply)
     if object_store is not None:
         from mnemosyne.payloads import live_elsewhere, other_store_references
@@ -195,6 +203,80 @@ def _tenants(engine: Any, kind: str) -> list[str]:
             cur.execute("SELECT name FROM tenants ORDER BY name")
             return [row[0] for row in cur.fetchall()]
     return sorted({ev.tenant_id for ev in engine.evidence.values()})
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+_TOMBSTONE_FIELDS = ("cid", "user_id", "source_type", "content_pointer", "modality", "sensitivity",
+                     "document_segment_id")
+
+
+def _tombstones(engine: Any) -> list[dict[str, Any]]:
+    """Every tombstoned evidence row of every tenant and branch: the fields its content address hashes."""
+    kind = type(engine).__name__
+    if kind == "SqliteEngine":
+        return [{"tenant_id": tenant, **{name: row[name] for name in _TOMBSTONE_FIELDS}}
+                for tenant in engine._all_tenant_ids() for row in engine._connect(tenant).execute(
+                    "SELECT * FROM evidence WHERE tenant_id = ? AND erased = 1", (tenant,)).fetchall()]
+    if kind == "PostgresEngine":
+        from mnemosyne.postgres_engine import _bytes_to_cid
+
+        rows = []
+        with engine.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id::text, name FROM tenants ORDER BY name")
+            for db_tenant_id, tenant in cur.fetchall():
+                engine._set_tenant(cur, db_tenant_id)
+                cur.execute(f"SELECT {', '.join(_TOMBSTONE_FIELDS[2:])}, cid, metadata FROM evidence "
+                            "WHERE tenant_id = %s AND erased", (db_tenant_id,))
+                rows += [{"tenant_id": tenant, **dict(zip(_TOMBSTONE_FIELDS[2:], row[:5])),
+                          "cid": _bytes_to_cid(row[5]), "user_id": (row[6] or {}).get("_external_user_id") or ""}
+                         for row in cur.fetchall()]
+        return rows
+    return [{"tenant_id": ev.tenant_id, **{name: getattr(ev, name) for name in _TOMBSTONE_FIELDS}}
+            for ev in engine.evidence.values() if ev.erased]
+
+
+def _addresses(row: dict[str, Any], text: str) -> bool:
+    """Whether tombstone ``row`` is the content address of ``text`` (all a tombstone keeps of its words)."""
+    from mnemosyne.ids import evidence_cid, evidence_unscoped_cid
+
+    fields = {"tenant_id": row["tenant_id"], "source_type": row["source_type"],
+              "content_pointer": row["content_pointer"], "modality": row["modality"]}
+    return row["cid"] in {evidence_unscoped_cid(text, **fields), evidence_cid(
+        text, **fields, user_id=row["user_id"] or "", sensitivity=int(row["sensitivity"] or 0),
+        document_segment_id=row["document_segment_id"])}
+
+
+def erased_gate_case_ids(engine: Any, cases: list[Any], erased_texts: Iterable[str] | None = None) -> list[str]:
+    """Ids of gate cases built on erased evidence: the erased words held the expected answer and no live
+    evidence of any tenant still holds it, so the case could only pass by bringing the erased text back.
+
+    ``erased_texts``: what a forget just erased (the answer is a substring of it). Without them (residue) a
+    tombstone keeps only its content address, so a case matches one only when its answer or query was that
+    source's whole text. Synthetic cases and answers under four characters or with no word never match.
+    """
+    from mnemosyne.text import tokenize
+
+    candidates = [(case, text) for case in cases
+                  if case.origin != "synthetic" and len(text := _normalized(case.expected_substring)) >= 4
+                  and tokenize(text)]
+    if erased_texts is not None:
+        erased = [_normalized(body) for body in erased_texts]
+        candidates = [(case, text) for case, text in candidates if any(text in body for body in erased)]
+    if not candidates:
+        return []
+    if erased_texts is None:
+        tombstones = _tombstones(engine)
+        candidates = [(case, text) for case, text in candidates if any(
+            _addresses(row, value) for row in tombstones for value in {case.expected_substring, case.query})]
+        if not candidates:
+            return []
+    live = [_normalized(row["content"]) for tenant in _tenants(engine, type(engine).__name__)
+            for row in engine.export_tenant(tenant).get("evidence", [])
+            if not row.get("erased") and isinstance(row.get("content"), str)]
+    return [case.id for case, text in candidates if not any(text in body for body in live)]
 
 
 _HOST_PATCH = {"reality_class": "externally_suggested", "memory_role": "host_generated"}

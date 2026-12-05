@@ -54,6 +54,16 @@ include:
 - `created`: the expected CID was absent before append and live afterward.
 - `idempotent`: the expected CID was live both before and after append.
 
+`append_evidence(..., fresh_capture=True)` (keyword-only, default off) skips the
+fence a tombstone puts on other cids of the same words; a tombstone at the row's own
+cid still blocks it. Only the capture tool and `mneme capture` set it, when the caller
+passes `fresh_user_statement` (actor `user`, trust tier 0 or 1, no `mentioned_at`):
+if the statement's cid is a tombstone the capture moves it to the first
+`<segment>:restated-after-erasure:<n>` document segment whose cid is not one, so the
+user's new statement is stored under a new cid that is cited normally, and the old cid
+stays erased. Imports (chat exports, capture-batch), backfills, sync, restores and
+merges never set it, so their replays of erased words stay blocked.
+
 An erased replay or deferred write has all three flags false. Only `created`
 ingestion applies the tier-0 correction shortcut, queues consolidation/media
 extraction, or requests background indexing. Ordinary duplicate ingestion
@@ -255,6 +265,27 @@ with no live source left the row becomes forget's dependency-erased tombstone).
 that reopen only while the target still holds exactly that closure and has not
 already taken the same reopen (`merge_carries_reopen`), so a closure the target
 made after the branch forked or reopened is kept, even an identical re-closure.
+
+The other derived writers apply the same rule on all three engines. `add_relation`
+drops cids tombstoned on its branch (`strip_erased_relation_sources`); an edge with
+no live source left, or one whose stored row forget already scrubbed, is written as
+forget's expired `[erased]` tombstone. A merge drops those cids from each incoming
+edge and skips an edge with none left, so a branch forked before an erasure cannot
+bring it back. `observation_upsert` lands an observation citing a tombstoned cid as
+forget's retracted `[erased]` blank, and `save_mental_model_record` saves a model
+citing one stale with no answer (version as requested). The tenant-wide writers check
+tombstones on `main`: `add_preference` drops erased cids and, with none left, stores
+forget's retracted `[erased]` blank; `register_entity` drops them and, when every cid
+it cites is erased, writes nothing and returns `{}`. The MCP `profile_add` refuses
+an entry citing evidence erased on every branch. Knowledge pages, working memory,
+intentions and learning records already refuse erased sources at write time.
+Once no branch holds an erased cid, the MCP/CLI `forget` also drops runtime gate cases
+(Local/SQLite `RuntimeState`, Postgres `PostgresRuntimeState` and its `eval_cases`
+mirror) whose expected answer was in the erased words and is in no live evidence of any
+tenant (synthetic cases and answers under four characters are never matched), and
+reports their ids as `dropped_gate_cases`. `residue-cleanup` (dry run by default) counts
+older ones as `erased_gate_cases`: a tombstone keeps only its content address, so it
+matches a case whose answer or query was a source's whole text.
 
 The MCP `confirm` tool is backend-agnostic: it promotes the proposal branch, then
 resolves the caller's submitted id through `assertion_id_map` and returns the

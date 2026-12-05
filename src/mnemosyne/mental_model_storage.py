@@ -102,6 +102,17 @@ def record_affected(record: dict[str, Any], affected_cids: set[str] | None) -> b
     return bool(cited & affected_cids) or (not cited and record.get("answer") is not None)
 
 
+def cited_cids(record: dict[str, Any]) -> list[str]:
+    return list(dict.fromkeys([*(record.get("source_evidence_cids") or []), *(record.get("dependent_cids") or [])]))
+
+
+def scrub_erased(record: dict[str, Any], erased: set[str]) -> dict[str, Any]:
+    """A save citing evidence tombstoned on its branch lands as forget leaves the model: stale, no answer."""
+    if not erased:
+        return record
+    return {**invalidate_record(record), "version": record["version"], "updated_at": record["updated_at"]}
+
+
 def invalidate_record(record: dict[str, Any]) -> dict[str, Any]:
     copied = json_copy(record)
     copied.update(answer=None, status="stale", corpus_fingerprint=None, source_evidence_cids=[],

@@ -60,7 +60,10 @@ from mnemosyne._temporal_anchors import (
 from mnemosyne.engine import (
     _candidate_time_metadata,
     _check_knowledge_source_scan,
+    live_entity_sources,
     strip_erased_citations,
+    strip_erased_preference_sources,
+    strip_erased_relation_sources,
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
@@ -98,6 +101,7 @@ from mnemosyne._engine_custody import (
     normalize_knowledge_page_arg,
     normalize_observation_arg,
     observation_lost_custody,
+    observation_cited_cids,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
     retier_audit_diff,
@@ -157,6 +161,8 @@ from mnemosyne.mental_model_storage import (
     json_copy as copy_model_json,
     model_key,
     prepare_save as prepare_model_save,
+    cited_cids as cited_model_cids,
+    scrub_erased as scrub_erased_model,
     validate_record as validate_model_record,
 )
 from mnemosyne.models import (
@@ -3090,9 +3096,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             "target evidence conflicts with document custody"
                         )
 
-    def append_evidence(self, ev: Evidence, branch: str = "main") -> str:
+    def append_evidence(self, ev: Evidence, branch: str = "main", *, fresh_capture: bool = False) -> str:
         with self._source_operation_scope(ev.tenant_id, branch):
-            cid = self._append_evidence(ev, branch)
+            cid = self._append_evidence(ev, branch, fresh_capture)
         done_key = (self.dsn, ev.tenant_id)
         if done_key not in _ANCHOR_BACKFILLED and self._source_transaction_state() is None:
             # Once per tenant and process (not per engine: stateless MCP builds one per call).
@@ -3103,7 +3109,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 logger.warning("postgres_engine: temporal anchor backfill failed", exc_info=True)
         return cid
 
-    def _append_evidence(self, ev: Evidence, branch: str) -> str:
+    def _append_evidence(self, ev: Evidence, branch: str, fresh_capture: bool = False) -> str:
         if ev.retired_at is not None:
             raise ValueError("append_evidence cannot set retired_at")
         access_policy = validate_access_policy(
@@ -3150,7 +3156,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._ensure_evidence_vector_schema(cur)
                 self._ensure_evidence_document_schema(cur)
                 self._ensure_evidence_temporal_lexeme_schema(cur)
-                replay_cid = self._erased_replay_cid(
+                # A fresh user statement (see MemoryEngine.append_evidence) is fenced only by a tombstone at its own cid.
+                replay_cid = None if fresh_capture else self._erased_replay_cid(
                     cur,
                     external_tenant_id=ev.tenant_id,
                     tenant_id=db_tenant_id,
@@ -3330,6 +3337,17 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     capability_tags=ev.capability_tags,
                 )
         return cid
+
+    @staticmethod
+    def _erased_on(cur: Any, db_tenant_id: UUID, branch: str, cids: Sequence[str]) -> set[str]:
+        """The cids in ``cids`` whose evidence on ``branch`` is a tombstone."""
+        if not cids:
+            return set()
+        cur.execute(
+            "SELECT cid FROM evidence WHERE tenant_id = %s AND branch = %s AND erased AND cid = ANY(%s)",
+            (db_tenant_id, branch, _cid_list_to_bytes(list(dict.fromkeys(cids)))),
+        )
+        return {_bytes_to_cid(row["cid"] if isinstance(row, Mapping) else row[0]) for row in cur.fetchall()}
 
     def _evidence_row_exists(
         self, cur: Any, *, tenant_id: UUID, branch: str, cid_bytes: bytes
@@ -3797,6 +3815,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 saved = prepare_model_save(
                     tenant_id, model_id, record, branch, current, expected_version
                 )
+                saved = scrub_erased_model(saved, self._erased_on(cur, db_tenant_id, branch, cited_model_cids(saved)))
                 if current is None:
                     cur.execute(
                         "INSERT INTO mental_models(tenant_id, branch, model_id, version, record) VALUES (%s, %s, %s, %s, %s) "
@@ -5913,11 +5932,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         )
         self.ensure_tenant_and_branch(relation.tenant_id, branch)
         db_tenant_id = _stable_uuid("tenant", relation.tenant_id)
-        expected_cids = _bytes_list_to_cids(
-            _cid_list_to_bytes(relation.source_evidence_cids)
-        )
-        expected_vf = _to_utc_opt(relation.valid_from)
-        expected_vt = _to_utc_opt(relation.valid_to)
+        relation = copy.deepcopy(relation)  # erased sources are dropped from the stored copy, not the caller's
         expected_policy = dict(access_policy or {})
         with self.connect() as conn:
             with conn.cursor() as cur:
@@ -5934,6 +5949,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     (db_tenant_id, branch, relation.id),
                 )
                 existing = cur.fetchone() if hasattr(cur, "fetchone") else None
+                stored = None
                 if existing is not None:
                     if isinstance(existing, Mapping):
                         ex_src = existing.get("source")
@@ -5957,6 +5973,14 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         ) = existing
                     if isinstance(ex_ap, str):
                         ex_ap = json.loads(ex_ap)
+                    stored = Relation(relation.tenant_id, ex_src, ex_pred, ex_tgt, valid_to=parse_dt(ex_vt),
+                                      source_evidence_cids=_bytes_list_to_cids(ex_cids))
+                strip_erased_relation_sources(
+                    relation, self._erased_on(cur, db_tenant_id, branch, relation.source_evidence_cids), stored)
+                expected_cids = _bytes_list_to_cids(_cid_list_to_bytes(relation.source_evidence_cids))
+                expected_vf = _to_utc_opt(relation.valid_from)
+                expected_vt = _to_utc_opt(relation.valid_to)
+                if existing is not None:
                     if (
                         ex_src == relation.source
                         and ex_pred == relation.predicate
@@ -6208,6 +6232,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._lock_working_tenant(
                     cur, "preference|" + "|".join([db_tenant_id, db_user_id, pref.category])
                 )
+                strip_erased_preference_sources(
+                    pref, self._erased_on(cur, db_tenant_id, "main", pref.source_evidence_cids))
                 cur.execute(
                     """
                     SELECT id, explicit, source_evidence_cids
@@ -8766,6 +8792,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._set_tenant(cur, db_tenant_id)
                 # Serialize the policy read with its merge-upsert across connections.
                 self._lock_working_tenant(cur, "entity|" + "|".join([db_tenant_id, canonical]))
+                erased = self._erased_on(cur, db_tenant_id, "main", source_evidence_cids or [])
+                if (source_evidence_cids := live_entity_sources(source_evidence_cids, erased)) is None:
+                    return {}  # every source is erased: forget removed what this stale write would bring back
                 cur.execute(
                     """
                     SELECT access_policy
@@ -10556,7 +10585,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     source_relations = [
                         _row_to_relation(row, tenant_id) for row in cur.fetchall()
                     ]
+                    erased_on_into = self._erased_on(cur, db_tenant_id, into, [
+                        cid for relation in source_relations for cid in relation.source_evidence_cids])
                     for relation in source_relations:
+                        if strip_erased_relation_sources(relation, erased_on_into):
+                            continue  # every source it cites is erased on ``into``: nothing of it lands
                         cur.execute(
                             "SELECT * FROM relations WHERE tenant_id = %s AND branch = %s "
                             "AND source = %s AND predicate = %s AND target = %s "
@@ -12031,6 +12064,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             get_evidence=lambda cid: self._get_evidence_with_cursor(
                 cur, tenant_id, cid, branch, db_tenant_id=db_tenant_id
             ),
+            erased=self._erased_on(cur, db_tenant_id, branch, observation_cited_cids(obs)),
         )
         cur.execute(
             "SELECT * FROM observations WHERE tenant_id = %s AND branch = %s AND observation_id = %s",

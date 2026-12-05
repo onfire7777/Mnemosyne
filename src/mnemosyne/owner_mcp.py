@@ -23,7 +23,7 @@ WRITE_SCOPE = "memory:write"
 DELETE_SCOPE = "memory:delete"
 
 _FIELDS = {
-    "capture": ("content", "actor", "mentioned_at"),
+    "capture": ("content", "actor", "mentioned_at", "fresh_user_statement"),
     "search": ("query", "token_budget", "lean", "query_timezone", "multi_hop"),
     "deep_search": ("query", "token_budget", "lean", "query_timezone", "multi_hop"),
     "get": ("id",),

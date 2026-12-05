@@ -1334,12 +1334,18 @@ class MemoryTools:
         mirror_turn: bool = False,
         session_identity: SessionIdentity | None = None,
         mentioned_at: str | None = None,
+        fresh_user_statement: bool = False,
     ) -> dict[str, Any]:
         self._deny_reader("capture", session_identity)
         _require_text(tenant_id, field="tenant_id")
         metadata = _with_mentioned_at(metadata, mentioned_at)
         if mirror_turn and "mentioned_at" in metadata:
             raise ValueError("mirror_turn is for live turns; drop it when backfilling with mentioned_at")
+        # An import, backfill or sync never sets it, so a replay of erased words stays blocked.
+        if fresh_user_statement and (actor != "user" or trust_tier > int(TrustTier.VERIFIED)
+                                     or "mentioned_at" in metadata):
+            raise ValueError("fresh_user_statement is for the user's own live words: actor=user, trust_tier 0 or 1, "
+                             "no mentioned_at")
         enforce_byte_limit(
             content.encode("utf-8"),
             limit=getattr(self.ingestion, "max_ingest_bytes", DEFAULT_MAX_INGEST_BYTES),
@@ -1359,7 +1365,7 @@ class MemoryTools:
             access_policy={"tenant": tenant_id, **({"allow_principals": [user_id]} if user_id else {})},
         )
         cid, created, idempotent, formation = self._capture_evidence(
-            evidence, branch, session_id, session_identity
+            evidence, branch, session_id, session_identity, fresh=fresh_user_statement
         )
         # Most captures project no assertion; skip the citing scan (a seq scan on Postgres) for them.
         if (actor == "user" and trust_tier == int(TrustTier.DIRECT_USER) and branch == "main"
@@ -1423,10 +1429,14 @@ class MemoryTools:
         branch: str,
         session_id: str | None,
         session_identity: SessionIdentity | None,
+        *,
+        fresh: bool = False,
     ) -> tuple[str, bool, bool, Any]:
         """Store a built Evidence and run memory formation, as `capture` does after its checks.
 
-        Separate so an offline replay can store a pre-dated Evidence through the same path."""
+        Separate so an offline replay can store a pre-dated Evidence through the same path. ``fresh``: a
+        user's new statement of words they erased gets a new cid (the old one stays erased) instead of
+        being blocked as a replay; an offline replay never sets it."""
         tenant_id, user_id, actor = evidence.tenant_id, evidence.user_id, evidence.actor
         source_type, content = evidence.source_type, evidence.content
         # `append_evidence` returns a cid even when it stores nothing. An
@@ -1468,8 +1478,17 @@ class MemoryTools:
                     modality=evidence.modality, sensitivity=int(evidence.sensitivity),
                     document_segment_id=evidence.document_segment_id,
                 )
+        if fresh and self.engine.evidence_is_erased(tenant_id, expected_cid, branch):
+            from mnemosyne.memory_formation import fresh_segment_after_erasure
+            evidence.document_segment_id = fresh_segment_after_erasure(self.engine, evidence, branch)
+            expected_cid = evidence_cid(
+                evidence.content, tenant_id=tenant_id, user_id=user_id,
+                source_type=source_type, content_pointer=evidence.content_pointer,
+                modality=evidence.modality, sensitivity=int(evidence.sensitivity),
+                document_segment_id=evidence.document_segment_id,
+            )
         existed_before = self.engine.get_evidence(tenant_id, expected_cid, branch) is not None
-        cid = self.engine.append_evidence(evidence, branch=branch)
+        cid = self.engine.append_evidence(evidence, branch=branch, **({"fresh_capture": True} if fresh else {}))
         stored = self.engine.get_evidence(tenant_id, cid, branch) is not None
         same_cid = cid == expected_cid
         created = not existed_before and stored and same_cid
@@ -3605,6 +3624,7 @@ class MemoryTools:
         # been approved; shredding on the first success would delete bytes a
         # later branch can still refuse to erase (min_corroboration_for_delete).
         live_pointers: dict[str, str | None] = {}
+        erased_texts: set[str] = set()  # held in memory only, to find the gate cases built on them
         from mnemosyne.memory_formation import antecedent_dependent_sources, reproject_direct_user_memory
 
         # A fact naming its subject in the user's own words cites an erased
@@ -3624,6 +3644,7 @@ class MemoryTools:
                 evidence = self.engine.get_evidence(tenant_id, cid, target)
                 if evidence is not None:
                     live_pointers[target] = evidence.content_pointer
+                    erased_texts.add(evidence.content)
                 outcome = self.engine.forget(
                     tenant_id=tenant_id,
                     cid=cid,
@@ -3693,6 +3714,14 @@ class MemoryTools:
                 propagated["profile_entries"] = len(retracted)
                 result["propagated"] = propagated
                 result["retracted_profile_entries"] = retracted
+            if self.runtime_state is not None and erased_texts:
+                from mnemosyne.residue import erased_gate_case_ids
+
+                # A gate case expecting the erased words would keep them and could only pass by recovering them.
+                cases = self.runtime_state.load_gate_cases()
+                if dropped := erased_gate_case_ids(self.engine, cases, erased_texts):
+                    self.runtime_state.save_gate_cases([case for case in cases if case.id not in set(dropped)])
+                    result["dropped_gate_cases"] = dropped
         result["branch"] = branch
         result["branches_searched"] = list(targets)
         result["branches_erased"] = erased_branches
@@ -4009,6 +4038,12 @@ class MemoryTools:
                 role=role,
                 source_trust_tier=source_trust_tier if source_trust_tier is not None else int(TrustTier.NORMAL),
             )
+        # Forget retracts an entry citing erased evidence; a stale copy written after it never stores the text.
+        if any(self.engine.evidence_is_erased(tenant_id, cid, "main")
+               and not any(self.engine.get_evidence(tenant_id, cid, name) is not None
+                           for name in self._branches_holding_evidence(tenant_id, cid, "main"))
+               for cid in dict.fromkeys(source_evidence_cids or [])):
+            raise ValueError("profile entry cites erased evidence")
         # Corroboration counters are server-side state: a caller cannot claim sessions it never had.
         scope = {key: value for key, value in (scope or {}).items()
                  if key.startswith("_") or key not in _INTERNAL_SCOPE_KEYS}

@@ -67,7 +67,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 
 from mnemosyne import text as text_kernels
@@ -112,7 +112,10 @@ from mnemosyne.engine import (
     _check_knowledge_source_scan,
     _merge_relation_overlap_component,
     reality_monitoring_report,
+    live_entity_sources,
     strip_erased_citations,
+    strip_erased_preference_sources,
+    strip_erased_relation_sources,
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
@@ -146,6 +149,7 @@ from mnemosyne._engine_custody import (
     normalize_knowledge_page_arg,
     normalize_observation_arg,
     observation_lost_custody,
+    observation_cited_cids,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
     retier_audit_diff,
@@ -207,6 +211,8 @@ from mnemosyne.mental_model_storage import (
     json_copy as copy_model_json,
     model_key,
     prepare_save as prepare_model_save,
+    cited_cids as cited_model_cids,
+    scrub_erased as scrub_erased_model,
 )
 from mnemosyne.models import (
     Assertion,
@@ -2675,13 +2681,13 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             if first_error is not None:
                 raise first_error
 
-    def append_evidence(self, ev: Evidence, branch: str = "main") -> str:
+    def append_evidence(self, ev: Evidence, branch: str = "main", *, fresh_capture: bool = False) -> str:
         with self._source_operation(ev.tenant_id, branch):
             if ev.retired_at is not None:
                 raise ValueError("append_evidence cannot set retired_at")
-            return self._append_evidence_impl(ev, branch)
+            return self._append_evidence_impl(ev, branch, fresh_capture)
 
-    def _append_evidence_impl(self, ev: Evidence, branch: str = "main") -> str:
+    def _append_evidence_impl(self, ev: Evidence, branch: str = "main", fresh_capture: bool = False) -> str:
         """Ledger write mirroring ``LocalMemoryEngine.append_evidence`` over SQL:
         validate policy, require the branch (ValueError before the FK), compute the
         subject-scoped CID, apply the erased-replay blocklist (scoped + legacy
@@ -2727,7 +2733,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 for content in replay_contents
             }
-            for existing in self._erased_evidence_rows(conn, ev.tenant_id, branch):
+            # A fresh user statement (see MemoryEngine.append_evidence) is fenced only by a tombstone at its own cid.
+            for existing in () if fresh_capture else self._erased_evidence_rows(conn, ev.tenant_id, branch):
                 if (
                     existing.source_type == ev.source_type
                     and existing.content_pointer == ev.content_pointer
@@ -3258,6 +3265,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 saved = prepare_model_save(
                     tenant_id, model_id, record, branch, current, expected_version
                 )
+                saved = scrub_erased_model(saved, self._erased_on(conn, tenant_id, branch, cited_model_cids(saved)))
                 conn.execute(
                     "INSERT INTO mental_models(tenant_id, branch, model_id, version, record) VALUES (?, ?, ?, ?, ?) "
                     "ON CONFLICT(tenant_id, branch, model_id) DO UPDATE SET version = excluded.version, record = excluded.record",
@@ -7287,6 +7295,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
         rows.sort(key=lambda row: row["_rowid"])
         return rows
 
+    def _erased_on(self, conn: sqlite3.Connection, tenant_id: str, branch: str, cids: Iterable[str]) -> set[str]:
+        """The cids in ``cids`` whose evidence on ``branch`` is a tombstone."""
+        return {row["cid"] for row in self._rows_by_key(conn, "evidence", "cid", tenant_id, branch,
+                                                        list(dict.fromkeys(cids))) if row["erased"]}
+
     def _preference_oracle(
         self, conn: sqlite3.Connection, tenant_id: str
     ) -> list[Preference]:
@@ -7572,14 +7585,15 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             item = copy.deepcopy(relation)
             item.access_policy = access_policy
             item.branch = branch
-            new_values = _relation_insert_values(item)
             existing_row = conn.execute(
                 "SELECT * FROM relations WHERE tenant_id = ? AND branch = ? AND id = ?",
                 (item.tenant_id, branch, item.id),
             ).fetchone()
-            if existing_row is not None and _relation_insert_values(
-                _relation_from_row(existing_row)
-            ) == new_values:
+            existing = _relation_from_row(existing_row) if existing_row is not None else None
+            strip_erased_relation_sources(item, self._erased_on(conn, item.tenant_id, branch, item.source_evidence_cids),
+                                          existing)
+            new_values = _relation_insert_values(item)
+            if existing is not None and _relation_insert_values(existing) == new_values:
                 return item.id
             with conn:
                 conn.execute(_RELATION_UPSERT, new_values)
@@ -7668,6 +7682,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             with conn:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
+                if erased := self._erased_on(conn, preference.tenant_id, "main", preference.source_evidence_cids):
+                    preference = copy.deepcopy(preference)  # the caller's object is left alone
+                    strip_erased_preference_sources(preference, erased)
                 existing_prefs = self._preference_oracle(conn, preference.tenant_id)
                 before = {pref.id: pref.to_dict() for pref in existing_prefs}
                 pref, audit_diff = add_preference_transition(
@@ -7903,6 +7920,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             with conn:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
+                erased = self._erased_on(conn, tenant_id, "main", source_evidence_cids or [])
+                if (source_evidence_cids := live_entity_sources(source_evidence_cids, erased)) is None:
+                    return {}  # every source is erased: forget removed what this stale write would bring back
                 existing_row = conn.execute(
                     "SELECT record FROM entities WHERE tenant_id = ? AND canonical = ?",
                     (tenant_id, norm_canonical),
@@ -8287,6 +8307,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 for row in rel_rows:
                     rel = _relation_from_row(row)
                     rel.id = origins["relation"].get(rel.id, rel.id)
+                    if strip_erased_relation_sources(rel, self._erased_on(conn, tenant_id, into,
+                                                                          rel.source_evidence_cids)):
+                        continue  # every source it cites is erased on ``into``: nothing of it lands
                     peers = [
                         _relation_from_row(item)
                         for item in conn.execute(
@@ -10068,6 +10091,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             prepare_observation_for_upsert(
                 obs,
                 get_evidence=lambda cid: self.get_evidence(tenant_id, cid, branch=branch),
+                erased=self._erased_on(conn, tenant_id, branch, observation_cited_cids(obs)),
             )
             row = conn.execute(
                 "SELECT * FROM observations WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
