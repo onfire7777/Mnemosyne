@@ -230,9 +230,13 @@ class CanaryOverlayMixin:
 
         ``owned`` means ``source`` is already a private copy nobody else holds.
         """
+        from mnemosyne._engine_common import merge_carries_reopen
+
         cloned = source if owned else copy.deepcopy(source)
         cloned.branch = into
-        return self._upsert_assertion_core(cloned, into, now=now, audit=audit, persist=persist)
+        stored = dict.get(self._assertion_items, self._branch_key(cloned.tenant_id, into, cloned.id))
+        return self._upsert_assertion_core(cloned, into, now=now, audit=audit, persist=persist,
+                                           reopen=merge_carries_reopen(cloned, stored))
 
     def _overlay_materialize(self, name: str) -> None:
         """Build the physical branch legacy ``branch()`` would have built, in legacy order."""

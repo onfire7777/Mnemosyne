@@ -238,6 +238,23 @@ deterministic per-`(source id, target branch)` clone id via
 `_merge_clone_assertion_id` (a `uuid5(NAMESPACE_URL, …)`) so replaying the same
 merge converges through `ON CONFLICT (id)` instead of duplicating rows. Destination
 values need not be unique — several sources may absorb into one existing peer.
+A row `branch()` copied from the merge target replays onto the row it was copied
+from on every engine (Local shares ids, Sqlite records `branch_copies`, Postgres
+derives the copy id as `md5(origin id || '/' || branch)`; branches Postgres made
+before that keep the clone path), so the target's closures hold against stale
+copies.
+
+Re-upserting an existing id replaces the stored row's content on all three
+engines (Postgres's `ON CONFLICT (id)` sets every column Sqlite's update sets),
+except that a stale copy never clears a stored end or closed status
+(`hold_assertion_closure`) and every upsert first drops citations, quotes and spans
+taken from evidence tombstoned on the target branch (`strip_erased_citations`;
+with no live source left the row becomes forget's dependency-erased tombstone).
+`upsert_assertion(..., reopen=True)` records the closure it cleared in
+`calibration.reopened_closure` (later upserts keep the last marker); a merge carries
+that reopen only while the target still holds exactly that closure and has not
+already taken the same reopen (`merge_carries_reopen`), so a closure the target
+made after the branch forked or reopened is kept, even an identical re-closure.
 
 The MCP `confirm` tool is backend-agnostic: it promotes the proposal branch, then
 resolves the caller's submitted id through `assertion_id_map` and returns the
