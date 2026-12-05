@@ -116,7 +116,9 @@ from mnemosyne.engine import (
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
+    assertion_closure,
     hold_assertion_closure,
+    keep_target_reopen,
     merge_carries_reopen,
     metadata_field_values,
     metadata_patch_affects_custody,
@@ -7338,6 +7340,11 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 incoming.branch = branch
                 # Before the oracle: a held supersession still loads the edges it closes.
                 stored = self._rows_by_key(conn, "assertions", "id", assertion.tenant_id, branch, [assertion.id])
+                if not stored and (own := conn.execute(  # the id of another branch's row: this branch's copy of it
+                        "SELECT id FROM branch_copies WHERE tenant_id = ? AND branch = ? AND kind = 'assertion' "
+                        "AND origin_id = ?", (assertion.tenant_id, branch, assertion.id)).fetchone()) is not None:
+                    incoming.id = own["id"]
+                    stored = self._rows_by_key(conn, "assertions", "id", assertion.tenant_id, branch, [incoming.id])
                 hold_assertion_closure(incoming, _assertion_from_row(stored[0]) if stored else None, reopen=reopen)
                 cited = self._rows_by_key(conn, "evidence", "cid", incoming.tenant_id, branch,
                                           list(dict.fromkeys(incoming.source_evidence_cids)))
@@ -8222,7 +8229,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             # Copies of ``into`` rows made when ``frm`` was branched from it.
             origins: dict[str, dict[str, str]] = {"assertion": {}, "relation": {}}
             parent = conn.execute(
-                "SELECT from_branch FROM branches WHERE tenant_id = ? AND name = ?",
+                "SELECT from_branch, created_at FROM branches WHERE tenant_id = ? AND name = ?",
                 (tenant_id, frm),
             ).fetchone()
             if parent is not None and parent["from_branch"] == into:
@@ -8246,10 +8253,12 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         **cloned.calibration, "replaces_assertion_id": origins["assertion"][replaced],
                     }
                 before = self._count_assertions(conn, tenant_id, into)
-                stored = (self._rows_by_key(conn, "assertions", "id", tenant_id, into, [cloned.id])
-                          if cloned.calibration.get("reopened_closure") else [])
-                assertion_id_map[source_id] = self.upsert_assertion(cloned, branch=into, reopen=merge_carries_reopen(
-                    cloned, _assertion_from_row(stored[0]) if stored else None))
+                found = (self._rows_by_key(conn, "assertions", "id", tenant_id, into, [cloned.id])
+                         if cloned.calibration.get("reopened_closure") or assertion_closure(cloned) else [])
+                stored = _assertion_from_row(found[0]) if found else None
+                keep_target_reopen(cloned, stored, None if parent is None else parent["created_at"])
+                assertion_id_map[source_id] = self.upsert_assertion(
+                    cloned, branch=into, reopen=merge_carries_reopen(cloned, stored))
                 after = self._count_assertions(conn, tenant_id, into)
                 if after > before:
                     report.assertions_added += 1

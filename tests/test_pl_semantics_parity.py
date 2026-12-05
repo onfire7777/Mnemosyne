@@ -585,6 +585,150 @@ def test_a_reopen_merges_up_through_nested_branches_onto_the_original_row(store)
         "active", item.id)
 
 
+@pytest.mark.parametrize("kind", ["scratch", "canary"])
+def test_a_stale_copy_never_re_closes_a_row_the_target_reopened_after_the_fork(store, kind):
+    engine, tenant, _ = store
+    first, second = T0 + timedelta(days=1), T0 + timedelta(days=2)
+    _closed(engine, tenant, "Jo", first)  # closed at the fork; main reopens it afterwards
+    _closed(engine, tenant, "Kit", first)  # main reopens it, the branch closes it anew
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", kind=kind, tenant_id=tenant)
+    _reopen_on(engine, tenant, "main", "Jo")
+    _reopen_on(engine, tenant, "main", "Kit")
+    _reopen_on(engine, tenant, branch, "Kit")
+    _retract(engine, Assertion.from_dict(_on(engine, tenant, branch, "Kit")), second, branch=branch)
+
+    for _ in range(2):  # a repeated merge converges
+        engine.merge(branch, "main", tenant_id=tenant)
+        for subject, status, end in (("Jo", "active", None), ("Kit", "retracted", second)):
+            row = _on(engine, tenant, "main", subject)
+            assert (row["status"], _end(row, "expired_at")) == (status, end), subject
+
+
+def test_a_reopen_made_before_the_fork_leaves_the_copy_s_later_closure_alone(store):
+    engine, tenant, _ = store
+    first = T0 + timedelta(days=1)
+    item = _closed(engine, tenant, "Lou", first)
+    _reopen_on(engine, tenant, "main", "Lou")  # reopened, then the branch forks and closes it again
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", tenant_id=tenant)
+    _retract(engine, Assertion.from_dict(_on(engine, tenant, branch, "Lou")), first, branch=branch)
+    engine.merge(branch, "main", tenant_id=tenant)
+    row = _row(engine, tenant, item.id)
+    assert (row["status"], _end(row, "expired_at")) == ("retracted", first)
+
+
+def test_an_upsert_given_another_branch_s_id_never_rewrites_that_branch_s_row(store):
+    engine, tenant, kind = store
+    item = Assertion(tenant_id=tenant, subject="Mo", predicate="owns", object="a canoe", user_id="alice",
+                     valid_from=T0, access_policy=_policy(tenant))
+    engine.upsert_assertion(item)
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", tenant_id=tenant)
+    later = Assertion(tenant_id=tenant, subject="Ned", predicate="owns", object="a raft", user_id="alice",
+                      valid_from=T0, access_policy=_policy(tenant))
+    engine.upsert_assertion(later)  # on main only: the branch holds no copy of it
+
+    for original, obj in ((item, "a red canoe"), (later, "a blue raft")):
+        engine.upsert_assertion(Assertion.from_dict({**original.to_dict(), "object": obj}), branch=branch)
+        assert _row(engine, tenant, original.id)["object"] == original.object  # main's row is untouched
+        [own] = [row for row in _rows(engine, tenant) if row["branch"] == branch and row["subject"] == original.subject]
+        assert own["object"] == obj  # the branch holds it once: its copy, or a new row of its own
+
+    engine.merge(branch, "main", tenant_id=tenant)
+    main = {row["subject"]: row for row in _rows(engine, tenant) if row["branch"] == "main" and row["status"] == "active"}
+    assert (main["Mo"]["id"], main["Mo"]["object"]) == (item.id, "a red canoe")
+    assert (main["Ned"]["id"], main["Ned"]["object"]) == (later.id, "a blue raft")
+
+
+# --- Postgres: copies record their origin; older branches are resolved on their first merge ------------------
+
+
+def _pg_sql(engine, tenant, sql, args=()):
+    from mnemosyne.postgres_engine import _stable_uuid
+
+    db_tenant = _stable_uuid("tenant", tenant)
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, db_tenant)
+        cur.execute(sql, tuple(db_tenant if arg is _TENANT else arg for arg in args))
+        return cur.fetchall() if cur.description else None
+
+
+_TENANT = object()
+
+
+def _pg_has_origin(engine):
+    with engine.connect() as conn, conn.cursor() as cur:
+        return engine._ensure_branch_origin_schema(cur)
+
+
+def _pg_age_branch(engine, tenant, branch, *, legacy):
+    """Make ``branch`` look as branch() left it before copies recorded origins (``legacy``: random ids too)."""
+    if _pg_has_origin(engine):
+        _pg_sql(engine, tenant, "UPDATE assertions SET branch_origin_id = NULL WHERE tenant_id = %s AND branch = %s",
+                (_TENANT, branch))
+        _pg_sql(engine, tenant, "UPDATE branches SET copy_origins_recorded = false WHERE tenant_id = %s AND name = %s",
+                (_TENANT, branch))
+    if legacy:  # copies were inserted with the branch row: one transaction, one now()
+        _pg_sql(engine, tenant, "UPDATE assertions a SET id = gen_random_uuid(), recorded_time = b.created_at "
+                "FROM branches b WHERE a.tenant_id = %s AND a.branch = %s AND b.tenant_id = a.tenant_id "
+                "AND b.name = a.branch", (_TENANT, branch))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_postgres_merge_maps_copies_of_an_older_branch_onto_their_originals(store, legacy):
+    engine, tenant, kind = store
+    if kind != "postgres":
+        pytest.skip("Postgres copy ids")
+    first = T0 + timedelta(days=1)
+    kept = _closed(engine, tenant, "Oz", None)  # main closes it after the fork
+    _closed(engine, tenant, "Pia", None)  # untouched
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", tenant_id=tenant)
+    if _pg_has_origin(engine):
+        origins = _pg_sql(engine, tenant, "SELECT branch_origin_id FROM assertions WHERE tenant_id = %s "
+                          "AND branch = %s", (_TENANT, branch))
+        assert {str(row[0]) for row in origins} == {row["id"] for row in _rows(engine, tenant) if row["branch"] == "main"}
+    _pg_age_branch(engine, tenant, branch, legacy=legacy)
+    _retract(engine, kept, first)
+    engine.upsert_assertion(Assertion(tenant_id=tenant, subject="Quin", predicate="owns", object="a dory",
+                                      user_id="alice", valid_from=T0, access_policy=_policy(tenant)), branch=branch)
+
+    for _ in range(2):
+        report = engine.merge(branch, "main", tenant_id=tenant)
+        main = [row for row in _rows(engine, tenant) if row["branch"] == "main"]
+        assert sorted(row["subject"] for row in main) == ["Oz", "Pia", "Quin"]  # copies land on their originals
+        assert (_row(engine, tenant, kept.id)["status"], _end(_row(engine, tenant, kept.id), "expired_at")) == (
+            "retracted", first)  # the closure main made after the fork holds
+        assert sorted(report.assertion_id_map.values()) == sorted(row["id"] for row in main)
+    if _pg_has_origin(engine):  # resolved once, then read from the recorded origins
+        [(recorded,)] = _pg_sql(engine, tenant, "SELECT copy_origins_recorded FROM branches WHERE tenant_id = %s "
+                                "AND name = %s", (_TENANT, branch))
+        assert recorded
+
+
+def test_postgres_a_legacy_copy_an_older_merge_already_cloned_keeps_its_clone(store):
+    engine, tenant, kind = store
+    if kind != "postgres":
+        pytest.skip("Postgres copy ids")
+    from mnemosyne.postgres_engine import _merge_clone_assertion_id
+
+    first, second = T0 + timedelta(days=1), T0 + timedelta(days=2)
+    item = _closed(engine, tenant, "Rex", None)
+    branch = f"fork-{uuid4().hex[:8]}"
+    engine.branch(branch, "main", tenant_id=tenant)
+    _pg_age_branch(engine, tenant, branch, legacy=True)
+    _retract(engine, item, first)
+    [copy_row] = [row for row in _rows(engine, tenant) if row["branch"] == branch]
+    clone = Assertion.from_dict({**copy_row, "id": _merge_clone_assertion_id(copy_row["id"], "main"), "branch": "main"})
+    engine.upsert_assertion(clone)  # what the clone path left on main before
+    _retract(engine, Assertion.from_dict(copy_row), second, branch=branch)
+    engine.merge(branch, "main", tenant_id=tenant)
+    for identifier, end in ((clone.id, second), (item.id, first)):  # the branch's closure reaches its clone
+        row = _row(engine, tenant, identifier)
+        assert (row["status"], _end(row, "expired_at")) == ("retracted", end)
+
+
 # --- consolidation provenance: every fact carries derived_by, and the legacy repair judges by it ----------------
 
 

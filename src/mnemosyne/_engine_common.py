@@ -740,8 +740,33 @@ def merge_carries_reopen(incoming: Assertion, stored: Assertion | None) -> bool:
     """
     marker = (incoming.calibration or {}).get("reopened_closure")
     return (bool(marker) and stored is not None and assertion_closure(incoming) is None
-            and assertion_closure(stored) == marker
+            and assertion_closure(stored) == _marker_closure(marker)
             and (stored.calibration or {}).get("reopened_closure") != marker)
+
+
+def _marker_closure(marker: Any) -> Any:
+    """The closure a ``reopened_closure`` marker records, without when it was reopened."""
+    return {key: value for key, value in marker.items() if key != "reopened_at"} if isinstance(marker, dict) else marker
+
+
+def keep_target_reopen(incoming: Assertion, stored: Assertion | None, forked_at: Any) -> None:
+    """Keep a reopen the target made after the branch forked against the branch's stale copy (all merges).
+
+    The copy still holds the very closure the target reopened (``reopened_closure``, stamped
+    ``reopened_at``) after ``forked_at``, and never saw that reopen, so it takes the target's open
+    state instead of closing the row again. A closure the branch made itself differs from the
+    reopened one, or follows the branch's own copy of the reopen, and still merges.
+    """
+    marker = None if stored is None else (stored.calibration or {}).get("reopened_closure")
+    if stored is None or not isinstance(marker, dict) or not isinstance(marker.get("reopened_at"), str):
+        return
+    reopened_at, fork = parse_dt(marker["reopened_at"]), parse_dt(forked_at)
+    if (assertion_closure(stored) is not None or fork is None or reopened_at is None or reopened_at <= fork
+            or (incoming.calibration or {}).get("reopened_closure") == marker
+            or assertion_closure(incoming) != _marker_closure(marker)):
+        return
+    for name in ("status", "superseded_by", "valid_to", "expired_at"):
+        setattr(incoming, name, copy.deepcopy(getattr(stored, name)))
 
 
 def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reopen: bool = False) -> None:
@@ -766,7 +791,11 @@ def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reo
     if reopen:
         cleared = assertion_closure(stored)
         if cleared is not None and assertion_closure(incoming) is None:
-            incoming.calibration = {**(incoming.calibration or {}), "reopened_closure": cleared}
+            # A merge carries the branch's own marker (and its time); a fresh reopen is stamped now.
+            carried = (incoming.calibration or {}).get("reopened_closure")
+            marker = carried if (carried != kept_marker and _marker_closure(carried) == cleared) else {
+                **cleared, "reopened_at": utc_now().isoformat()}
+            incoming.calibration = {**(incoming.calibration or {}), "reopened_closure": marker}
         return
     for name in ("valid_to", "expired_at"):
         kept, new = _to_utc_opt(getattr(stored, name)), _to_utc_opt(getattr(incoming, name))

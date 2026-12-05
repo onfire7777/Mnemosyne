@@ -833,6 +833,14 @@ ALTER TABLE preferences ADD COLUMN IF NOT EXISTS superseded_by UUID;
 ALTER TABLE assertions ADD COLUMN IF NOT EXISTS embedding_space TEXT;
 ALTER TABLE preferences ADD COLUMN IF NOT EXISTS embedding_space TEXT;
 
+-- Branch copies record the row branch() copied them from, so merge finds a copy's original by
+-- index instead of hashing every target row. Branches made before this are resolved on their
+-- first merge (copy_origins_recorded stays false until then).
+ALTER TABLE assertions ADD COLUMN IF NOT EXISTS branch_origin_id UUID;
+ALTER TABLE branches ADD COLUMN IF NOT EXISTS copy_origins_recorded BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS assertions_branch_origin ON assertions (tenant_id, branch, branch_origin_id)
+  WHERE branch_origin_id IS NOT NULL;
+
 -- intentions: retain the caller-facing user identifier alongside the stable
 -- UUID used for relational ownership checks. Existing deployments predate the
 -- external identifier; preserve their usable identity with the UUID text.

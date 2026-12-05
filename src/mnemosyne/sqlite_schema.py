@@ -192,6 +192,11 @@ ENSURE_STATEMENTS: list[str] = [
         PRIMARY KEY (tenant_id, branch, kind, id)
     )
     """,
+    # An upsert given another branch's id finds this branch's copy of that row.
+    """
+    CREATE INDEX IF NOT EXISTS branch_copies_origin_idx
+        ON branch_copies (tenant_id, branch, kind, origin_id)
+    """,
     # An upsert reads one attribute of one subject, never the whole branch;
     # the predicate column lets it list a subject's spellings from the index.
     """

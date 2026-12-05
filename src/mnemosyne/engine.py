@@ -161,6 +161,7 @@ from mnemosyne.text import SparseCosine, cosine, tokenize
 from mnemosyne.standing import self_generation_budget_report, source_backed_summary
 from mnemosyne._engine_common import (
     hold_assertion_closure,
+    keep_target_reopen,
     merge_carries_reopen,
     metadata_field_values,
     metadata_patch_affects_custody,
@@ -8515,6 +8516,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 cloned = copy.deepcopy(assertion)
                 cloned.branch = into
                 stored = self.assertions.get(self._branch_key(assertion.tenant_id, into, assertion.id))
+                keep_target_reopen(cloned, stored, self.branches.get(frm, {}).get("created_at"))
                 actual_id = self.upsert_assertion(cloned, branch=into, reopen=merge_carries_reopen(cloned, stored))
                 assertion_id_map[assertion.id] = actual_id
                 if len(self.assertions) > before_count:
