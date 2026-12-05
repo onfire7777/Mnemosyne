@@ -10043,33 +10043,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     }
                     for row in cur.fetchall()
                 ]
-                # Non-UUID intention ids lived in diff, which erasure scrubs.
-                # Recover only an existing erased firing event's identity from
-                # its durable receipt, never its removed payload or a new event.
-                # UNION collapses legacy/v2 duplicates; conflicting ids fail closed.
-                cur.execute(
-                    """
-                    SELECT a.*,
-                           CASE WHEN a.op = 'fire_intention' AND a.target_id IS NULL
-                             AND a.diff->'source_payload_erased' = 'true'::jsonb
-                           THEN (
-                             SELECT min(receipts.intention_id)
-                             FROM (
-                               SELECT intention_id FROM intention_firing_receipts_v2
-                               WHERE tenant_id = a.tenant_id
-                                 AND canonical_event_id = a.event_id AND operation = 'fire'
-                               UNION
-                               SELECT intention_id FROM intention_firing_receipts
-                               WHERE tenant_id = a.tenant_id
-                                 AND canonical_event_id = a.event_id AND operation = 'fire'
-                             ) receipts
-                             HAVING count(*) = 1
-                           ) END AS firing_intention_id
-                    FROM audit_log a WHERE a.tenant_id = %s
-                    ORDER BY a.id
-                    """,
-                    (db_tenant_id,),
-                )
+                cur.execute(AUDIT_EXPORT_SQL, (db_tenant_id,))
                 audit = [_row_to_audit_log(row) for row in cur.fetchall()]
                 cur.execute(
                     "SELECT * FROM deletion_log WHERE tenant_id = %s", (db_tenant_id,)
@@ -12944,6 +12918,31 @@ def _erased_audit_source(data: Mapping[str, Any]) -> str:
         return "prospective"
     actor = data.get("actor")
     return str(actor) if actor else "erased"
+
+
+# Non-UUID intention ids lived in diff, which erasure scrubs. Recover only an existing erased firing
+# event's identity from its durable receipt, never its removed payload or a new event. UNION collapses
+# legacy/v2 duplicates; conflicting ids fail closed. Shared with ``mneme store migrate``.
+AUDIT_EXPORT_SQL = """
+SELECT a.*,
+       CASE WHEN a.op = 'fire_intention' AND a.target_id IS NULL
+         AND a.diff->'source_payload_erased' = 'true'::jsonb
+       THEN (
+         SELECT min(receipts.intention_id)
+         FROM (
+           SELECT intention_id FROM intention_firing_receipts_v2
+           WHERE tenant_id = a.tenant_id
+             AND canonical_event_id = a.event_id AND operation = 'fire'
+           UNION
+           SELECT intention_id FROM intention_firing_receipts
+           WHERE tenant_id = a.tenant_id
+             AND canonical_event_id = a.event_id AND operation = 'fire'
+         ) receipts
+         HAVING count(*) = 1
+       ) END AS firing_intention_id
+FROM audit_log a WHERE a.tenant_id = %s
+ORDER BY a.id
+"""
 
 
 # A row copied in by ``mneme store migrate`` keeps its source record here, so the export (and an

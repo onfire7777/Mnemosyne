@@ -359,11 +359,7 @@ def test_postgres_target_refuses_ids_it_cannot_hold_and_keeps_erasures(local_sto
     assert _pg_count(dsn, f"SELECT count(*) FROM audit_log WHERE diff::text LIKE '%{SECRET}%'") == 0
 
 
-def test_postgres_migrated_audit_records_cannot_be_forged_and_side_state_is_counted(pg_local_store: Path, pg_dsn,
-                                                                                      tmp_path: Path) -> None:
-    import psycopg
-
-    from mnemosyne.ids import stable_uuid
+def test_postgres_migrated_audit_records_cannot_be_forged(pg_local_store: Path, pg_dsn) -> None:
     from mnemosyne.postgres_engine import MIGRATED_RECORD_KEY, PostgresEngine
 
     dsn = pg_dsn()
@@ -375,9 +371,171 @@ def test_postgres_migrated_audit_records_cannot_be_forged_and_side_state_is_coun
         assert "signal" in ops and "forged" not in ops
     finally:
         pg.close()
-    with psycopg.connect(dsn, autocommit=True) as conn:  # PostgresRuntimeState's profile/learning side state
-        conn.execute("SELECT set_config('mnemosyne.tenant_id', %s, false)", (str(stable_uuid("tenant", TENANTS[1])),))
-        conn.execute("INSERT INTO runtime_state(tenant_id, key, payload) VALUES (%s, 'user_model', '{}')",
-                     (stable_uuid("tenant", TENANTS[1]),))
+
+
+def test_postgres_legacy_learning_table_rows_are_counted(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
+    import psycopg
+
+    from mnemosyne.ids import stable_uuid
+
+    dsn = pg_dsn()
+    migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+    tenant = stable_uuid("tenant", TENANTS[1])
+    with psycopg.connect(dsn, autocommit=True) as conn:  # a pre-payload lesson PostgresRuntimeState never imported
+        conn.execute("SELECT set_config('mnemosyne.tenant_id', %s, false)", (str(tenant),))
+        conn.execute("INSERT INTO lessons(tenant_id, lesson_type, content) VALUES (%s, 'tip', 'x')", (tenant,))
     plan = migrate_store(dsn, f"local:{tmp_path / 'out' / 'memory.json'}")
-    assert plan["not_carried"]["runtime_state_rows"] == 1
+    assert plan["not_carried"]["legacy_learning_table_rows"] == 1
+
+
+# --- runtime side state (profile, learning pointer, gate cases, queue, metrics) ----------------------------------
+
+def _write_runtime(store: Path) -> None:
+    """Side state beside ``store``: a profile and latent profile per tenant, plus one entry built on evidence the
+    store erased that the runtime never retracted; a gate case; a job per tenant and one citing the erased cid."""
+    from mnemosyne.gate import RegressionCase
+    from mnemosyne.queue import InProcessQueue
+    from mnemosyne.runtime_state import RuntimeState
+    from mnemosyne.store_migrate import _read_local
+    from mnemosyne.user_model import LatentUserProfile, UserMemoryKind, UserModel, UserModelEntry
+
+    erased = next(row["evidence_cid"] for row in _read_local(store)["deletion_log"]
+                  if row["tenant_id"] == TENANTS[0] and row["erasure_mode"] == "tombstone_recompute")
+    state, model, queue = RuntimeState.from_store_path(store), UserModel(), InProcessQueue()
+    for tenant in TENANTS:
+        model.add_entry(UserModelEntry(tenant_id=tenant, user_id="u", kind=UserMemoryKind.EXPLICIT_PREFERENCE,
+                                       statement=f"Prefers tea ({tenant})."))
+        model.set_latent_profile(LatentUserProfile(tenant_id=tenant, user_id="u", embedding=[0.5] * 1024,
+                                                   summary="likes tea | source_cids=none"))
+        queue.enqueue("consolidate", {"tenant_id": tenant})
+    model.add_entry(UserModelEntry(tenant_id=TENANTS[0], user_id="u", kind=UserMemoryKind.IDENTITY, statement=SECRET,
+                                   source_evidence_cids=[erased]))
+    queue.enqueue("consolidate", {"tenant_id": TENANTS[0], "cids": [erased]})
+    state.save_user_model(model)
+    state.save_gate_cases([RegressionCase(id="g1", signature="sig", query="Where do I live?", expected_substring="Lisbon")])
+    state.save_queue(queue)
+    metrics = state.load_metrics()
+    metrics.increment("captures", 3)
+    state.save_metrics(metrics)
+
+
+def _view(states: list) -> dict:
+    """What runtime-state readers see: profile rows, latent profiles, gate cases, jobs and counters."""
+    entries, latent, gates, jobs, counters = set(), set(), [], set(), {}
+    for state in states:
+        model = state.load_user_model()
+        entries |= {(e.tenant_id, e.statement, e.status) for e in model.entries.values()}
+        latent |= {(p.tenant_id, p.user_id, p.summary, len(p.embedding)) for p in model.latent_profiles.values()}
+        gates.append(sorted(c.id for c in state.load_gate_cases()))
+        jobs |= {(j.kind, json.dumps(j.payload, sort_keys=True)) for j in state.load_queue().jobs.values()}
+        for name, value in state.load_metrics().snapshot().to_dict()["counters"].items():
+            counters[name] = counters.get(name, 0) + value
+    return {"entries": entries, "latent": latent, "gates": gates, "jobs": jobs, "counters": counters}
+
+
+def _expected_view(gates: list) -> dict:
+    from mnemosyne.user_model import ERASED_STATEMENT
+
+    return {"entries": {*((t, f"Prefers tea ({t}).", "active") for t in TENANTS),
+                        (TENANTS[0], ERASED_STATEMENT, "retracted")},  # retracted by the forget path's own scrub
+            "latent": {(t, "u", "likes tea | source_cids=none", 1024) for t in TENANTS}, "gates": gates,
+            "jobs": {("consolidate", json.dumps({"tenant_id": t})) for t in TENANTS}, "counters": {"captures": 3}}
+
+
+def _local_runtime(store: Path):
+    from mnemosyne.runtime_state import RuntimeState
+
+    path = store.parent / f"{store.name}.runtime.json"
+    assert SECRET not in path.read_text(encoding="utf-8")
+    return RuntimeState(path)
+
+
+def test_runtime_state_moves_between_local_and_sqlite_without_erased_state(local_store: Path, tmp_path: Path) -> None:
+    _write_runtime(local_store)
+    sqlite_dir, back = tmp_path / "dst" / "memory", tmp_path / "back" / "memory.json"
+
+    plan = migrate_store(f"local:{local_store}", f"sqlite:{sqlite_dir}")
+    assert plan["runtime_state"]["erased_rows_scrubbed"] == 2  # the entry and the job that cite erased evidence
+    assert "runtime_state" not in plan["not_carried"] and "runtime_state" not in plan["side_files"]
+    migrate_store(f"local:{local_store}", f"sqlite:{sqlite_dir}", apply=True)
+    assert _view([_local_runtime(sqlite_dir)]) == _expected_view([["g1"]])
+
+    migrate_store(f"sqlite:{sqlite_dir}", f"local:{back}", apply=True)
+    assert _view([_local_runtime(back)]) == _expected_view([["g1"]])
+
+
+def test_runtime_state_built_on_evidence_live_on_another_branch_is_kept(tmp_path: Path) -> None:
+    from mnemosyne.runtime_state import RuntimeState
+    from mnemosyne.user_model import UserMemoryKind, UserModel, UserModelEntry
+
+    store = tmp_path / "src" / "memory.json"
+    engine = LocalMemoryEngine(store_path=store)
+    cid = engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat",
+                                          content="I live in Lisbon."))
+    engine.branch("exp", tenant_id="t")
+    engine.forget("t", cid, branch="exp")  # forget scoped to one branch: main still holds the evidence
+    engine.close()
+    model = UserModel()
+    model.add_entry(UserModelEntry(tenant_id="t", user_id="u", kind=UserMemoryKind.IDENTITY,
+                                   statement="Lives in Lisbon.", source_evidence_cids=[cid]))
+    RuntimeState.from_store_path(store).save_user_model(model)
+
+    plan = migrate_store(f"local:{store}", f"sqlite:{tmp_path / 'dst' / 'memory'}")
+    assert plan["runtime_state"]["erased_rows_scrubbed"] == 0  # as forget: the entry is still supported
+
+
+def test_runtime_state_round_trips_through_postgres(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
+    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+
+    _write_runtime(pg_local_store)
+    dsn = pg_dsn()
+    report = migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+    assert report["runtime_state"]["tenants"] == list(TENANTS) and "runtime_state" not in report["not_carried"]
+    assert "runtime_state" not in report["not_carried"].get("side_files", [])
+    # Each tenant's PostgresRuntimeState loads its own profile, the shared gate suite and its own jobs.
+    assert _view([PostgresRuntimeState(dsn, tenant_id=t, require_safe_role=False) for t in TENANTS]) == \
+        _expected_view([["g1"], ["g1"]])
+    assert _pg_count(dsn, f"SELECT count(*) FROM runtime_state WHERE payload::text LIKE '%{SECRET}%'") == 0
+    assert _pg_count(dsn, "SELECT count(*) FROM user_latent WHERE embedding IS NOT NULL") == len(TENANTS)
+    assert _pg_count(dsn, "SELECT count(*) FROM eval_cases WHERE origin = 'runtime_state'") == len(TENANTS)
+
+    for target in (f"sqlite:{tmp_path / 'out' / 'memory'}", f"local:{tmp_path / 'back' / 'memory.json'}"):
+        migrate_store(dsn, target, apply=True)
+        assert _view([_local_runtime(Path(target.split(":", 1)[1]))]) == _expected_view([["g1"]])
+
+
+def test_postgres_to_postgres_exports_identically(pg_local_store: Path, pg_dsn) -> None:
+    from mnemosyne.gate import RegressionCase
+    from mnemosyne.postgres_engine import PostgresEngine
+    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+    from mnemosyne.store_migrate import _read_postgres
+
+    first, second, third = pg_dsn(), pg_dsn(), pg_dsn()
+    migrate_store(f"local:{pg_local_store}", first, apply=True)
+    pg = PostgresEngine(first)
+    try:  # Postgres's own rows beside the migrated ones: they export with the tenant's UUID and the table's shape
+        for tenant in TENANTS:
+            cid = pg.append_evidence(Evidence(tenant_id=tenant, user_id="u", actor="user", source_type="chat",
+                                              content=f"native note ({tenant})"))
+        pg.forget(TENANTS[1], cid, erasure_mode=ErasureMode.TOMBSTONE_RECOMPUTE)  # t-alpha's fixture receipts are stubs
+    finally:
+        pg.close()
+    # A tenant that holds only runtime state (PostgresRuntimeState's default) keeps its name and its state.
+    PostgresRuntimeState(first, require_safe_role=False).save_gate_cases(
+        [RegressionCase(id="g1", signature="sig", query="Where do I live?", expected_substring="Lisbon")])
+
+    migrate_store(first, second, apply=True)
+    migrate_store(second, third, apply=True)
+    source = PostgresEngine(first)
+    try:
+        for dsn in (second, third):
+            target = PostgresEngine(dsn)
+            try:
+                assert [t["tenant_id"] for t in target.export_all()["tenants"]] == sorted([*TENANTS, "system"])
+                _assert_same_memory(source, target)
+            finally:
+                target.close()
+            assert _read_postgres(dsn)["runtime_by_tenant"] == _read_postgres(first)["runtime_by_tenant"]
+            assert PostgresRuntimeState(dsn, require_safe_role=False).load_gate_cases()[0].id == "g1"
+    finally:
+        source.close()

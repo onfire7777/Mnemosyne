@@ -205,7 +205,8 @@ Each example selects its own storage backend; data is not automatically copied b
 `mneme store migrate --from local:PATH --to sqlite:DIR` (any pair of `local:PATH`, `sqlite:DIR` and a
 `postgresql://` DSN) plans a copy of a whole store into a new, empty store on another backend; stop its
 clients and add `--apply` to write it. Rows move as stored, with their times, provenance and audit log;
-erased content stays erased. A PostgreSQL target needs `sql/schema.sql` applied first and UUID record ids.
+erased content stays erased. Runtime side state (profile, learning pointers, gate cases, queued jobs, metrics) moves too,
+scrubbed of anything built on erased evidence. A PostgreSQL target needs `sql/schema.sql` applied first and UUID record ids.
 The PostgreSQL credentials above belong to the development compose configuration.
 
 ## Skills and books

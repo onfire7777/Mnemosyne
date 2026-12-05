@@ -57,7 +57,7 @@ Without `--yes` the command only describes what it would do. With it, the model 
 
 ## Import ChatGPT and Claude.ai history
 
-Request a data export from ChatGPT (Settings → Data controls → Export data) or Claude.ai (Settings → Privacy → Export data), then point the importer at the zip, the unpacked folder or its `conversations.json`. Exports that split conversations across `conversations-000.json`-style shards are read whole, at any depth, and a conversation found in more than one file is imported once (its most recently updated copy):
+Request a data export from ChatGPT (Settings → Data controls → Export data) or Claude.ai (Settings → Privacy → Export data), then point the importer at the zip, the unpacked folder or its `conversations.json`. Exports that split conversations across `conversations-000.json`-style shards are read whole (anywhere in a zip; in a folder, at its top or one subfolder down; a home folder or filesystem root is refused), and a conversation found in more than one file is imported once (its most recently updated copy):
 
 ```sh
 mneme profile import ~/Downloads/chatgpt-export.zip            # dry run: counts only, writes nothing

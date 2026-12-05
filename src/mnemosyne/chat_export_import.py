@@ -17,6 +17,7 @@ from typing import Any
 
 # shortcut: each conversations file is parsed whole in memory; stream them if real exports outgrow this cap.
 MAX_EXPORT_BYTES = 2 << 30  # across every conversations file of one export
+MAX_SCANNED_ENTRIES = 10_000  # folder entries looked at to find an unzipped export's conversations files
 _CHATGPT_ROLES = {"user": "user", "assistant": "assistant"}
 _CLAUDE_SENDERS = {"human": "user", "assistant": "assistant"}
 _AGENTS = {"chatgpt": "chatgpt-export", "claude.ai": "claude-ai-export"}
@@ -59,16 +60,43 @@ def _updated(conversation: dict) -> datetime:
             or datetime.min.replace(tzinfo=UTC))
 
 
+def _folder_conversations(folder: Path) -> list[Path]:
+    """conversations*.json in an unzipped export: the folder itself and its direct subfolders, nothing deeper."""
+    resolved = folder.resolve()
+    if resolved == Path(resolved.anchor) or resolved == Path.home().resolve():
+        raise ValueError(f"Refusing to search {folder}: it is a home folder or filesystem root, not an export. "
+                         "Pass the unzipped export folder, its conversations.json or the export zip")
+    found: list[Path] = []
+    scanned, level = 0, [folder]
+    for depth in range(2):
+        below = []
+        for directory in level:
+            try:
+                for item in directory.iterdir():
+                    scanned += 1
+                    if scanned > MAX_SCANNED_ENTRIES:
+                        raise ValueError(f"{folder} holds more than {MAX_SCANNED_ENTRIES} entries in its top two "
+                                         "levels; pass the export folder, its conversations.json or the export zip")
+                    if item.is_file() and _is_conversations_file(item.name):
+                        found.append(item)
+                    elif depth == 0 and item.is_dir() and not item.is_symlink():
+                        below.append(item)
+            except PermissionError:
+                if depth == 0:
+                    raise
+                # an unreadable subfolder is skipped, as the unbounded search did
+        level = below
+    if not found:
+        raise ValueError("The folder has no conversations.json (searched it and its direct subfolders)")
+    return sorted(found)
+
+
 def load_conversations(path: Path) -> list[Any]:
-    """The conversations of an export: a conversations file, a directory or a zip holding conversations.json
-    and/or conversations-*.json shards at any depth."""
+    """The conversations of an export: a conversations file, a zip holding conversations.json and/or
+    conversations-*.json shards at any depth, or a folder holding them at its top or one level down."""
     path = path.expanduser()
     if path.is_dir():
-        found = sorted(item for item in path.rglob("conversations*.json")
-                       if item.is_file() and _is_conversations_file(item.name))
-        if not found:
-            raise ValueError("The folder has no conversations.json")
-        path_files = found
+        path_files = _folder_conversations(path)
     elif zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
             infos = sorted((info for info in archive.infolist()

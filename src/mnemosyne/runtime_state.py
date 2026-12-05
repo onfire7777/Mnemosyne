@@ -58,6 +58,37 @@ def _support_strategy_threshold(value: Any) -> int:
     except (TypeError, ValueError):
         return 2
 
+def user_model_from_payload(user_data: dict[str, Any]) -> UserModel:
+    """The profile a runtime-state ``user_model`` section holds."""
+    model = UserModel(
+        support_strategy_threshold=_support_strategy_threshold(
+            user_data.get("support_strategy_threshold", 2)
+        )
+    )
+    for row in user_data.get("entries", []):
+        model.add_entry(UserModelEntry.from_dict(row))
+    for row in user_data.get("latent_profiles", []):
+        model.set_latent_profile(LatentUserProfile.from_dict(row))
+    model.mistake_events = [UserMistakeEvent.from_dict(row) for row in user_data.get("mistake_events", [])]
+    model.support_strategies = {
+        strategy.id: strategy
+        for strategy in (
+            SupportStrategy.from_dict(row) for row in user_data.get("support_strategies", [])
+        )
+    }
+    return model
+
+
+def user_model_payload(model: UserModel) -> dict[str, Any]:
+    return {
+        "entries": [entry.to_dict() for entry in model.entries.values()],
+        "latent_profiles": [profile.to_dict() for profile in model.latent_profiles.values()],
+        "mistake_events": [event.to_dict() for event in model.mistake_events],
+        "support_strategies": [strategy.to_dict() for strategy in model.support_strategies.values()],
+        "support_strategy_threshold": model.support_strategy_threshold,
+    }
+
+
 def migrate_legacy_learning(runtime, learning: LearningSystem, tenant_id: str) -> dict[str, int]:
     """Import compatibility objects into their canonical records exactly once."""
     before = runtime.writer.read(tenant_id)
@@ -176,24 +207,7 @@ class RuntimeState:
                 os.unlink(temporary)
 
     def load_user_model(self) -> UserModel:
-        user_data = self.data.get("user_model", {})
-        model = UserModel(
-            support_strategy_threshold=_support_strategy_threshold(
-                user_data.get("support_strategy_threshold", 2)
-            )
-        )
-        for row in user_data.get("entries", []):
-            model.add_entry(UserModelEntry.from_dict(row))
-        for row in user_data.get("latent_profiles", []):
-            model.set_latent_profile(LatentUserProfile.from_dict(row))
-        model.mistake_events = [UserMistakeEvent.from_dict(row) for row in user_data.get("mistake_events", [])]
-        model.support_strategies = {
-            strategy.id: strategy
-            for strategy in (
-                SupportStrategy.from_dict(row) for row in user_data.get("support_strategies", [])
-            )
-        }
-        return model
+        return user_model_from_payload(self.data.get("user_model", {}))
 
     def refresh_user_model(self, model: UserModel) -> None:
         """Fold the profile another process saved into a live model, in place: its holders keep the object."""
@@ -208,13 +222,7 @@ class RuntimeState:
         vars(model).update(fresh)
 
     def save_user_model(self, model: UserModel) -> None:
-        self.data["user_model"] = {
-            "entries": [entry.to_dict() for entry in model.entries.values()],
-            "latent_profiles": [profile.to_dict() for profile in model.latent_profiles.values()],
-            "mistake_events": [event.to_dict() for event in model.mistake_events],
-            "support_strategies": [strategy.to_dict() for strategy in model.support_strategies.values()],
-            "support_strategy_threshold": model.support_strategy_threshold,
-        }
+        self.data["user_model"] = user_model_payload(model)
         self.save()
 
     def load_learning(self, learning: LearningSystem) -> LearningSystem:
