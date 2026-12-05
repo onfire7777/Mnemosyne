@@ -273,7 +273,10 @@ forget's expired `[erased]` tombstone. A merge drops those cids from each incomi
 edge and skips an edge with none left, so a branch forked before an erasure cannot
 bring it back. `observation_upsert` lands an observation citing a tombstoned cid as
 forget's retracted `[erased]` blank, and `save_mental_model_record` saves a model
-citing one stale with no answer (version as requested). The MCP `profile_add` refuses
+citing one stale with no answer (version as requested). The tenant-wide writers check
+tombstones on `main`: `add_preference` drops erased cids and, with none left, stores
+forget's retracted `[erased]` blank; `register_entity` drops them and, when every cid
+it cites is erased, writes nothing and returns `{}`. The MCP `profile_add` refuses
 an entry citing evidence erased on every branch. Knowledge pages, working memory,
 intentions and learning records already refuse erased sources at write time.
 Once no branch holds an erased cid, the MCP/CLI `forget` also drops runtime gate cases

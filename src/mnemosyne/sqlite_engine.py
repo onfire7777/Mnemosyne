@@ -112,7 +112,9 @@ from mnemosyne.engine import (
     _check_knowledge_source_scan,
     _merge_relation_overlap_component,
     reality_monitoring_report,
+    live_entity_sources,
     strip_erased_citations,
+    strip_erased_preference_sources,
     strip_erased_relation_sources,
     trimmed_calibration,
 )
@@ -7680,6 +7682,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             with conn:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
+                if erased := self._erased_on(conn, preference.tenant_id, "main", preference.source_evidence_cids):
+                    preference = copy.deepcopy(preference)  # the caller's object is left alone
+                    strip_erased_preference_sources(preference, erased)
                 existing_prefs = self._preference_oracle(conn, preference.tenant_id)
                 before = {pref.id: pref.to_dict() for pref in existing_prefs}
                 pref, audit_diff = add_preference_transition(
@@ -7915,6 +7920,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             with conn:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
+                erased = self._erased_on(conn, tenant_id, "main", source_evidence_cids or [])
+                if (source_evidence_cids := live_entity_sources(source_evidence_cids, erased)) is None:
+                    return {}  # every source is erased: forget removed what this stale write would bring back
                 existing_row = conn.execute(
                     "SELECT record FROM entities WHERE tenant_id = ? AND canonical = ?",
                     (tenant_id, norm_canonical),

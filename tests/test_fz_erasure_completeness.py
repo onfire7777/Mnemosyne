@@ -137,6 +137,29 @@ def test_a_stale_observation_or_model_citing_erased_evidence_lands_scrubbed(stor
     assert "roof" not in str(saved)
 
 
+def test_a_stale_preference_or_entity_citing_erased_evidence_never_stores_it(store):
+    from mnemosyne.models import Preference
+
+    engine, tenant, _ = store
+    gone = _say(engine, tenant, "Dov drinks oolong every night.", 0)
+    kept = _say(engine, tenant, "Dov likes tea.", 1)
+    engine.forget(tenant, gone, "main", requested_by="test")  # a preference/entity write begun before it lands after
+    trimmed = engine.add_preference(Preference(tenant, "alice", "domain", "Dov likes tea.",
+                                               source_evidence_cids=[gone, kept], access_policy=_policy(tenant)))
+    blank = engine.add_preference(Preference(tenant, "alice", "domain", "Dov drinks oolong every night.",
+                                             source_evidence_cids=[gone], access_policy=_policy(tenant)))
+    prefs = {row["id"]: row for row in engine.export_tenant(tenant)["preferences"]}
+    assert prefs[trimmed]["source_evidence_cids"] == [kept] and prefs[trimmed]["status"] == "active"
+    assert (prefs[blank]["statement"], prefs[blank]["status"], prefs[blank]["source_evidence_cids"]) == (
+        "[erased]", "retracted", [])
+
+    assert engine.register_entity(tenant, "oolong habit", summary="drinks oolong every night",
+                                  source_evidence_cids=[gone]) == {}
+    row = engine.register_entity(tenant, "Dov", summary="likes tea", source_evidence_cids=[gone, kept])
+    assert row["source_evidence_cids"] == [kept]
+    assert "oolong" not in str(engine.export_tenant(tenant)["entities"])
+
+
 def test_a_profile_entry_citing_erased_evidence_is_refused(tmp_path):
     from mnemosyne.mcp_tools import MemoryTools
 

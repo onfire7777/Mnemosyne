@@ -984,6 +984,28 @@ def strip_erased_relation_sources(incoming: Relation, erased: Collection[str], s
     return True
 
 
+def strip_erased_preference_sources(incoming: Preference, erased: Collection[str]) -> None:
+    """Drop the cids ``incoming`` cites from evidence tombstoned on main, as forget would have (all three
+    ``add_preference``). With no live source left it becomes the retracted ``[erased]`` blank forget leaves."""
+    if not set(erased).intersection(incoming.source_evidence_cids):
+        return
+    if surviving := [cid for cid in incoming.source_evidence_cids if cid not in erased]:
+        incoming.source_evidence_cids = surviving
+        return
+    incoming.status, incoming.valid_to, incoming.source_evidence_cids = "retracted", utc_now(), []
+    incoming.statement, incoming.scope, incoming.exceptions = "[erased]", {}, {}
+
+
+def live_entity_sources(cids: list[str] | None, erased: Collection[str]) -> list[str] | None:
+    """The cids an entity write may store: those not tombstoned on main (all three ``register_entity``).
+
+    ``cids`` (``[]`` for none) when none is erased; ``None`` when every one is: forget removed the entity, so nothing is written.
+    """
+    if not erased:
+        return cids or []
+    return [cid for cid in cids or [] if cid not in erased] or None
+
+
 def _share_sources(item: Any) -> Any:
     """Give a row about to be stored the shared read-only form of its source list.
 
@@ -6054,6 +6076,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     def add_preference(self, preference: Preference) -> str:
         with self._lock:
+            if erased := self._erased_on(preference.tenant_id, "main", preference.source_evidence_cids):
+                preference = copy.deepcopy(preference)  # the caller's object is left alone
+                strip_erased_preference_sources(preference, erased)
             pref, audit_diff = add_preference_transition(
                 preference, self.preferences.values()
             )
@@ -7003,6 +7028,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
     ) -> dict[str, Any]:
         norm_canonical = canonical.strip() or "unknown-entity"
         with self._lock:
+            erased = self._erased_on(tenant_id, "main", source_evidence_cids or [])
+            if (source_evidence_cids := live_entity_sources(source_evidence_cids, erased)) is None:
+                return {}  # every source is erased: forget removed what this stale write would bring back
             key = (tenant_id, norm_canonical)
             existing = self.entities.get(key)
             norm_canonical, row, audit_diff = register_entity_transition(

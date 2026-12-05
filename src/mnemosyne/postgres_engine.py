@@ -60,7 +60,9 @@ from mnemosyne._temporal_anchors import (
 from mnemosyne.engine import (
     _candidate_time_metadata,
     _check_knowledge_source_scan,
+    live_entity_sources,
     strip_erased_citations,
+    strip_erased_preference_sources,
     strip_erased_relation_sources,
     trimmed_calibration,
 )
@@ -6230,6 +6232,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._lock_working_tenant(
                     cur, "preference|" + "|".join([db_tenant_id, db_user_id, pref.category])
                 )
+                strip_erased_preference_sources(
+                    pref, self._erased_on(cur, db_tenant_id, "main", pref.source_evidence_cids))
                 cur.execute(
                     """
                     SELECT id, explicit, source_evidence_cids
@@ -8788,6 +8792,9 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 self._set_tenant(cur, db_tenant_id)
                 # Serialize the policy read with its merge-upsert across connections.
                 self._lock_working_tenant(cur, "entity|" + "|".join([db_tenant_id, canonical]))
+                erased = self._erased_on(cur, db_tenant_id, "main", source_evidence_cids or [])
+                if (source_evidence_cids := live_entity_sources(source_evidence_cids, erased)) is None:
+                    return {}  # every source is erased: forget removed what this stale write would bring back
                 cur.execute(
                     """
                     SELECT access_policy
