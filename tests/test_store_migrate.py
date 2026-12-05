@@ -646,6 +646,28 @@ def test_tenant_gate_cases_keep_to_their_tenant_in_a_shared_local_store(pg_local
     assert cases == {TENANTS[0]: ["mine"], TENANTS[1]: [], "system": ["shared", "new"]}
 
 
+def test_a_tenant_save_never_takes_a_store_wide_gate_case_into_its_scope(tmp_path: Path) -> None:
+    from mnemosyne.gate import RegressionCase
+    from mnemosyne.runtime_state import RuntimeState
+
+    def case(ident: str, expected: str) -> dict:
+        return RegressionCase(id=ident, signature="s", query="q", expected_substring=expected).to_dict()
+
+    store = tmp_path / "memory.json"
+    (tmp_path / "memory.json.runtime.json").write_text(json.dumps({
+        "gate_cases": [case("same", "shared")], "tenant_gate_cases": {"t-a": [case("same", "own"), case("mine", "x")]}}))
+    alpha = RuntimeState.from_store_path(store, tenant_id="t-a")
+    alpha.save_gate_cases(alpha.load_gate_cases())
+
+    def served(tenant: str) -> list[tuple[str, str]]:
+        return [(c.id, c.expected_substring) for c in RuntimeState.from_store_path(store, tenant_id=tenant).load_gate_cases()]
+
+    assert served("t-b") == [("same", "shared")]  # still in the store-wide suite for every other tenant
+    assert served("t-a") == [("same", "shared"), ("mine", "x")]
+    assert json.loads((tmp_path / "memory.json.runtime.json").read_text())["tenant_gate_cases"] == {
+        "t-a": [case("same", "own"), case("mine", "x")]}  # the shadowed copy stays as stored
+
+
 def test_postgres_passthrough_never_restores_an_erasure_rekeyed_id() -> None:
     from mnemosyne.store_migrate import PG_NATIVE_KEY, _pg_native
 

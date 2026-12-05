@@ -350,9 +350,12 @@ class RuntimeState:
         rows = [case.to_dict() for case in cases]
         own = self._own_gate_cases()
         if own is not None:  # a tenant's case stays in its scope, never joins the store-wide suite
-            ids = {row.get("id") for row in own}
-            self.data["tenant_gate_cases"] = {**self.data["tenant_gate_cases"],
-                                              self.tenant_id: [row for row in rows if row["id"] in ids]}
+            # An id the store-wide suite also holds is served from that suite: it stays there for every tenant, and
+            # the tenant's shadowed copy stays as stored.
+            shared = {row.get("id") for row in self.data.get("gate_cases", [])}
+            ids = {row.get("id") for row in own} - shared
+            self.data["tenant_gate_cases"] = {**self.data["tenant_gate_cases"], self.tenant_id: [
+                *(row for row in own if row.get("id") in shared), *(row for row in rows if row["id"] in ids)]}
             rows = [row for row in rows if row["id"] not in ids]
         self.data["gate_cases"] = rows
         self.save()

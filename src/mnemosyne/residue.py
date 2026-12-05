@@ -430,8 +430,12 @@ def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], sampl
         _sample("unmarked_consolidated_facts", [row["id"] for row in unmarked], counts, samples)
         samples.setdefault(_UNMARKED_LISTING, []).extend(
             {"tenant_id": tenant_id, "branch": branch, "id": row["id"]} for row in unmarked)
-        if apply and unmarked:  # disjoint from the categories below: they judge rows today's extractor no longer yields
+        if apply and unmarked:  # disjoint from numbered_name_facts (rows today's extractor no longer yields)
             _mark_consolidated(engine, tenant_id, branch, unmarked)
+            # A person "run" row can also be reopened below: its rewrite keeps the marker just added in place.
+            marked = {row["id"] for row in unmarked}
+            reopen = [(row, {**calibration, **CONSOLIDATION_PROVENANCE} if row["id"] in marked else calibration)
+                      for row, calibration in reopen]
         _sample("numbered_name_facts", [row["id"] for row, _ in numbered], counts, samples)
         _sample("numbered_name_observations", [obs.observation_id for obs, _ in observations], counts, samples)
         _sample("person_run_supersessions", [row["id"] for row, _ in reopen], counts, samples)

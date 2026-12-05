@@ -515,3 +515,28 @@ def test_unmarked_unowned_facts_consolidation_rederives_are_listed_and_only_mark
     assert marked == {**expected, "calibration": {**expected["calibration"], "derived_by": "consolidation"}}
     assert after == before
     assert _repair(engine, tenant, kind, apply=False)["counts"]["unmarked_consolidated_facts"] == 0
+
+
+def test_a_marked_row_the_same_run_reopens_keeps_its_marker(store):
+    engine, tenant, kind = store
+    sister = _say(engine, tenant, "My sister is Sarah.", 0)
+    rows = []
+    for hours, (text, obj) in enumerate((("Sarah runs Acme Bakery.", "Acme Bakery"),
+                                         ("Sarah runs Beta Bakery.", "Beta Bakery")), start=1):
+        cid = _say(engine, tenant, text, hours)
+        item = Assertion(tenant_id=tenant, subject="Sarah", predicate="runs", object=obj, source_evidence_cids=[cid],
+                         valid_from=T0 + timedelta(hours=hours), access_policy={"tenant": tenant})
+        engine.upsert_assertion(item)
+        rows.append(item)
+    # Unowned and unmarked, as older consolidation wrote them; the old exclusive rule closed the first.
+    engine.upsert_assertion(Assertion(tenant_id=tenant, subject="user", predicate="has_family", object="Sarah",
+                                      source_evidence_cids=[sister], valid_from=T0, access_policy={"tenant": tenant},
+                                      scope={"relation": "sister"}, calibration={"entity_kind": "person"}))
+    _supersede(engine, *rows)
+    dry = _repair(engine, tenant, kind, apply=False)
+    assert dry["counts"]["person_run_supersessions"] == 1 and dry["counts"]["unmarked_consolidated_facts"] == 2
+
+    _repair(engine, tenant, kind, apply=True)
+    found = {row["id"]: row for row in _rows(engine, tenant)}
+    assert [found[row.id]["status"] for row in rows] == ["active", "active"]  # reopened beside its sibling
+    assert all(found[row.id]["calibration"]["derived_by"] == "consolidation" for row in rows)
