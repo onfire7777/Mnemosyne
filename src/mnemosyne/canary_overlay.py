@@ -299,12 +299,12 @@ class CanaryOverlayMixin:
 
         return utc_now()
 
-    def _overlay_upsert_assertion(self, assertion: Any, branch: str) -> str:
+    def _overlay_upsert_assertion(self, assertion: Any, branch: str, *, reopen: bool = False) -> str:
         overlay = self._overlays[branch]
         with self._lock, self._overlay_context():
             if assertion.tenant_id == overlay.tenant_id:
                 self._overlay_materialize_group(branch, overlay, assertion.subject, assertion.predicate)
-            return self._upsert_assertion_core(assertion, branch)
+            return self._upsert_assertion_core(assertion, branch, reopen=reopen)
 
     def _overlay_materialize_group(self, name: str, overlay: CanaryOverlay, subject: str, predicate: str) -> None:
         """Copy one assertion group and its relation peers as a full branch holds them."""

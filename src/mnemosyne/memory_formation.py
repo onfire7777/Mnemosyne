@@ -759,7 +759,8 @@ def project_direct_user_memory(
                 and row["object"] == fact.object and row.get("scope", {}) == fact.scope
             )), None)
             if retained is None or retained.get("calibration", {}).get("reprojection_pending") == 3:
-                identifier = engine.upsert_assertion(fact, branch=branch)
+                # Regenerating a reprojection tombstone under its own id is the explicit reopen path.
+                identifier = engine.upsert_assertion(fact, branch=branch, reopen=retained is not None)
                 result["created_count"] += int(identifier == fact.id)
                 pair = (fact.subject, fact.object) if identifier == fact.id else None
             else:

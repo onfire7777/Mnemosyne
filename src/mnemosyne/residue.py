@@ -29,7 +29,7 @@ from mnemosyne.assertion_semantics import (
 )
 from mnemosyne.episodic_facts import _STATE_ADVERB_TAIL
 from mnemosyne.consolidation import (
-    _FACT_ENTITY, ConsolidationJob, _PreparedFact, _deterministic_candidates, _entity_key,
+    _FACT_ENTITY, ConsolidationJob, ConsolidationWorker, _deterministic_candidates, _entity_key,
     _observation_candidate_grounded,
 )
 from mnemosyne.memory_formation import is_host_envelope
@@ -75,8 +75,11 @@ CATEGORIES = (
     # (imperatives, code lines, pronoun pairs): superseded or retracted
     "stale_extractions",
     # consolidated facts the old extractor filed under a name without its numeral ("Entity" for "Entity 5"),
-    # where numbered siblings revised each other: retracted, and re-derived from their sources as consolidation writes today
+    # where numbered siblings revised each other: retracted, and re-derived from their sources through today's
+    # consolidation gate (a re-derived fact the gate refuses is reported under ``refused``, not written)
     "numbered_name_facts",
+    # synthesized observations filed under such a numeral-less key: retracted, and re-synthesized under the numbered key
+    "numbered_name_observations",
     # person "run" facts the old exclusive rule superseded with a sibling value ("run a blog" by "run a podcast"): reopened
     "person_run_supersessions",
 )
@@ -93,8 +96,12 @@ def residue_cleanup(
     counts, file_bytes, samples = _run(engine, runtime_state, apply=False, object_store=object_store)
     report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "samples": samples, "ok": True}
     if apply:
-        _, report["file_bytes_after"], _ = _run(engine, runtime_state, apply=True, skip_compaction=skip_compaction,
-                                                object_store=object_store)
+        _, report["file_bytes_after"], applied = _run(engine, runtime_state, apply=True, skip_compaction=skip_compaction,
+                                                      object_store=object_store)
+        # Re-derivations today's consolidation refused: their damaged rows are withdrawn, nothing written in their place.
+        if refused := {category: applied[key] for category in ("numbered_name_facts", "numbered_name_observations")
+                       if (key := f"{category}_refused") in applied}:
+            report["refused"] = refused
         report["after"], _, _ = _run(engine, runtime_state, apply=False, object_store=object_store)
         # Without compaction free pages are reported, not fixed.
         report["ok"] = not any(value for key, value in report["after"].items()
@@ -119,12 +126,14 @@ def _run(
     kind = type(engine).__name__
     # Standing profile entries live in runtime state, not the engine; withdrawn ones are saved once.
     model = runtime_state.load_user_model() if runtime_state is not None else None
+    # The promotion gate's cases, as the runtime's consolidation worker loads them.
+    gate_cases = runtime_state.load_gate_cases() if runtime_state is not None else []
     profile_changed = False
     for tenant_id in _tenants(engine, kind):  # first: the erasure categories and compaction run after it
         ineligible = _repair(engine, tenant_id, counts, samples, apply)
         profile_changed |= _withdraw_standing(engine, tenant_id, ineligible, model, counts, samples, apply)
         _rederive(engine, tenant_id, counts, samples, apply)
-        _legacy_semantics(engine, tenant_id, counts, samples, apply)
+        _legacy_semantics(engine, tenant_id, counts, samples, apply, gate_cases=gate_cases)
     if profile_changed:
         runtime_state.save_user_model(model)
     if kind == "SqliteEngine":
@@ -387,11 +396,14 @@ _NUMERAL_TAIL = re.compile(r"(?:\s+\d+)+$")
 
 
 def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], samples: dict[str, list[str]],
-                      apply: bool) -> None:
+                      apply: bool, *, gate_cases: list[Any] | None = None) -> None:
     """Facts older cardinality and extraction rules got wrong, repaired from their intact sources; audited.
 
-    A row citing a missing or erased source is never judged or rewritten: custody handling owns it.
+    A row citing a missing or erased source is never judged or rewritten: custody handling owns it. Re-derived
+    facts pass today's consolidation rails and promotion gate (``ConsolidationWorker.run_job``, the queue
+    worker's path); re-derived observations go through the live synthesizer, which reconciles them.
     """
+    worker = None
     for branch in sorted({"main", *engine.list_branches(tenant_id)}):
         cache: dict[str, Any] = {}
 
@@ -403,11 +415,16 @@ def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], sampl
 
         rows = list(_scan(engine, tenant_id, branch, "assertions"))
         numbered = [(row, found) for row in rows if (found := _numbered_name_rederivation(row, source))]
+        observations = [(obs, found) for obs in engine.observation_list(tenant_id, branch, limit=2**62)
+                        if (found := _numbered_observation_rederivation(obs, source))]
         reopen = _person_run_reopenings(rows, source)
         _sample("numbered_name_facts", [row["id"] for row, _ in numbered], counts, samples)
+        _sample("numbered_name_observations", [obs.observation_id for obs, _ in observations], counts, samples)
         _sample("person_run_supersessions", [row["id"] for row, _ in reopen], counts, samples)
-        if not apply or not (numbered or reopen):
+        if not apply or not (numbered or observations or reopen):
             continue
+        # The queue worker's construction: the runtime's gate cases, no pass cadence (one named job at a time).
+        worker = worker or ConsolidationWorker(engine, gate_cases=list(gate_cases or []), consolidation_min_steps=0)
         now = utc_now()
         relations = list(_scan(engine, tenant_id, branch, "relations"))
         for row, found in numbered:  # never stated: retracted with custody, its edges given a serving expiry
@@ -417,7 +434,7 @@ def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], sampl
             engine.record_audit_event(tenant_id, "consolidation", "withdraw_assertion", row["id"],
                                       {"branch": branch, "reason": "numbered_name_rederived",
                                        "source_evidence_cids": row["source_evidence_cids"],
-                                       "rederived_from": [job.source_evidence_cids for job, _ in found]},
+                                       "rederived_from": [job.source_evidence_cids for job in found]},
                                       source=REQUESTED_BY, trust_tier=row["trust_tier"])
             triple = tuple(row[key].strip().casefold() for key in ("subject", "predicate", "object"))
             for edge in relations:
@@ -428,14 +445,35 @@ def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], sampl
                         and set(edge["source_evidence_cids"]) <= set(row["source_evidence_cids"])):
                     edge["access_policy"] = {**(edge.get("access_policy") or {}), "expires_at": now.isoformat()}
                     engine.add_relation(Relation.from_dict(edge), branch=branch)
-        # Re-derived oldest first, through the consolidation write, so today's revision rules settle each name.
-        jobs = [pair for _, found in numbered for pair in found]
-        for job, policy in sorted(jobs, key=lambda pair: min(source(cid).created_at for cid in pair[0].source_evidence_cids)):
-            _PreparedFact(job, None, policy).apply(engine, branch)  # the engine audits the write
+        # Re-derived oldest first, through today's consolidation gate, so today's revision rules settle each name.
+        jobs = [(row["id"], job) for row, found in numbered for job in found]
+        refused: dict[str, None] = {}
+        for row_id, job in sorted(jobs, key=lambda pair: min(source(cid).created_at for cid in pair[1].source_evidence_cids)):
+            # The gate canaries from main and merges into main, so it judges main's facts only.
+            result = worker.run_job(job) if branch == "main" else None
+            if result is not None and result.promoted:
+                continue  # the engine audited the write
+            refused[row_id] = None
+            engine.record_audit_event(tenant_id, "consolidation", "rederive_refused", row_id,
+                                      {"branch": branch, "reason": "numbered_name_rederived",
+                                       "failed_cases": result.failed_cases if result is not None else ["gate_main_only"],
+                                       "source_evidence_cids": job.source_evidence_cids},
+                                      source=REQUESTED_BY, trust_tier=job.trust_tier)
+        if refused:
+            samples.setdefault("numbered_name_facts_refused", []).extend(refused)
+        for obs, found in observations:
+            cids = sorted({cid for candidate in found for cid in candidate["source_evidence_cids"]})
+            synthesis = worker._run_observation_synthesizer(
+                tenant_id, branch, [source(cid) for cid in cids], found, {"source_evidence_cids": cids})
+            engine.observation_retract(tenant_id, obs.observation_id, branch, reason="numbered_name_rederived",
+                                       actor=REQUESTED_BY)
+            if not any(synthesis.get(key) for key in ("synthesized", "corroborated", "refined", "evolved")):
+                samples.setdefault("numbered_name_observations_refused", []).append(obs.observation_id)
         for row, calibration in reopen:
             closed = Assertion.from_dict(row)
             engine.upsert_assertion(Assertion.from_dict({**row, "status": "active", "valid_to": None,
-                                                         "superseded_by": None, "calibration": calibration}), branch=branch)
+                                                         "superseded_by": None, "calibration": calibration}),
+                                    branch=branch, reopen=True)
             for edge in relations:
                 if relation_closed_with(closed, closed.valid_to, item := Relation.from_dict(edge)):
                     item.valid_to = None
@@ -447,11 +485,12 @@ def _legacy_semantics(engine: Any, tenant_id: str, counts: dict[str, int], sampl
                                       source=REQUESTED_BY, trust_tier=row["trust_tier"])
 
 
-def _numbered_name_rederivation(row: dict[str, Any], source: Any) -> list[tuple[ConsolidationJob, dict[str, Any]]]:
-    """The facts today's extractor reads in place of a consolidated row that lost a name's numeral.
+def _numbered_name_rederivation(row: dict[str, Any], source: Any) -> list[ConsolidationJob]:
+    """The fact jobs today's extractor reads in place of a consolidated row that lost a name's numeral.
 
     Only when no live source still yields the row itself and some source yields it with a numbered subject or
-    object ("Entity 5 lives in Perth" for "Entity lives in Perth"); one fact per re-derived triple.
+    object ("Entity 5 lives in Perth" for "Entity lives in Perth"); one job per re-derived triple, carrying the
+    row's owner, trust and access policy as the gate's reader and write.
     """
     if (row["status"] not in {"active", "contested", "superseded"} or not row["source_evidence_cids"]
             or (row.get("calibration") or {}).get("projection_kind") != "consolidated_fact"
@@ -465,11 +504,7 @@ def _numbered_name_rederivation(row: dict[str, Any], source: Any) -> list[tuple[
     if any(produced(candidate) for candidate in candidates):
         return []
     found: dict[tuple[str, str, str], ConsolidationJob] = {}
-    for candidate in candidates:
-        stripped = {**candidate, "candidate_subject": _NUMERAL_TAIL.sub("", candidate["candidate_subject"]),
-                    "candidate_object": _NUMERAL_TAIL.sub("", candidate["candidate_object"])}
-        if stripped == candidate or not produced(stripped):
-            continue
+    for candidate in _numbered(candidates, produced):
         key = (candidate["candidate_subject"], candidate["candidate_predicate"], candidate["candidate_object"])
         if key in found:
             found[key].source_evidence_cids = sorted({*found[key].source_evidence_cids,
@@ -478,8 +513,47 @@ def _numbered_name_rederivation(row: dict[str, Any], source: Any) -> list[tuple[
         found[key] = ConsolidationJob(
             row["tenant_id"], candidate["signature"], candidate["query"], *key,
             list(candidate["source_evidence_cids"]), confidence=row["confidence"], trust_tier=row["trust_tier"],
-            sensitivity=row["sensitivity"], entity_key=candidate["entity_key"])
-    return [(job, row["access_policy"]) for job in found.values()]
+            sensitivity=row["sensitivity"], access_policy=row["access_policy"], entity_key=candidate["entity_key"],
+            user_id=row.get("user_id"))
+    return list(found.values())
+
+
+def _numbered(candidates: list[dict[str, Any]], produced: Any, *, subject_only: bool = False) -> list[dict[str, Any]]:
+    """Candidates that, with their name's numeral dropped, are what ``produced`` matches."""
+    found = []
+    for candidate in candidates:
+        subject = _NUMERAL_TAIL.sub("", candidate["candidate_subject"])
+        obj = candidate["candidate_object"] if subject_only else _NUMERAL_TAIL.sub("", candidate["candidate_object"])
+        if ((subject, obj) != (candidate["candidate_subject"], candidate["candidate_object"]) and produced(
+                {**candidate, "candidate_subject": subject, "candidate_object": obj, "entity_key": _entity_key(subject)})):
+            found.append(candidate)
+    return found
+
+
+def _numbered_observation_rederivation(obs: Any, source: Any) -> list[dict[str, Any]]:
+    """The candidates the synthesizer reads today in place of an observation keyed under a name without its numeral.
+
+    Only a synthesized row ("Entity lives in Perth" under ``entity``) whose live sources no longer yield it and
+    yield it under a numbered subject ("Entity 5 lives in Perth", keyed ``entity-5``); one candidate per triple.
+    """
+    shape = _synthesized(obs)
+    if shape is None or not obs.source_evidence_cids:
+        return []
+    sources = [source(cid) for cid in obs.source_evidence_cids]
+    if None in sources:
+        return []
+    keyed = _observation_produced(obs)
+    words = " ".join(re.findall(r"\w+", shape[1].casefold()))
+    candidates = _deterministic_candidates({}, sources)
+    if any(keyed(candidate) for candidate in candidates):
+        return []
+    found: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for candidate in _numbered(candidates, lambda item: keyed(item) and " ".join(
+            re.findall(r"\w+", item["candidate_object"].casefold())) == words, subject_only=True):
+        key = (candidate["candidate_subject"], candidate["candidate_predicate"], candidate["candidate_object"])
+        cids = {*found.get(key, {}).get("source_evidence_cids", []), *candidate["source_evidence_cids"]}
+        found[key] = {**candidate, "source_evidence_cids": sorted(cids)}
+    return list(found.values())
 
 
 def _instant(value: Any) -> datetime | None:
@@ -491,8 +565,8 @@ def _person_run_reopenings(rows: list[dict[str, Any]], source: Any) -> list[tupl
     """Superseded person "run" rows whose only reviser was a sibling value today's additive rule keeps beside them.
 
     The person is the first-person user, a row formation typed (``subject_kind``), or a name the owner introduced
-    as a person or pet. The row must end exactly where its reviser began (or be trust-rejected, never ended), and no
-    current peer may hold its value or contradict it. Returns (row, calibration to store with ``subject_kind``).
+    as a person or pet. The row must be at least as trusted as its reviser (revision rank), end exactly where the
+    reviser began, and no current peer may hold its value or contradict it. Returns (row, calibration to store with ``subject_kind``).
     """
     kinds: dict[tuple[Any, str], set[Any]] = {}
     for row in rows:
@@ -524,7 +598,9 @@ def _person_run_reopenings(rows: list[dict[str, Any]], source: Any) -> list[tupl
             (peer for peer in rows if end is not None and peer["id"] != row["id"] and slot(peer) == slot(row)
              and _instant(peer["valid_from"]) == end), None)
         # The user replaced it on purpose (MCP supersede, a source edit, a correction): never undone here.
-        if (reviser is None or (reviser.get("calibration") or {}).get("replaces_assertion_id") == row["id"]
+        # A more trusted reviser outranks the row under any cardinality rule: only an equal or lower one is undone.
+        if (reviser is None or revision_rank(int(row["trust_tier"])) > revision_rank(int(reviser["trust_tier"]))
+                or (reviser.get("calibration") or {}).get("replaces_assertion_id") == row["id"]
                 or any(getattr(source(cid), "source_type", None) == "correction"
                        for cid in reviser["source_evidence_cids"])
                 or slot(reviser) != slot(row) or assertions_same_value(reviser, candidate)

@@ -59,6 +59,7 @@ from mnemosyne._temporal_anchors import (
 )
 from mnemosyne.engine import _candidate_time_metadata, _check_knowledge_source_scan, trimmed_calibration
 from mnemosyne._engine_common import (
+    hold_assertion_closure,
     metadata_field_values,
     metadata_patch_affects_custody,
     MEDIA_LINEAGE_KEYS,
@@ -5478,11 +5479,13 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
         assertion: Assertion,
         branch: str = "main",
         *,
+        reopen: bool = False,
         _cursor: Any | None = None,
         _db_user_id: Any = _DB_USER_ID_UNSET,
         _branch_ready: bool = False,
         _schema_ready: bool = False,
     ) -> str:
+        """Replay/supersede/contest in SQL; ``reopen=True`` alone clears a stored row's end (as Local)."""
         access_policy = validate_access_policy(
             assertion.access_policy,
             tenant_id=assertion.tenant_id,
@@ -5519,6 +5522,12 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     self._ensure_entity_registry_schema(cur)
                     self._ensure_evidence_vector_schema(cur)
                 self._set_tenant(cur, db_tenant_id)
+                # The row ON CONFLICT (id) would overwrite: a stale copy keeps its end and closed status.
+                cur.execute("SELECT * FROM assertions WHERE id = %s FOR UPDATE", (incoming.id,))
+                if (stored := cur.fetchone()) is not None:
+                    status = incoming.status
+                    hold_assertion_closure(incoming, _row_to_assertion(stored), reopen=reopen)
+                    requested_status = requested_status if incoming.status == status else incoming.status
                 self._apply_projection_reality_monitoring(cur, incoming, db_tenant_id)
                 self._apply_schema_fast_path_projection_status(
                     incoming,
