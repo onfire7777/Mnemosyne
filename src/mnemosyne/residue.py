@@ -494,6 +494,39 @@ def _erased_objects(engine: Any, object_store: Any, counts: dict[str, int], appl
 _ORPHAN_GRACE_SECONDS = 3600  # ingestion writes the payload before its row: a young unnamed payload may be in flight
 
 
+def _sibling_store_cids(root: Path) -> set[str] | None:
+    """Payload cids named by any Local or SQLite store beside the object store; None when one cannot be read.
+
+    Every store in a directory shares ``<dir>/objects`` by default (a JSON store and a SQLite root side by
+    side, or a Postgres engine run with the default --store), so a payload this engine does not name may
+    still be another store's. shortcut: a Postgres database sharing the directory cannot be seen from here;
+    read its evidence too if Postgres and a file store ever share one object directory.
+    """
+    from mnemosyne.backup import _object_cid
+
+    pointers: set[str] = set()
+    try:
+        for path in sorted(root.parent.iterdir()):
+            if path.is_file() and path.suffix == ".json":
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("evidence"), list):
+                    pointers.update(row.get("content_pointer") for row in data["evidence"] if isinstance(row, dict))
+            elif path.is_dir():
+                for db in sorted(path.glob("*.db")):
+                    conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)  # live read: rows still in the WAL count
+                    try:
+                        pointers.update(row[0] for row in conn.execute(
+                            "SELECT DISTINCT content_pointer FROM evidence WHERE COALESCE(content_pointer, '') != ''"))
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" not in str(exc):
+                            raise
+                    finally:
+                        conn.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return None  # an unreadable neighbour might name any payload: shred none
+    return {cid for pointer in pointers if isinstance(pointer, str) and (cid := _object_cid(pointer))}
+
+
 def _orphaned_objects(engine: Any, object_store: Any, counts: dict[str, int], apply: bool) -> None:
     """Payloads in a filesystem object store that no evidence row names (erased ones belong to erased_objects).
 
@@ -505,11 +538,12 @@ def _orphaned_objects(engine: Any, object_store: Any, counts: dict[str, int], ap
     referenced = {cid for pointer in _erased_pointers(engine, erased_only=False) if (cid := _object_cid(pointer))}
     orphans: list[str] = []
     root = getattr(object_store, "root", None)
-    if root is not None and not isinstance(object_store, _S3ByteBackend):
+    others = _sibling_store_cids(Path(root)) if root is not None else None
+    if others is not None and not isinstance(object_store, _S3ByteBackend):
         now = time.time()
         for path in sorted(Path(root).glob("??/*")):
             try:
-                if (not _is_cid(path.name) or path.name in referenced
+                if (not _is_cid(path.name) or path.name in referenced or path.name in others
                         or now - path.stat().st_mtime <= _ORPHAN_GRACE_SECONDS):
                     continue
             except FileNotFoundError:

@@ -277,7 +277,8 @@ def _register(backend: str, store: Path, target: Path) -> None:
     """Record ``target`` as a backup of ``store``, wherever it was written."""
     path = _registry(store)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    entry = {"backend": backend, "store": str(store), "path": str(target)}
+    # The device tells a deleted backup from one on a drive not mounted now (its empty mount point remains).
+    entry = {"backend": backend, "store": str(store), "path": str(target), "device": target.stat().st_dev}
     with exclusive_file_lock(path.with_suffix(".lock")):
         entries = _registry_entries(path)
         if entry not in entries:
@@ -288,9 +289,10 @@ def backup_locations(backend: str, store: Path) -> tuple[list[Path], list[str]]:
     """This store's backups, oldest first, and the registered ones that cannot be reached now.
 
     A backup is found beside the store (``backups/``) or through the registry, which also lists the
-    ``--to`` targets. A registered folder whose parent exists but which is gone was deleted by its owner
-    and leaves the registry; one under a missing parent (an unmounted drive) or without a readable
-    manifest is unreachable, reported rather than assumed clean.
+    ``--to`` targets. A registered folder that is gone from a parent on the device it was written to was
+    deleted by its owner and leaves the registry; one under a missing parent or a parent on another device
+    (an unmounted drive, or its empty mount point) or without a readable manifest is unreachable, reported
+    rather than assumed clean.
     """
     store = Path(store).expanduser().resolve()
     candidates = {manifest.parent for manifest in (store.parent / "backups").glob(f"*/{MANIFEST}")}
@@ -305,7 +307,8 @@ def backup_locations(backend: str, store: Path) -> tuple[list[Path], list[str]]:
                 target = Path(str(entry.get("path")))
                 try:
                     if ours and not (target / MANIFEST).is_file():
-                        if target.parent.is_dir() and not target.exists():
+                        if (target.parent.is_dir() and not target.exists()
+                                and target.parent.stat().st_dev == entry.get("device", target.parent.stat().st_dev)):
                             continue
                         unreachable.append(str(target))
                     elif ours:
@@ -708,9 +711,12 @@ def scrub_discarded_objects(engine: Any, unneeded: Iterable[str] | None = None, 
     branches: dict[Any, set[str]] = {}
 
     def gone(tenant: Any, branch: Any) -> bool:
-        if tenant not in branches:  # never _connect an unknown SQLite tenant: that would create its file
-            branches[tenant] = {"main"} if known is not None and tenant not in known else {
-                "main", *engine.list_branches(tenant)}
+        if tenant not in branches:
+            if known is not None:  # never _connect an unknown SQLite tenant: that would create its file
+                branches[tenant] = {"main", *(engine.list_branches(tenant) if tenant in known else ())}
+            else:  # Local lists every tenant's branches; a tenant-scoped discard only drops it from "tenants"
+                branches[tenant] = {"main"} | {name for name, meta in engine.branches.items()
+                                             if tenant in ((meta or {}).get("tenants") or [tenant])}
         return branch not in branches[tenant]
 
     count = 0

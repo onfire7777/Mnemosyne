@@ -917,7 +917,9 @@ class DeletionCoordinator:
                     ):
                         continue
                     if self.tools is not None:
-                        self.tools.forget(
+                        # Per evidence cid, as engine.forget: forget()'s hit-id fallback would turn a ref
+                        # absent from this branch into a lookup that can raise and fail the whole surface.
+                        self.tools._forget_cid(
                             request["tenant_id"],
                             ref,
                             branch=branch,

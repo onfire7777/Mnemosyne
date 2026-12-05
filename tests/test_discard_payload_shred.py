@@ -6,6 +6,7 @@ Also: backups written with --to are registered, so forget reaches them, and an u
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import time
@@ -97,6 +98,25 @@ def test_discard_removes_the_branch_payload_from_backups(tmp_path, backend):
 
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_tenant_discard_removes_only_its_backup_payloads_when_another_tenant_keeps_the_branch(tmp_path, backend):
+    server = _server(backend, tmp_path)
+    tools = server.tools
+    mine, theirs = b"a scan this tenant discards " * 300, b"a scan the other tenant keeps " * 300
+    for tenant, payload in ((TENANT, mine), ("work", theirs)):
+        _ingest(tools, tenant, b"a note on main of " + tenant.encode())
+        tools.branch("scratch", "operator", 0, tenant_id=tenant)
+        _ingest(tools, tenant, payload, branch="scratch")
+    backup = backup_store(backend, _store(tmp_path, backend))["backup"]
+
+    result = tools.discard("scratch", "operator", 0, tenant_id=TENANT)
+    server.close()
+
+    assert result["object_shred"]["backup_copies_removed"] == 1
+    assert _backup_copies(backup, mine) == [] and _backup_copies(backup, theirs)
+    verify_backup(backup)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
 def test_residue_finds_payloads_older_discards_left(tmp_path, backend):
     server = _server(backend, tmp_path)
     tools = server.tools
@@ -121,6 +141,25 @@ def test_residue_finds_payloads_older_discards_left(tmp_path, backend):
     assert not _object(tools, own).exists() and _object(tools, young).is_file()
     assert _backup_copies(backup, own) == []
     verify_backup(backup)
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_residue_keeps_payloads_a_neighbouring_store_names(tmp_path, backend):
+    # A JSON store and a SQLite root side by side share <dir>/objects: neither's sweep may shred the other's payload.
+    other = "sqlite" if backend == "local" else "local"
+    neighbour = MnemosyneMcpServer(backend=other, store_path=str(_store(tmp_path, other)))
+    payload = b"a scan only the neighbouring store holds " * 300
+    _ingest(neighbour.tools, TENANT, payload)
+    neighbour.close()
+    server = _server(backend, tmp_path)
+    tools = server.tools
+    old = time.time() - 7200
+    os.utime(_object(tools, payload), (old, old))
+
+    report = residue_cleanup(tools.engine, apply=True, skip_compaction=True, object_store=tools.ingestion.object_store)
+    server.close()
+
+    assert report["counts"]["orphaned_objects"] == 0 and _object(tools, payload).is_file()
 
 
 def test_residue_keeps_a_backup_payload_a_main_row_still_names(tmp_path):
@@ -191,3 +230,20 @@ def test_signed_deletion_goes_through_the_forget_facade_and_reaches_backups(tmp_
     assert manifest["summary"]["complete"]
     assert not _object(tools, payload).exists() and _backup_copies(backup, payload) == []
     verify_backup(backup)
+
+
+def test_a_backup_missing_from_an_unmounted_drive_stays_registered_as_unreachable(tmp_path):
+    server = _server("sqlite", tmp_path)
+    secret = server.tools.capture(TENANT, USER, "user", "chat", "My locker code is 4417.")["cid"]
+    store = _store(tmp_path, "sqlite")
+    usb = backup_store("sqlite", store, tmp_path / "mnt" / "usb" / "copy")["backup"]
+    registry = store.parent / "backups" / "registry.json"
+    entries = json.loads(registry.read_text())
+    # The drive was unmounted: its empty mount point is left, on another device than the backup was written to.
+    entries[0]["device"] += 1
+    registry.write_text(json.dumps(entries))
+    shutil.rmtree(usb)
+
+    assert server.tools.forget(TENANT, secret)["backups"]["unreachable"] == [usb]
+    server.close()
+    assert [entry["path"] for entry in json.loads(registry.read_text())] == [usb]
