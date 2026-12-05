@@ -3063,54 +3063,13 @@ class LearningRuntime:
         ) or state["policy"].get("frozen", False):
             return
         task, user = episode["task_class"], episode.get("user_id")
-        installed = {
-            item["id"] for item in state["artifacts"].values()
-            if item.get("user_id") == user
-            and (item["task_class"] == task or task in item.get("task_classes", []))
-            and item["state"] in {"active", "labile"}
-        }
-        learned_routes = state["policy"].get("routes", {}).get(task)
-        verified_policy = (
-            state["policy"].get("active_policy_variants", {}).get(task)
-            and state["policy"].get("policy_evaluations", {}).get(task, {}).get("gate", {}).get("promoted")
-        )
-        if not (installed or learned_routes or verified_policy):
+        outcomes = self._breaker_window(state, task, user)
+        if outcomes is None:
             return
-
-        def participated(row):
-            receipts = [
-                state["receipts"][key] for key in row.get("receipt_ids", [])
-                if key in state["receipts"]
-            ]
-            # Historical records predate receipts. Their installed learned
-            # behavior remains eligible for the original regression monitor.
-            if not receipts:
-                return True
-            return any(
-                receipt.get("effective_policy", {}).get("applied_route_weights")
-                or verified_policy and receipt.get("effective_policy", {}).get("applied_policy_variant")
-                or any(item["item_id"] in installed for item in receipt["items"])
-                for receipt in receipts
-            )
-
-        rows = sorted(
-            [
-                row
-                for row in state["episodes"].values()
-                if row["status"] == "resolved"
-                and row["task_class"] == task
-                and row.get("user_id") == user
-                and participated(row)
-            ],
-            key=lambda row: (row["created_at"], row["id"]),
-        )
         checkpoints = state["policy"].setdefault("last_good", {})
         checkpoint_key = task if user is None else digest([task, user])
         if checkpoint_key not in checkpoints and episode.get("reward", 0) > 0:
             checkpoints[checkpoint_key] = self._behavior_checkpoint(state, task, user)
-        from .retention import breaker_outcomes
-        # Folded receipt-less outcomes of this class all precede its retained ones.
-        outcomes = breaker_outcomes(state, task, user) + [row["reward"] > 0 for row in rows]
         if len(outcomes) < 40:
             return
         previous = sum(outcomes[-40:-20]) / 20
@@ -3149,6 +3108,54 @@ class LearningRuntime:
             state["policy"]["breaker"]["restored_last_good"] = bool(checkpoint)
         elif current >= previous:
             checkpoints[checkpoint_key] = self._behavior_checkpoint(state, task, user)
+
+    def _breaker_window(self, state: dict, task: str, user, installed=None, verified_policy=None) -> list | None:
+        """A class's participating outcomes in order; None while no learned behaviour is installed."""
+        if installed is None:
+            installed = {
+                item["id"] for item in state["artifacts"].values()
+                if item.get("user_id") == user
+                and (item["task_class"] == task or task in item.get("task_classes", []))
+                and item["state"] in {"active", "labile"}
+            }
+            learned_routes = state["policy"].get("routes", {}).get(task)
+            verified_policy = (
+                state["policy"].get("active_policy_variants", {}).get(task)
+                and state["policy"].get("policy_evaluations", {}).get(task, {}).get("gate", {}).get("promoted")
+            )
+            if not (installed or learned_routes or verified_policy):
+                return None
+
+        def participated(row):
+            receipts = [
+                state["receipts"][key] for key in row.get("receipt_ids", [])
+                if key in state["receipts"]
+            ]
+            # Historical records predate receipts. Their installed learned
+            # behavior remains eligible for the original regression monitor.
+            if not receipts:
+                return True
+            return any(
+                receipt.get("effective_policy", {}).get("applied_route_weights")
+                or verified_policy and receipt.get("effective_policy", {}).get("applied_policy_variant")
+                or any(item["item_id"] in installed for item in receipt["items"])
+                for receipt in receipts
+            )
+
+        rows = sorted(
+            [
+                row
+                for row in state["episodes"].values()
+                if row["status"] == "resolved"
+                and row["task_class"] == task
+                and row.get("user_id") == user
+                and participated(row)
+            ],
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+        from .retention import breaker_outcomes
+        # Outcomes learning-history retention folded all precede the class's retained ones.
+        return breaker_outcomes(state, task, user, installed, verified_policy) + [row["reward"] > 0 for row in rows]
 
     @staticmethod
     def _behavior_checkpoint(state: dict, task: str, user_id: str | None = None) -> dict:

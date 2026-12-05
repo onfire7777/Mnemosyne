@@ -141,10 +141,13 @@ def _derived(runtime, monkeypatch, targets, sessions):
         tails[session] = (retention.session_tail(state, "u", session)
                           + [cid for row in rows for cid in row.get("source_cids", [])])[-retention.SESSION_TAIL:]
     breaker = {}
+    live = {key for key, row in state["artifacts"].items() if retention._installable(state, key)}
     for task in classes:
-        rows = sorted((row for row in resolved if row["task_class"] == task and not row["receipt_ids"]),
-                      key=lambda e: (e["created_at"], e["id"]))
-        breaker[task] = retention.breaker_outcomes(state, task, "u") + [row["reward"] > 0 for row in rows]
+        # Every installed-behaviour case: the breaker reads the newest 40 participating outcomes.
+        for installed, promoted in ((set(), False), (live, False), (set(), True), (live, True)):
+            window = runtime._breaker_window(state, task, "u", installed, promoted)
+            breaker[(task, bool(installed), promoted)] = (len(window) >= retention.BREAKER_WINDOW,
+                                                          window[-retention.BREAKER_WINDOW:])
     examples = [{"confidence": row["prediction"],
                  "correct": sum(s["value"] * s["weight"] for s in row["signals"] if s["kind"] in {"verifier", "tests"}) > 0}
                 for row in resolved if any(s["kind"] in {"verifier", "tests"} for s in row["signals"])]
@@ -402,3 +405,44 @@ def test_erasure_after_retention_forgets_folded_rows_of_the_erased_item(engine):
     for name in (retention.CHECKPOINT, retention.BOUNDS):
         assert not keys & set(retention._part(after, name))
     assert retention._cid_digest(cid) not in retention._part(after, retention.TARGETS)
+
+
+def test_folded_breaker_window_matches_raw_history_for_every_installed_behaviour():
+    """The regression breaker reads the newest 40 participating outcomes; participation of an
+    outcome with receipts depends on what is installed when the breaker runs, so folding keeps
+    each outcome's participation condition, pruning only entries that can no longer reach the window."""
+    import random
+
+    rng = random.Random(7)
+    artifacts = {"live": {"state": "active"}, "cand": {"state": "candidate"}, "gone": {"state": "retired"}}
+    episodes, receipts = {}, {}
+    for index in range(260):
+        kind = rng.choice(["bare", "route", "variant", "live", "cand", "gone", "chunk", "live+variant"])
+        receipt_ids = []
+        if kind != "bare":
+            items = [{"item_id": name, "kind": "procedure", "revision": 1}
+                     for name in kind.split("+") if name in artifacts]
+            if kind == "chunk":
+                items = [{"item_id": "cid-%d" % index, "kind": "item", "revision": 1}]
+            receipts[f"r{index}"] = {"items": items, "effective_policy": {
+                "applied_route_weights": kind == "route", "applied_policy_variant": "variant" in kind}}
+            receipt_ids = [f"r{index}"]
+        episodes[f"e{index:03d}"] = {"id": f"e{index:03d}", "status": "resolved", "task_class": "c", "user_id": "u",
+                                     "created_at": f"2026-01-01T00:{index // 60:02d}:{index % 60:02d}",
+                                     "reward": rng.choice([1, -1]), "receipt_ids": receipt_ids}
+    state = {"episodes": episodes, "receipts": receipts, "artifacts": artifacts, "policy": {}}
+    cases = [(installed, verified) for installed in (frozenset(), frozenset({"live"}), frozenset({"cand"}), frozenset({"live", "cand", "gone"}))
+             for verified in (False, True)]
+    before = {case: LearningRuntime._breaker_window(None, state, "c", "u", *case) for case in cases}
+
+    folded = sorted(episodes)[:200]
+    entries = [entry for key in folded if (entry := retention._breaker_entry(state, episodes[key])) is not None]
+    pruned = retention._prune_breaker(state, entries)
+    assert len(pruned) < len(entries)  # bounded, not a copy of every folded outcome
+    after_state = {"episodes": {key: row for key, row in episodes.items() if key not in folded},
+                   "receipts": receipts, "artifacts": artifacts,
+                   "policy": {retention.BREAKER: {digest(["c", "u"]): pruned}}}
+    for case in cases:
+        after = LearningRuntime._breaker_window(None, after_state, "c", "u", *case)
+        assert (len(after) >= 40) == (len(before[case]) >= 40), case
+        assert after[-40:] == before[case][-40:], case

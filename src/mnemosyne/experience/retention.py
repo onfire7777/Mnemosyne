@@ -133,8 +133,53 @@ def monitor_tasks(state: dict, kind: str) -> set[str]:
     return {key[len(prefix):] for key in _part(state, MONITOR) if key.startswith(prefix)}
 
 
-def breaker_outcomes(state: dict, task: str, user_id) -> list[bool]:
-    return list(_part(state, BREAKER).get(digest([task, user_id]), []))
+def breaker_outcomes(state: dict, task: str, user_id, installed=(), verified_policy=None) -> list[bool]:
+    """Folded outcomes the regression breaker would still count, oldest first.
+
+    An entry is ``[success]`` when the outcome always participates (no receipt, or
+    applied route weights), else ``[success, applied_variant, served_artifact_ids]``,
+    which participates while one of those artifacts is installed or the variant verified.
+    """
+    return [bool(entry[0]) for entry in _part(state, BREAKER).get(digest([task, user_id]), [])
+            if len(entry) == 1 or (entry[1] and verified_policy) or any(key in installed for key in entry[2])]
+
+
+def _breaker_entry(state: dict, episode: dict) -> list | None:
+    owned = [state["receipts"][key] for key in episode.get("receipt_ids", []) if key in state["receipts"]]
+    success = episode["reward"] > 0
+    if not owned or any((receipt.get("effective_policy") or {}).get("applied_route_weights") for receipt in owned):
+        return [success]
+    variant = any(bool((receipt.get("effective_policy") or {}).get("applied_policy_variant")) for receipt in owned)
+    served = sorted({item["item_id"] for receipt in owned for item in receipt.get("items", [])
+                     if _installable(state, item["item_id"])})
+    return [success, variant, served] if variant or served else None
+
+
+_TERMINAL_ARTIFACT_STATES = frozenset({"retired", "archived", "rejected"})
+
+
+def _installable(state: dict, key) -> bool:
+    # Terminal revisions stay terminal, so only live artifacts can ever be installed again.
+    artifact = state["artifacts"].get(key)
+    return (artifact is not None and not artifact.get("erased")
+            and artifact.get("state") not in _TERMINAL_ARTIFACT_STATES)
+
+
+def _prune_breaker(state: dict, entries: list) -> list:
+    """Keep the entries that can still reach the breaker's window: drop one once
+    BREAKER_WINDOW later entries participate whenever it would."""
+    kept: list = []
+    for entry in reversed(entries):
+        if len(entry) > 1:
+            entry = [entry[0], entry[1], [key for key in entry[2] if _installable(state, key)]]
+            if not entry[1] and not entry[2]:
+                continue
+        covering = sum(len(later) == 1 or (len(entry) > 1 and (later[1] or not entry[1])
+                                           and set(entry[2]) <= set(later[2]))
+                       for later in kept)
+        if covering < BREAKER_WINDOW:
+            kept.append(entry)
+    return kept[::-1]
 
 
 def calibration_examples(state: dict) -> list[dict]:
@@ -537,10 +582,12 @@ def _fold(runtime, state: dict, chosen: dict, *, days: int, now: datetime) -> di
         trigger = "failure:" + episode["id"]
         if episode["reward"] < 0 and trigger not in completed.get(episode["user_id"], set()):
             user["failures"] = sorted({*user["failures"], episode["id"]})
-        if not episode.get("receipt_ids"):
-            window = breaker.setdefault(digest([episode["task_class"], episode.get("user_id")]), [])
-            window.append(episode["reward"] > 0)
-            del window[:-BREAKER_WINDOW]
+        if (entry := _breaker_entry(state, episode)) is not None:
+            breaker.setdefault(digest([episode["task_class"], episode.get("user_id")]), []).append(entry)
+    for key, entries in list(breaker.items()):
+        breaker[key] = _prune_breaker(state, entries)
+        if not breaker[key]:
+            breaker.pop(key)
     for key in chosen["receipts"]:
         receipt = receipts[key]
         if "exploration" in receipt and receipt.get("eligible_targets") and _active_component(receipt, "exploration"):
