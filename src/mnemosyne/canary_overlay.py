@@ -376,7 +376,7 @@ class CanaryOverlayMixin:
 
     def tenant_fact_is_current(self, tenant_id: str, branch: str, subject: str, predicate: str,
                                obj: str | None = None) -> bool:
-        """Whether ``branch`` holds a current fact of this group with no owner and no scope (and value ``obj``).
+        """Whether ``branch`` holds a current fact of this group with no owner and no scope (that ``obj`` joins or revises).
 
         A keyed read that settles nothing. An overlay that has not copied the group
         answers with its parent's rows, which are the rows a copy would hold; a deferred

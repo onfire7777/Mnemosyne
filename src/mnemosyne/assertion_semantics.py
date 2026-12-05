@@ -96,12 +96,19 @@ def _field(item: Any, name: str, default: Any = None) -> Any:
 
 
 def tenant_fact_holds(item: Any, predicate: str, obj: str | None = None) -> bool:
-    """A current unowned, unscoped fact; with ``obj``, one holding that same value."""
-    return (
-        _field(item, "user_id") is None and not _field(item, "scope") and _field(item, "status") in {"active", "contested"}
-        and (obj is None or (assertion_value_key(_field(item, "predicate")) == assertion_value_key(predicate)
-                             and assertion_object_key(_field(item, "object")) == assertion_object_key(obj)))
-    )
+    """A current unowned, unscoped fact; with ``obj``, one a ``predicate obj`` value would join or revise.
+
+    An exclusive value revises any peer. An additive one only joins the same value or
+    retracts what it contradicts (a negation, an opposite sentiment, a swapped preference).
+    """
+    if not (_field(item, "user_id") is None and not _field(item, "scope")
+            and _field(item, "status") in {"active", "contested"}):
+        return False
+    if obj is None or not assertion_is_additive(predicate, _field(item, "subject"), _field(item, "calibration")):
+        return True
+    candidate = {"subject": _field(item, "subject"), "predicate": predicate, "object": obj,
+                 "valid_from": None, "valid_to": None, "calibration": None}
+    return assertions_same_value(item, candidate) or assertions_conflict(item, candidate)
 
 
 def assertions_share_interval(left: Any, right: Any) -> bool:

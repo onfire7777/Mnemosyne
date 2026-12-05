@@ -54,6 +54,15 @@ def test_a_host_runs_one_system(engine):
     assert run_facts(engine) == {("Atlas", "Debian"): "superseded", ("Atlas", "Fedora"): "active"}
 
 
+def test_only_the_person_subject_is_typed(engine):
+    # A host named in the same sentence as a person keeps exclusive "run".
+    say(engine, "My sister is Sarah.", 0)
+    say(engine, "Sarah runs a bakery and Atlas runs Debian.", 5)
+    say(engine, "Atlas runs Fedora.", 10)
+    assert run_facts(engine) == {("Sarah", "a bakery"): "active", ("Atlas", "Debian"): "superseded",
+                                 ("Atlas", "Fedora"): "active"}
+
+
 def test_subject_rule_on_row_mappings():
     # Postgres compares mapping rows; the rule reads subject and calibration from them too.
     def row(subject, obj, **calibration):
@@ -74,15 +83,15 @@ def capture_tool(engine, content):
     ))
 
 
-def consolidate(engine, obj):
-    cid = capture_tool(engine, f"Atlas hosts {obj}.")
-    job = ConsolidationJob("t", "signature", "Atlas services", "Atlas", "hosts", obj, [cid], trust_tier=3)
+def consolidate(engine, obj, predicate="hosts"):
+    cid = capture_tool(engine, f"Atlas {predicate.replace('_', ' ')} {obj}.")
+    job = ConsolidationJob("t", "signature", "Atlas services", "Atlas", predicate, obj, [cid], trust_tier=3)
     _PreparedFact(job, None, {"allow_principals": ["alice"]}).apply(engine, "main")
 
 
-def seed_unowned(engine, obj):
+def seed_unowned(engine, obj, predicate="hosts"):
     engine.upsert_assertion(Assertion(
-        tenant_id="t", subject="Atlas", predicate="hosts", object=obj, status="active",
+        tenant_id="t", subject="Atlas", predicate=predicate, object=obj, status="active",
         trust_tier=3, valid_from=utc_now() - timedelta(days=1), access_policy={"tenant": "t"},
     ))
 
@@ -102,8 +111,32 @@ def test_additive_consolidation_joins_an_unowned_twin(engine):
     assert row["user_id"] is None and row["status"] == "active" and len(row["source_evidence_cids"]) == 1
 
 
+def test_additive_consolidation_revises_an_unowned_value_it_contradicts(engine):
+    # "prefer" is additive, yet a swapped comparative retracts the old choice: continue the unowned lineage.
+    seed_unowned(engine, "Postgres over MySQL", predicate="prefers")
+    consolidate(engine, "MySQL over Postgres", predicate="prefers")
+    state = {row["object"]: row for row in engine.export_tenant("t")["assertions"]}
+    assert state["Postgres over MySQL"]["status"] == "superseded"
+    assert state["MySQL over Postgres"]["status"] == "active" and state["MySQL over Postgres"]["user_id"] is None
+
+
+def test_additive_negation_revises_an_unowned_value_on_the_keyed_path():
+    # Keyed group read only: the SQL as_of fallback reads one predicate spelling (pre-existing).
+    engine = LocalMemoryEngine()
+    seed_unowned(engine, "the dashboard")
+    consolidate(engine, "the dashboard", predicate="does_not_host")
+    state = {row["predicate"]: row for row in engine.export_tenant("t")["assertions"]}
+    assert state["hosts"]["status"] == "superseded"
+    assert state["does_not_host"]["status"] == "active" and state["does_not_host"]["user_id"] is None
+
+
 def test_numbered_names_stay_whole_in_extracted_facts():
     text = "Entity 5\nEntity 5 is ochre. Entity 5 lives in Perth. Apollo 11 landed on Moon."
     assert _extract_simple_fact(text, strip_title=True) == [
         ("Apollo 11", "landed on", "Moon"), ("Entity 5", "is", "ochre"), ("Entity 5", "lives in", "Perth"),
+    ]
+    # A date before a name and a count after an object are not name parts.
+    text = "x\nOn May 3 Atlas moved to Perth. Sarah moved to Berlin 3 years ago. Bob met Entity 5."
+    assert _extract_simple_fact(text, strip_title=True) == [
+        ("Atlas", "moved to", "Perth"), ("Bob", "met", "Entity 5"), ("Sarah", "moved to", "Berlin"),
     ]

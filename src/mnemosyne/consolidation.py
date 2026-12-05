@@ -23,7 +23,7 @@ from weakref import WeakKeyDictionary
 
 from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.access_policy import expiry_deadline, may_read_item, merge_access_policies, validate_access_policy
-from mnemosyne.assertion_semantics import assertion_is_additive, tenant_fact_holds
+from mnemosyne.assertion_semantics import tenant_fact_holds
 from mnemosyne.cid_lists import CidList, evidence_caching_safe, evidence_epoch, intern_cids
 from mnemosyne.command_line import split_command
 from mnemosyne.engine import LocalMemoryEngine
@@ -538,8 +538,8 @@ class _PreparedFact:
         and the supersession rail would never see the change.
         """
         job = self.job
-        # An additive value revises nothing; it joins an unowned fact only when that fact holds the same value.
-        obj = job.candidate_object if assertion_is_additive(job.candidate_predicate, job.candidate_subject) else None
+        # An additive value joins an unowned fact only when it holds or contradicts that value.
+        obj = job.candidate_object
         keyed = getattr(engine, "tenant_fact_is_current", None)
         if callable(keyed):
             # The in-memory engine answers by group key without settling a thin canary.
@@ -5645,7 +5645,8 @@ _SALIENT_ENTITY = re.compile(
 )
 # Fact extraction keeps a numbered name whole ("Entity 0", "Apollo 11"): dropping the numeral
 # files every numbered sibling's facts under one subject, where they falsely revise each other.
-_FACT_ENTITY = re.compile(_SALIENT_ENTITY.pattern.replace(r"\d{4}", r"\d+"))
+# Only a trailing numeral counts, never one before a name: "On May 3 Atlas moved" names Atlas.
+_FACT_ENTITY = re.compile(_SALIENT_ENTITY.pattern + r"(?:\s+\d+\b(?!\s+[A-Z]))?")
 
 
 _FUNCTION_WORDS = frozenset(
@@ -5734,7 +5735,10 @@ def _extract_simple_fact(
         for left, right in zip(entities, entities[1:], strict=False):
             connector = sentence[left.end() : right.start()].strip(" ,;:()[]{}")
             words = re.findall(r"[A-Za-z][A-Za-z'-]*", connector.lower())
-            subject, obj = _entity_span(left.group()), _entity_span(right.group())
+            # An object's numeral is a name part only at clause end: "Paris 2 times", "Berlin 3 years ago".
+            right_name = right.group() if re.match(r"\s*(?:[^\w\s]|$)", sentence[right.end():]) else (
+                _SALIENT_ENTITY.match(right.group()).group())
+            subject, obj = _entity_span(left.group()), _entity_span(right_name)
             # A relation is a short verb-bearing phrase between two names. Coordination
             # ("X's son and Y's"), possessive fragments ("' s"), bare prepositions ("X of Y")
             # and sentence-initial function words ("By ...", "The ...") are not facts.
