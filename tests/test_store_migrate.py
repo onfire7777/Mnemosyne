@@ -170,6 +170,11 @@ def test_refuses_non_empty_targets_unsupported_backends_and_unfinished_jobs(loca
         migrate_store(f"local:{local_store}", f"sqlite:{taken}", apply=True)
     with pytest.raises(ValueError, match="not empty"):
         migrate_store(f"local:{taken}/x.db", f"local:{local_store}")
+    stale = tmp_path / "stale" / "memory"
+    stale.parent.mkdir()
+    (stale.parent / "memory.runtime.json").write_text("{}")  # left by an earlier store of that name
+    with pytest.raises(ValueError, match="side files already exist"):
+        migrate_store(f"sqlite:{taken}", f"sqlite:{stale}")
     with pytest.raises(ValueError, match="Postgres"):
         migrate_store(f"local:{local_store}", "postgresql://user@localhost/db")
 
@@ -210,6 +215,9 @@ def test_sqlite_to_sqlite_keeps_the_profile_owner_binding(local_store: Path, tmp
     try:
         conn = target._connect(TENANTS[0])
         assert conn.execute("SELECT value FROM meta WHERE key = 'shared_profile_owner'").fetchone()[0] == "u"
+        # The binding's write guard came too, not just its meta row.
+        with pytest.raises(sqlite3.IntegrityError, match="shared profile owner mismatch"):
+            conn.execute("UPDATE working_memory SET user_id = 'someone-else'")
     finally:
         target.close()
     with pytest.raises(ValueError, match="another profile owner"):

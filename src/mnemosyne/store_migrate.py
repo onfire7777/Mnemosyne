@@ -298,9 +298,6 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
                 conn.executemany(_BRANCH_COPY_INSERT, [
                     (tenant, row["branch"], row["kind"], row["id"], row["origin_id"])
                     for row in doc.get("branch_copies", []) if row.get("tenant_id") == tenant])
-                if tenant in (doc.get("profile_owners") or {}):
-                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('shared_profile_owner', ?)",
-                                 (doc["profile_owners"][tenant],))
                 for key, table in LEARNING.items():
                     conn.executemany(
                         f"INSERT INTO {table}(tenant_id, record_key, payload) VALUES (?, ?, ?)",
@@ -308,6 +305,11 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
                          for record_key, payload in ((doc.get("learning_state") or {}).get(tenant) or {}).get(key, {}).items()])
     finally:
         engine.close()
+    from mnemosyne.shared_profile import bind_sqlite_owner
+
+    # The binding is the meta row plus the triggers that reject other owners' writes; bind after the copy.
+    for tenant, owner in (doc.get("profile_owners") or {}).items():
+        bind_sqlite_owner(root, tenant, owner)
 
 
 # --- planning and applying ----------------------------------------------------------------------
@@ -381,6 +383,8 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
     sides = {name: (path, dst_side[name]) for name, path in src_side.items()
              if path.exists() and path.resolve() != dst_side[name].resolve()}
     taken = [str(dst_path) for _, dst_path in sides.values() if not _is_empty(dst_path)]
+    if "runtime_state" not in sides and not _is_empty(dst_side["runtime_state"]):
+        taken.append(str(dst_side["runtime_state"]))  # per-store: a stale one would be adopted as the target's
     if taken:
         raise ValueError(f"Target side files already exist: {', '.join(taken)}")
 
