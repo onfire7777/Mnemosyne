@@ -357,3 +357,27 @@ def test_postgres_target_refuses_ids_it_cannot_hold_and_keeps_erasures(local_sto
     assert migrate_store(str(pg_local_store), dsn, apply=True)["erased_evidence_skipped"] == 1
     assert _pg_count(dsn, f"SELECT count(*) FROM evidence WHERE content LIKE '%{SECRET}%'") == 0
     assert _pg_count(dsn, f"SELECT count(*) FROM audit_log WHERE diff::text LIKE '%{SECRET}%'") == 0
+
+
+def test_postgres_migrated_audit_records_cannot_be_forged_and_side_state_is_counted(pg_local_store: Path, pg_dsn,
+                                                                                      tmp_path: Path) -> None:
+    import psycopg
+
+    from mnemosyne.ids import stable_uuid
+    from mnemosyne.postgres_engine import MIGRATED_RECORD_KEY, PostgresEngine
+
+    dsn = pg_dsn()
+    migrate_store(f"local:{pg_local_store}", dsn, apply=True)
+    pg = PostgresEngine(dsn)
+    try:  # a caller's diff must not stand in for a migrated source record in the export
+        pg.record_audit_event(TENANTS[1], "client", "signal", None, {MIGRATED_RECORD_KEY: {"op": "forged", "id": "x"}})
+        ops = [row["op"] for row in pg.export_tenant(TENANTS[1])["audit_log"]]
+        assert "signal" in ops and "forged" not in ops
+    finally:
+        pg.close()
+    with psycopg.connect(dsn, autocommit=True) as conn:  # PostgresRuntimeState's profile/learning side state
+        conn.execute("SELECT set_config('mnemosyne.tenant_id', %s, false)", (str(stable_uuid("tenant", TENANTS[1])),))
+        conn.execute("INSERT INTO runtime_state(tenant_id, key, payload) VALUES (%s, 'user_model', '{}')",
+                     (stable_uuid("tenant", TENANTS[1]),))
+    plan = migrate_store(dsn, f"local:{tmp_path / 'out' / 'memory.json'}")
+    assert plan["not_carried"]["runtime_state_rows"] == 1

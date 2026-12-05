@@ -19,7 +19,8 @@ maintenance). Audit and deletion rows keep their source record beside the column
 export, and an audit chain built over it, is byte-identical. Postgres keys assertions, relations,
 preferences, justifications, contradictions and entities by a UUID unique across branches: a store
 with other ids is refused. It keys users by UUID and recovers the external id from cited evidence;
-the plan counts rows where that would differ, and side files, which a database does not hold.
+the plan counts rows where that would differ, and side files, which a database does not hold; from a
+Postgres source it counts the runtime side state (profile, learning, gate cases) it leaves behind.
 """
 
 from __future__ import annotations
@@ -324,6 +325,8 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
 
 # --- PostgreSQL store (sql/schema.sql; tenants and users keyed by mnemosyne.ids.stable_uuid) -----
 
+# PostgresRuntimeState's tables: the Local/SQLite runtime side file's counterpart, not carried either way.
+_PG_RUNTIME_TABLES = ("runtime_state", "user_latent", "eval_cases")
 # Collections whose row id is the table's UUID primary key.
 _PG_UUID_IDS = ("assertions", "relations", "preferences", "justifications", "contradictions", "entities")
 
@@ -349,7 +352,7 @@ def _pg_schema_missing(cur: Any) -> list[str]:
               "contradictions", "conformal_calibration", "isotonic_calibrators", "entities", "entity_aliases",
               "intentions", "intention_firing_receipts_v2", "working_memory", "mental_models", "documents",
               "observations", "knowledge_pages", "audit_log", "deletion_log", "merges", "runtime_jobs",
-              *LEARNING.values())
+              *_PG_RUNTIME_TABLES, *LEARNING.values())
     cur.execute("SELECT name FROM unnest(%s::text[]) AS name WHERE to_regclass(name) IS NULL", (list(tables),))
     return [row["name"] for row in cur.fetchall()]
 
@@ -369,7 +372,7 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
     if missing:
         raise ValueError(f"Not a Mnemosyne PostgreSQL store (missing {', '.join(missing)}); apply sql/schema.sql")
     doc: dict[str, Any] = {key: [] for key in LIST_KEYS}
-    doc["learning_state"] = {}
+    doc["learning_state"], doc["runtime_rows"] = {}, 0
     cur.execute("SELECT id, name FROM tenants ORDER BY name")
     tenants = [(row["id"], row["name"]) for row in cur.fetchall()]
     names = {str(db_id): name for db_id, name in tenants}
@@ -391,6 +394,8 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
         if pending:
             raise ValueError(f"tenant {name!r} has {pending} unfinished background jobs; let the worker finish "
                              "them, then migrate")
+        doc["runtime_rows"] += sum(rows(f"SELECT count(*) AS n FROM {table} WHERE tenant_id = %s", db_id)[0]["n"]
+                                   for table in _PG_RUNTIME_TABLES)
         doc["branches"] += [{"tenant_id": name, "name": r["name"], "from_branch": r["from_branch"], "kind": r["kind"],
                              "created_at": dt_to_json(r["created_at"])}
                             for r in rows("SELECT * FROM branches WHERE tenant_id = %s ORDER BY name", db_id)]
@@ -808,6 +813,7 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
     if dst_backend != "sqlite":
         not_carried["branch_copy_ids"] = len(doc.get("branch_copies") or [])
         not_carried["profile_owner_bindings"] = len(doc.get("profile_owners") or {})
+    not_carried["runtime_state_rows"] = doc.get("runtime_rows", 0)  # a Postgres source's profile/learning side state
     if dst_backend != "local":
         not_carried["tenantless_branches"] = sum(1 for row in doc["branches"]
                                                  if not _tenant(row.get("tenant_id")) and row["name"] != "main")

@@ -10879,6 +10879,8 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             raise ValueError("audit event time must be timezone-aware")
         target_uuid = _uuid_or_none(target_id)
         audit_diff = dict(diff)
+        # Only `mneme store migrate` may write a source record: a caller's diff must not replace its own export.
+        audit_diff.pop(MIGRATED_RECORD_KEY, None)
         if target_id and not target_uuid:
             audit_diff.setdefault("target_id", target_id)
         normalized_tags = sorted(set(capability_tags or []))
