@@ -3368,6 +3368,12 @@ def cmd_restore(args: argparse.Namespace) -> None:
     emit(restore_store(args.backend, Path(args.store), args.backup, replay_erasures=not args.skip_erasure_replay))
 
 
+def cmd_store_migrate(args: argparse.Namespace) -> None:
+    from mnemosyne.store_migrate import migrate_store
+
+    emit(migrate_store(args.source, args.target, apply=args.apply))
+
+
 def cmd_list_memories(args: argparse.Namespace) -> None:
     tools = load_tools(args)
     emit(tools.list_memories(
@@ -22056,6 +22062,15 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     restore.add_argument("--skip-erasure-replay", action="store_true",
                          help="Restore even when the current store is unreadable, so later erasures cannot be re-applied")
     restore.set_defaults(func=cmd_restore)
+
+    store = sub.add_parser("store", help="'store migrate': copy every row of a store into a new, empty store on "
+                                         "another backend (a dry run unless --apply)")
+    store.add_argument("store_command", choices=["migrate"])
+    store.add_argument("--from", dest="source", required=True,
+                       help="Source store: local:PATH, sqlite:DIR (a bare *.json path is Local)")
+    store.add_argument("--to", dest="target", required=True, help="New, empty target store, same forms")
+    store.add_argument("--apply", action="store_true", help="Write the target; without it, only report the plan")
+    store.set_defaults(func=cmd_store_migrate)
 
     export = sub.add_parser("export")
     export.add_argument("--tenant", required=True)
