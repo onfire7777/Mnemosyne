@@ -298,7 +298,93 @@ def attach_object_store(engine: Any, object_store: Any) -> None:
 
 
 class _Deleted(Exception):
-    """A registered file store gone from a folder still on the device it was recorded on: its owner deleted it."""
+    """A registered store its owner deleted: a file store gone from a folder still on the device it was recorded
+    on, or a Postgres store whose server, reached with this process's credentials, reports its database gone."""
+
+
+_MAINTENANCE_DATABASES = ("postgres", "template1")  # any role may connect to them by default
+_PROMPT = 5.0  # seconds: a server that took longer to answer is not asked again in the same sweep
+# Where a pending marker's libpq environment names a connection field.
+_LIBPQ_FIELD = {"PGHOST": "host", "PGHOSTADDR": "hostaddr", "PGPORT": "port", "PGDATABASE": "dbname",
+                "PGUSER": "user", "PGOPTIONS": "options"}
+
+
+def _lent_password(fields: dict[str, Any], same: tuple[str, ...]) -> str | None:
+    """The configured DSN's password, when that DSN names the same ``same`` fields as the record: the registry
+    holds none, and libpq's own sources (PGPASSWORD, ~/.pgpass, a trusted socket) decide otherwise."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    if dsn := os.environ.get("MNEMOSYNE_POSTGRES_DSN"):
+        configured = conninfo_to_dict(dsn)
+        if configured.get("password") and all(str(configured.get(key) or "") == str(fields.get(key) or "")
+                                              for key in same):
+            return str(configured["password"])
+    return None
+
+
+def _machine_local(host: str) -> bool:
+    return host.startswith(("/", "@")) or host in ("localhost", "127.0.0.1", "::1")
+
+
+def _postgres_database_dropped(fields: dict[str, Any], *, bucket: bool, refusal: str | None = None) -> bool:
+    """Whether the recorded server, reached with this process's credentials, positively reports that the recorded
+    database does not exist: refusing the recorded connection itself with "database "<name>" does not exist"
+    (``refusal``, else tried here), and showing no row for it in pg_database.
+
+    Anything less keeps the record: a server that cannot be reached or refuses the login, a connection that
+    reaches another server, a record that leaves its server, port or database to libpq's defaults or a service
+    file, and a machine-local server recorded in a bucket (another machine's localhost is not this one's). The
+    refusal must name the database because a pooler at the recorded host and port (PgBouncer) can alias it or
+    route the maintenance database to another server, whose pg_database alone would not know it.
+    """
+    params = {key: str(fields[key]) for key in _PG_CONNECT if fields.get(key)}
+    name, host, port = params.get("dbname"), params.get("host", ""), params.get("port")
+    if not (name and host and port) or "service" in params or (bucket and _machine_local(host)):
+        return False
+    import time
+
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    # A role's password belongs to the server, not to one database: lent for the same server and role.
+    if password := _lent_password(params, ("host", "port", "user")):
+        params["password"] = password
+    if refusal is None:
+        started = time.monotonic()
+        try:
+            with psycopg.connect(make_conninfo(**params), connect_timeout=10):
+                return False  # it exists
+        except psycopg.Error as error:
+            if time.monotonic() - started >= _PROMPT:
+                return False
+            refusal = str(error)
+    # shortcut: a server whose lc_messages is not English words this otherwise, so its records are kept (held back).
+    if f'database "{name}" does not exist' not in refusal:
+        return False
+    for maintenance in _MAINTENANCE_DATABASES:
+        if maintenance == name:
+            continue
+        started = time.monotonic()
+        try:
+            with psycopg.connect(make_conninfo(**{**params, "dbname": maintenance}), connect_timeout=10) as conn:
+                if (str(conn.info.host), str(conn.info.port)) != (host, port):
+                    return False
+                row = conn.execute("SELECT count(*) FROM pg_catalog.pg_database WHERE datname = %s",
+                                   (name,)).fetchone()
+                return row is not None and row[0] == 0
+        except psycopg.Error:
+            if time.monotonic() - started >= _PROMPT:
+                return False
+    return False
+
+
+def _marker_fields(marker: dict[str, Any]) -> dict[str, Any]:
+    """The connection fields a registration-pending marker names, its DSN's over its libpq environment's."""
+    connection = marker.get("connection") if isinstance(marker.get("connection"), dict) else {}
+    if any(name in connection for name in ("PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR", "service")):
+        return {}  # a service file decides the connection: nothing to judge by
+    fields = {_LIBPQ_FIELD[name]: value for name, value in connection.items() if name in _LIBPQ_FIELD}
+    return {**fields, **{key: value for key, value in connection.items() if key in _PG_CONNECT}}
 
 
 def _name(found: dict[str, bool], pointer: Any, live: Any) -> None:
@@ -359,20 +445,28 @@ def postgres_pointer_liveness(cur: Any) -> dict[str, bool]:
     return found
 
 
-def _registered_postgres_pointers(entry: dict[str, Any], own: dict[str, Any] | None) -> dict[str, bool]:
+def _registered_postgres_pointers(entry: dict[str, Any], own: dict[str, Any] | None, *,
+                                  bucket: bool = True) -> dict[str, bool]:
+    import time
+
     import psycopg
-    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    from psycopg.conninfo import make_conninfo
 
     # Every recorded field is passed, so PGHOST/PGPORT/PGDATABASE/PGOPTIONS of this process cannot redirect the
-    # read. The registry holds no password: the configured DSN lends its own only when it names this very
-    # database and user, else libpq's sources (PGPASSWORD, ~/.pgpass, a trusted socket) decide.
+    # read. The configured DSN lends its password only when it names this very database and user.
     params = {key: str(entry[key]) for key in _PG_CONNECT if entry.get(key)}
-    if dsn := os.environ.get("MNEMOSYNE_POSTGRES_DSN"):
-        configured = conninfo_to_dict(dsn)
-        if configured.get("password") and all(str(configured.get(key) or "") == str(entry.get(key) or "")
-                                              for key in ("host", "port", "dbname", "user")):
-            params["password"] = str(configured["password"])
-    with psycopg.connect(make_conninfo(**params), connect_timeout=10) as conn:
+    if password := _lent_password(entry, ("host", "port", "dbname", "user")):
+        params["password"] = password
+    started = time.monotonic()
+    try:
+        conn = psycopg.connect(make_conninfo(**params), connect_timeout=10)
+    except psycopg.Error as error:
+        # A server that answered promptly is asked whether the database is gone; one that did not is held.
+        if time.monotonic() - started < _PROMPT and _postgres_database_dropped(entry, bucket=bucket,
+                                                                               refusal=str(error)):
+            raise _Deleted from None
+        raise
+    with conn:
         conn.read_only = True
         reached = postgres_connection_identity(conn)
         with conn.cursor() as cur:
@@ -386,12 +480,14 @@ def _registered_postgres_pointers(entry: dict[str, Any], own: dict[str, Any] | N
             return postgres_pointer_liveness(cur)
 
 
-def _registered_pointers(entry: dict[str, Any], own: dict[str, Any] | None) -> dict[str, bool]:
+def _registered_pointers(entry: dict[str, Any], own: dict[str, Any] | None, *, bucket: bool) -> dict[str, bool]:
     backend = entry.get("backend")
     if backend == UNREGISTERED_POSTGRES:
+        if _postgres_database_dropped(_marker_fields(entry), bucket=bucket):
+            raise _Deleted  # it can never register: its database is gone, and it wrote no row there
         raise ValueError("a Postgres store sharing the object store has not registered yet")
     if backend == "postgres":
-        return _registered_postgres_pointers(entry, own)
+        return _registered_postgres_pointers(entry, own, bucket=bucket)
     if backend not in ("local", "sqlite"):
         raise ValueError(f"unknown store backend {backend!r}")
     store = Path(str(entry["store"]))
@@ -403,13 +499,15 @@ def _registered_pointers(entry: dict[str, Any], own: dict[str, Any] | None) -> d
     return sqlite_root_pointers(store) if backend == "sqlite" else json_store_pointers(store)
 
 
-def other_store_references(engine: Any, object_store: Any) -> tuple[dict[str, dict[str, bool]], list[str]]:
+def other_store_references(engine: Any, object_store: Any, pruned: list[str] | None = None
+                           ) -> tuple[dict[str, dict[str, bool]], list[str]]:
     """By store label, the payload cids other stores sharing ``object_store`` name (and whether a live row does),
     and the stores that could not be read.
 
     Other stores are the registered ones and, for a directory, the Local and SQLite stores beside it (stores
-    written before the registry existed share ``<dir>/objects`` by default). A deleted registered file store
-    leaves the registry; any other store that cannot be read is listed, never assumed to name nothing.
+    written before the registry existed share ``<dir>/objects`` by default). A deleted registered store (a file
+    store's folder gone, a Postgres store's database dropped: see ``_Deleted``) leaves the registry and its label
+    goes to ``pruned``; any other store that cannot be read is listed, never assumed to name nothing.
     """
     from mnemosyne.backup import _object_cid
 
@@ -446,10 +544,12 @@ def other_store_references(engine: Any, object_store: Any) -> tuple[dict[str, di
                 object_store.unregister_store(key)
             continue
         try:
-            add(_label(entry), _registered_pointers(entry, own))
+            add(_label(entry), _registered_pointers(entry, own, bucket=is_bucket(object_store)))
         except _Deleted:
             with suppress(Exception):
                 object_store.unregister_store(key)
+                if pruned is not None:
+                    pruned.append(_label(entry))
         except Exception:  # noqa: BLE001 - one unreadable store must hold the sweep back, not end it
             unreadable.append(_label(entry))
     root = getattr(object_store, "root", None)
@@ -469,9 +569,9 @@ def other_store_references(engine: Any, object_store: Any) -> tuple[dict[str, di
     return {label: cids for label, cids in named.items() if cids}, unreadable
 
 
-def other_store_cids(engine: Any, object_store: Any) -> tuple[set[str], list[str]]:
+def other_store_cids(engine: Any, object_store: Any, pruned: list[str] | None = None) -> tuple[set[str], list[str]]:
     """Payload cids other stores sharing ``object_store`` name (erased rows too), and the stores that could not be read."""
-    named, unreadable = other_store_references(engine, object_store)
+    named, unreadable = other_store_references(engine, object_store, pruned)
     return {cid for cids in named.values() for cid in cids}, unreadable
 
 
@@ -531,7 +631,8 @@ def shred_erased_payloads(engine: Any, object_store: Any, pointers: Iterable[str
         else:
             candidates.append(pointer)
     unneeded.extend(candidates)
-    named, unreadable = (other_store_references(engine, object_store)
+    pruned: list[str] = []
+    named, unreadable = (other_store_references(engine, object_store, pruned)
                          if candidates and hasattr(object_store, "registered_stores") else ({}, []))
     holders = live_elsewhere(named)
     unconfirmed = bool(candidates) and bucket_unconfirmed(object_store)
@@ -557,6 +658,8 @@ def shred_erased_payloads(engine: Any, object_store: Any, pointers: Iterable[str
         extra["pending_unconfirmed_bucket"] = {"count": held, "note": ACKNOWLEDGE_HINT}
     if pending:
         extra["pending_shred"] = record_pending_shreds(object_store, pending, unreadable)
+    if pruned:
+        extra["pruned_store_records"] = pruned  # deleted stores' registry records: labels only, no password
     return reports, extra
 
 
@@ -644,7 +747,8 @@ def _shred_discarded(engine: Any, object_store: Any, pointers: list[str]) -> dic
 
     # A discard is no erasure: bytes another store sharing the object store names stay, and while one of those
     # stores cannot be read none is shredded: the ones this store no longer needs wait on the pending-shred list.
-    others, unreadable = (other_store_cids(engine, object_store)
+    pruned: list[str] = []
+    others, unreadable = (other_store_cids(engine, object_store, pruned)
                           if pointers and hasattr(object_store, "registered_stores") else (set(), []))
     unconfirmed = bool(pointers) and bucket_unconfirmed(object_store)
     writer = writer_id(engine) if unconfirmed else None
@@ -668,6 +772,8 @@ def _shred_discarded(engine: Any, object_store: Any, pointers: list[str]) -> dic
     report: dict[str, Any] = {"payloads": len(pointers), "shredded": sum(bool(r.get("shredded")) for r in reports)}
     if unreadable:
         report["unreadable_object_stores"] = unreadable
+    if pruned:
+        report["pruned_store_records"] = pruned
     if held := sum(r["reason"] == "pending_unconfirmed_bucket" for r in reports if "reason" in r):
         report["pending_unconfirmed_bucket"] = {"count": held, "note": ACKNOWLEDGE_HINT}
     if pending:

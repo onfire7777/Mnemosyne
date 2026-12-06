@@ -103,6 +103,32 @@ def test_postgres_graph_ties_follow_insertion_order_not_heap_layout(tmp_path):
     assert [(h.kind, h.metadata["predicate"], h.id) for h in top] == [("relation", "breed", new_id)]
 
 
+def test_graph_ties_follow_insertion_order_for_relations_one_transaction_wrote(tmp_path):
+    # branch() copies every relation in one transaction and merge lands them in one: on Postgres they share
+    # recorded_at, so a tie between them must still follow the order Local inserted them in, not their random ids.
+    targets = ["beagle", "dog", "park", "ball", "bone", "lake", "sofa", "cat"]
+    rex_targets = [f"rex's {target}" for target in reversed(targets)]
+    orders = {}
+    for engine in _engines(tmp_path):
+        tenant = f"t-{uuid4().hex[:8]}"
+        cid = engine.append_evidence(_evidence(tenant, "Pepper and Rex facts."))
+        for i, target in enumerate(targets):
+            engine.add_relation(_relation(tenant, cid, predicate=f"p{i}", target=target))
+        engine.branch("fork", "main", tenant_id=tenant)
+        for i, target in enumerate(rex_targets):
+            engine.add_relation(Relation(tenant_id=tenant, source="Rex", predicate=f"q{i}", target=target,
+                                         source_evidence_cids=[cid], access_policy={"tenant": tenant},
+                                         valid_from=T0), branch="fork")
+        engine.merge("fork", "main", tenant_id=tenant)
+        orders[type(engine).__name__] = [
+            [h.metadata["target"] for h in engine.graph_ppr([seed], 8, tenant_id=tenant, branch=branch)
+             if h.kind == "relation"]
+            for seed, branch in (("pepper", "fork"), ("rex", "main"))]
+    local = orders.pop("LocalMemoryEngine")
+    assert local == [targets, rex_targets]
+    assert orders == {name: local for name in orders}
+
+
 def test_restatement_fold_respects_as_of_and_erasure(tmp_path):
     engine = LocalMemoryEngine()
     tenant = "t"

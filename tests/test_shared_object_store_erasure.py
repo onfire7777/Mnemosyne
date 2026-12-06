@@ -324,3 +324,108 @@ def test_a_pending_payload_of_another_kind_of_object_store_waits_for_that_store(
     server.close()
     assert report["after"]["pending_shreds"] == 1 and not report["ok"]
     assert list(objects.pending_shreds().values()) == [foreign]
+
+
+# -- a dropped Postgres database leaves the registry ----------------------------------------------------------
+
+
+def _dropped_database_record(user=None):
+    """The record a Postgres store left of a database its owner has since dropped (made and dropped here)."""
+    admin = os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")
+    if not admin:
+        pytest.skip("MNEMOSYNE_POSTGRES_ADMIN_DSN is not set")
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    from mnemosyne.payloads import postgres_connection_identity
+
+    name = f"dropped_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(admin, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{name}"')
+    try:
+        with psycopg.connect(make_conninfo(_dsn(), dbname=name)) as conn:
+            entry = postgres_connection_identity(conn)
+    finally:
+        with psycopg.connect(admin, autocommit=True) as conn:
+            conn.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
+    return {**entry, "user": user} if user else entry
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_records_of_a_dropped_postgres_database_leave_the_registry_and_are_reported(tmp_path, backend):
+    from mnemosyne.payloads import UNREGISTERED_POSTGRES, _label
+
+    record = _dropped_database_record()
+    marker = {"backend": UNREGISTERED_POSTGRES,
+              "connection": {"PGHOST": record["host"], "port": record["port"], "dbname": record["dbname"],
+                             "user": record["user"]}}  # its DSN's fields over its libpq environment's
+    labels = sorted(_label(entry) for entry in (record, marker))
+    server = _server(backend, tmp_path)
+    tools = server.tools
+    objects = tools.ingestion.object_store
+    try:
+        payloads = [RUN + f"a scan of run {n} ".encode() * 300 for n in range(3)]
+        cid = _ingest(tools, "personal", payloads[0])
+        for entry in (record, marker):
+            objects.register_store(entry)
+        result = tools.forget("personal", cid)
+        assert sorted(result["pruned_store_records"]) == labels and "pending_shred" not in result
+        assert not _object(objects.root, payloads[0]).exists()
+        assert [e["backend"] for e in objects.registered_stores().values()] == [backend]
+
+        tools.branch("scratch", "operator", 0, tenant_id="personal")
+        _ingest(tools, "personal", payloads[1], branch="scratch")
+        for entry in (record, marker):
+            objects.register_store(entry)
+        shred = tools.discard("scratch", "operator", 0, tenant_id="personal")["object_shred"]
+        assert sorted(shred["pruned_store_records"]) == labels and shred["shredded"] == 1
+
+        tools.engine.forget(tenant_id="personal", cid=_ingest(tools, "personal", payloads[2]), branch="main")
+        for entry in (record, marker):
+            objects.register_store(entry)
+        report = residue_cleanup(tools.engine, apply=True, skip_compaction=True, object_store=objects)
+        assert report["pruned_store_records"] == labels and "unreadable_object_stores" not in report
+        assert not _object(objects.root, payloads[2]).exists()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("record", ["unknown_role", "unreachable", "service"])
+def test_a_postgres_record_the_server_cannot_vouch_is_gone_holds_the_sweep_back(tmp_path, record):
+    entry = _dropped_database_record(user="no_such_role_here" if record == "unknown_role" else None)
+    if record == "unreachable":
+        entry = {**entry, "host": str(tmp_path / "no-socket"), "port": "1"}
+    elif record == "service":
+        entry = {**entry, "service": "no-such-service"}
+    payload = RUN + b"a scan a dropped database might have named " * 300
+    server = _server("local", tmp_path)
+    tools = server.tools
+    objects = tools.ingestion.object_store
+    try:
+        cid = _ingest(tools, "personal", payload)
+        objects.register_store(entry)
+        result = tools.forget("personal", cid)
+        assert "pruned_store_records" not in result and result["pending_shred"]["count"] == 1
+        assert _object(objects.root, payload).is_file() and entry in objects.registered_stores().values()
+    finally:
+        server.close()
+
+
+def test_a_machine_local_postgres_record_in_a_bucket_is_never_judged_from_this_machine():
+    from mnemosyne.payloads import _postgres_database_dropped
+
+    for host in ("/tmp", "localhost", "127.0.0.1", "::1", "@abstract"):
+        # Another machine's socket or localhost: this machine's server says nothing about it. Not even asked.
+        assert not _postgres_database_dropped({"host": host, "port": "5432", "dbname": "gone"}, bucket=True)
+
+
+def test_a_dropped_database_is_judged_only_when_its_own_connection_is_refused_for_that_name():
+    from mnemosyne.payloads import _postgres_database_dropped
+
+    record = _dropped_database_record()
+    assert _postgres_database_dropped(record, bucket=False)  # its server refuses it as gone, pg_database agrees
+    # A pooler at the recorded host and port (PgBouncer) may alias the name or route the maintenance database to
+    # another server whose pg_database never knew it: only the recorded connection's own refusal counts.
+    for refusal in ("FATAL:  no such database: " + record["dbname"], "FATAL:  pgbouncer cannot connect to server",
+                    'FATAL:  database "another" does not exist'):
+        assert not _postgres_database_dropped(record, bucket=False, refusal=refusal)

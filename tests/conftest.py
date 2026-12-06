@@ -88,6 +88,8 @@ if sys.platform == "win32":
 # Tests create tenants freely (a fresh one per test); in a shared database they piled up across runs and made every
 # export_all parity test slower. Each session now gets its own database, built as CI builds the lane's (sql/schema.sql,
 # then infra/postgres/roles.sql), and dropped at the end. MNEMOSYNE_TEST_SHARED_POSTGRES=1 keeps the configured one.
+# Object-store registry records of a dropped session database need no cleanup here: the first forget, discard or
+# residue sweep that meets one asks the server, finds the database gone and prunes the record (mnemosyne.payloads).
 _PG_DSN_VARS = ("MNEMOSYNE_POSTGRES_ADMIN_DSN", "MNEMOSYNE_POSTGRES_DSN", "MNEMOSYNE_POSTGRES_TEST_DSN",
                 "MNEMOSYNE_POSTGRES_APP_DSN", "MNEMOSYNE_POSTGRES_APP_TEST_DSN", "MNEMOSYNE_POSTGRES_CONSOLIDATOR_DSN",
                 "MNEMOSYNE_POSTGRES_READONLY_DSN", "MNEMOSYNE_QUEUE_TEST_DSN")
@@ -126,31 +128,6 @@ def _sweep_dead_session_databases(conn, admin: str) -> None:
             pass  # alive under another user
 
 
-def _forget_dropped_session_stores(conn, admin: str) -> None:
-    """Drop object-store registry records (``.mnemosyne/objects/.stores``) naming a dropped session database.
-
-    Postgres tests register their store in the default cwd object folder; a record of a database that is gone reads
-    as an unreadable store, and every later run's forget and discard in that folder would hold its shreds."""
-    import json
-    from pathlib import Path
-
-    from psycopg.conninfo import conninfo_to_dict
-
-    server = conninfo_to_dict(admin)
-    live = {name for (name,) in conn.execute("SELECT datname FROM pg_database").fetchall()}
-    roots = {Path.cwd(), Path(__file__).resolve().parents[1]}
-    for path in sorted(p for root in roots for p in (root / ".mnemosyne" / "objects" / ".stores").glob("*.json")):
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        fields = entry.get("connection") if isinstance(entry.get("connection"), dict) else entry  # pending markers
-        name = str(fields.get("dbname") or "")
-        same_server = all(str(fields.get(key) or "") == str(server.get(key) or "") for key in ("host", "port"))
-        if name.startswith(_SESSION_DB_PREFIX) and same_server and name not in live:
-            path.unlink(missing_ok=True)
-
-
 def pytest_configure(config):
     admin = os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")
     if not admin or os.environ.get("MNEMOSYNE_TEST_SHARED_POSTGRES") == "1" or _session_db:
@@ -170,7 +147,6 @@ def pytest_configure(config):
     try:
         with psycopg.connect(admin, autocommit=True) as conn:
             _sweep_dead_session_databases(conn, admin)
-            _forget_dropped_session_stores(conn, admin)
             conn.execute(f'CREATE DATABASE "{name}" TEMPLATE template0')
         _session_db.update(admin=admin, name=name)
         # Roles are cluster-wide and already exist; their grants are per database, so re-run those.
@@ -200,7 +176,6 @@ def _drop_session_database() -> None:
     admin, name = _session_db.pop("admin"), _session_db.pop("name")
     with psycopg.connect(admin, autocommit=True) as conn:
         conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-        _forget_dropped_session_stores(conn, admin)
 
 
 def pytest_unconfigure(config):

@@ -8111,6 +8111,25 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     {"from": frm, "kind": kind},
                 )
 
+    @staticmethod
+    def _copy_roots(conn: sqlite3.Connection, tenant_id: str, branch: str) -> dict[str, str]:
+        """{assertion copy id on ``branch``: the id Local holds it under}, its origin followed up the fork lineage."""
+        parents = {row["name"]: row["from_branch"] for row in conn.execute(
+            "SELECT name, from_branch FROM branches WHERE tenant_id = ?", (tenant_id,))}
+
+        def copies(name: str) -> dict[str, str]:
+            return {row["id"]: row["origin_id"] for row in conn.execute(
+                "SELECT id, origin_id FROM branch_copies WHERE tenant_id = ? AND branch = ? AND kind = 'assertion'",
+                (tenant_id, name))}
+
+        links, roots, seen = copies(branch), {}, {branch}
+        while links and (branch := parents.get(branch)) is not None and branch not in seen:
+            seen.add(branch)
+            above = copies(branch)
+            roots.update((copy_id, link) for copy_id, link in links.items() if link not in above)
+            links = {copy_id: above[link] for copy_id, link in links.items() if link in above}
+        return {**roots, **links}
+
     def merge(
         self, frm: str, into: str = "main", tenant_id: str | None = None
     ) -> MergeReport:
@@ -8254,10 +8273,19 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             ).fetchone()
             if parent is not None and parent["from_branch"] == into:
                 for copied in conn.execute(
-                    "SELECT kind, id, origin_id FROM branch_copies WHERE tenant_id = ? AND branch = ?",
+                    "SELECT kind, id, origin_id FROM branch_copies WHERE tenant_id = ? AND branch = ? "
+                    "AND kind = 'relation'",
                     (tenant_id, frm),
                 ):
                     origins[copied["kind"]][copied["id"]] = copied["origin_id"]
+            # Every assertion lands on the row ``into`` holds under the id Local holds it under (a copy's root, up
+            # its fork lineage), whichever branch it came from; else on a new row under that id, as on Local.
+            into_holds = {root: copy_id for copy_id, root in self._copy_roots(conn, tenant_id, into).items()}
+            for copy_id, root in self._copy_roots(conn, tenant_id, frm).items():
+                origins["assertion"][copy_id] = into_holds.get(root, root)
+            origins["assertion"].update(
+                (row["id"], into_holds[row["id"]]) for row in a_rows
+                if row["id"] in into_holds and row["id"] not in origins["assertion"])
             # Phase 1: replay each source assertion, recording its real
             # destination id (identity when preserved, the existing peer's id
             # under semantic absorption). One complete entry per source.

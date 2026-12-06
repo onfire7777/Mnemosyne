@@ -129,6 +129,7 @@ def residue_cleanup(
     counts, file_bytes, samples = _run(engine, runtime_state, apply=False, object_store=object_store,
                                        unconfirmed=unconfirmed, held=held)
     report: dict[str, Any] = {"apply": apply, "counts": counts, "file_bytes": file_bytes, "samples": samples, "ok": True}
+    pruned = samples.pop("pruned_store_records", [])
     if acknowledged is not None:
         report["bucket_registry_acknowledged"] = acknowledged
     if listed := samples.pop(_UNMARKED_LISTING, None):  # every candidate, not a sample: the owner reviews them all
@@ -144,6 +145,7 @@ def residue_cleanup(
             report["refused"] = refused
         report["after"], _, after = _run(engine, runtime_state, apply=False, object_store=object_store)
         after.pop(_UNMARKED_LISTING, None)
+        pruned += [*applied.pop("pruned_store_records", []), *after.pop("pruned_store_records", [])]
         # Without compaction free pages are reported, not fixed.
         report["ok"] = not any(value for key, value in report["after"].items()
                                if not (skip_compaction and key == "sqlite_free_pages")
@@ -155,6 +157,9 @@ def residue_cleanup(
         report["orphaned_objects_report_only"] = (
             "unnamed bucket payloads are counted, not shredded: pass --every-bucket-store-registered once every "
             "store sharing the bucket has opened with this version")
+    if pruned:
+        # Registry records of stores positively deleted (folder gone, database dropped): they hold nothing back now.
+        report["pruned_store_records"] = sorted(set(pruned))
     if unreadable := samples.pop("unreadable_object_stores", None):
         # Stores sharing the object store this run could not read: no unnamed payload was shredded meanwhile.
         report["unreadable_object_stores"] = unreadable
@@ -204,7 +209,8 @@ def _run(
         from mnemosyne.payloads import live_elsewhere, other_store_references, writer_id
 
         # Read once: stores sharing the object store, and whether a live row of theirs names each payload.
-        named, unreadable = (other_store_references(engine, object_store)
+        pruned: list[str] = []
+        named, unreadable = (other_store_references(engine, object_store, pruned)
                              if hasattr(object_store, "registered_stores") else ({}, []))
         live_others = set(live_elsewhere(named))
         # On an unconfirmed bucket only bytes this store alone wrote are shredded; ``held`` gets the rest.
@@ -215,6 +221,8 @@ def _run(
                           unreadable, shred=apply and not unconfirmed)
         if unreadable:
             samples["unreadable_object_stores"] = unreadable
+        if pruned:
+            samples["pruned_store_records"] = pruned
     counts["passage_sidecars"] = purge_passage_sidecars(engine) if apply else len(passage_sidecar_files(engine))
     return counts, files, samples
 
