@@ -8262,9 +8262,11 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     FROM relations
                     WHERE tenant_id = %s AND branch = %s
                       AND valid_from <= %s AND (valid_to IS NULL OR valid_to > %s)
+                    ORDER BY recorded_at, id
                     """,
                     (db_tenant_id, branch, moment, moment),
                 )
+                # Insertion order, as Local and SQLite iterate: equal PPR scores tie-break on it, not on heap layout.
                 relation_rows = [dict(row) for row in cur.fetchall()]
                 relation_source_cids: set[bytes] = set()
                 for row in relation_rows:

@@ -84,6 +84,25 @@ def test_restatement_fold_does_not_depend_on_k(tmp_path):
             assert breed.id == new_id and breed.provenance == [second, first], (type(engine).__name__, k)
 
 
+def test_postgres_graph_ties_follow_insertion_order_not_heap_layout(tmp_path):
+    # beagle and dog tie in PPR; Local and SQLite break the tie by insertion order. Rewriting the
+    # beagle rows moves their tuples behind dog's, which an unordered scan would then return first.
+    engine = next((e for e in _engines(tmp_path) if type(e).__name__ == "PostgresEngine"), None)
+    if engine is None:
+        pytest.skip("needs MNEMOSYNE_POSTGRES_DSN")
+    from mnemosyne.ids import stable_uuid
+
+    tenant = f"t-{uuid4().hex[:8]}"
+    _first, _second, _old_id, new_id, _ = _restated_store(engine, tenant)
+    db_tenant = stable_uuid("tenant", tenant)
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, db_tenant)
+        cur.execute("UPDATE relations SET weight = weight WHERE tenant_id = %s AND target = 'beagle'", (db_tenant,))
+        assert cur.rowcount == 3
+    top = engine.graph_ppr(["pepper"], 1, tenant_id=tenant, branch="main")
+    assert [(h.kind, h.metadata["predicate"], h.id) for h in top] == [("relation", "breed", new_id)]
+
+
 def test_restatement_fold_respects_as_of_and_erasure(tmp_path):
     engine = LocalMemoryEngine()
     tenant = "t"
