@@ -417,3 +417,15 @@ def test_a_machine_local_postgres_record_in_a_bucket_is_never_judged_from_this_m
     for host in ("/tmp", "localhost", "127.0.0.1", "::1", "@abstract"):
         # Another machine's socket or localhost: this machine's server says nothing about it. Not even asked.
         assert not _postgres_database_dropped({"host": host, "port": "5432", "dbname": "gone"}, bucket=True)
+
+
+def test_a_dropped_database_is_judged_only_when_its_own_connection_is_refused_for_that_name():
+    from mnemosyne.payloads import _postgres_database_dropped
+
+    record = _dropped_database_record()
+    assert _postgres_database_dropped(record, bucket=False)  # its server refuses it as gone, pg_database agrees
+    # A pooler at the recorded host and port (PgBouncer) may alias the name or route the maintenance database to
+    # another server whose pg_database never knew it: only the recorded connection's own refusal counts.
+    for refusal in ("FATAL:  no such database: " + record["dbname"], "FATAL:  pgbouncer cannot connect to server",
+                    'FATAL:  database "another" does not exist'):
+        assert not _postgres_database_dropped(record, bucket=False, refusal=refusal)

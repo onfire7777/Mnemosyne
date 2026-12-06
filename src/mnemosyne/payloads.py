@@ -326,13 +326,16 @@ def _machine_local(host: str) -> bool:
     return host.startswith(("/", "@")) or host in ("localhost", "127.0.0.1", "::1")
 
 
-def _postgres_database_dropped(fields: dict[str, Any], *, bucket: bool) -> bool:
-    """Whether the recorded server, reached with this process's credentials, positively reports (pg_database)
-    that the recorded database does not exist.
+def _postgres_database_dropped(fields: dict[str, Any], *, bucket: bool, refusal: str | None = None) -> bool:
+    """Whether the recorded server, reached with this process's credentials, positively reports that the recorded
+    database does not exist: refusing the recorded connection itself with "database "<name>" does not exist"
+    (``refusal``, else tried here), and showing no row for it in pg_database.
 
     Anything less keeps the record: a server that cannot be reached or refuses the login, a connection that
     reaches another server, a record that leaves its server, port or database to libpq's defaults or a service
-    file, and a machine-local server recorded in a bucket (another machine's localhost is not this one's).
+    file, and a machine-local server recorded in a bucket (another machine's localhost is not this one's). The
+    refusal must name the database because a pooler at the recorded host and port (PgBouncer) can alias it or
+    route the maintenance database to another server, whose pg_database alone would not know it.
     """
     params = {key: str(fields[key]) for key in _PG_CONNECT if fields.get(key)}
     name, host, port = params.get("dbname"), params.get("host", ""), params.get("port")
@@ -346,6 +349,18 @@ def _postgres_database_dropped(fields: dict[str, Any], *, bucket: bool) -> bool:
     # A role's password belongs to the server, not to one database: lent for the same server and role.
     if password := _lent_password(params, ("host", "port", "user")):
         params["password"] = password
+    if refusal is None:
+        started = time.monotonic()
+        try:
+            with psycopg.connect(make_conninfo(**params), connect_timeout=10):
+                return False  # it exists
+        except psycopg.Error as error:
+            if time.monotonic() - started >= _PROMPT:
+                return False
+            refusal = str(error)
+    # shortcut: a server whose lc_messages is not English words this otherwise, so its records are kept (held back).
+    if f'database "{name}" does not exist' not in refusal:
+        return False
     for maintenance in _MAINTENANCE_DATABASES:
         if maintenance == name:
             continue
@@ -354,7 +369,8 @@ def _postgres_database_dropped(fields: dict[str, Any], *, bucket: bool) -> bool:
             with psycopg.connect(make_conninfo(**{**params, "dbname": maintenance}), connect_timeout=10) as conn:
                 if (str(conn.info.host), str(conn.info.port)) != (host, port):
                     return False
-                row = conn.execute("SELECT count(*) FROM pg_database WHERE datname = %s", (name,)).fetchone()
+                row = conn.execute("SELECT count(*) FROM pg_catalog.pg_database WHERE datname = %s",
+                                   (name,)).fetchone()
                 return row is not None and row[0] == 0
         except psycopg.Error:
             if time.monotonic() - started >= _PROMPT:
@@ -444,9 +460,10 @@ def _registered_postgres_pointers(entry: dict[str, Any], own: dict[str, Any] | N
     started = time.monotonic()
     try:
         conn = psycopg.connect(make_conninfo(**params), connect_timeout=10)
-    except psycopg.Error:
+    except psycopg.Error as error:
         # A server that answered promptly is asked whether the database is gone; one that did not is held.
-        if time.monotonic() - started < _PROMPT and _postgres_database_dropped(entry, bucket=bucket):
+        if time.monotonic() - started < _PROMPT and _postgres_database_dropped(entry, bucket=bucket,
+                                                                               refusal=str(error)):
             raise _Deleted from None
         raise
     with conn:
