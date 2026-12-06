@@ -1326,6 +1326,33 @@ def test_lexeme_index_absent_insufficient_privilege_warns_and_continues(
     assert any("evidence_lexeme_gin" in r.message and "privilege" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize(("ensure", "columns"), [
+    (PostgresEngine._ensure_branch_origin_schema, {("assertions", "branch_origin_id"),
+                                                   ("branches", "copy_origins_recorded")}),
+    (PostgresEngine._ensure_relation_insert_order, {("relations", "insert_seq")}),
+])
+def test_optional_column_ddl_a_role_was_refused_is_tried_and_warned_once_per_target(
+    ensure: Any, columns: set[tuple[str, str]], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """branch(), every merge and every remapped upsert ask for these columns: without ALTER privilege the
+    owner-only DDL runs and warns once per connection target, then only the catalog probe runs."""
+    monkeypatch.setattr(PostgresEngine, "_optional_ddl_refused", set())
+
+    def cursor(dsn: str, present: set[tuple[str, str]] = frozenset()) -> SchemaEnsureCursor:
+        cur = SchemaEnsureCursor(present_columns=present, deny_ddl=True)
+        cur.connection = types.SimpleNamespace(info=types.SimpleNamespace(dsn=dsn))  # type: ignore[attr-defined]
+        return cur
+
+    with caplog.at_level("WARNING", logger="mnemosyne.postgres_engine"):
+        first, again, other = cursor("host=a user=app"), cursor("host=a user=app"), cursor("host=b user=app")
+        assert [ensure(first), ensure(first), ensure(again), ensure(other)] == [False] * 4
+    assert len(_ddl_statements(first)) == 1 and _ddl_statements(again) == []  # refused once, remembered
+    assert len(_ddl_statements(other)) == 1  # another server or role is asked on its own
+    assert len([r for r in caplog.records if "privilege" in r.message]) == 2
+    migrated = cursor("host=a user=app", present=columns)  # a privileged migration added them since
+    assert ensure(migrated) is True and _ddl_statements(migrated) == []
+
+
 def test_lexeme_column_absent_insufficient_privilege_raises_precise_error() -> None:
     """Required column absent AND uncreatable -> fail loud with an actionable
     error (the query names e.lexeme directly; a warning would only defer the

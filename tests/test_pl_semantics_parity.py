@@ -657,6 +657,32 @@ def test_an_upsert_given_another_branch_s_id_never_rewrites_that_branch_s_row(st
     assert (main["Ned"]["id"], main["Ned"]["object"]) == (later.id, "a blue raft")
 
 
+def test_an_id_from_a_sibling_or_unrelated_branch_merges_onto_the_row_local_holds_it_under(store):
+    engine, tenant, _ = store
+    first, second, third = (f"{name}-{uuid4().hex[:8]}" for name in ("first", "second", "third"))
+    engine.branch(first, "main", tenant_id=tenant)
+    engine.branch(second, "main", tenant_id=tenant)
+    item = Assertion(tenant_id=tenant, subject="Ola", predicate="owns", object="a kayak", user_id="alice",
+                     valid_from=T0, access_policy=_policy(tenant))
+    engine.upsert_assertion(item, branch=first)  # new on first; second, its sibling, upserts the same id
+    engine.upsert_assertion(Assertion.from_dict({**item.to_dict(), "object": "a red kayak"}), branch=second)
+    engine.branch(third, second, tenant_id=tenant)  # forked from the sibling: it holds the id through its copy
+    engine.upsert_assertion(Assertion.from_dict({**item.to_dict(), "object": "a blue kayak"}), branch=third)
+
+    def held(branch):
+        return [row["object"] for row in _rows(engine, tenant) if row["branch"] == branch and row["subject"] == "Ola"]
+
+    assert (held(first), held(second), held(third)) == (["a kayak"], ["a red kayak"], ["a blue kayak"])
+    counts = []
+    for frm, obj in ((second, "a red kayak"), (first, "a kayak"), (third, "a blue kayak")):
+        report = engine.merge(frm, "main", tenant_id=tenant)
+        counts.append((report.assertions_added, report.assertions_merged))
+        assert held("main") == [obj]  # every merge lands on the one row main holds the id under
+    assert counts == [(1, 0), (0, 1), (0, 1)]
+    engine.upsert_assertion(Assertion.from_dict({**item.to_dict(), "object": "a green kayak"}))  # first's id, on main
+    assert (held("main"), held(first)) == (["a green kayak"], ["a kayak"])
+
+
 # --- Postgres: copies record their origin; older branches are resolved on their first merge ------------------
 
 
