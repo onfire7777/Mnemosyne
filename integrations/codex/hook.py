@@ -23,6 +23,13 @@ def _resolve_state():
 STATE = _resolve_state()
 RECALL_SOCKET = STATE / "recall.sock"
 WARM_TIMEOUT = 6.5  # inside supervise()'s 8 s child deadline
+# The registered prompt hook has a 15 s outer budget. Reserve time to emit
+# the result and its confirmation. The detached preparation owns its own bounded
+# deadline so a slow store need not drop the turn at the hook boundary.
+PROMPT_BUDGET = 14.25
+PROMPT_PROVIDER_BUDGET = 45.0
+PREPARE_BUDGET = 75.0
+PREPARED_CONTEXT_TTL = 3600.0
 WARM_EMBED_DEADLINE = 4.0  # query embedding; past it the server answers by local recall
 
 
@@ -100,57 +107,67 @@ class LazyFacade:
         return self._context.__exit__(*exc) if self._real is not None else None
 
 
-def fast_user_prompt(payload):
-    """Pure-stdlib UserPromptSubmit fast-path directly over recall.sock.
-
-    Returns (output_dict, False) on hit, (None, True) on warm timeout, or
-    (None, False) when the warm server is absent/unsupported so supervise() runs.
-    """
+def fast_user_prompt(payload, deadline):
+    """Return the warm response or a sanitized record of the attempted read."""
     session = str(payload.get("session_id") or "")
     if not session or os.environ.get("MNEMOSYNE_INTERNAL") == "1" or _is_subagent_fast(payload):
-        return {}, False
+        return {}, None
     if os.environ.get("MNEMOSYNE_LOCAL_RECALL") == "1" or not RECALL_SOCKET.exists():
-        return None, False
+        return None, None
+    start = time.monotonic()
+    end = min(deadline, start + PROMPT_PROVIDER_BUDGET)
+    budget = max(0.0, end - start)
+    attempt = {"mode": "provider", "deadline_seconds": round(budget, 3)}
     request = {
         "tool": "codex_user_prompt",
         "payload": payload,
         "agent_id": "codex",
-        "embed_deadline": WARM_EMBED_DEADLINE,
+        "embed_deadline": min(WARM_EMBED_DEADLINE, budget),
     }
-    start = time.monotonic()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(WARM_TIMEOUT)
-        try:
-            client.connect(str(RECALL_SOCKET))
-            client.sendall((json.dumps(request, default=str) + "\n").encode())
-            raw = client.makefile("rb").readline()
-        except TimeoutError:
-            return None, True
-        except OSError:
-            return None, False
-    if not raw:
-        return None, False
+
+    def set_remaining_timeout(client):
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        client.settimeout(remaining)
+
     try:
-        reply = json.loads(raw)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            set_remaining_timeout(client)
+            client.connect(str(RECALL_SOCKET))
+            set_remaining_timeout(client)
+            attempt["submitted"] = True
+            client.sendall((json.dumps(request, default=str) + "\n").encode())
+            frame = bytearray()
+            while not frame.endswith(b"\n"):
+                set_remaining_timeout(client)
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                frame.extend(chunk)
+        reply = json.loads(frame)
+        if not isinstance(reply, dict) or not isinstance(reply.get("result"), dict):
+            attempt["status"] = "provider_error" if isinstance(reply, dict) and "error" in reply else "invalid_response"
+            if isinstance(reply, dict) and reply.get("error") == "PermissionError":
+                attempt["status"] = "permission_denied"
+            return None, attempt
+        mode = reply.get("mode", "provider")
+        attempt.update(mode=mode, status="returned")
+        output = dict(reply["result"])
+        if isinstance(output.get("_mnemosyne_delivery"), dict):
+            output["_mnemosyne_delivery"]["retrieval_execution"] = {
+                "degraded": mode == "local", "attempts": [attempt], "provider_deadline_seconds": round(budget, 3),
+            }
+        return output, None
+    except TimeoutError:
+        attempt["status"] = "timeout"
+    except OSError:
+        attempt["status"] = "socket_error"
     except ValueError:
-        return None, False
-    if not isinstance(reply, dict) or not isinstance(reply.get("result"), dict):
-        return None, False
-    elapsed = round(time.monotonic() - start, 3)
-    mode = reply.get("mode", "provider")
-    output = dict(reply["result"])
-    if isinstance(output.get("_mnemosyne_delivery"), dict):
-        output["_mnemosyne_delivery"]["retrieval_execution"] = {
-            "degraded": mode == "local",
-            "attempts": [{
-                "mode": mode,
-                "deadline_seconds": WARM_TIMEOUT,
-                "status": "returned",
-                "seconds": elapsed,
-            }],
-            "provider_deadline_seconds": WARM_TIMEOUT,
-        }
-    return output, False
+        attempt["status"] = "invalid_response"
+    finally:
+        attempt["seconds"] = round(time.monotonic() - start, 3)
+    return None, attempt
 
 
 def warm_prepare(arguments, session_id):
@@ -174,7 +191,8 @@ def warm_prepare(arguments, session_id):
 
 def warm_invoke(facade, name, arguments, session_id=None):
     if (name == "prepare_context" and isinstance(facade, LazyFacade) and facade._real is None
-            and os.environ.get("MNEMOSYNE_LOCAL_RECALL") != "1"):
+            and os.environ.get("MNEMOSYNE_LOCAL_RECALL") != "1"
+            and os.environ.get("MNEMOSYNE_DEDICATED_PROMPT") != "1"):
         reply = warm_prepare(arguments, session_id)
         if reply is not None:
             if reply.get("mode") == "local":
@@ -226,24 +244,28 @@ def handle(payload):
     return adapter(lambda stage, session, turn: _write_stage(payload, stage, session, turn)).handle(payload)
 
 
-def _run_local_fallback(command, payload):
+def _run_local_fallback(command, payload, deadline, attempts):
     """Run local-only bounded child directly after a warm socket timeout."""
     import subprocess
     environment = dict(os.environ, MNEMOSYNE_INTERACTIVE_READ="1",
                        MNEMOSYNE_PROVIDER_TIMEOUT="2.5", MNEMOSYNE_LOCAL_RECALL="1")
-    attempts = [{"mode": "provider", "deadline_seconds": WARM_TIMEOUT, "status": "timeout", "seconds": WARM_TIMEOUT}]
     start = time.monotonic()
-    attempt = {"mode": "local", "deadline_seconds": 5.0}
+    budget = max(0.0, deadline - start)
+    execution = {"degraded": True, "attempts": attempts, "provider_deadline_seconds": PROMPT_PROVIDER_BUDGET}
+    attempt = {"mode": "local", "deadline_seconds": round(budget, 3)}
+    if budget <= 0:
+        attempts.append({**attempt, "status": "deadline_exhausted", "seconds": 0.0})
+        return None, execution
     try:
         result = subprocess.run(command, input=json.dumps(payload), text=True,
-                                capture_output=True, timeout=5.0, env=environment, check=True)
+                                capture_output=True, timeout=budget, env=environment, check=True)
         response = json.loads(result.stdout)
         if not isinstance(response, dict):
             raise ValueError("host response must be an object")
         attempt["status"] = "returned"
         attempt["seconds"] = round(time.monotonic() - start, 3)
         attempts.append(attempt)
-        return response, {"degraded": True, "attempts": attempts, "provider_deadline_seconds": WARM_TIMEOUT}
+        return response, execution
     except subprocess.TimeoutExpired:
         attempt["status"] = "timeout"
     except subprocess.CalledProcessError as error:
@@ -252,25 +274,40 @@ def _run_local_fallback(command, payload):
         attempt["status"] = "invalid_response"
     attempt["seconds"] = round(time.monotonic() - start, 3)
     attempts.append(attempt)
-    return None, {"degraded": True, "attempts": attempts, "provider_deadline_seconds": WARM_TIMEOUT}
+    return None, execution
 
 
-def supervise(payload, *, local_only=False):
+def supervise(payload, *, prompt_deadline=None, warm_attempt=None):
     """Kill a stuck provider process, then retry recall using only local sources.
 
     Capture retries are recovered from saved state/transcripts by maintenance;
     they never pretend a timed-out observation completed successfully.
     """
     from uuid import uuid4
-    _runtime()
+    if warm_attempt is None:
+        _runtime()
     payload = {**payload, "_hook_diagnostic_id": uuid4().hex}
     command = [sys.executable, str(Path(__file__).resolve()), "--child"]
     event = payload.get("hook_event_name")
-    deadline = 1.8 if event == "SessionEnd" else 8.0
-    if local_only and event in {"UserPromptSubmit", "HostCapabilities"}:
-        response, execution = _run_local_fallback(command, payload)
+    if prompt_deadline is not None:
+        attempts = [warm_attempt] if warm_attempt is not None else []
+        response = None
+        if not attempts and os.environ.get("MNEMOSYNE_LOCAL_RECALL") != "1":
+            remaining = min(PROMPT_PROVIDER_BUDGET, prompt_deadline - time.monotonic())
+            if remaining > 0:
+                from mnemosyne.hosts.deadlines import run_bounded
+                response, execution = run_bounded(command, payload, primary_timeout=remaining, allow_local=False)
+                attempts.extend(execution["attempts"])
+        if response is None:
+            if warm_attempt and warm_attempt.get("submitted") and warm_attempt["status"] in {"timeout", "socket_error", "invalid_response", "permission_denied"}:
+                # The service may still be preparing this exact receipt. Do not start a
+                # second preparation with an unconfirmed outcome from the first one.
+                execution = {"degraded": True, "attempts": attempts, "provider_deadline_seconds": PROMPT_PROVIDER_BUDGET}
+            else:
+                response, execution = _run_local_fallback(command, payload, prompt_deadline, attempts)
     else:
         from mnemosyne.hosts.deadlines import run_bounded
+        deadline = 1.8 if event == "SessionEnd" else 8.0
         response, execution = run_bounded(command, payload, primary_timeout=deadline,
             allow_local=event in {"UserPromptSubmit", "HostCapabilities"})
     stage_path = _stage_path(payload)
@@ -317,23 +354,190 @@ def _log_delivery(delivery):
         os.close(descriptor)
 
 
+def _confirm_delivery(delivery):
+    import fcntl
+    lockdir = STATE / "deliveries"
+    lockdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    lockfd = os.open(lockdir / ".confirm.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lockfd, fcntl.LOCK_EX)
+        if not (lockdir / (_digest(delivery["receipt_id"]) + ".json")).exists():
+            _log_delivery(delivery)
+    finally:
+        os.close(lockfd)
+
+
+def _serve_reader_ack(path, delivery):
+    """The trusted worker confirms only after a reader has printed and opened the FIFO."""
+    import errno
+    marker = STATE / "deliveries" / (_digest(delivery["receipt_id"]) + ".json")
+    deadline = time.monotonic() + PREPARED_CONTEXT_TTL
+    while not marker.exists() and time.monotonic() < deadline:
+        try:
+            descriptor = os.open(path / "receipt-ack", os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno == errno.ENXIO:
+                time.sleep(0.15)
+                continue
+            return
+        try:
+            _confirm_delivery(delivery)
+            os.write(descriptor, b"1")
+        except BrokenPipeError:
+            pass
+        finally:
+            os.close(descriptor)
+        return
+
+
+def _acknowledge_printed_context(path, receipt_id):
+    """A read-only Codex shell can acknowledge bytes it already printed."""
+    marker = STATE / "deliveries" / (_digest(receipt_id) + ".json")
+    if marker.exists():
+        return
+    descriptor = os.open(path / "receipt-ack", os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if marker.exists():
+                return
+            try:
+                if os.read(descriptor, 1) == b"1":
+                    return
+            except BlockingIOError:
+                pass
+            time.sleep(0.05)
+        raise TimeoutError("the memory worker did not confirm printed context")
+    finally:
+        os.close(descriptor)
+
+
+def _prompt_job_path(session, turn):
+    return STATE / "prompt-jobs" / _digest([session, turn])
+
+
+def _prompt_result(path, deadline):
+    while time.monotonic() < deadline:
+        try:
+            return json.loads((path / "result.json").read_bytes())
+        except FileNotFoundError:
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    return None
+
+
+def _run_prompt_job(payload):
+    path = _prompt_job_path(payload["session_id"], payload["turn_id"])
+    deadline = time.monotonic() + PREPARE_BUDGET
+    try:
+        # A busy shared socket can queue unrelated host requests for longer
+        # than an entire turn. This worker owns an authenticated facade with
+        # the regular providers; its single child is reaped before a local
+        # fallback on an explicit provider failure.
+        os.environ["MNEMOSYNE_DEDICATED_PROMPT"] = "1"
+        output = supervise(payload, prompt_deadline=deadline)
+    except Exception as error:
+        # Never put prompt text, recalled content or exception details in a failure note.
+        output = {"systemMessage": "Mnemosyne prompt preparation failed (" + type(error).__name__ + ")."}
+    delivery = output.get("_mnemosyne_delivery")
+    if delivery:
+        os.mkfifo(path / "receipt-ack", 0o600)
+    temp = path / "result.tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(output, stream, ensure_ascii=False, default=str)
+    temp.replace(path / "result.json")
+    if delivery:
+        _serve_reader_ack(path, delivery)
+
+
+def _submit_prompt(payload, deadline):
+    import shlex
+    import subprocess
+
+    session, turn = payload.get("session_id"), payload.get("turn_id")
+    if not session or os.environ.get("MNEMOSYNE_INTERNAL") == "1" or _is_subagent_fast(payload):
+        return {}
+    if not turn:  # Older hosts omit turn_id. Keep their existing synchronous behavior.
+        output, attempt = fast_user_prompt(payload, deadline) if _can_use_fast_socket() else (None, None)
+        return output if output is not None else supervise(payload, prompt_deadline=deadline, warm_attempt=attempt)
+    path = _prompt_job_path(session, turn)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Readable only by this host account, including job files retained for idempotent
+    # retry. Expire both completed and abandoned jobs after the short replay window.
+    now = time.time()
+    for previous in path.parent.iterdir():
+        if (len(previous.name) != 64 or any(c not in "0123456789abcdef" for c in previous.name)
+                or previous.is_symlink() or not previous.is_dir()):
+            continue
+        try:
+            if now - previous.stat().st_mtime > PREPARED_CONTEXT_TTL:
+                for filename in ("result.json", "result.tmp", "receipt-ack"):
+                    (previous / filename).unlink(missing_ok=True)
+                previous.rmdir()
+        except OSError:
+            continue
+    created = False
+    try:
+        path.mkdir(mode=0o700)
+        created = True
+    except FileExistsError:
+        pass
+    if created:
+        try:
+            worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--prepare-prompt"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      start_new_session=True, text=True)
+            worker.stdin.write(json.dumps(payload))
+            worker.stdin.close()
+        except OSError:
+            path.rmdir()
+            raise
+    result = _prompt_result(path, deadline)
+    if result is not None:
+        return result
+    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--await-context", str(session), str(turn)])
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+            "additionalContext": "Mnemosyne is still preparing this turn's authenticated memory context. "
+                "Before working on the prompt, run this exact shell command once and read its JSON output. "
+                "It waits for the existing preparation and returns its real context and receipt. " + command}}
+
+
+def _await_prompt(session, turn):
+    current = os.environ.get("CODEX_THREAD_ID")
+    if current and current != session:
+        raise PermissionError("the prepared context belongs to another chat")
+    path = _prompt_job_path(session, turn)
+    if path.is_symlink() or not path.is_dir() or time.time() - path.stat().st_mtime > PREPARED_CONTEXT_TTL:
+        raise ValueError("the prompt preparation is missing or expired")
+    age = max(0.0, time.time() - path.stat().st_mtime)
+    result = _prompt_result(path, time.monotonic() + max(0.0, PREPARE_BUDGET - age) + 2)
+    if result is None:
+        return {"systemMessage": "Mnemosyne did not return a context for this turn."}
+    return result
+
+
 if __name__ == "__main__":
     child_failed = False
+    started = time.monotonic()
     try:
-        payload = json.load(sys.stdin)
         arguments = sys.argv[1:]
-        if arguments == ["--report-use"]:
-            payload["hook_event_name"] = "MemoryUse"
-        elif arguments == ["--report-capabilities"]:
-            payload["hook_event_name"] = "HostCapabilities"
-        elif arguments not in ([], ["--child"]):
-            raise ValueError("unsupported lifecycle hook arguments")
-        if arguments == [] and payload.get("hook_event_name") == "UserPromptSubmit" and _can_use_fast_socket():
-            output, timed_out = fast_user_prompt(payload)
-            if output is None:
-                output = supervise(payload, local_only=timed_out)
+        if len(arguments) == 3 and arguments[0] == "--await-context":
+            output = _await_prompt(arguments[1], arguments[2])
         else:
-            output = handle(payload) if arguments == ["--child"] else supervise(payload)
+            payload = json.load(sys.stdin)
+            if arguments == ["--prepare-prompt"]:
+                _run_prompt_job(payload)
+                raise SystemExit(0)
+            if arguments == ["--report-use"]:
+                payload["hook_event_name"] = "MemoryUse"
+            elif arguments == ["--report-capabilities"]:
+                payload["hook_event_name"] = "HostCapabilities"
+            elif arguments not in ([], ["--child"]):
+                raise ValueError("unsupported lifecycle hook arguments")
+            if arguments == [] and payload.get("hook_event_name") == "UserPromptSubmit":
+                output = _submit_prompt(payload, started + PROMPT_BUDGET)
+            else:
+                output = handle(payload) if arguments == ["--child"] else supervise(payload)
     except Exception as error:
         import traceback
         child_failed = True
@@ -344,8 +548,16 @@ if __name__ == "__main__":
             log.write(_redact_error("".join(traceback.format_exception(error))) + "\n")
         output = {"systemMessage": "Mnemosyne lifecycle capture needs attention. Check the local hook error log."}
     delivery = output.pop('_mnemosyne_delivery', None) if sys.argv[1:] != ['--child'] else None
+    awaiting = len(sys.argv) == 4 and sys.argv[1] == "--await-context"
+    if awaiting and delivery:
+        output = {"returnedReceiptId": delivery["receipt_id"], **output}
     print(json.dumps(output, ensure_ascii=False, default=str), flush=True)
     if delivery:
-        _log_delivery(delivery)
+        if awaiting:
+            _acknowledge_printed_context(_prompt_job_path(sys.argv[2], sys.argv[3]), delivery["receipt_id"])
+        else:
+            _confirm_delivery(delivery)
+    elif awaiting:
+        raise SystemExit(1)
     if child_failed and sys.argv[1:] == ["--child"]:
         raise SystemExit(1)

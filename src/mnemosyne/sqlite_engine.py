@@ -343,20 +343,25 @@ def _metadata_patch_tightens_privacy(patch: dict[str, Any]) -> bool:
     return False
 
 
-_EVIDENCE_INSERT = """
-INSERT INTO evidence (
-    tenant_id, branch, cid, user_id, actor, source_type, content,
-    source_identity, session_id, metadata, content_pointer, modality,
-    embedding, signed_provenance, trust_tier, capability_tags, sensitivity,
-    access_policy, created_at, erased, document_segment_id, retired_at,
-    temporal_anchors
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
-
-# Branch row-copy variant: evidence keeps its cid, so an INSERT OR IGNORE on the
-# unique key (tenant_id, branch, cid) is the idempotent copy (T6 handoff).
-_EVIDENCE_INSERT_OR_IGNORE = _EVIDENCE_INSERT.replace(
-    "INSERT INTO", "INSERT OR IGNORE INTO", 1
+_EVIDENCE_DATA_COLUMNS = (
+    "tenant_id", "cid", "user_id", "actor", "source_type", "content",
+    "source_identity", "session_id", "metadata", "content_pointer", "modality",
+    "embedding", "signed_provenance", "trust_tier", "capability_tags",
+    "sensitivity", "access_policy", "created_at", "erased", "document_segment_id",
+    "retired_at", "temporal_anchors",
+)
+_EVIDENCE_INSERT_COLUMNS = (_EVIDENCE_DATA_COLUMNS[0], "branch", *_EVIDENCE_DATA_COLUMNS[1:])
+_EVIDENCE_INSERT = (
+    f"INSERT INTO evidence ({', '.join(_EVIDENCE_INSERT_COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in _EVIDENCE_INSERT_COLUMNS)})"
+)
+# Copy persisted source rows directly, including original BLOB encodings and
+# already-migrated temporal anchors. SQLite assigns new rowids in source order
+# and maintains the target's FTS rows through the ordinary insert trigger.
+_EVIDENCE_BRANCH_COPY = (
+    f"INSERT OR IGNORE INTO evidence (branch, {', '.join(_EVIDENCE_DATA_COLUMNS)}) "
+    f"SELECT ?, {', '.join(_EVIDENCE_DATA_COLUMNS)} FROM evidence "
+    "WHERE tenant_id = ? AND branch = ? ORDER BY rowid"
 )
 
 # Task-5 assertion / relation column writers. The column order matches
@@ -7040,15 +7045,30 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     "VALUES (?, ?, ?, ?, ?)",
                     (tenant_id, name, frm, kind, dt_to_json(utc_now())),
                 )
+                # Preserve validation and normalization of legacy or malformed rows.
+                # Keep the large text/lexical-index rebuild and SQL writes in SQLite.
+                copy_canonical = True
                 for row in conn.execute(
                     "SELECT * FROM evidence WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
                     (tenant_id, frm),
-                ).fetchall():
+                ):
                     ev = _evidence_from_row(row)
-                    ev.branch = name
-                    conn.execute(
-                        _EVIDENCE_INSERT_OR_IGNORE, _evidence_insert_values(ev)
-                    )
+                    if (not ev.cid or dt_to_json(ev.created_at) != row["created_at"]
+                            or dt_to_json(ev.retired_at) != row["retired_at"]
+                            or type(ev.trust_tier) is not int or type(ev.sensitivity) is not int
+                            or row["erased"] not in (0, 1) or not isinstance(ev.content, str)):
+                        copy_canonical = False
+                        break
+                if copy_canonical:
+                    conn.execute(_EVIDENCE_BRANCH_COPY, (name, tenant_id, frm))
+                else:
+                    for row in conn.execute(
+                        "SELECT * FROM evidence WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
+                        (tenant_id, frm),
+                    ).fetchall():
+                        ev = _evidence_from_row(row)
+                        ev.branch = name
+                        conn.execute(_EVIDENCE_INSERT, _evidence_insert_values(ev))
                 for row in conn.execute(
                     "SELECT record FROM documents WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
                     (tenant_id, frm),

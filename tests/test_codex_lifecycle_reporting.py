@@ -194,6 +194,92 @@ def test_timeout_diagnostics_are_stage_and_session_scoped_without_payload(tmp_pa
     assert not list(tmp_path.glob("hook-stage-*.json"))
 
 
+@pytest.mark.parametrize(("now", "expected"), [(103.0, 11.25), (114.5, 0.0)])
+def test_prompt_local_retry_uses_only_remaining_time(tmp_path, monkeypatch, now, expected):
+    import subprocess
+    source = Path(__file__).resolve().parents[1] / "integrations/codex/hook.py"
+    spec = importlib.util.spec_from_file_location("codex_hook_remaining_budget", source)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    monkeypatch.setattr(hook.time, "monotonic", lambda: now)
+    calls = []
+
+    def local(command, **kwargs):
+        calls.append(kwargs)
+        assert kwargs["env"]["MNEMOSYNE_LOCAL_RECALL"] == "1"
+        return subprocess.CompletedProcess(command, 0, stdout='{"_mnemosyne_delivery":{"receipt_id":"test"}}')
+
+    monkeypatch.setattr(subprocess, "run", local)
+    previous = {"mode": "provider", "status": "socket_error", "seconds": 0.2}
+    response, execution = hook._run_local_fallback(["fixture"], {}, 114.25, [previous])
+    assert execution["attempts"][0] == previous
+    assert execution["attempts"][1]["deadline_seconds"] == expected
+    if expected:
+        assert len(calls) == 1 and calls[0]["timeout"] == expected
+        assert response["_mnemosyne_delivery"]["receipt_id"] == "test"
+    else:
+        assert not calls and response is None
+        assert execution["attempts"][1]["status"] == "deadline_exhausted"
+
+
+def test_slow_prompt_is_single_preparation_and_reader_checks_the_chat(tmp_path, monkeypatch):
+    import io
+    import subprocess
+    import time
+    source = Path(__file__).resolve().parents[1] / "integrations/codex/hook.py"
+    spec = importlib.util.spec_from_file_location("codex_hook_pending", source)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    hook.STATE = tmp_path
+    starts = []
+
+    def worker(*args, **kwargs):
+        starts.append(args)
+        assert kwargs["start_new_session"]
+        return SimpleNamespace(stdin=io.StringIO())
+
+    monkeypatch.setattr(subprocess, "Popen", worker)
+    request = {"session_id": "chat", "turn_id": "turn", "hook_event_name": "UserPromptSubmit", "prompt": "Summarize."}
+    pending = hook._submit_prompt(request, time.monotonic())
+    assert "--await-context" in pending["hookSpecificOutput"]["additionalContext"]
+    assert "_mnemosyne_delivery" not in pending
+    assert hook._submit_prompt(request, time.monotonic()) == pending
+    assert len(starts) == 1 and not (tmp_path / "deliveries.jsonl").exists()
+    result = {"hookSpecificOutput": {"additionalContext": "fixture"}, "_mnemosyne_delivery": {"receipt_id": "observed"}}
+    (hook._prompt_job_path("chat", "turn") / "result.json").write_text(json.dumps(result))
+    monkeypatch.setenv("CODEX_THREAD_ID", "another-chat")
+    with pytest.raises(PermissionError, match="another chat"):
+        hook._await_prompt("chat", "turn")
+    monkeypatch.setenv("CODEX_THREAD_ID", "chat")
+    assert hook._await_prompt("chat", "turn") == result
+    assert hook._submit_prompt(request, time.monotonic() + 1) == result
+    assert len(starts) == 1
+
+
+def test_pending_delivery_is_confirmed_by_the_worker_after_readonly_ack(tmp_path):
+    import os
+    import threading
+    source = Path(__file__).resolve().parents[1] / "integrations/codex/hook.py"
+    spec = importlib.util.spec_from_file_location("codex_hook_reader_ack", source)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    hook.STATE = tmp_path
+    job = tmp_path / "job"
+    job.mkdir(mode=0o700)
+    os.mkfifo(job / "receipt-ack", 0o600)
+    delivery = {"session_id": "chat", "turn_id": "turn", "receipt_id": "proof"}
+    worker = threading.Thread(target=hook._serve_reader_ack, args=(job, delivery))
+    worker.start()
+    assert not (tmp_path / "deliveries.jsonl").exists()
+    hook._acknowledge_printed_context(job, "proof")
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    hook._acknowledge_printed_context(job, "proof")
+    records = [json.loads(line) for line in (tmp_path / "deliveries.jsonl").read_text().splitlines()]
+    assert len(records) == 1
+    assert records[0]["receipt_id"] == "proof" and records[0]["status"] == "returned"
+
+
 def test_unchanged_compatibility_migration_refreshes_without_a_write(tmp_path, monkeypatch):
     from mnemosyne.experience.writer import LearningWriter
     from mnemosyne.learning import LearningSystem
