@@ -33,6 +33,19 @@ HOST_ENVELOPE_TAGS: tuple[str, ...] = (
     "environment_context",
     "user_instructions",
     "turn_aborted",
+    "in-app-browser-context",
+    # Multi-session coordinators speak for themselves, not for the user.
+    "relay",
+)
+
+# Hosts also run internal model requests through the user channel without any
+# tag (composer suggestions, memory summarisation). A message that opens with
+# one of these is host-generated in full. Extend with
+# MNEMOSYNE_HOST_PROMPT_PREFIXES (newline-separated) without a release.
+HOST_PROMPT_PREFIXES: tuple[str, ...] = (
+    "This is an app-generated request for a suggested next user message",
+    "Consolidate the supplied rollout summaries into `memory_summary.md`",
+    "## Memory Writing Agent:",
 )
 
 _TAGS = "|".join(re.escape(tag) for tag in HOST_ENVELOPE_TAGS)
@@ -45,11 +58,43 @@ _NOTICE_BANNER = re.compile(
 )
 
 
+_REALTIME = re.compile(r"<realtime_delegation\b[^>]*>(?P<body>.*?)</realtime_delegation\s*>", re.I | re.S)
+_TRANSCRIPT = re.compile(r"<transcript_delta\b[^>]*>(?P<body>.*?)</transcript_delta\s*>", re.I | re.S)
+_SPEAKER = re.compile(r"(?im)^\s*(user|assistant|system)\s*:\s*")
+
+
+def _host_prompt_prefixes() -> tuple[str, ...]:
+    import os
+
+    extra = tuple(
+        line.strip() for line in os.environ.get("MNEMOSYNE_HOST_PROMPT_PREFIXES", "").splitlines() if line.strip()
+    )
+    return HOST_PROMPT_PREFIXES + extra
+
+
+def _spoken_user_lines(match: re.Match[str]) -> str:
+    """Keep only what the person said inside a realtime voice handoff."""
+    kept: list[str] = []
+    for transcript in _TRANSCRIPT.finditer(match.group("body")):
+        body = transcript.group("body")
+        marks = list(_SPEAKER.finditer(body))
+        for index, mark in enumerate(marks):
+            end = marks[index + 1].start() if index + 1 < len(marks) else len(body)
+            if mark.group(1).lower() == "user":
+                spoken = body[mark.end() : end].strip()
+                if spoken:
+                    kept.append(spoken)
+    return "\n".join(kept)
+
+
 def strip_host_envelopes(text: str | None) -> str:
     """Return ``text`` without host envelopes; empty when nothing human remains."""
     if not text:
         return ""
-    cleaned = _PAIRED.sub("", text)
+    if text.lstrip().startswith(_host_prompt_prefixes()):
+        return ""
+    cleaned = _REALTIME.sub(_spoken_user_lines, text)
+    cleaned = _PAIRED.sub("", cleaned)
     cleaned = _SELF_CLOSING.sub("", cleaned)
     cleaned = _UNTERMINATED.sub("", cleaned)
     cleaned = _NOTICE_BANNER.sub("", cleaned)

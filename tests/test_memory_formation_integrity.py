@@ -52,6 +52,28 @@ def test_strip_host_envelopes_keeps_only_human_text():
     assert strip_host_envelopes("<task-notification><summary>cut off") == ""
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ('<relay from="coordinator" session="s">\n <note>Deploy the site.</note>\n</relay>', ""),
+        ("This is an app-generated request for a suggested next user message. The user did not write this.", ""),
+        ("Consolidate the supplied rollout summaries into `memory_summary.md` so another agent", ""),
+        ("## Memory Writing Agent: Phase 2 (Consolidation)\n\nYou are a Memory Writing Agent.", ""),
+        ('<in-app-browser-context source="ambient-ui-state">\nURL: file\n</in-app-browser-context>\n'
+         "Add a dark mode.", "Add a dark mode."),
+        ("<realtime_delegation><source>t</source><transcript_delta>user: Check my assignments.\n"
+         "assistant: On it.</transcript_delta></realtime_delegation>", "Check my assignments."),
+    ],
+)
+def test_host_generated_turns(text, expected):
+    assert strip_host_envelopes(text) == expected
+
+
+def test_extra_host_prompt_prefixes_are_configurable(monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_HOST_PROMPT_PREFIXES", "Generate a title for this chat")
+    assert strip_host_envelopes("Generate a title for this chat: hello") == ""
+
+
 def test_host_notice_turn_never_becomes_user_memory(engine):
     LearningRuntime(engine).observe_turn("t", "jake", "s1", TASK_NOTICE, "Noted.")
     user_rows = [row for row in _rows(engine, "t", "evidence") if row.get("actor") == "user"]
