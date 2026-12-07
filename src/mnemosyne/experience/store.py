@@ -156,7 +156,8 @@ class _CowDict(dict):
         return dict.__eq__(self, other)
 
     def __ne__(self, other) -> bool:
-        return not self.__eq__(other)
+        equal = self.__eq__(other)  # NotImplemented for another type such as None
+        return equal if equal is NotImplemented else not equal
 
     def __deepcopy__(self, memo) -> dict:
         out: dict = {}
@@ -290,7 +291,8 @@ class _CowList(list):
         return list.__eq__(self, other)
 
     def __ne__(self, other) -> bool:
-        return not self.__eq__(other)
+        equal = self.__eq__(other)  # NotImplemented for another type such as None
+        return equal if equal is NotImplemented else not equal
 
     def __deepcopy__(self, memo) -> list:
         out: list = []

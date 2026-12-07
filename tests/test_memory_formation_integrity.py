@@ -248,6 +248,41 @@ def test_memory_repair_removes_pages_built_only_from_tool_output(tmp_path, monke
     assert pages == {"mixed-page": "stale", "user-page": "active"}
 
 
+def test_memory_repair_keeps_consolidated_facts_the_person_stated(tmp_path, monkeypatch):
+    engine = SqliteEngine(tmp_path / "store")
+    runtime = LearningRuntime(engine)
+    monkeypatch.setenv("MNEMOSYNE_PROJECT_OBSERVATIONS", "1")  # reproduce the earlier releases
+    runtime.observe_turn("t", "jake", "s1", "Inspect the project configuration.", "Done.", tool_events=[CONFIG_EVENT])
+    monkeypatch.delenv("MNEMOSYNE_PROJECT_OBSERVATIONS")
+    runtime.observe_turn("t", "jake", "s2", "My name is Avery Lindqvist and I live in Portland.", "Nice to meet you.")
+    with engine._lock:
+        conn = engine._connect("t")
+        with conn:  # consolidation stamps this kind on user-backed and tool-backed facts alike
+            conn.execute("UPDATE assertions SET calibration = json_set(calibration, '$.projection_kind', 'consolidated_fact')")
+        stated = {row[0] for row in conn.execute(
+            "SELECT a.id FROM assertions a WHERE EXISTS (SELECT 1 FROM json_each(a.source_evidence_cids) s "
+            "JOIN evidence e ON e.cid = s.value WHERE e.actor = 'user')"
+        )}
+    assert stated
+    report = apply_memory_repair(engine, "t")
+    assert report["ok"], report["errors"]
+    assert report["deleted_assertions"] > 0
+    assert {row["id"] for row in _rows(engine, "t", "assertions")} == stated
+
+
+# --- learning store views -----------------------------------------------------------
+
+
+def test_copy_on_write_views_compare_unequal_to_other_types():
+    from mnemosyne.experience.store import _CowDict, _CowList
+
+    # The worker compares a stored value with a missing one; this used to raise on Python 3.14.
+    assert _CowDict({"a": 1}) != None  # noqa: E711 - the comparison itself is under test
+    assert _CowList([1]) != None  # noqa: E711
+    assert not (_CowDict({"a": 1}) != {"a": 1})
+    assert not (_CowList([1]) != [1])
+
+
 # --- change-log housekeeping ----------------------------------------------------------
 
 

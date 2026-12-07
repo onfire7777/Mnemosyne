@@ -211,45 +211,42 @@ def test_r5_promotion_five_stage_progress_quarantine_and_forget_parity(tmp_path,
         assert p5["controlled_withheld_trials"] >= 8
 
         # Pin active lesson, reconcile late failures -> outcome_quarantine, then release on unpin
-        # (SqliteEngine hits pre-existing _CowDict.__ne__(_MISSING) in experience/store.py:159
-        # when policy_outcomes keys are pruned during outcome_reprocess; local & postgres verify it.)
-        if backend != "sqlite":
-            runtime.pin(tenant, lid, True)
-            served_eps = [
-                ep for ep in runtime.writer.read(tenant)["episodes"].values()
-                if lid in ep.get("target_outcomes", {})
-            ]
-            assert served_eps
-            for idx, ep in enumerate(served_eps):
-                runtime.reconcile_host_tool_events(
-                    tenant,
-                    user,
-                    ep["session_id"],
-                    ep["id"],
-                    [
-                        {
-                            "source": "tool",
-                            "call_id": f"late-fail-{idx}",
-                            "name": "json_validator",
-                            "verdict": False,
-                            "target_ids": [lid],
-                            "receipt_id": ep["receipt_ids"][0],
-                        }
-                    ],
-                )
-            quarantined_state = runtime.writer.read(tenant)
-            assert lid in quarantined_state["policy"].get("outcome_quarantine", {})
-            assert quarantined_state["artifacts"][lid]["state"] == "active"
-
-            runtime.pin(tenant, lid, False)
-            runtime.writer.apply(
+        runtime.pin(tenant, lid, True)
+        served_eps = [
+            ep for ep in runtime.writer.read(tenant)["episodes"].values()
+            if lid in ep.get("target_outcomes", {})
+        ]
+        assert served_eps
+        for idx, ep in enumerate(served_eps):
+            runtime.reconcile_host_tool_events(
                 tenant,
-                "release_outcome_quarantine",
-                lambda cur: release_outcome_quarantine(cur, lid),
+                user,
+                ep["session_id"],
+                ep["id"],
+                [
+                    {
+                        "source": "tool",
+                        "call_id": f"late-fail-{idx}",
+                        "name": "json_validator",
+                        "verdict": False,
+                        "target_ids": [lid],
+                        "receipt_id": ep["receipt_ids"][0],
+                    }
+                ],
             )
-            after_release = runtime.writer.read(tenant)
-            assert lid not in after_release["policy"].get("outcome_quarantine", {})
-            assert after_release["artifacts"][lid]["state"] == "probation"
+        quarantined_state = runtime.writer.read(tenant)
+        assert lid in quarantined_state["policy"].get("outcome_quarantine", {})
+        assert quarantined_state["artifacts"][lid]["state"] == "active"
+
+        runtime.pin(tenant, lid, False)
+        runtime.writer.apply(
+            tenant,
+            "release_outcome_quarantine",
+            lambda cur: release_outcome_quarantine(cur, lid),
+        )
+        after_release = runtime.writer.read(tenant)
+        assert lid not in after_release["policy"].get("outcome_quarantine", {})
+        assert after_release["artifacts"][lid]["state"] == "probation"
 
         # engine.forget() demotes/erases supporting source parity
         erased = engine.forget(tenant, src_cid)
