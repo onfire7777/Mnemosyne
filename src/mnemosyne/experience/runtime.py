@@ -52,6 +52,23 @@ COMPONENTS = (
 )
 
 
+def project_observations_enabled(config: dict | None) -> bool:
+    """Whether tool output may be projected into assertions (default: no).
+
+    Hosts opt in with ``configure_learning(engine, project_observations=True)``
+    or ``MNEMOSYNE_PROJECT_OBSERVATIONS=1``. An explicit configuration value wins
+    over the environment so a host can pin its behaviour.
+    """
+    value = (config or {}).get("project_observations")
+    if value is None:
+        import os
+
+        value = os.environ.get("MNEMOSYNE_PROJECT_OBSERVATIONS", "")
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
 def now() -> datetime:
     return datetime.now(UTC)
 
@@ -1265,6 +1282,12 @@ class LearningRuntime:
         source_cids: list[str] | None = None,
         observation_id: str | None = None,
     ) -> dict:
+        from mnemosyne.host_envelopes import strip_host_envelopes
+
+        # Hosts deliver their own notices through the user channel. Only the
+        # text a person typed may become user evidence or a first-person memory.
+        raw_user_text = user_text or ""
+        user_text = strip_host_envelopes(raw_user_text)
         state = self.writer.read(tenant_id)
         observation_key = None
         if observation_id is not None:
@@ -1290,6 +1313,7 @@ class LearningRuntime:
                 )
             if (source.actor, source.content) not in {
                 ("user", user_text),
+                ("user", raw_user_text),
                 ("assistant", assistant_text),
             }:
                 raise ValueError("captured source does not match the observed turn")
@@ -1611,6 +1635,10 @@ class LearningRuntime:
         if episode["status"] == "erased":
             return []
         config = getattr(self.engine, "_learning_configuration", {})
+        # Tool output stays raw operational evidence for learning. Turning it into
+        # assertions filled personal memory with code, config and other tools'
+        # instructions, so projection is opt-in per host.
+        project_tools = project_observations_enabled(config)
         sources = [source for cid in episode.get("source_cids", [])
                    if (source := self.engine.get_evidence(tenant_id, cid)) is not None
                    and source.user_id == episode["user_id"] and not source.erased]
@@ -1637,7 +1665,7 @@ class LearningRuntime:
                     provider_cursor=(provider_cursors or {}).get(source.cid)))
                 if not use_provider and config.get("semantic_proposer") is not None:
                     projections[-1]["provider_pending"] = True
-            elif source.actor == "tool":
+            elif source.actor == "tool" and project_tools:
                 event = source.metadata.get("tool_observation")
                 if not isinstance(event, dict):
                     # Older sources predate event metadata. Recover only an
@@ -1651,7 +1679,7 @@ class LearningRuntime:
                 if (not use_provider and config.get("project_observation_proposer") is not None
                         and _independent_content(event or {}) and len(source.content) >= 40):
                     projections[-1]["provider_pending"] = True
-        tool_cids = [source.cid for source in sources if source.actor == "tool"]
+        tool_cids = [source.cid for source in sources if source.actor == "tool"] if project_tools else []
         for source in sources:
             if source.actor == "assistant" and tool_cids:
                 if provider_cids and source.cid not in provider_cids:

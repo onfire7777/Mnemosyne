@@ -370,6 +370,21 @@ def _independent_content(event):
     return name in {"read", "read_file", "readfile", "open_file", "get_file_contents", "fetch", "fetch_url", "web_fetch"}
 
 
+_AGENT_INSTRUCTION_NAMES = frozenset({
+    "skill.md", "agents.md", "claude.md", "gemini.md", "copilot-instructions.md",
+    ".cursorrules", ".windsurfrules", "system_prompt.md",
+})
+_AGENT_INSTRUCTION_DIRS = frozenset({"skills", ".skills", "plugins", "prompts", ".cursor", ".claude", ".codex", ".gemini", ".agents", ".agent"})
+
+
+def is_agent_instruction_path(path: str) -> bool:
+    """True for agent skill, plugin and instruction files and anything bundled with them."""
+    pure = PurePath(path)
+    if pure.name.lower() in _AGENT_INSTRUCTION_NAMES:
+        return True
+    return any(part.lower() in _AGENT_INSTRUCTION_DIRS for part in pure.parts[:-1])
+
+
 def _file(event, argv, scope):
     arguments = event.get("arguments") or {}
     arguments = arguments if isinstance(arguments, dict) else {}
@@ -576,7 +591,9 @@ def extract_observed_claims(source, *, event=None, workspace=None):
     project = PurePath(scope["workspace"]).name if scope.get("workspace") else "Project"
     output = _output(source, event)
     path = _file(event, argv, scope)
-    independent = _independent_content(event)
+    # Instructions written for agents describe how a tool should behave, not
+    # what is true of the project or the user. Never read them as observations.
+    independent = _independent_content(event) and not (path and is_agent_instruction_path(path))
     claims = _config_claims(source, output, path, project, scope) if independent and path and PurePath(path).suffix.lower() in _CONFIG_SUFFIXES else []
     if independent:
         claims += _prose_claims(source, output, {**scope, **({"file": path} if path else {})})

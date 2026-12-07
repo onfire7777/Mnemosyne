@@ -30,7 +30,9 @@ from mnemosyne.gate import (
     GateResult,
     PromotionGate,
     RegressionCase,
+    canary_branch_name,
     evaluate_fact_external_corroboration,
+    sweep_stale_canaries,
 )
 from mnemosyne.learning import Lesson, Procedure
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, apply_rehearsal_schedule, demotion_decision
@@ -1325,6 +1327,10 @@ class ConsolidationWorker:
 
         tenant_id = str(payload["tenant_id"])
         branch = str(payload.get("branch", "main"))
+        try:
+            sweep_stale_canaries(self.engine, tenant_id)
+        except Exception:
+            pass  # housekeeping must never block consolidation
         source_evidence_cids = _canonicalize_sleep_cids(payload.get("source_evidence_cids", []))
         if not source_evidence_cids:
             raise ValueError("sleep payload requires source_evidence_cids")
@@ -5323,7 +5329,7 @@ class ConsolidationWorker:
             kind="fact",
             signature=job.signature,
             description=f"{job.candidate_subject} {job.candidate_predicate} {job.candidate_object}",
-            branch=f"canary-{job.signature}",
+            branch=canary_branch_name(job.signature),
             source_evidence_cids=job.source_evidence_cids,
             unit_signals=unit_signals,
         )

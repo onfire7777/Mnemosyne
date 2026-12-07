@@ -219,6 +219,45 @@ class IgnitionStatus:
         return asdict(self)
 
 
+def canary_branch_name(signature: str) -> str:
+    """A content-free canary name: memory text never becomes a branch identifier."""
+    return f"canary-{sha256(str(signature).encode('utf-8')).hexdigest()[:16]}"
+
+
+def sweep_stale_canaries(engine: Any, tenant_id: str, *, older_than_seconds: float = 3600.0, now: Any = None) -> list[str]:
+    """Discard canary branches left behind by an interrupted evaluation.
+
+    A gate removes its own canary, but a process killed mid-evaluation (for
+    example at a runtime limit) cannot. Only branches of kind ``canary`` older
+    than ``older_than_seconds`` are removed, so a live evaluation is never touched.
+    """
+    from datetime import UTC, datetime
+
+    from mnemosyne.models import parse_dt
+
+    registry = getattr(engine, "branches", None)
+    if not isinstance(registry, Mapping):
+        return []
+    current = now or datetime.now(UTC)
+    removed: list[str] = []
+    for name, info in list(registry.items()):
+        if name == "main" or not isinstance(info, Mapping) or info.get("kind") != "canary":
+            continue
+        created = info.get("created_at")
+        created_at = parse_dt(created) if isinstance(created, str) else created
+        if created_at is None or (current - created_at).total_seconds() < older_than_seconds:
+            continue
+        try:
+            try:
+                engine.discard(name, tenant_id=tenant_id)
+            except TypeError:
+                engine.discard(name)
+        except (KeyError, ValueError):
+            continue  # another tenant's branch or already gone
+        removed.append(name)
+    return removed
+
+
 class PromotionGate:
     def __init__(
         self,
@@ -299,6 +338,24 @@ class PromotionGate:
         branch = candidate.branch
         self._reset_branch(branch, tenant_id)
         self._branch(branch, tenant_id)
+        try:
+            return self._evaluate_on_branch(
+                tenant_id, candidate, branch, apply_candidate, pre_merge_check, _case_evaluator
+            )
+        except BaseException:
+            # A failed or interrupted evaluation must not strand a full tenant copy.
+            self._discard_quietly(branch, tenant_id)
+            raise
+
+    def _evaluate_on_branch(
+        self,
+        tenant_id: str,
+        candidate: Candidate,
+        branch: str,
+        apply_candidate: Callable[[LocalMemoryEngine, str], None],
+        pre_merge_check: Callable[[LocalMemoryEngine, str], str | None] | None,
+        _case_evaluator: Callable[[RegressionCase, str], bool | None] | None,
+    ) -> GateResult:
         apply_candidate(self.engine, branch)
         passed: list[str] = []
         failed: list[str] = []
@@ -433,6 +490,22 @@ class PromotionGate:
         branch = f"canary-batch-{digest[:16]}"
         self._reset_branch(branch, tenant_id)
         self._branch(branch, tenant_id)
+        try:
+            return self._evaluate_group_on_branch(
+                tenant_id, candidates, branch, apply_candidates, pre_merge_check
+            )
+        except BaseException:
+            self._discard_quietly(branch, tenant_id)
+            raise
+
+    def _evaluate_group_on_branch(
+        self,
+        tenant_id: str,
+        candidates: Sequence[Candidate],
+        branch: str,
+        apply_candidates: Callable[[LocalMemoryEngine, str], None],
+        pre_merge_check: Callable[[LocalMemoryEngine, str], str | None] | None,
+    ) -> GroupGateResult:
         apply_candidates(self.engine, branch)
         passed: list[str] = []
         failed: list[str] = []
@@ -518,6 +591,15 @@ class PromotionGate:
             # in-memory engine drops its thin canary itself (canary_overlay) and, with thin
             # canaries off, keeps the branch exactly as the golden fixtures record.
             self._discard(branch, tenant_id)
+
+    def _discard_quietly(self, branch: str, tenant_id: str) -> None:
+        branches = getattr(self.engine, "branches", None)
+        if isinstance(branches, dict) and branch not in branches:
+            return
+        try:
+            self._discard(branch, tenant_id)
+        except Exception:
+            pass  # the original error is the one worth reporting
 
     def _discard(self, branch: str, tenant_id: str) -> None:
         try:
