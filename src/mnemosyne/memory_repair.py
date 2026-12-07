@@ -21,7 +21,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne.host_envelopes import is_host_envelope_only
 
-#: Assertion kinds produced only by tool-output projection.
+#: Assertion kinds tool-output projection produces. A consolidated fact counts only when all its evidence is tool output.
 TOOL_DERIVED_PROJECTION_KINDS = frozenset({
     "project_observation",
     "project_config_snapshot",
@@ -55,9 +55,14 @@ def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
     assertion_ids: list[str] = []
     kinds: dict[str, int] = {}
     for row in conn.execute(
-        "SELECT id, calibration FROM assertions WHERE tenant_id = ? AND branch = ?", (tenant_id, branch)
+        "SELECT id, calibration, source_evidence_cids FROM assertions WHERE tenant_id = ? AND branch = ?",
+        (tenant_id, branch),
     ):
         kind = _loads(row[1], {}).get("projection_kind") if row[1] else None
+        # Consolidation also writes this kind for facts the person stated; those stay.
+        cids = set(_loads(row[2], []))
+        if kind == "consolidated_fact" and not (cids and cids <= tool_cids):
+            continue
         if kind in TOOL_DERIVED_PROJECTION_KINDS:
             assertion_ids.append(row[0])
             kinds[kind] = kinds.get(kind, 0) + 1
