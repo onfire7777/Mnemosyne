@@ -951,6 +951,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     self._validate_tenant_file_owner(cached, tenant_id)
                     dv = int(cached.execute("PRAGMA data_version").fetchone()[0])
                     self._validated_owners[key] = (tenant_id, dv)
+                self._maybe_trim_source_changes(cached, tenant_id)
                 return cached
             existed = path.exists()
             conn = sqlite3.connect(
@@ -1173,7 +1174,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
                 "AND name = 'memory_source_relations_update'"
             ).fetchone()
-            if rel_upd_row is not None and "WHEN" not in (rel_upd_row[0] or ""):
+            if rel_upd_row is not None and (
+                "WHEN" not in (rel_upd_row[0] or "") or "revision - 4096" in (rel_upd_row[0] or "")
+            ):
                 conn.execute("DROP TRIGGER IF EXISTS memory_source_relations_update")
                 conn.execute(
                     f"""
@@ -1188,13 +1191,6 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         SELECT new.tenant_id, revision, 'relations', new.branch, new.id
                         FROM memory_source_revisions
                         WHERE tenant_id = new.tenant_id;
-                        DELETE FROM memory_source_changes
-                        WHERE tenant_id = new.tenant_id
-                          AND revision < (
-                              SELECT revision - 4096
-                              FROM memory_source_revisions
-                              WHERE tenant_id = new.tenant_id
-                          );
                     END
                     """
                 )
@@ -2319,6 +2315,79 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 raise
             finally:
                 self._source_operation_depth -= 1
+
+    #: Change rows readers need: ``_scan_oracle`` patches at most this many.
+    SOURCE_CHANGE_WINDOW = 4096
+    _TRIM_EVERY = 256
+    _TRIM_BATCH = 2000
+
+    def _maybe_trim_source_changes(self, conn: sqlite3.Connection, tenant_id: str) -> None:
+        """Keep ``memory_source_changes`` near its window with small, bounded deletes.
+
+        The change log used to be trimmed only inside one trigger, all at once, so
+        a single relation update could delete tens of millions of rows inside a
+        user-facing write. Here every few hundred connection uses remove at most
+        ``_TRIM_BATCH`` old rows in their own short transaction.
+        """
+        counters = self.__dict__.setdefault("_trim_counters", {})
+        counters[tenant_id] = counters.get(tenant_id, 0) + 1
+        if counters[tenant_id] % self._TRIM_EVERY or self.__dict__.get("_trimming"):
+            return
+        if self._source_transaction_state is not None or conn.in_transaction:
+            return
+        try:
+            self.trim_source_changes(tenant_id, max_rows=self._TRIM_BATCH, _conn=conn)
+        except sqlite3.Error:
+            pass  # housekeeping never fails a caller's operation
+
+    def trim_source_changes(
+        self,
+        tenant_id: str,
+        *,
+        keep: int | None = None,
+        batch: int | None = None,
+        max_rows: int | None = None,
+        _conn: sqlite3.Connection | None = None,
+    ) -> int:
+        """Delete change rows older than the reader window in short transactions.
+
+        Returns the number of rows removed. ``max_rows`` bounds the work of one
+        call; omit it to clear the whole backlog.
+        """
+        keep = self.SOURCE_CHANGE_WINDOW if keep is None else max(int(keep), self.SOURCE_CHANGE_WINDOW)
+        batch = int(batch or self._TRIM_BATCH)
+        removed = 0
+        with self._lock:
+            if self._source_transaction_state is not None or self.__dict__.get("_trimming"):
+                return 0
+            self.__dict__["_trimming"] = True
+            try:
+                conn = _conn or self._connect(tenant_id)
+                if conn.in_transaction:
+                    return 0
+                row = conn.execute(
+                    "SELECT revision FROM memory_source_revisions WHERE tenant_id = ?", (tenant_id,)
+                ).fetchone()
+                if row is None:
+                    return 0
+                cutoff = int(row[0]) - keep + 1  # keep exactly the newest `keep` revisions
+                while max_rows is None or removed < max_rows:
+                    low = conn.execute(
+                        "SELECT min(revision) FROM memory_source_changes WHERE tenant_id = ?", (tenant_id,)
+                    ).fetchone()[0]
+                    if low is None or low >= cutoff:
+                        break
+                    step = batch if max_rows is None else min(batch, max_rows - removed)
+                    upper = min(cutoff, int(low) + step)
+                    with conn:
+                        cursor = conn.execute(
+                            "DELETE FROM memory_source_changes WHERE tenant_id = ? AND revision < ?",
+                            (tenant_id, upper),
+                        )
+                    removed += cursor.rowcount or 0
+            finally:
+                self.__dict__["_trimming"] = False
+        return removed
 
     @contextmanager
     def _source_write(self, conn: sqlite3.Connection):

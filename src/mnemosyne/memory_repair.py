@@ -107,6 +107,14 @@ def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
             "SELECT name FROM branches WHERE tenant_id = ? AND kind = 'canary' AND name != 'main'", (tenant_id,)
         )
     ]
+    backlog = 0
+    try:
+        current = conn.execute("SELECT revision FROM memory_source_revisions WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        low = conn.execute("SELECT min(revision) FROM memory_source_changes WHERE tenant_id = ?", (tenant_id,)).fetchone()
+        if current and low and low[0] is not None:
+            backlog = max(0, int(current[0]) - 4096 - int(low[0]))
+    except Exception:
+        backlog = 0
     return {
         "assertion_ids": assertion_ids,
         "assertion_kinds": kinds,
@@ -115,6 +123,7 @@ def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
         "knowledge_pages_to_refresh": pages_to_refresh,
         "host_envelope_cids": envelope_cids,
         "canary_branches": canaries,
+        "source_change_backlog": backlog,
     }
 
 
@@ -133,6 +142,7 @@ def plan_memory_repair(engine: Any, tenant_id: str, branch: str = "main") -> dic
         "knowledge_pages_to_refresh": len(found["knowledge_pages_to_refresh"]),
         "host_envelope_user_turns": len(found["host_envelope_cids"]),
         "canary_branches": found["canary_branches"],
+        "source_change_backlog_upper_bound": found["source_change_backlog"],
         "_targets": found,
     }
 
@@ -177,6 +187,15 @@ def apply_memory_repair(
     plan = plan_memory_repair(engine, tenant_id, branch)
     targets = plan.pop("_targets")
     report: dict[str, Any] = {"before": dict(plan), "discarded_canaries": [], "forgotten_cids": [], "errors": []}
+
+    # Clear the change-log backlog first, in short transactions, so no later
+    # write pays for it inside one statement.
+    trim = getattr(engine, "trim_source_changes", None)
+    if callable(trim):
+        try:
+            report["trimmed_source_changes"] = trim(tenant_id, batch=50000)
+        except Exception as exc:
+            report["errors"].append({"trim_source_changes": f"{type(exc).__name__}: {exc}"})
 
     for name in targets["canary_branches"]:
         try:

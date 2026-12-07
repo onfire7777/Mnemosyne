@@ -246,3 +246,60 @@ def test_memory_repair_removes_pages_built_only_from_tool_output(tmp_path, monke
     with engine._lock:
         pages = dict(engine._connect("t").execute("SELECT page_id, status FROM knowledge_pages").fetchall())
     assert pages == {"mixed-page": "stale", "user-page": "active"}
+
+
+# --- change-log housekeeping ----------------------------------------------------------
+
+
+def _seed_change_log(engine, tenant, rows):
+    with engine._lock:
+        conn = engine._connect(tenant)
+        with conn:
+            conn.executemany(
+                "INSERT INTO memory_source_changes(tenant_id, revision, collection, branch, item_id) VALUES (?, ?, 'evidence', 'main', ?)",
+                [(tenant, revision, f"cid-{revision}") for revision in range(1, rows + 1)],
+            )
+            conn.execute(
+                "INSERT INTO memory_source_revisions(tenant_id, revision) VALUES (?, ?) "
+                "ON CONFLICT(tenant_id) DO UPDATE SET revision = excluded.revision",
+                (tenant, rows),
+            )
+
+
+def test_change_log_trims_in_bounded_batches(tmp_path):
+    engine = SqliteEngine(tmp_path / "store")
+    engine.append_evidence(Evidence(tenant_id="t", user_id="jake", actor="user", source_type="chat", content="hi"))
+    with engine._lock:
+        engine._connect("t").execute("DELETE FROM memory_source_changes")
+        engine._connect("t").commit()
+    _seed_change_log(engine, "t", 20000)
+    assert engine.trim_source_changes("t", max_rows=1000) == 1000
+    removed = engine.trim_source_changes("t", batch=3000)
+    with engine._lock:
+        remaining, low = engine._connect("t").execute(
+            "SELECT count(*), min(revision) FROM memory_source_changes WHERE tenant_id = 't'"
+        ).fetchone()
+    assert removed == 20000 - 4096 - 1000
+    assert remaining == 4096 and low == 20000 - 4096 + 1
+
+
+def test_relation_update_trigger_no_longer_bulk_deletes(tmp_path):
+    engine = SqliteEngine(tmp_path / "store")
+    engine.append_evidence(Evidence(tenant_id="t", user_id="jake", actor="user", source_type="chat", content="hi"))
+    with engine._lock:
+        sql = engine._connect("t").execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'memory_source_relations_update'"
+        ).fetchone()[0]
+    assert "revision - 4096" not in sql
+
+
+def test_memory_repair_clears_change_backlog_first(tmp_path):
+    engine = SqliteEngine(tmp_path / "store")
+    engine.append_evidence(Evidence(tenant_id="t", user_id="jake", actor="user", source_type="chat", content="hi"))
+    with engine._lock:
+        engine._connect("t").execute("DELETE FROM memory_source_changes")
+        engine._connect("t").commit()
+    _seed_change_log(engine, "t", 9000)
+    assert plan_memory_repair(engine, "t")["source_change_backlog_upper_bound"] > 0
+    report = apply_memory_repair(engine, "t")
+    assert report["ok"] and report["trimmed_source_changes"] == 9000 - 4096
