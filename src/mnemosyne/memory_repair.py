@@ -72,17 +72,25 @@ def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
             relation_ids.append(rid)
     page_ids: list[str] = []
     pages_to_refresh: list[str] = []
+    live_assertions = {
+        row[0] for row in conn.execute("SELECT id FROM assertions WHERE tenant_id = ? AND branch = ?", (tenant_id, branch))
+    }
     for page_id, obs_ids, a_ids, ev_cids in conn.execute(
         "SELECT page_id, source_observation_ids, source_assertion_ids, source_evidence_cids "
         "FROM knowledge_pages WHERE tenant_id = ? AND branch = ?",
         (tenant_id, branch),
     ):
         a_set = set(_loads(a_ids, []))
-        if not a_set & purged:
+        e_set = set(_loads(ev_cids, []))
+        # A page is tool-derived when every source it cites is tool output or a
+        # tool-derived assertion (already gone, or being removed now).
+        tool_assertions = a_set <= (purged | (a_set - live_assertions))
+        tool_evidence = e_set <= tool_cids
+        if not (a_set or e_set):
             continue
-        if not _loads(obs_ids, []) and a_set <= purged:
+        if not _loads(obs_ids, []) and tool_assertions and tool_evidence:
             page_ids.append(page_id)
-        else:
+        elif (a_set & purged) or (e_set & tool_cids):
             pages_to_refresh.append(page_id)
     envelope_cids = [
         row[0]

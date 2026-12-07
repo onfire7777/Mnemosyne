@@ -218,3 +218,31 @@ def test_memory_repair_removes_non_personal_memory_and_keeps_the_person(tmp_path
     assert any("Portland" in hit.text for hit in hits.hits)
     again = plan_memory_repair(engine, "t")
     assert again["tool_derived_assertions"] == 0 and again["host_envelope_user_turns"] == 0
+
+
+def test_memory_repair_removes_pages_built_only_from_tool_output(tmp_path, monkeypatch):
+    import json as _json
+
+    engine = SqliteEngine(tmp_path / "store")
+    runtime = LearningRuntime(engine)
+    runtime.observe_turn("t", "jake", "s1", "Inspect the project configuration.", "Done.", tool_events=[CONFIG_EVENT])
+    runtime.observe_turn("t", "jake", "s2", "My name is Avery Lindqvist.", "Hi Avery.")
+    tool_cid = next(row["cid"] for row in _rows(engine, "t", "evidence") if row.get("actor") == "tool")
+    user_cid = next(row["cid"] for row in _rows(engine, "t", "evidence") if row.get("actor") == "user")
+    now = datetime.now(UTC).isoformat()
+    with engine._lock:
+        conn = engine._connect("t")
+        with conn:
+            for page_id, cids in (("tool-page", [tool_cid]), ("mixed-page", [tool_cid, user_cid]), ("user-page", [user_cid])):
+                conn.execute(
+                    "INSERT INTO knowledge_pages (tenant_id, branch, page_id, path, title, content_markdown, "
+                    "source_evidence_cids, created_at, updated_at) VALUES (?, 'main', ?, ?, ?, '# x', ?, ?, ?)",
+                    ("t", page_id, "topics/" + page_id, page_id, _json.dumps(cids), now, now),
+                )
+    plan = plan_memory_repair(engine, "t")
+    assert plan["knowledge_pages_to_delete"] == 1 and plan["knowledge_pages_to_refresh"] == 1
+    report = apply_memory_repair(engine, "t")
+    assert report["ok"], report["errors"]
+    with engine._lock:
+        pages = dict(engine._connect("t").execute("SELECT page_id, status FROM knowledge_pages").fetchall())
+    assert pages == {"mixed-page": "stale", "user-page": "active"}
