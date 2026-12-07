@@ -33,7 +33,9 @@ def engine(request, tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["tombstone_recompute", "hard_delete_legal"])
-def test_observed_project_output_erased_from_audit_and_learning_copies(engine, mode):
+def test_observed_project_output_erased_from_audit_and_learning_copies(engine, mode, monkeypatch):
+    # Projection of tool output is opt-in; this test covers erasing projected output.
+    monkeypatch.setenv("MNEMOSYNE_PROJECT_OBSERVATIONS", "1")
     tenant = "audit-erasure-" + uuid4().hex
     marker = "erasure_probe_value"
     runtime = LearningRuntime(engine)
