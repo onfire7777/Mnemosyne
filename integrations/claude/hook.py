@@ -87,11 +87,17 @@ def host_generated(prompt):
     return not strip_host_envelopes(prompt).strip()
 
 
-def awaiting_reply(path):
+MAX_PENDING = 20  # unrecorded turns kept per session; older ones are dropped
+
+
+def pending_turns(path):
+    """Turns of this session not yet recorded, oldest first. A turn gains its reply at Stop."""
     try:
-        return not json.loads(path.read_text()).get("observed")
+        state = json.loads(path.read_text())
     except (OSError, ValueError):
-        return False
+        return []
+    turns = state["turns"] if "turns" in state else [state]  # a state file written before turns were a list
+    return [turn for turn in turns if not turn.get("observed")]
 
 
 def on_prompt(payload, session):
@@ -100,11 +106,14 @@ def on_prompt(payload, session):
     if not prompt or prompt.startswith("/"):
         return None
     path = state_path(session)
-    # An app notice must not replace the person's prompt while it still waits for its reply;
-    # the next Stop then records that prompt, which also retries a capture that failed.
-    if not (host_generated(prompt) and awaiting_reply(path)):
-        save(path, {"prompt": prompt, "turn": uuid.uuid4().hex,
-                    "submitted_at": datetime.now(UTC).isoformat()})
+    turns = pending_turns(path)
+    # An app notice must not replace the person's prompt while it still waits for its reply.
+    if not (host_generated(prompt) and turns and "reply" not in turns[-1]):
+        # A turn whose capture failed already has its reply and stays until it is recorded;
+        # one that never got a reply has nothing to record and gives way to the new prompt.
+        turns = [turn for turn in turns if "reply" in turn]
+        turns.append({"prompt": prompt, "turn": uuid.uuid4().hex, "submitted_at": datetime.now(UTC).isoformat()})
+        save(path, {"turns": turns[-MAX_PENDING:]})
     arguments = {
         "tenant_id": TENANT, "user_id": USER, "session_id": session,
         "query": prompt[:4000],  # shortcut: long prompts truncated, fine for a retrieval query
@@ -155,22 +164,35 @@ def user_text(prompt):
 
 def on_stop(payload, session):
     path = state_path(session)
-    if not path.exists():
-        return None
-    turn = json.loads(path.read_text())
-    if turn.get("observed"):
+    turns = pending_turns(path)
+    if not turns:
         return None
     from mnemosyne.hosts.codex import redact
-    reply = redact(reply_text(payload, datetime.fromisoformat(turn["submitted_at"])))
-    if not reply.strip():
-        return None
-    # A failure here leaves the turn unobserved, so the next Stop tries again.
-    runtime("observe_turn", {
-        "tenant_id": TENANT, "user_id": USER, "session_id": session,
-        "user_text": user_text(turn["prompt"]), "assistant_text": reply[:20000],
-        "observation_id": "claude:" + turn["turn"],  # observe_turn ignores repeats of this id
-    }, timeout=55)
-    save(path, {**turn, "observed": True})
+    current = turns[-1]
+    if "reply" not in current:
+        reply = redact(reply_text(payload, datetime.fromisoformat(current["submitted_at"])))
+        if reply.strip():
+            # Saved before the capture, so a failed capture can be retried with its own reply
+            # even after the person has sent another prompt.
+            current["reply"] = reply[:20000]
+            save(path, {"turns": turns})
+    failure = None
+    for turn in list(turns):
+        if "reply" not in turn:
+            continue
+        try:
+            runtime("observe_turn", {
+                "tenant_id": TENANT, "user_id": USER, "session_id": session,
+                "user_text": user_text(turn["prompt"]), "assistant_text": turn["reply"],
+                "observation_id": "claude:" + turn["turn"],  # observe_turn ignores repeats of this id
+            }, timeout=55)
+        except Exception as error:  # keep this turn for the next Stop and go on to the others
+            failure = failure or error
+            continue
+        turns.remove(turn)
+        save(path, {"turns": turns})
+    if failure is not None:
+        raise failure
     return None
 
 
