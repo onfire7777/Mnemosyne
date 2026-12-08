@@ -281,9 +281,12 @@ def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forg
         }), branch=branch)
     workspace = source.metadata.get("workspace")
     for block in pasted:
+        # The paste was readable under the turn's restrictions; it keeps them.
         engine.append_evidence(pasted_evidence(
             tenant_id, source.user_id, source.session_id, block, message_cid=new_cid,
             metadata={"workspace": workspace} if workspace else None, created_at=source.created_at,
+            sensitivity=source.sensitivity, access_policy=dict(source.access_policy) or None,
+            capability_tags=list(source.capability_tags),
         ), branch=branch)
     forget(cid)
     if new_cid:

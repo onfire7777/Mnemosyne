@@ -139,12 +139,15 @@ def has_pasted_content(text: str | None) -> bool:
 
 
 def pasted_evidence(tenant_id: str, user_id: str, session_id: str | None, block: str, *,
-                    message_cid: str | None = None, metadata: dict | None = None, **fields):
+                    message_cid: str | None = None, metadata: dict | None = None,
+                    access_policy: dict | None = None, **fields):
     """A pasted block as evidence that can be searched but never speaks for the person.
 
     Tier LOW and the "external" actor keep it out of every first-person path:
     assertions need a tier 0-1 user source, observations a tier <= 3 one.
-    Naming the message that carried it makes forgetting that message erase the paste too.
+    Naming the message that carried it makes forgetting that message erase the paste too;
+    the message is also part of the block's identity, so the same text pasted into two
+    messages is two rows and forgetting one message leaves the other's paste alone.
     """
     from mnemosyne.experience.receipts import source_segment_id
     from mnemosyne.models import Evidence
@@ -152,11 +155,11 @@ def pasted_evidence(tenant_id: str, user_id: str, session_id: str | None, block:
 
     return Evidence(
         tenant_id=tenant_id, user_id=user_id, actor="external", source_type="pasted_content", content=block,
-        document_segment_id=source_segment_id(tenant_id, user_id, session_id or "", "pasted"),
+        document_segment_id=source_segment_id(tenant_id, user_id, session_id or "", "pasted:" + (message_cid or "")),
         session_id=session_id, trust_tier=int(TrustTier.LOW),
         metadata={"reality_class": "externally_suggested",
                   **({"source_evidence_cid": message_cid} if message_cid else {}), **(metadata or {})},
-        access_policy={"tenant": tenant_id, "allow_principals": [user_id]}, **fields,
+        access_policy=access_policy or {"tenant": tenant_id, "allow_principals": [user_id]}, **fields,
     )
 
 

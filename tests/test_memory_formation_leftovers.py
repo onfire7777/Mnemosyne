@@ -256,3 +256,40 @@ def test_memory_repair_keeps_an_observation_the_person_also_stated(tmp_path):
     _observe(engine, "dentist-stated", "is", "My dentist is Dr Ilse Brandt", notice_cid, typed_cid)
     plan = plan_memory_repair(engine, TENANT)
     assert plan["_targets"]["host_text_observation_ids"] == [only_notice]
+
+
+def test_memory_repair_keeps_a_restricted_turns_protections_on_its_paste(tmp_path):
+    from mnemosyne.memory_repair import apply_memory_repair
+
+    engine = SqliteEngine(tmp_path / "store")
+    policy = {"tenant": TENANT, "allow_principals": [USER], "require_capabilities": ["finance"]}
+    engine.append_evidence(Evidence(
+        tenant_id=TENANT, user_id=USER, actor="user", source_type="learning_turn", trust_tier=1, sensitivity=2,
+        content=PASTED + "\nSummarise this report.", session_id="s1", access_policy=policy, capability_tags=["finance"],
+    ))
+    assert apply_memory_repair(engine, TENANT)["ok"]
+    rows = {row["source_type"]: row for row in _rows(engine, "evidence") if not row.get("erased")}
+    for kind in ("learning_turn", "pasted_content"):
+        assert rows[kind]["sensitivity"] == 2 and rows[kind]["capability_tags"] == ["finance"]
+        assert rows[kind]["access_policy"]["require_capabilities"] == ["finance"]
+
+
+def test_the_same_paste_in_two_messages_is_erased_only_with_its_own_message(engine):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    runtime = LearningRuntime(engine)
+    runtime.observe_turn(TENANT, USER, "s1", PASTED + "\nSummarise this report.", "Here it is.")
+    runtime.observe_turn(TENANT, USER, "s1", PASTED + "\nNow list its risks.", "Here they are.")
+    pastes = {row["metadata"]["source_evidence_cid"]: row["cid"]
+              for row in _rows(engine, "evidence") if row["source_type"] == "pasted_content"}
+    first, second = (next(row["cid"] for row in _rows(engine, "evidence") if words in row["content"])
+                     for words in ("Summarise this report.", "Now list its risks."))
+    assert set(pastes) == {first, second} and pastes[first] != pastes[second]
+
+    engine.forget(TENANT, first)
+    assert engine.get_evidence(TENANT, pastes[first]) is None
+    assert "Mirela Voss" in engine.get_evidence(TENANT, pastes[second]).content
+    # Pasting it again after that is stored again, not blocked as a replay of the erased row.
+    runtime.observe_turn(TENANT, USER, "s1", PASTED + "\nOne more look at this.", "Sure.")
+    assert sum(row["source_type"] == "pasted_content" and not row.get("erased")
+               for row in _rows(engine, "evidence")) == 2
