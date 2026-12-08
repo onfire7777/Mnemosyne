@@ -244,10 +244,10 @@ def test_sqlite_scan_memo_byte_identical_and_single_hydration_per_retrieve(
         hydrations = 0
         real_hydrate = SqliteEngine._hydrate_scan_oracle
 
-        def counting_hydrate(self: SqliteEngine, filt: dict):
+        def counting_hydrate(self: SqliteEngine, filt: dict, **kwargs):
             nonlocal hydrations
             hydrations += 1
-            return real_hydrate(self, filt)
+            return real_hydrate(self, filt, **kwargs)
 
         monkeypatch.setattr(SqliteEngine, "_hydrate_scan_oracle", counting_hydrate)
 
@@ -784,3 +784,75 @@ def test_sqlite_retrieval_cache_rehydrates_after_same_engine_reconnect(
 
     assert first.hits == []
     assert [hit.text for hit in second.hits] == [f"Project Helios has a {query}."]
+
+
+# --------------------------------------------------------------------------- #
+# Change-log-validated evidence BLOB cache and kept graph oracle
+# --------------------------------------------------------------------------- #
+
+def _external(root: Path, sql: str, params: tuple = ()) -> None:
+    """A write by another connection/process, which only the change log reports."""
+    import sqlite3
+
+    (path,) = [p for p in root.rglob("*.db") if p.name not in {"system.db"}]
+    conn = sqlite3.connect(path)
+    with conn:
+        conn.execute(sql, params)
+    conn.close()
+
+
+def _mutations(engine: SqliteEngine, root: Path) -> list:
+    """Each step changes the store in a way a cache must notice; retrieve after each."""
+    import array
+
+    def append_evidence():
+        engine.append_evidence(Evidence(
+            tenant_id=TENANT, user_id=USER, actor="user", source_type="seed",
+            content="Helios deadline moved; delivery now tracked weekly.",
+            trust_tier=0, access_policy={"tenant": TENANT}, created_at=FROZEN_NOW))
+
+    def external_metadata():
+        _external(root, "UPDATE evidence SET metadata = json_set(metadata, '$.note', 'x') "
+                        "WHERE content LIKE 'Mara%'")
+
+    def external_embedding():
+        blob = array.array("d", [0.5] * 16).tobytes()
+        _external(root, "UPDATE evidence SET embedding = ? WHERE content LIKE 'Project Helios%'", (blob,))
+
+    def add_relation():
+        engine.add_relation(Relation(
+            tenant_id=TENANT, source="mara", predicate="works_on", target="helios",
+            source_evidence_cids=[next(iter(engine._scan_oracle(
+                {"tenant_id": TENANT, "branch": "main"}).evidence.values())).cid],
+            access_policy={"tenant": TENANT}))
+
+    def external_delete():
+        _external(root, "DELETE FROM evidence WHERE content LIKE 'Project Aurora%'")
+
+    return [append_evidence, external_metadata, external_embedding, add_relation, external_delete]
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_sqlite_change_log_caches_match_uncached_through_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deep: bool
+) -> None:
+    _freeze_time(monkeypatch)
+    roots = {name: tmp_path / name for name in ("plain", "memo")}
+    _seed_sqlite_root(roots["plain"])
+    shutil.copytree(roots["plain"], roots["memo"])
+    results = {}
+    for name, memo_flag in (("plain", "0"), ("memo", "1")):
+        monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", memo_flag)
+        engine = SqliteEngine(roots[name])
+        try:
+            seen = [engine.retrieve(QUERY, TENANT, deep=deep).to_dict(),
+                    [hit.to_dict() for hit in engine.graph_ppr(["helios"], 5, tenant_id=TENANT, branch="main")]]
+            for mutate in _mutations(engine, roots[name]):
+                mutate()
+                seen.append(engine.retrieve(QUERY, TENANT, deep=deep).to_dict())
+                seen.append([hit.to_dict() for hit in
+                             engine.graph_ppr(["helios", "mara"], 5, tenant_id=TENANT, branch="main")])
+            results[name] = seen
+        finally:
+            engine.close()
+    assert results["memo"] == results["plain"]
