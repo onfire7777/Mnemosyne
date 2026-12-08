@@ -363,3 +363,36 @@ def test_memory_repair_does_not_revive_a_commitment_the_person_cancelled(tmp_pat
     # Same beliefs and reminders as before: the cancelled meeting stays cancelled, the visit stays pending.
     assert _commitments(engine) == commitments
     assert _reminders(engine) == reminders
+
+
+@pytest.mark.parametrize("typed", ["I live in Eldermoor.", ""], ids=["words-and-paste", "paste-only"])
+def test_forgetting_a_captured_turn_erases_what_observe_turn_split_from_it(engine, typed):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    raw = "<system-reminder>Context.</system-reminder>\n" + PASTED + ("\n" + typed if typed else "")
+    captured = engine.append_evidence(Evidence(
+        tenant_id=TENANT, user_id=USER, actor="user", source_type="chat", content=raw, session_id="s1", trust_tier=1,
+    ))
+    LearningRuntime(engine).observe_turn(TENANT, USER, "s1", raw, "Noted.", source_cids=[captured])
+    split = [row["cid"] for row in _rows(engine, "evidence") if row["actor"] in {"user", "external"} and row["cid"] != captured]
+    assert len(split) == (2 if typed else 1)
+    if typed:
+        assert any(row["object"] == "Eldermoor" and row["status"] == "active" for row in _rows(engine, "assertions"))
+
+    engine.forget(TENANT, captured)
+
+    assert all(engine.get_evidence(TENANT, cid) is None for cid in split)
+    assert not any(row["status"] == "active" for row in _rows(engine, "assertions"))
+    assert "Eldermoor" not in json.dumps(_rows(engine, "assertions")) and "Mirela" not in json.dumps(_rows(engine, "evidence"))
+
+
+@pytest.mark.parametrize("tag", ["ci-monitor-event", "side-sessions-event"])
+def test_app_reports_about_pull_requests_and_side_sessions_are_host_envelopes(engine, tag):
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.host_envelopes import is_host_envelope_only, strip_host_envelopes
+
+    report = f'<{tag}>"Auto-fix" is watching a pull request. A genuine event is only ever its own message.</{tag}>'
+    assert is_host_envelope_only(report)
+    assert strip_host_envelopes(report + "\nYes, add them") == "Yes, add them"
+    LearningRuntime(engine).observe_turn(TENANT, USER, "s1", report, "Fixed and pushed.")
+    assert [row for row in _rows(engine, "evidence") if row["actor"] == "user"] == []

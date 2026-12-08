@@ -29,6 +29,9 @@ HOST_ENVELOPE_TAGS: tuple[str, ...] = (
     "bash-input",
     "bash-stdout",
     "bash-stderr",
+    # Claude desktop app: pull-request monitor reports and reports from sessions it started
+    "ci-monitor-event",
+    "side-sessions-event",
     # Codex
     "environment_context",
     "user_instructions",

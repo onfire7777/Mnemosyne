@@ -1454,7 +1454,8 @@ class LearningRuntime:
             if actor == "user" and inherited:
                 evidence.sensitivity, evidence.capability_tags = inherited["sensitivity"], inherited["capability_tags"]
                 evidence.access_policy = inherited["access_policy"] or evidence.access_policy
-                evidence.metadata = {**evidence.metadata, **raw_source.metadata}
+                # Naming the captured row makes forgetting it erase what was split from it.
+                evidence.metadata = {**evidence.metadata, **raw_source.metadata, "source_evidence_cid": raw_source.cid}
             # Clause guard keeps chatter such as "continue" from paying for a tenant export.
             if has_direct_clauses:
                 evidence.document_segment_id = restated_segment_id(self.engine, evidence)
@@ -1462,7 +1463,8 @@ class LearningRuntime:
         correction_source_cid = cids[0] if user_text else None
         for block in pasted_blocks:
             cids.append(self.engine.append_evidence(pasted_evidence(
-                tenant_id, user_id, session_id, block, message_cid=correction_source_cid,
+                tenant_id, user_id, session_id, block,
+                message_cid=correction_source_cid or (raw_source.cid if raw_source else None),
                 metadata={"workspace": turn_workspace} if turn_workspace else None, **inherited,
             )))
         compact_tool_events = []
