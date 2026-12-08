@@ -71,6 +71,20 @@ contradictions, and two growth questions retrieve direct supporting evidence
 that the interrupted baseline missed. The write-gating receipt also lists the
 observation synthesizer among the skipped passes for data-only sources.
 
+The three synthetic fixtures were refreshed on 7 Dec 2026 after exact thin/full agreement and
+two identical repeated runs; g0-write-gating reproduced unchanged. No assertion, relation or
+query result moved. What moved, and why:
+
+* a canary branch is named by a hash of its candidate (``canary-<16 hex>``), not by the
+  candidate's text, so ``merges[].from_branch`` and the rails' ``candidate_branch`` and
+  ``rollback_branch`` changed; this is the only change in synthetic-rails;
+* forget retracts and wipes every observation that cites an erased source instead of only
+  clearing its vector: the forget report lists ``retracted_observations``, the audit rows of
+  those observations lose their subject and topic, and the next consolidation forms the
+  observation again from the evidence that is left (growth: 8 more ``observation_upsert`` and
+  6 more ``observation_reconcile``/``add_contradiction`` rows; conflicts: 2 more
+  ``observation_upsert`` rows). Internal id labels after that point shift accordingly.
+
 To reproduce the original historical baseline instead:
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
