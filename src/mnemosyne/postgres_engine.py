@@ -275,6 +275,9 @@ def _read_naive_datetimes_as_local_time(conn: Any) -> None:
     psycopg otherwise sends it as ``timestamp`` and the server applies its own TimeZone, so a
     server and a process in different zones would store the same instant hours apart.
     """
+    adapters = getattr(conn, "adapters", None)  # absent on the unit tests' fake connections
+    if adapters is None:
+        return
     from psycopg.types.datetime import DatetimeBinaryDumper, DatetimeDumper
 
     def local(base: type) -> type:
@@ -290,10 +293,8 @@ def _read_naive_datetimes_as_local_time(conn: Any) -> None:
 
         return _LocalDumper
 
-    adapters = getattr(conn, "adapters", None)  # absent on the unit tests' fake connections
-    if adapters is not None:
-        adapters.register_dumper(datetime, local(DatetimeDumper))
-        adapters.register_dumper(datetime, local(DatetimeBinaryDumper))
+    adapters.register_dumper(datetime, local(DatetimeDumper))
+    adapters.register_dumper(datetime, local(DatetimeBinaryDumper))
 
 
 def _require_psycopg() -> tuple[Any, Any]:

@@ -269,6 +269,7 @@ def test_a_postgres_store_records_the_database_its_connection_reached_at_open(tm
 
 
 def test_a_sweep_under_other_libpq_env_reaches_the_recorded_database_or_holds_back(tmp_path, monkeypatch):
+    pytest.importorskip("psycopg")
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
     # The Postgres store was opened with its host and port from PGHOST/PGPORT, not from its DSN.
