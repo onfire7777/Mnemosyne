@@ -1,0 +1,61 @@
+name: Matched SQLite write-cost check
+on:
+  push:
+    branches: [codex/verify-write-cost-20261129]
+permissions:
+  contents: read
+jobs:
+  matched:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: f8f539b5029712073d64669c4dc3cd5b3d890f39
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: python -m pip install uv==0.11.16
+      - run: uv sync --locked --extra mcp --group dev
+      - name: Measure the existing test on both revisions
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/before" 4d88e7cef6e251c9f4f2c6d5b826d1ef0282e7ef
+          cat > "$RUNNER_TEMP/write-test.py" <<'PYTHON'
+          from pathlib import Path
+          import sys,tempfile,time,json,types
+          from unittest.mock import patch
+          import tests.test_sqlite_upsert_scope as actual
+          points=[];ops=[0];counts=[];cls=actual.SqliteEngine
+          measured=sys.argv[1]=='count'
+          class Observed(cls):
+           def _connect(self,tenant):
+            conn=super()._connect(tenant)
+            if not hasattr(self,'_count_handle'):
+             self._count_handle=conn
+             def count():
+              ops[0]+=100
+              return 0
+             conn.set_progress_handler(count,100)
+            return conn
+          def tick():
+           counts.append(ops[0]);p=time.perf_counter();points.append(p);return p
+          with tempfile.TemporaryDirectory() as tmp,patch.object(actual,'time',types.SimpleNamespace(perf_counter=tick)),patch.object(actual,'SqliteEngine',Observed if measured else cls):
+           passed=True
+           try:actual.test_a_write_does_not_read_the_rest_of_the_store(Path(tmp))
+           except AssertionError:passed=False
+          assert len(points)==6
+          first,last=points[1]-points[0],points[5]-points[4]
+          print(json.dumps(dict(first_seconds=first,last_seconds=last,ratio=last/first,passed=passed,first_sql_vm_ops=counts[1]-counts[0],last_sql_vm_ops=counts[5]-counts[4])))
+          PYTHON
+          for run in 1 2 3 4 5 6 7 8 9; do
+            if [ $((run % 2)) -eq 0 ]; then sequence='repaired before'; else sequence='before repaired'; fi
+            for revision in $sequence; do
+              checkout="$GITHUB_WORKSPACE"
+              if [ "$revision" = before ]; then checkout="$RUNNER_TEMP/before"; fi
+              mode=timed
+              if [ "$run" -eq 9 ]; then mode=count; fi
+              (cd "$checkout"
+               record=$(PYTHONPATH="$checkout/src:$checkout" "$GITHUB_WORKSPACE/.venv/bin/python" "$RUNNER_TEMP/write-test.py" "$mode")
+               echo "WRITE_RESULT $revision $run $mode $record")
+            done
+          done
