@@ -312,3 +312,54 @@ def test_observe_turn_keeps_a_captured_turns_restrictions_when_it_splits_it(engi
     for kind in ("user", "external"):
         assert rows[kind]["sensitivity"] == 2 and rows[kind]["capability_tags"] == ["finance"]
         assert rows[kind]["access_policy"]["require_capabilities"] == ["finance"]
+
+
+def test_observe_turn_does_not_promote_an_imported_low_trust_turn_by_cleaning_it(engine):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    raw = "<system-reminder>Context.</system-reminder>\n" + PASTED + "\nI live in Eldermoor."
+    captured = engine.append_evidence(Evidence(
+        tenant_id=TENANT, user_id=USER, actor="user", source_type="chat", content=raw, session_id="s1",
+        trust_tier=4, metadata={"imported": True},
+    ))
+    LearningRuntime(engine).observe_turn(TENANT, USER, "s1", raw, "Noted.", source_cids=[captured])
+
+    rows = {row["actor"]: row for row in _rows(engine, "evidence") if row["cid"] != captured}
+    assert rows["user"]["content"] == "I live in Eldermoor."
+    assert rows["user"]["trust_tier"] == 4 and rows["user"]["metadata"]["imported"] is True
+    assert rows["external"]["trust_tier"] == 4
+    assert _rows(engine, "assertions") == []
+
+
+def _commitments(engine):
+    return {(row["object"], row["status"]) for row in _rows(engine, "assertions") if row["predicate"] == "commitment_state"}
+
+
+def _reminders(engine):
+    return sorted(item.status for item in engine.list_intentions(TENANT))
+
+
+def test_memory_repair_does_not_revive_a_commitment_the_person_cancelled(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.memory_repair import apply_memory_repair
+
+    engine = SqliteEngine(tmp_path / "store")
+    earlier = datetime.now(UTC) - timedelta(days=3)
+    for session, plan in (("s1", "I plan to meet Tavish on 2031-12-20."), ("s2", "I plan to visit Eldermoor on 2031-11-05.")):
+        cid = _turn(engine, PASTED + "\n" + plan, session_id=session, created_at=earlier,
+                    metadata={"reality_class": "grounded", "timezone": "UTC"})
+        project_direct_user_memory(engine, TENANT, cid, timezone="UTC")  # as the older release formed it
+    LearningRuntime(engine).observe_turn(TENANT, USER, "s3", "I cancelled my meeting with Tavish on 2031-12-20.", "Ok.")
+    commitments, reminders = _commitments(engine), _reminders(engine)
+    assert ("pending: meet Tavish (2031-12-20)", "superseded") in commitments
+    assert ("pending: visit Eldermoor (2031-11-05)", "active") in commitments
+    assert reminders == ["cancelled", "scheduled"]
+
+    report = apply_memory_repair(engine, TENANT)
+    assert report["ok"] and len(report["rewritten_turns"]) == 2
+    # Same beliefs and reminders as before: the cancelled meeting stays cancelled, the visit stays pending.
+    assert _commitments(engine) == commitments
+    assert _reminders(engine) == reminders

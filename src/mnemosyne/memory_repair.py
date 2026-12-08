@@ -256,15 +256,46 @@ def _retract_observations(engine: Any, conn, tenant_id: str, branch: str, observ
     return len(observation_ids)
 
 
+def _keep_lifecycle(engine: Any, tenant_id: str, branch: str, formed_ids: list[str],
+                    before: dict[tuple, dict], was_scheduled: set[str]) -> None:
+    """A belief formed again from a clean turn keeps the state its original had reached.
+
+    Forming it again starts it as current, so without this a commitment the person later
+    cancelled would come back as pending with a new reminder.
+    """
+    from mnemosyne._engine_prospective import intention_revision
+    from mnemosyne.models import Assertion
+
+    scheduled = {item.intention_id: item for item in engine.list_intentions(tenant_id) if item.status == "scheduled"}
+    rows = engine.knowledge_source_batch(tenant_id, branch, collection="assertions", ids=formed_ids) if formed_ids else []
+    for row in rows:
+        old = before.get((row["subject"], row["predicate"], row["object"]))
+        if old is None:
+            continue
+        closed = old["status"] not in {"active", "contested"}
+        if closed and row["status"] != old["status"]:
+            engine.upsert_assertion(Assertion.from_dict({
+                **row, **{key: old.get(key) for key in ("status", "valid_to", "superseded_by", "expired_at")},
+            }), branch=branch)
+        reminder = scheduled.get(row.get("calibration", {}).get("intention_id"))
+        if reminder is not None and (closed or old.get("calibration", {}).get("intention_id") not in was_scheduled):
+            engine.cancel_intention(
+                tenant_id, reminder.intention_id, cancelled_by=row.get("user_id") or "memory-repair",
+                session_id=reminder.session_id or "memory-repair", expected_revision=intention_revision(reminder),
+                idempotency_key="memory-repair:" + row["id"],
+            )
+
+
 def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forget: Callable[[str], Any]) -> str | None:
     """Store a mixed turn again as only the person's words, then erase the original.
 
     The clean rows are written first, so a failure in between leaves both and
-    the next run finishes the job. Beliefs are formed again from the clean text;
-    observations follow at the next consolidation. Returns the clean turn's cid,
-    or None when the turn held nothing the person typed.
+    the next run finishes the job. Beliefs are formed again from the clean text
+    and keep the state their originals had reached; observations follow at the
+    next consolidation. Returns the clean turn's cid, or None when the turn held
+    nothing the person typed.
     """
-    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.memory_formation import _scoped_assertions, project_direct_user_memory
     from mnemosyne.models import Evidence
 
     source = engine.get_evidence(tenant_id, cid, branch=branch)
@@ -286,11 +317,15 @@ def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forg
             tenant_id, source.user_id, source.session_id, block, message_cid=new_cid,
             metadata={"workspace": workspace} if workspace else None, created_at=source.created_at,
             sensitivity=source.sensitivity, access_policy=dict(source.access_policy) or None,
-            capability_tags=list(source.capability_tags),
+            capability_tags=list(source.capability_tags), trust_tier=source.trust_tier,
         ), branch=branch)
+    before = {(row["subject"], row["predicate"], row["object"]): row
+              for row in _scoped_assertions(engine, tenant_id, branch) if cid in row.get("source_evidence_cids", [])}
+    was_scheduled = {item.intention_id for item in engine.list_intentions(tenant_id) if item.status == "scheduled"}
     forget(cid)
     if new_cid:
-        project_direct_user_memory(engine, tenant_id, new_cid, branch)
+        formed = project_direct_user_memory(engine, tenant_id, new_cid, branch)
+        _keep_lifecycle(engine, tenant_id, branch, formed["assertion_ids"], before, was_scheduled)
     return new_cid
 
 

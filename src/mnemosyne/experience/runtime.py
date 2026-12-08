@@ -1320,11 +1320,13 @@ class LearningRuntime:
                 raise ValueError("captured source does not match the observed turn")
             supplied.append(source)
         # A captured row holding the raw turn is not reused once host or pasted text is
-        # split off; what replaces it keeps that row's restrictions.
+        # split off. What replaces it keeps that row's restrictions, trust and provenance:
+        # removing host text does not make an imported or low-trust row the person's word.
         raw_source = next((source for source in supplied if source.actor == "user"
                            and source.content == raw_user_text != user_text), None)
         inherited = {"sensitivity": raw_source.sensitivity, "capability_tags": list(raw_source.capability_tags),
-                     "access_policy": dict(raw_source.access_policy)} if raw_source else {}
+                     "access_policy": dict(raw_source.access_policy),
+                     "trust_tier": int(raw_source.trust_tier)} if raw_source else {}
         receipts = [state["receipts"][key] for key in (receipt_ids or [])]
         used = {
             key
@@ -1404,7 +1406,7 @@ class LearningRuntime:
             if existing is not None:
                 cids.append(existing.cid)
                 continue
-            trust_tier = 1 if actor == "user" else 5
+            trust_tier = max(1, inherited.get("trust_tier", 1)) if actor == "user" else 5
             has_direct_clauses = bool(
                 actor == "user" and direct_user_clauses(text, include_directives=True)
             )
@@ -1452,6 +1454,7 @@ class LearningRuntime:
             if actor == "user" and inherited:
                 evidence.sensitivity, evidence.capability_tags = inherited["sensitivity"], inherited["capability_tags"]
                 evidence.access_policy = inherited["access_policy"] or evidence.access_policy
+                evidence.metadata = {**evidence.metadata, **raw_source.metadata}
             # Clause guard keeps chatter such as "continue" from paying for a tenant export.
             if has_direct_clauses:
                 evidence.document_segment_id = restated_segment_id(self.engine, evidence)
