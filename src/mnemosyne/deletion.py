@@ -95,6 +95,7 @@ _RETAINED_SCHEMA_KEYS = {
     "requested_by",
     "retained_derived_evidence",
     "retracted_assertions",
+    "retracted_observations",
     "retracted_preferences",
     "sensitivity",
     "session_id",

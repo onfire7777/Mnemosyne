@@ -1282,12 +1282,13 @@ class LearningRuntime:
         source_cids: list[str] | None = None,
         observation_id: str | None = None,
     ) -> dict:
-        from mnemosyne.host_envelopes import strip_host_envelopes
+        from mnemosyne.host_envelopes import pasted_evidence, split_pasted_content, strip_host_envelopes
 
         # Hosts deliver their own notices through the user channel. Only the
-        # text a person typed may become user evidence or a first-person memory.
+        # text a person typed may become user evidence or a first-person memory;
+        # what they pasted is kept below as lower-trust evidence.
         raw_user_text = user_text or ""
-        user_text = strip_host_envelopes(raw_user_text)
+        user_text, pasted_blocks = split_pasted_content(strip_host_envelopes(raw_user_text))
         state = self.writer.read(tenant_id)
         observation_key = None
         if observation_id is not None:
@@ -1447,6 +1448,11 @@ class LearningRuntime:
                 evidence.document_segment_id = restated_segment_id(self.engine, evidence)
             cids.append(self.engine.append_evidence(evidence))
         correction_source_cid = cids[0] if user_text else None
+        for block in pasted_blocks:
+            cids.append(self.engine.append_evidence(pasted_evidence(
+                tenant_id, user_id, session_id, block, message_cid=correction_source_cid,
+                metadata={"workspace": turn_workspace} if turn_workspace else None,
+            )))
         compact_tool_events = []
         for event in tool_events or []:
             event_cid = None

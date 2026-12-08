@@ -166,6 +166,7 @@ from mnemosyne._engine_custody import (
     normalise_privacy_tags as _normalise_privacy_tags,
     normalize_knowledge_page_arg,
     normalize_observation_arg,
+    erase_observation_for_custody,
     observation_lost_custody,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
@@ -7250,11 +7251,16 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 if model_key_value[:2] == (tenant_id, branch):
                     self.mental_models[model_key_value] = invalidate_model_record(model)
             self._scrub_automatic_knowledge(tenant_id, branch, affected_cids)
+            retracted_observations: list[str] = []
             for (obs_tenant, obs_id, obs_branch), obs_row in list(self.observations.items()):
                 if obs_tenant != tenant_id or obs_branch != branch:
                     continue
                 if affected_cids.intersection(obs_row.get("source_evidence_cids") or []):
+                    obs = Observation.from_dict(obs_row)
+                    erase_observation_for_custody(obs)
+                    self.observations[(obs_tenant, obs_id, obs_branch)] = obs.to_dict()
                     self._item_embeddings.pop(("observation", tenant_id, branch, obs_id), None)
+                    retracted_observations.append(obs_id)
             retained_cascade_metadata = {
                 retained_cid: {
                     **dict(metadata),
@@ -7288,6 +7294,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 "trimmed_assertions": [],
                 "retracted_preferences": [],
                 "trimmed_preferences": [],
+                "retracted_observations": retracted_observations,
                 "expired_relations": [],
                 "trimmed_relations": [],
                 "removed_entities": [],
@@ -7454,6 +7461,12 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             # in-place edit would rewrite snapshots taken before this erasure
             # (and survive a source_transaction rollback inside them).
             for index, record in enumerate(self.audit_log):
+                # Observation audits carry the subject and topic slugs at the top level.
+                if (record.get("tenant_id") == tenant_id and record.get("branch", branch) == branch
+                        and record.get("observation_id") in retracted_observations
+                        and str(record.get("op", "")).startswith("observation_")):
+                    record = {key: value for key, value in record.items() if key not in {"subject", "topic"}}
+                    self.audit_log[index] = record
                 # An erasure's own record is its custody report (ids, never
                 # source text). A forget that spans several branches must not
                 # wipe the report it wrote for the previous one.

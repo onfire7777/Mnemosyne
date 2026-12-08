@@ -6,12 +6,18 @@ and other tools' instructions, not the person, and they crowded out real
 memories in recall. Hosts also delivered their own notices (task
 notifications, system reminders) through the user channel, where they were
 stored as things the user said. Consolidation could strand canary branches.
+Observations outlived the turns they came from, or quoted only the host or
+pasted part of a turn, and "mixed" turns kept the host's envelope or a pasted
+block beside what the person typed.
 
 ``plan_memory_repair`` reports what a repair would remove without writing.
 ``apply_memory_repair`` deletes the derived rows inside one source transaction,
 so the store's change triggers keep every index consistent, and erases the
-host-envelope turns through the native ``forget`` cascade. Raw tool evidence is
-kept: it is operational history the learning runtime still reads.
+host-envelope turns through the native ``forget`` cascade. A mixed turn is
+stored again as only the person's words (evidence is content-addressed, so that
+is a new row with the old row's time and provenance), with any pasted block as
+lower-trust evidence, before the old row is erased. Raw tool evidence is kept:
+it is operational history the learning runtime still reads.
 """
 from __future__ import annotations
 
@@ -19,7 +25,10 @@ import json
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid5
 
-from mnemosyne.host_envelopes import is_host_envelope_only
+from mnemosyne.host_envelopes import (
+    has_host_envelope, has_pasted_content, is_host_envelope_only, own_words, pasted_evidence, split_pasted_content,
+    strip_host_envelopes,
+)
 
 #: Assertion kinds tool-output projection produces. A consolidated fact counts only when all its evidence is tool output.
 TOOL_DERIVED_PROJECTION_KINDS = frozenset({
@@ -42,6 +51,46 @@ def _loads(value: Any, default: Any) -> Any:
         return json.loads(value) if value else default
     except (TypeError, ValueError):
         return default
+
+
+def _squash(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _host_text_only(texts: list[str], sources: list[str]) -> bool:
+    """True when the texts appear in the sources, but never in what the person typed there."""
+    in_source = in_own_words = False
+    for text in filter(None, map(_squash, texts)):
+        for source in sources:
+            if text in _squash(source):
+                in_source = True
+                in_own_words = in_own_words or text in _squash(own_words(source))
+    return in_source and not in_own_words
+
+
+def _scan_observations(conn, tenant_id: str, branch: str) -> tuple[list[str], list[str]]:
+    """Observations whose source is gone, and observations that only quote host or pasted text."""
+    orphaned: list[str] = []
+    host_text: list[str] = []
+    for observation_id, content, quotes, cids in conn.execute(
+        "SELECT observation_id, content, proof_quotes, source_evidence_cids FROM observations "
+        "WHERE tenant_id = ? AND branch = ? AND content != '[erased]' ORDER BY rowid",
+        (tenant_id, branch),
+    ).fetchall():
+        cids = [cid for cid in _loads(cids, []) if isinstance(cid, str)]
+        live = dict(conn.execute(
+            "SELECT cid, content FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
+            f"AND cid IN ({','.join('?' for _ in cids)})",
+            (tenant_id, branch, *cids),
+        ).fetchall()) if cids else {}
+        if len(live) < len(set(cids)):
+            orphaned.append(observation_id)
+            continue
+        quoted = [str(quote.get("exact_quote") or quote.get("quote") or "")
+                  for quote in _loads(quotes, []) if isinstance(quote, dict)]
+        if _host_text_only([text for text in quoted if text] or [content or ""], list(live.values())):
+            host_text.append(observation_id)
+    return orphaned, host_text
 
 
 def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
@@ -75,6 +124,8 @@ def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
         cids = set(_loads(sources, []))
         if rid in derived_relation_ids or (cids and cids <= tool_cids):
             relation_ids.append(rid)
+    orphaned_observations, host_text_observations = _scan_observations(conn, tenant_id, branch)
+    retracted_observations = set(orphaned_observations) | set(host_text_observations)
     page_ids: list[str] = []
     pages_to_refresh: list[str] = []
     live_assertions = {
@@ -91,21 +142,26 @@ def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
         # tool-derived assertion (already gone, or being removed now).
         tool_assertions = a_set <= (purged | (a_set - live_assertions))
         tool_evidence = e_set <= tool_cids
+        cites_retracted = bool(retracted_observations.intersection(_loads(obs_ids, [])))
         if not (a_set or e_set):
+            if cites_retracted:
+                pages_to_refresh.append(page_id)
             continue
         if not _loads(obs_ids, []) and tool_assertions and tool_evidence:
             page_ids.append(page_id)
-        elif (a_set & purged) or (e_set & tool_cids):
+        elif (a_set & purged) or (e_set & tool_cids) or cites_retracted:
             pages_to_refresh.append(page_id)
-    envelope_cids = [
-        row[0]
-        for row in conn.execute(
-            "SELECT cid, content FROM evidence WHERE tenant_id = ? AND branch = ? AND actor = 'user' "
-            f"AND erased = 0 AND source_type IN ({','.join('?' for _ in _USER_SOURCE_TYPES)})",
-            (tenant_id, branch, *_USER_SOURCE_TYPES),
-        )
-        if is_host_envelope_only(row[1])
-    ]
+    envelope_cids: list[str] = []
+    mixed_cids: list[str] = []
+    for cid, content in conn.execute(
+        "SELECT cid, content FROM evidence WHERE tenant_id = ? AND branch = ? AND actor = 'user' "
+        f"AND erased = 0 AND source_type IN ({','.join('?' for _ in _USER_SOURCE_TYPES)})",
+        (tenant_id, branch, *_USER_SOURCE_TYPES),
+    ):
+        if is_host_envelope_only(content):
+            envelope_cids.append(cid)
+        elif has_host_envelope(content) or has_pasted_content(content):
+            mixed_cids.append(cid)
     canaries = [
         row[0]
         for row in conn.execute(
@@ -127,6 +183,9 @@ def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
         "knowledge_page_ids": page_ids,
         "knowledge_pages_to_refresh": pages_to_refresh,
         "host_envelope_cids": envelope_cids,
+        "mixed_turn_cids": mixed_cids,
+        "orphaned_observation_ids": orphaned_observations,
+        "host_text_observation_ids": host_text_observations,
         "canary_branches": canaries,
         "source_change_backlog": backlog,
     }
@@ -146,6 +205,9 @@ def plan_memory_repair(engine: Any, tenant_id: str, branch: str = "main") -> dic
         "knowledge_pages_to_delete": len(found["knowledge_page_ids"]),
         "knowledge_pages_to_refresh": len(found["knowledge_pages_to_refresh"]),
         "host_envelope_user_turns": len(found["host_envelope_cids"]),
+        "mixed_user_turns": len(found["mixed_turn_cids"]),
+        "orphaned_observations": len(found["orphaned_observation_ids"]),
+        "host_text_observations": len(found["host_text_observation_ids"]),
         "canary_branches": found["canary_branches"],
         "source_change_backlog_upper_bound": found["source_change_backlog"],
         "_targets": found,
@@ -178,6 +240,57 @@ def _reset_read_caches(engine: Any) -> None:
         engine._retrieval_result_cache_nonce = secrets.token_hex(16)
 
 
+def _retract_observations(engine: Any, conn, tenant_id: str, branch: str, observation_ids: list[str]) -> int:
+    """Retract and wipe observations, and the subject/topic slugs their audit rows kept."""
+    from mnemosyne.sqlite_schema import json_text
+
+    if not observation_ids:
+        return 0
+    engine._erase_observations(conn, tenant_id, branch, observation_ids)
+    targets = set(observation_ids)
+    for seq, raw in conn.execute("SELECT seq, record FROM audit_log WHERE tenant_id = ?", (tenant_id,)).fetchall():
+        record = _loads(raw, {})
+        if record.get("target_id") in targets and record.get("diff") != {"source_payload_erased": True}:
+            record["diff"] = {"source_payload_erased": True}
+            conn.execute("UPDATE audit_log SET record = ? WHERE seq = ?", (json_text(record), seq))
+    return len(observation_ids)
+
+
+def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forget: Callable[[str], Any]) -> str | None:
+    """Store a mixed turn again as only the person's words, then erase the original.
+
+    The clean rows are written first, so a failure in between leaves both and
+    the next run finishes the job. Beliefs are formed again from the clean text;
+    observations follow at the next consolidation. Returns the clean turn's cid,
+    or None when the turn held nothing the person typed.
+    """
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.models import Evidence
+
+    source = engine.get_evidence(tenant_id, cid, branch=branch)
+    if source is None or source.erased:
+        return None
+    words, pasted = split_pasted_content(strip_host_envelopes(source.content))
+    if words == source.content:  # nothing to remove: never erase the only copy
+        return cid
+    new_cid = None
+    if words:
+        # A signature over the old content cannot vouch for the new one.
+        new_cid = engine.append_evidence(Evidence.from_dict({
+            **source.to_dict(), "content": words, "cid": None, "embedding": None, "signed_provenance": None,
+        }), branch=branch)
+    workspace = source.metadata.get("workspace")
+    for block in pasted:
+        engine.append_evidence(pasted_evidence(
+            tenant_id, source.user_id, source.session_id, block, message_cid=new_cid,
+            metadata={"workspace": workspace} if workspace else None, created_at=source.created_at,
+        ), branch=branch)
+    forget(cid)
+    if new_cid:
+        project_direct_user_memory(engine, tenant_id, new_cid, branch)
+    return new_cid
+
+
 def apply_memory_repair(
     engine: Any,
     tenant_id: str,
@@ -187,11 +300,13 @@ def apply_memory_repair(
     discard: Callable[[str], Any] | None = None,
     actor: str = "operator",
 ) -> dict[str, Any]:
-    """Delete tool-derived rows, erase host-envelope turns and drop canaries."""
+    """Delete tool-derived rows, retract leftover observations, clean host-envelope turns and drop canaries."""
     _require_sqlite(engine)
     plan = plan_memory_repair(engine, tenant_id, branch)
     targets = plan.pop("_targets")
-    report: dict[str, Any] = {"before": dict(plan), "discarded_canaries": [], "forgotten_cids": [], "errors": []}
+    report: dict[str, Any] = {"before": dict(plan), "discarded_canaries": [], "forgotten_cids": [],
+                              "rewritten_turns": [], "errors": []}
+    forget_cid = forget or (lambda cid: engine.forget(tenant_id=tenant_id, cid=cid, branch=branch, requested_by=actor))
 
     # Clear the change-log backlog first, in short transactions, so no later
     # write pays for it inside one statement.
@@ -220,6 +335,10 @@ def apply_memory_repair(
                 report["deleted_assertions"] = _delete_ids(
                     conn, "assertions", "id", tenant_id, branch, targets["assertion_ids"]
                 )
+                report["retracted_observations"] = _retract_observations(
+                    engine, conn, tenant_id, branch,
+                    targets["orphaned_observation_ids"] + targets["host_text_observation_ids"],
+                )
                 orphaned = set(targets["assertion_ids"])
                 if orphaned:
                     surviving = {row[0] for row in conn.execute("SELECT id FROM assertions WHERE tenant_id = ?", (tenant_id,))}
@@ -239,6 +358,7 @@ def apply_memory_repair(
                         "deleted_assertions": report["deleted_assertions"],
                         "deleted_relations": report["deleted_relations"],
                         "deleted_knowledge_pages": report["deleted_knowledge_pages"],
+                        "retracted_observations": report["retracted_observations"],
                         "stale_knowledge_pages": len(targets["knowledge_pages_to_refresh"]),
                         "projection_kinds": sorted(TOOL_DERIVED_PROJECTION_KINDS),
                     },
@@ -253,16 +373,22 @@ def apply_memory_repair(
 
     for cid in targets["host_envelope_cids"]:
         try:
-            if forget is not None:
-                forget(cid)
-            else:
-                engine.forget(tenant_id=tenant_id, cid=cid, branch=branch, requested_by=actor)
+            forget_cid(cid)
             report["forgotten_cids"].append(cid)
+        except Exception as exc:
+            report["errors"].append({"cid": cid, "error": f"{type(exc).__name__}: {exc}"})
+    for cid in targets["mixed_turn_cids"]:
+        try:
+            report["rewritten_turns"].append({"erased": cid, "stored": _rewrite_mixed_turn(
+                engine, tenant_id, branch, cid, forget_cid)})
         except Exception as exc:
             report["errors"].append({"cid": cid, "error": f"{type(exc).__name__}: {exc}"})
 
     after = plan_memory_repair(engine, tenant_id, branch)
     after.pop("_targets")
     report["after"] = after
-    report["ok"] = not report["errors"] and after["tool_derived_assertions"] == 0 and after["host_envelope_user_turns"] == 0
+    report["ok"] = not report["errors"] and not any(after[name] for name in (
+        "tool_derived_assertions", "host_envelope_user_turns", "mixed_user_turns",
+        "orphaned_observations", "host_text_observations",
+    ))
     return report

@@ -125,6 +125,7 @@ from mnemosyne._engine_custody import (
     normalise_privacy_tags as _normalise_privacy_tags,
     normalize_knowledge_page_arg,
     normalize_observation_arg,
+    CUSTODY_RETRACTED_STANDING,
     observation_lost_custody,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
@@ -8058,6 +8059,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
             "trimmed_assertions": [],
             "retracted_preferences": [],
             "trimmed_preferences": [],
+            "retracted_observations": [],
             "expired_relations": [],
             "trimmed_relations": [],
             "removed_entities": [],
@@ -8304,19 +8306,16 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             "UPDATE preferences SET record = ?, embedding = NULL WHERE id = ?",
                             (json_text(pref.to_dict()), pref.id),
                         )
-                # Clear embeddings on observations citing erased/affected sources.
-                for row in conn.execute(
-                    "SELECT observation_id, source_evidence_cids FROM observations "
-                    "WHERE tenant_id = ? AND branch = ? AND embedding IS NOT NULL",
-                    (tenant_id, branch),
-                ).fetchall():
-                    obs_sources = json.loads(row["source_evidence_cids"] or "[]")
-                    if affected_cids.intersection(obs_sources):
-                        conn.execute(
-                            "UPDATE observations SET embedding = NULL "
-                            "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
-                            (tenant_id, branch, row["observation_id"]),
-                        )
+                # Observations (branch-scoped): one erased source retracts the whole synthesis.
+                propagated["retracted_observations"] = self._erase_observations(conn, tenant_id, branch, [
+                    row["observation_id"]
+                    for row in conn.execute(
+                        "SELECT observation_id, source_evidence_cids FROM observations "
+                        "WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
+                        (tenant_id, branch),
+                    ).fetchall()
+                    if affected_cids.intersection(json.loads(row["source_evidence_cids"] or "[]"))
+                ])
                 # Relations (branch-scoped).
                 for row in conn.execute(
                     "SELECT id, source_evidence_cids, source, predicate, target FROM relations "
@@ -8423,7 +8422,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 )
                 audit_targets = {identifier for name in (
                     "retracted_assertions", "trimmed_assertions", "expired_relations", "trimmed_relations",
-                    "retracted_preferences", "trimmed_preferences",
+                    "retracted_preferences", "trimmed_preferences", "retracted_observations",
                 ) for identifier in propagated[name]}
                 # Rows whose working-memory custody names an erased source:
                 # erasing the payload removes that list, and a legal hard
@@ -9166,6 +9165,18 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 obs.updated_at = updated_at
             conn.commit()
             return obs.observation_id
+
+    def _erase_observations(self, conn: Any, tenant_id: str, branch: str, observation_ids: list[str]) -> list[str]:
+        """Retract observations and drop their text, as ``erase_observation_for_custody`` does."""
+        for observation_id in observation_ids:
+            conn.execute(
+                "UPDATE observations SET status = 'retracted', standing = ?, subject = '[erased]', topic = 'erased', "
+                "content = '[erased]', proof_quotes = '[]', contradiction_history = '[]', source_evidence_cids = '[]', "
+                "independent_source_count = 0, embedding = NULL, updated_at = ? "
+                "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
+                (CUSTODY_RETRACTED_STANDING, dt_to_json(utc_now()), tenant_id, branch, observation_id),
+            )
+        return list(observation_ids)
 
     def observation_get(
         self,

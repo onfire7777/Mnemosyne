@@ -22263,7 +22263,7 @@ def build_parser() -> argparse.ArgumentParser:
     privacy_backfill_apply.set_defaults(func=cmd_privacy_backfill_apply)
     memory_repair = sub.add_parser(
         "memory-repair",
-        help="Remove tool-derived assertions, host-notice user turns and stranded canary branches",
+        help="Remove tool-derived assertions, host-notice and mixed user turns, leftover observations and stranded canary branches",
     )
     memory_repair.add_argument("--tenant", required=True)
     memory_repair.add_argument("--branch", default="main")

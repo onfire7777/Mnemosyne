@@ -65,6 +65,7 @@ from mnemosyne._engine_custody import (
     normalise_privacy_tags as _normalise_privacy_tags,
     normalize_knowledge_page_arg,
     normalize_observation_arg,
+    CUSTODY_RETRACTED_STANDING,
     observation_lost_custody,
     prepare_observation_for_upsert,
     prepare_privacy_backfill_plan,
@@ -8361,6 +8362,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
             "trimmed_assertions": [],
             "retracted_preferences": [],
             "trimmed_preferences": [],
+            "retracted_observations": [],
             "expired_relations": [],
             "trimmed_relations": [],
             "removed_entities": [],
@@ -8632,6 +8634,20 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                             (_cid_list_to_bytes([]), row["id"]),
                         )
                         propagated["retracted_preferences"].append(str(row["id"]))
+                # Observations: one erased source retracts the whole synthesis and
+                # drops its text, as erase_observation_for_custody does.
+                if self._table_exists(cur, "observations"):
+                    cur.execute(
+                        "UPDATE observations SET status = 'retracted', standing = %s, subject = '[erased]', "
+                        "topic = 'erased', content = '[erased]', proof_quotes = '[]'::jsonb, "
+                        "contradiction_history = '[]'::jsonb, source_evidence_cids = '{}', "
+                        "independent_source_count = 0, updated_at = now()"
+                        + (", embedding = NULL" if self._column_exists(cur, "observations", "embedding") else "")
+                        + " WHERE tenant_id = %s AND branch = %s AND source_evidence_cids && %s::text[] "
+                        "RETURNING observation_id",
+                        (CUSTODY_RETRACTED_STANDING, db_tenant_id, branch, sorted(affected_cids)),
+                    )
+                    propagated["retracted_observations"] = [row["observation_id"] for row in cur.fetchall()]
                 cur.execute(
                     """
                     SELECT id, source_evidence_cids, source, predicate, target
@@ -8709,7 +8725,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 from mnemosyne.erasure_ids import redact_source_audit_payload
                 audit_targets = {identifier for name in (
                     "retracted_assertions", "trimmed_assertions", "expired_relations", "trimmed_relations",
-                    "retracted_preferences", "trimmed_preferences",
+                    "retracted_preferences", "trimmed_preferences", "retracted_observations",
                 ) for identifier in propagated[name]}
                 # An erasure's own record is its custody report (ids, never
                 # source text); a forget on another branch must not wipe it.

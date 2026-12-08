@@ -374,15 +374,33 @@ def observation_lost_custody(
     return False
 
 
+#: Standing of an observation retracted because a source left custody.
+CUSTODY_RETRACTED_STANDING = min(SELF_GENERATED_CEILING, 0.20)
+
+
 def retract_observation_for_custody(obs: Observation) -> dict[str, Any]:
     obs.status = "retracted"
-    obs.standing = min(SELF_GENERATED_CEILING, 0.20)
+    obs.standing = CUSTODY_RETRACTED_STANDING
     obs.updated_at = utc_now()
     return {
         "reason": "transitive_custody_erasure",
         "status": "retracted",
         "standing": obs.standing,
     }
+
+
+def erase_observation_for_custody(obs: Observation) -> dict[str, Any]:
+    """Retract an observation whose source was erased and drop every copy of the source text.
+
+    An observation is one synthesis over all its sources, so one erased source
+    retracts it whole (the rule ``observation_lost_custody`` already applies on
+    read). Subject and topic are slugs of the same sentence, so they go too.
+    """
+    diff = retract_observation_for_custody(obs)
+    obs.subject, obs.topic, obs.content = "[erased]", "erased", "[erased]"
+    obs.proof_quotes, obs.contradiction_history, obs.source_evidence_cids = [], [], []
+    obs.independent_source_count = 0
+    return diff
 
 
 def normalize_knowledge_page_arg(

@@ -58,6 +58,10 @@ _NOTICE_BANNER = re.compile(
 )
 
 
+# The Claude desktop app wraps pasted text; its closing tag repeats the id
+# attribute, and a host's truncation can cut the closing tag off.
+_PASTED = re.compile(r"<pasted_content\b[^>]*>(?P<body>.*?)(?:</pasted_content\b[^>]*>|\Z)", re.I | re.S)
+
 _REALTIME = re.compile(r"<realtime_delegation\b[^>]*>(?P<body>.*?)</realtime_delegation\s*>", re.I | re.S)
 _TRANSCRIPT = re.compile(r"<transcript_delta\b[^>]*>(?P<body>.*?)</transcript_delta\s*>", re.I | re.S)
 _SPEAKER = re.compile(r"(?im)^\s*(user|assistant|system)\s*:\s*")
@@ -105,3 +109,57 @@ def strip_host_envelopes(text: str | None) -> str:
 def is_host_envelope_only(text: str | None) -> bool:
     """True when ``text`` is non-empty but contains no human-authored content."""
     return bool(text and text.strip()) and not strip_host_envelopes(text)
+
+
+def has_host_envelope(text: str | None) -> bool:
+    """True when ``text`` carries a host envelope, with or without human text around it."""
+    if not text:
+        return False
+    return text.lstrip().startswith(_host_prompt_prefixes()) or any(
+        pattern.search(text) for pattern in (_REALTIME, _PAIRED, _SELF_CLOSING, _UNTERMINATED, _NOTICE_BANNER)
+    )
+
+
+def split_pasted_content(text: str | None) -> tuple[str, list[str]]:
+    """Return the person's own words and the blocks they pasted, in order.
+
+    A paste is something the person chose to show, not a statement about
+    themselves: "My manager is ..." inside a pasted report is the report's
+    author speaking. Callers keep the blocks as lower-trust evidence that never
+    forms a first-person memory.
+    """
+    if not text:
+        return "", []
+    blocks = [body for match in _PASTED.finditer(text) if (body := match.group("body").strip())]
+    return re.sub(r"\n{3,}", "\n\n", _PASTED.sub("", text)).strip(), blocks
+
+
+def has_pasted_content(text: str | None) -> bool:
+    return bool(text) and bool(_PASTED.search(text))
+
+
+def pasted_evidence(tenant_id: str, user_id: str, session_id: str | None, block: str, *,
+                    message_cid: str | None = None, metadata: dict | None = None, **fields):
+    """A pasted block as evidence that can be searched but never speaks for the person.
+
+    Tier LOW and the "external" actor keep it out of every first-person path:
+    assertions need a tier 0-1 user source, observations a tier <= 3 one.
+    Naming the message that carried it makes forgetting that message erase the paste too.
+    """
+    from mnemosyne.experience.receipts import source_segment_id
+    from mnemosyne.models import Evidence
+    from mnemosyne.security import TrustTier
+
+    return Evidence(
+        tenant_id=tenant_id, user_id=user_id, actor="external", source_type="pasted_content", content=block,
+        document_segment_id=source_segment_id(tenant_id, user_id, session_id or "", "pasted"),
+        session_id=session_id, trust_tier=int(TrustTier.LOW),
+        metadata={"reality_class": "externally_suggested",
+                  **({"source_evidence_cid": message_cid} if message_cid else {}), **(metadata or {})},
+        access_policy={"tenant": tenant_id, "allow_principals": [user_id]}, **fields,
+    )
+
+
+def own_words(text: str | None) -> str:
+    """What the person typed: ``text`` without host envelopes or pasted blocks."""
+    return split_pasted_content(strip_host_envelopes(text))[0]
