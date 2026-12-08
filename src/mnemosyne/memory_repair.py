@@ -257,17 +257,18 @@ def _retract_observations(engine: Any, conn, tenant_id: str, branch: str, observ
 
 
 def _keep_lifecycle(engine: Any, tenant_id: str, branch: str, formed_ids: list[str],
-                    before: dict[tuple, dict], was_scheduled: set[str]) -> None:
+                    before: dict[tuple, dict], was_scheduled: set[str]) -> set[tuple]:
     """A belief formed again from a clean turn keeps the state its original had reached.
 
     Forming it again starts it as current, so without this a commitment the person later
-    cancelled would come back as pending with a new reminder.
+    cancelled would come back as pending with a new reminder. Returns what was formed.
     """
     from mnemosyne._engine_prospective import intention_revision
     from mnemosyne.models import Assertion
 
     scheduled = {item.intention_id: item for item in engine.list_intentions(tenant_id) if item.status == "scheduled"}
     rows = engine.knowledge_source_batch(tenant_id, branch, collection="assertions", ids=formed_ids) if formed_ids else []
+    formed = {(row["subject"], row["predicate"], row["object"]) for row in rows}
     for row in rows:
         old = before.get((row["subject"], row["predicate"], row["object"]))
         if old is None:
@@ -284,26 +285,80 @@ def _keep_lifecycle(engine: Any, tenant_id: str, branch: str, formed_ids: list[s
                 session_id=reminder.session_id or "memory-repair", expected_revision=intention_revision(reminder),
                 idempotency_key="memory-repair:" + row["id"],
             )
+    return formed
 
 
-def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forget: Callable[[str], Any]) -> str | None:
+def _respan(value: Any, old_cid: str, clean: Any) -> Any:
+    """Point every source span and source reference in ``value`` at the clean row.
+
+    Raises LookupError when a quoted span is not in the clean text.
+    """
+    if isinstance(value, dict):
+        if value.get("cid") == old_cid and isinstance(value.get("quote"), str):
+            start = clean.content.find(value["quote"])
+            if start < 0:
+                raise LookupError(old_cid)
+            value = {**value, "start": start, "end": start + len(value["quote"])}
+        return {key: _respan(item, old_cid, clean) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_respan(item, old_cid, clean) for item in value]
+    return clean.cid if value == old_cid else value
+
+
+def _carry_over(engine: Any, tenant_id: str, branch: str, cid: str, clean: Any, before: dict[tuple, dict],
+                relations: list[Any], formed: set[tuple]) -> list[str]:
+    """Keep current beliefs of the old row that were not formed again, citing the clean row.
+
+    A belief a semantic provider proposed cannot be formed again where no provider is
+    configured, and it was already reviewed against these words. It is carried only when
+    the old row was its sole source and its quote is still in the clean text.
+    """
+    from mnemosyne.models import Assertion
+
+    carried = []
+    for key, old in before.items():
+        quote = (old.get("calibration") or {}).get("source_quote")
+        if (key in formed or old["status"] not in {"active", "contested"} or old.get("source_evidence_cids") != [cid]
+                or not quote or quote not in clean.content):
+            continue
+        try:
+            calibration = _respan(old["calibration"], cid, clean)
+        except LookupError:
+            continue
+        identifier = str(uuid5(NAMESPACE_URL, f"memory-repair-carried:{old['id']}:{clean.cid}"))
+        engine.upsert_assertion(Assertion.from_dict({
+            **old, "id": identifier, "source_evidence_cids": [clean.cid], "calibration": calibration,
+        }), branch=branch)
+        for relation in relations:
+            if (relation.source, relation.predicate, relation.target) == key:
+                relation.id = str(uuid5(NAMESPACE_URL, f"memory-repair-carried:{relation.id}:{clean.cid}"))
+                relation.source_evidence_cids = [clean.cid]
+                engine.add_relation(relation, branch=branch)
+        carried.append(identifier)
+    return carried
+
+
+def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forget: Callable[[str], Any]) -> dict:
     """Store a mixed turn again as only the person's words, then erase the original.
 
     The clean rows are written first, so a failure in between leaves both and
-    the next run finishes the job. Beliefs are formed again from the clean text
-    and keep the state their originals had reached; observations follow at the
-    next consolidation. Returns the clean turn's cid, or None when the turn held
-    nothing the person typed.
+    the next run finishes the job. Beliefs are formed again from the clean text,
+    with the providers and time zone the live runtime would use, and keep the
+    state their originals had reached; a current belief that cannot be formed
+    again is carried over. Observations follow at the next consolidation.
+    ``stored`` is the clean turn's cid, None when the turn held nothing the
+    person typed.
     """
     from mnemosyne.memory_formation import _scoped_assertions, project_direct_user_memory
     from mnemosyne.models import Evidence
+    from mnemosyne.sqlite_engine import _relation_from_row
 
     source = engine.get_evidence(tenant_id, cid, branch=branch)
     if source is None or source.erased:
-        return None
+        return {"erased": cid, "stored": None}
     words, pasted = split_pasted_content(strip_host_envelopes(source.content))
     if words == source.content:  # nothing to remove: never erase the only copy
-        return cid
+        return {"erased": cid, "stored": cid}
     new_cid = None
     if words:
         # A signature over the old content cannot vouch for the new one.
@@ -322,11 +377,23 @@ def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forg
     before = {(row["subject"], row["predicate"], row["object"]): row
               for row in _scoped_assertions(engine, tenant_id, branch) if cid in row.get("source_evidence_cids", [])}
     was_scheduled = {item.intention_id for item in engine.list_intentions(tenant_id) if item.status == "scheduled"}
+    with engine._lock:
+        relations = [relation for relation in map(_relation_from_row, engine._connect(tenant_id).execute(
+            "SELECT * FROM relations WHERE tenant_id = ? AND branch = ?", (tenant_id, branch)).fetchall())
+            if relation.source_evidence_cids == [cid]]
     forget(cid)
+    carried: list[str] = []
     if new_cid:
-        formed = project_direct_user_memory(engine, tenant_id, new_cid, branch)
-        _keep_lifecycle(engine, tenant_id, branch, formed["assertion_ids"], before, was_scheduled)
-    return new_cid
+        config = getattr(engine, "_learning_configuration", {})
+        projection = project_direct_user_memory(
+            engine, tenant_id, new_cid, branch, session_id=source.session_id,
+            semantic_proposer=config.get("semantic_proposer"), semantic_reviewer=config.get("semantic_reviewer"),
+            timezone=source.metadata.get("source_timezone", config.get("source_timezone")),
+        )
+        formed = _keep_lifecycle(engine, tenant_id, branch, projection["assertion_ids"], before, was_scheduled)
+        carried = _carry_over(engine, tenant_id, branch, cid, engine.get_evidence(tenant_id, new_cid, branch=branch),
+                              before, relations, formed)
+    return {"erased": cid, "stored": new_cid, "carried_beliefs": carried}
 
 
 def apply_memory_repair(
@@ -417,8 +484,7 @@ def apply_memory_repair(
             report["errors"].append({"cid": cid, "error": f"{type(exc).__name__}: {exc}"})
     for cid in targets["mixed_turn_cids"]:
         try:
-            report["rewritten_turns"].append({"erased": cid, "stored": _rewrite_mixed_turn(
-                engine, tenant_id, branch, cid, forget_cid)})
+            report["rewritten_turns"].append(_rewrite_mixed_turn(engine, tenant_id, branch, cid, forget_cid))
         except Exception as exc:
             report["errors"].append({"cid": cid, "error": f"{type(exc).__name__}: {exc}"})
 

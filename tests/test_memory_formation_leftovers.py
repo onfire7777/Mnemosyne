@@ -396,3 +396,55 @@ def test_app_reports_about_pull_requests_and_side_sessions_are_host_envelopes(en
     assert strip_host_envelopes(report + "\nYes, add them") == "Yes, add them"
     LearningRuntime(engine).observe_turn(TENANT, USER, "s1", report, "Fixed and pushed.")
     assert [row for row in _rows(engine, "evidence") if row["actor"] == "user"] == []
+
+
+def _api_proposer(payload):
+    span = payload["clauses"][0]
+    return {"claims": [{"span": span, "subject": "API", "predicate": "authenticates_with", "object": "signed tokens",
+                        "subject_quote": "Our API", "predicate_quote": "authenticates requests using",
+                        "object_quote": "signed tokens", "epistemic_class": "inferred_proposal"}]}
+
+
+def _api_reviewer(payload):
+    return {"entailed": True, "preserves_negation": True, "preserves_time": True, "preserves_attribution": True,
+            "no_added_detail": True, "support_spans": payload["source_spans"], "reason": "Stated outright."}
+
+
+def test_memory_repair_keeps_a_belief_a_semantic_provider_formed(tmp_path):
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.memory_repair import apply_memory_repair
+
+    engine = SqliteEngine(tmp_path / "store")
+    old = _turn(engine, PASTED + "\nOur API authenticates requests using signed tokens.", session_id="s1",
+                metadata={"reality_class": "grounded"})
+    project_direct_user_memory(engine, TENANT, old, semantic_proposer=_api_proposer, semantic_reviewer=_api_reviewer)
+    belief = ("API", "authenticates_with", "signed tokens", "active")
+    assert belief in {(r["subject"], r["predicate"], r["object"], r["status"]) for r in _rows(engine, "assertions")}
+
+    report = apply_memory_repair(engine, TENANT)  # this process has no semantic provider configured
+    assert report["ok"], report
+    [turn] = report["rewritten_turns"]
+    [kept] = [r for r in _rows(engine, "assertions") if (r["subject"], r["predicate"], r["object"], r["status"]) == belief]
+    assert turn["carried_beliefs"] == [kept["id"]] and kept["source_evidence_cids"] == [turn["stored"]]
+    clean = engine.get_evidence(TENANT, turn["stored"]).content
+    for span in kept["calibration"]["source_spans"]:
+        assert span["cid"] == turn["stored"] and clean[span["start"]:span["end"]] == span["quote"]
+    assert old not in json.dumps(kept)
+
+
+def test_memory_repair_resolves_relative_dates_in_the_turns_own_time_zone(tmp_path):
+    from datetime import UTC, datetime
+
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from mnemosyne.memory_repair import apply_memory_repair
+
+    engine = SqliteEngine(tmp_path / "store")
+    old = _turn(engine, PASTED + "\nI plan to meet Tavish tomorrow.", session_id="s1",
+                created_at=datetime(2031, 3, 4, 18, 0, tzinfo=UTC),
+                metadata={"reality_class": "grounded", "source_timezone": "America/Los_Angeles"})
+    project_direct_user_memory(engine, TENANT, old, timezone="America/Los_Angeles")
+    before = _commitments(engine)
+    assert before and not any("tomorrow" in text for text, _ in before), before
+
+    assert apply_memory_repair(engine, TENANT)["ok"]
+    assert _commitments(engine) == before
