@@ -3718,6 +3718,33 @@ def cmd_privacy_backfill_report(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def cmd_memory_repair(args: argparse.Namespace) -> None:
+    from mnemosyne.memory_repair import apply_memory_repair, plan_memory_repair
+
+    if not args.confirm_apply:
+        plan = plan_memory_repair(load_engine(args), args.tenant, str(args.branch))
+        plan.pop("_targets", None)
+        emit({"dry_run": True, **plan})
+        return
+    tools = load_tools(args)
+    report = apply_memory_repair(
+        tools.engine,
+        args.tenant,
+        str(args.branch),
+        forget=lambda cid: tools.forget(
+            tenant_id=args.tenant, cid=cid, branch=str(args.branch), requested_by=str(args.actor),
+            role="operator", source_trust_tier=0,
+        ),
+        discard=lambda name: tools.discard(
+            branch=name, role="operator", source_trust_tier=0, tenant_id=args.tenant,
+        ),
+        actor=str(args.actor),
+    )
+    emit(report)
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
 def cmd_privacy_backfill_apply(args: argparse.Namespace) -> None:
     if not args.confirm_apply:
         raise SystemExit("privacy-backfill-apply requires --confirm-apply")
@@ -22166,6 +22193,15 @@ def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
     privacy_backfill_apply.add_argument("--actor", default="operator")
     privacy_backfill_apply.add_argument("--confirm-apply", action="store_true")
     privacy_backfill_apply.set_defaults(func=cmd_privacy_backfill_apply)
+    memory_repair = sub.add_parser(
+        "memory-repair",
+        help="Remove tool-derived assertions, host-notice and mixed user turns, leftover observations and stranded canary branches",
+    )
+    memory_repair.add_argument("--tenant", required=True)
+    memory_repair.add_argument("--branch", default="main")
+    memory_repair.add_argument("--actor", default="operator")
+    memory_repair.add_argument("--confirm-apply", action="store_true", help="Apply; without it the command only reports")
+    memory_repair.set_defaults(func=cmd_memory_repair)
 
     owner_scope_captures = sub.add_parser(
         "owner-scope-captures",

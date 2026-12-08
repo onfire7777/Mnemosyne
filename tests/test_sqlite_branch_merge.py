@@ -291,6 +291,61 @@ def test_branch_keeps_evidence_cid_fresh_ids_for_assertions_relations(tmp_path: 
     assert r_main and r_cand and r_main.isdisjoint(r_cand)
 
 
+def test_branch_preserves_persisted_evidence_and_fts_order(tmp_path: Path) -> None:
+    from mnemosyne.sqlite_schema import pack_embedding
+
+    engine, _ = _engines(tmp_path)
+    first = engine.append_evidence(_evidence(TENANT, "I will review the beacon tomorrow."))
+    engine.append_evidence(_evidence(TENANT, "Review a different topic."))
+    operational = _evidence(TENANT, "beacon marked as an operational result")
+    operational.source_type = "learning_tool_result"
+    engine.append_evidence(operational)
+    conn = engine._connect(TENANT)
+    with conn:
+        conn.execute("UPDATE evidence SET embedding=? WHERE tenant_id=? AND branch='main' AND cid=?",
+                     (pack_embedding([0.25, 0.5], dtype="f16"), TENANT, first))
+    engine.branch("canary", kind="canary", tenant_id=TENANT)
+    def rows(branch):
+        return [{key: value for key, value in dict(row).items() if key != "branch"}
+                for row in conn.execute("SELECT * FROM evidence WHERE tenant_id=? AND branch=? ORDER BY rowid",
+                                        (TENANT, branch))]
+    assert rows("canary") == rows("main")
+    assert [r[0] for r in conn.execute(
+        "SELECT cid FROM evidence_fts WHERE evidence_fts MATCH 'beacon' AND tenant_id=? AND branch=?",
+        (TENANT, "canary"),
+    )] == [first]
+
+
+@pytest.mark.parametrize(("column", "invalid"), [
+    ("metadata", "{broken"),
+    ("document_segment_id", "invalid segment"),
+    ("embedding", b"truncated"),
+    ("created_at", "invalid date"),
+])
+def test_malformed_evidence_aborts_atomic_branch(tmp_path, column, invalid):
+    engine, _ = _engines(tmp_path)
+    cid = engine.append_evidence(_evidence(TENANT, "A source note."))
+    conn = engine._connect(TENANT)
+    with conn:
+        conn.execute(f"UPDATE evidence SET {column}=? WHERE cid=?", (invalid, cid))
+    with pytest.raises(ValueError):
+        engine.branch("candidate", kind="canary", tenant_id=TENANT)
+    assert "candidate" not in engine.list_branches(TENANT)
+    assert conn.execute("SELECT count(*) FROM evidence WHERE branch='candidate'").fetchone()[0] == 0
+
+
+def test_branch_normalizes_legacy_timestamp(tmp_path):
+    engine, _ = _engines(tmp_path)
+    cid = engine.append_evidence(_evidence(TENANT, "A legacy note."))
+    conn = engine._connect(TENANT)
+    with conn:
+        conn.execute("UPDATE evidence SET created_at=? WHERE cid=?", ("2026-01-01T12:00:00-05:00", cid))
+    engine.branch("candidate", kind="canary", tenant_id=TENANT)
+    assert conn.execute(
+        "SELECT created_at FROM evidence WHERE cid=? AND branch=?", (cid, "candidate")
+    ).fetchone()[0] == "2026-01-01T17:00:00Z"
+
+
 def test_branch_is_idempotent(tmp_path: Path) -> None:
     sqlite_engine, _ = _engines(tmp_path)
     sqlite_engine.append_evidence(_evidence(TENANT, "Main note."))

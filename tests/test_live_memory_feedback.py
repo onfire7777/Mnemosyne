@@ -213,9 +213,11 @@ def test_partial_page_never_gets_whole_page_verification_contract():
         {'page': {'text': 'first fact', 'omitted_claims': 1}}, {'page': ['a']}) == {}
 
 
-def test_maintenance_reads_normal_captured_sources_under_unchanged_policy(tmp_path):
+def test_maintenance_reads_normal_captured_sources_under_unchanged_policy(tmp_path, monkeypatch):
     from mnemosyne.hosts.project_memory import maintenance_context
     from mnemosyne.knowledge_maintenance import KnowledgeMaintenanceWorker
+    # Tool output becomes memory only when a host opts in; this test is about reading what was captured.
+    monkeypatch.setenv("MNEMOSYNE_PROJECT_OBSERVATIONS", "1")
     host = LocalHost(tmp_path)
     host.runtime.observe_turn('t', 'u', 'earlier', 'Inspect configuration.', '', tool_events=[{
         'name': 'shell', 'source': 'tool', 'command': 'cat service.json', 'cwd': '/work/Atlas',

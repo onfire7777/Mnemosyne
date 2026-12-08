@@ -21,10 +21,17 @@ PHONE_RE = re.compile(
 SSN_RE = re.compile(r"\b(?!000|666|9\d{2})\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}\b")
 PAYMENT_CARD_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_DOB_DATE = (
+    r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|"
+    r"\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4})"
+)
+# Labels ("DOB: ...") and ordinary phrasing ("my date of birth is ...",
+# "was born on ...") both identify a birth date.
 DOB_RE = re.compile(
-    r"\b(?:dob|date of birth|birthdate)\s*[:#-]?\s*"
-    r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|"
-    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b",
+    r"\b(?:(?:dob|d\.o\.b\.?|date of birth|birth\s*date|birthday)\s*(?:[:#-]|\b(?:is|was|=)\b)?\s*"
+    r"|(?:was\s+)?born\s+(?:on\s+)?)"
+    + _DOB_DATE + r"\b",
     re.I,
 )
 PASSPORT_RE = re.compile(r"\bpassport(?:\s+(?:no\.?|number|id))?\s*[:#-]?\s*[A-Z0-9]{6,9}\b", re.I)

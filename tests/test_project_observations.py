@@ -14,6 +14,12 @@ from mnemosyne.project_observations import project_grounded_synthesis, project_o
 from mnemosyne.sqlite_engine import SqliteEngine
 
 
+@pytest.fixture(autouse=True)
+def _project_observations_opt_in(monkeypatch):
+    # These tests cover tool-output projection, which hosts now enable explicitly.
+    monkeypatch.setenv("MNEMOSYNE_PROJECT_OBSERVATIONS", "1")
+
+
 @pytest.fixture(params=["local", "sqlite"])
 def engine(request, tmp_path):
     store = LocalMemoryEngine() if request.param == "local" else SqliteEngine(tmp_path / "store")

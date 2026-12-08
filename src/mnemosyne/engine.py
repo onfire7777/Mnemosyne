@@ -8226,6 +8226,12 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             # in-place edit would rewrite snapshots taken before this erasure
             # (and survive a source_transaction rollback inside them).
             for index, record in enumerate(self.audit_log):
+                # Observation audits carry the subject and topic slugs at the top level.
+                if (record.get("tenant_id") == tenant_id and record.get("branch", branch) == branch
+                        and record.get("observation_id") in retracted_observations
+                        and str(record.get("op", "")).startswith("observation_")):
+                    record = {key: value for key, value in record.items() if key not in {"subject", "topic"}}
+                    self.audit_log[index] = record
                 # An erasure's own record is its custody report (ids, never
                 # source text). A forget that spans several branches must not
                 # wipe the report it wrote for the previous one.

@@ -199,6 +199,9 @@ def memory_source_clauses(source_or_text) -> list[str]:
         if not _eligible_user_source(source_or_text):
             return []
         text = source_or_text.content
+    # Hosts that bypass observe_turn can still store a paste inside a user turn.
+    from mnemosyne.host_envelopes import split_pasted_content
+    text = split_pasted_content(text)[0] if "<pasted_content" in text.lower() else text
     if re.search(r"<(?:instructions?|system|developer|environment_context)\b|^\s*#\s*AGENTS\.md\b", text, re.I | re.M):
         return []
     if is_host_envelope(text):

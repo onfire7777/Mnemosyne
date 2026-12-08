@@ -444,9 +444,13 @@ def observation_lost_custody(
     return False
 
 
+#: Standing of an observation retracted because a source left custody.
+CUSTODY_RETRACTED_STANDING = min(SELF_GENERATED_CEILING, 0.20)
+
+
 def retract_observation_for_custody(obs: Observation) -> dict[str, Any]:
     obs.status = "retracted"
-    obs.standing = min(SELF_GENERATED_CEILING, 0.20)
+    obs.standing = CUSTODY_RETRACTED_STANDING
     obs.updated_at = utc_now()
     return {
         "reason": "transitive_custody_erasure",
@@ -460,13 +464,15 @@ def erase_observation_for_sources(obs: Observation, affected_cids: set[str]) -> 
 
     One lost source is total custody loss (``observation_lost_custody``), and
     synthesized content and verbatim proof quotes cannot be split by source.
+    Subject and topic are slugs of the same sentence, so they are blanked too.
     """
     cited = set(observation_cited_cids(obs))
     if not cited & affected_cids:
         return False
     obs.status = "retracted"
     obs.standing = 0.0
-    obs.content = "[erased]"
+    obs.subject, obs.topic, obs.content = "[erased]", "erased", "[erased]"
+    obs.independent_source_count = 0
     obs.proof_quotes = []
     obs.contradiction_history = []
     obs.source_evidence_cids = []

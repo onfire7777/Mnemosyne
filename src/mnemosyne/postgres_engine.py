@@ -9863,6 +9863,7 @@ class PostgresEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         continue
                     cur.execute(
                         "UPDATE observations SET status = 'retracted', standing = 0.0, content = %s, "
+                        "subject = '[erased]', topic = 'erased', independent_source_count = 0, "
                         "proof_quotes = '[]'::jsonb, contradiction_history = '[]'::jsonb, "
                         f"source_evidence_cids = '{{}}', version = %s, updated_at = now(){obs_embedding} "
                         "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",

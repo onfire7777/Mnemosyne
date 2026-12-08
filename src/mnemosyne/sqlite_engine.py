@@ -389,20 +389,25 @@ def _metadata_patch_tightens_privacy(patch: dict[str, Any]) -> bool:
     return False
 
 
-_EVIDENCE_INSERT = """
-INSERT INTO evidence (
-    tenant_id, branch, cid, user_id, actor, source_type, content,
-    source_identity, session_id, metadata, content_pointer, modality,
-    embedding, signed_provenance, trust_tier, capability_tags, sensitivity,
-    access_policy, created_at, erased, document_segment_id, retired_at,
-    temporal_anchors, anchor_version, temporal_intervals
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
-
-# Branch row-copy variant: evidence keeps its cid, so an INSERT OR IGNORE on the
-# unique key (tenant_id, branch, cid) is the idempotent copy (T6 handoff).
-_EVIDENCE_INSERT_OR_IGNORE = _EVIDENCE_INSERT.replace(
-    "INSERT INTO", "INSERT OR IGNORE INTO", 1
+_EVIDENCE_DATA_COLUMNS = (
+    "tenant_id", "cid", "user_id", "actor", "source_type", "content",
+    "source_identity", "session_id", "metadata", "content_pointer", "modality",
+    "embedding", "signed_provenance", "trust_tier", "capability_tags",
+    "sensitivity", "access_policy", "created_at", "erased", "document_segment_id",
+    "retired_at", "temporal_anchors", "anchor_version", "temporal_intervals",
+)
+_EVIDENCE_INSERT_COLUMNS = (_EVIDENCE_DATA_COLUMNS[0], "branch", *_EVIDENCE_DATA_COLUMNS[1:])
+_EVIDENCE_INSERT = (
+    f"INSERT INTO evidence ({', '.join(_EVIDENCE_INSERT_COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in _EVIDENCE_INSERT_COLUMNS)})"
+)
+# Copy persisted source rows directly, including original BLOB encodings and
+# already-migrated temporal anchors. SQLite assigns new rowids in source order
+# and maintains the target's FTS rows through the ordinary insert trigger.
+_EVIDENCE_BRANCH_COPY = (
+    f"INSERT OR IGNORE INTO evidence (branch, {', '.join(_EVIDENCE_DATA_COLUMNS)}) "
+    f"SELECT ?, {', '.join(_EVIDENCE_DATA_COLUMNS)} FROM evidence "
+    "WHERE tenant_id = ? AND branch = ? ORDER BY rowid"
 )
 
 # Task-5 assertion / relation column writers. The column order matches
@@ -1033,6 +1038,7 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     self._validate_tenant_file_owner(cached, tenant_id)
                     dv = int(cached.execute("PRAGMA data_version").fetchone()[0])
                     self._validated_owners[key] = (tenant_id, dv)
+                self._maybe_trim_source_changes(cached, tenant_id)
                 return cached
             existed = path.exists()
             conn = sqlite3.connect(
@@ -1285,7 +1291,9 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
                 "AND name = 'memory_source_relations_update'"
             ).fetchone()
-            if rel_upd_row is not None and "WHEN" not in (rel_upd_row[0] or ""):
+            if rel_upd_row is not None and (
+                "WHEN" not in (rel_upd_row[0] or "") or "revision - 4096" in (rel_upd_row[0] or "")
+            ):
                 conn.execute("DROP TRIGGER IF EXISTS memory_source_relations_update")
                 conn.execute(
                     f"""
@@ -1300,13 +1308,6 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                         SELECT new.tenant_id, revision, 'relations', new.branch, new.id
                         FROM memory_source_revisions
                         WHERE tenant_id = new.tenant_id;
-                        DELETE FROM memory_source_changes
-                        WHERE tenant_id = new.tenant_id
-                          AND revision < (
-                              SELECT revision - 4096
-                              FROM memory_source_revisions
-                              WHERE tenant_id = new.tenant_id
-                          );
                     END
                     """
                 )
@@ -2587,6 +2588,79 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 raise
             finally:
                 self._source_operation_depth -= 1
+
+    #: Change rows readers need: ``_scan_oracle`` patches at most this many.
+    SOURCE_CHANGE_WINDOW = 4096
+    _TRIM_EVERY = 256
+    _TRIM_BATCH = 2000
+
+    def _maybe_trim_source_changes(self, conn: sqlite3.Connection, tenant_id: str) -> None:
+        """Keep ``memory_source_changes`` near its window with small, bounded deletes.
+
+        The change log used to be trimmed only inside one trigger, all at once, so
+        a single relation update could delete tens of millions of rows inside a
+        user-facing write. Here every few hundred connection uses remove at most
+        ``_TRIM_BATCH`` old rows in their own short transaction.
+        """
+        counters = self.__dict__.setdefault("_trim_counters", {})
+        counters[tenant_id] = counters.get(tenant_id, 0) + 1
+        if counters[tenant_id] % self._TRIM_EVERY or self.__dict__.get("_trimming"):
+            return
+        if self._source_transaction_state is not None or conn.in_transaction:
+            return
+        try:
+            self.trim_source_changes(tenant_id, max_rows=self._TRIM_BATCH, _conn=conn)
+        except sqlite3.Error:
+            pass  # housekeeping never fails a caller's operation
+
+    def trim_source_changes(
+        self,
+        tenant_id: str,
+        *,
+        keep: int | None = None,
+        batch: int | None = None,
+        max_rows: int | None = None,
+        _conn: sqlite3.Connection | None = None,
+    ) -> int:
+        """Delete change rows older than the reader window in short transactions.
+
+        Returns the number of rows removed. ``max_rows`` bounds the work of one
+        call; omit it to clear the whole backlog.
+        """
+        keep = self.SOURCE_CHANGE_WINDOW if keep is None else max(int(keep), self.SOURCE_CHANGE_WINDOW)
+        batch = int(batch or self._TRIM_BATCH)
+        removed = 0
+        with self._lock:
+            if self._source_transaction_state is not None or self.__dict__.get("_trimming"):
+                return 0
+            self.__dict__["_trimming"] = True
+            try:
+                conn = _conn or self._connect(tenant_id)
+                if conn.in_transaction:
+                    return 0
+                row = conn.execute(
+                    "SELECT revision FROM memory_source_revisions WHERE tenant_id = ?", (tenant_id,)
+                ).fetchone()
+                if row is None:
+                    return 0
+                cutoff = int(row[0]) - keep + 1  # keep exactly the newest `keep` revisions
+                while max_rows is None or removed < max_rows:
+                    low = conn.execute(
+                        "SELECT min(revision) FROM memory_source_changes WHERE tenant_id = ?", (tenant_id,)
+                    ).fetchone()[0]
+                    if low is None or low >= cutoff:
+                        break
+                    step = batch if max_rows is None else min(batch, max_rows - removed)
+                    upper = min(cutoff, int(low) + step)
+                    with conn:
+                        cursor = conn.execute(
+                            "DELETE FROM memory_source_changes WHERE tenant_id = ? AND revision < ?",
+                            (tenant_id, upper),
+                        )
+                    removed += cursor.rowcount or 0
+            finally:
+                self.__dict__["_trimming"] = False
+        return removed
 
     @contextmanager
     def _source_write(self, conn: sqlite3.Connection):
@@ -8051,15 +8125,30 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     "VALUES (?, ?, ?, ?, ?)",
                     (tenant_id, name, frm, kind, dt_to_json(utc_now())),
                 )
+                # Preserve validation and normalization of legacy or malformed rows.
+                # Keep the large text/lexical-index rebuild and SQL writes in SQLite.
+                copy_canonical = True
                 for row in conn.execute(
                     "SELECT * FROM evidence WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
                     (tenant_id, frm),
-                ).fetchall():
+                ):
                     ev = _evidence_from_row(row)
-                    ev.branch = name
-                    conn.execute(
-                        _EVIDENCE_INSERT_OR_IGNORE, _evidence_insert_values(ev)
-                    )
+                    if (not ev.cid or dt_to_json(ev.created_at) != row["created_at"]
+                            or dt_to_json(ev.retired_at) != row["retired_at"]
+                            or type(ev.trust_tier) is not int or type(ev.sensitivity) is not int
+                            or row["erased"] not in (0, 1) or not isinstance(ev.content, str)):
+                        copy_canonical = False
+                        break
+                if copy_canonical:
+                    conn.execute(_EVIDENCE_BRANCH_COPY, (name, tenant_id, frm))
+                else:
+                    for row in conn.execute(
+                        "SELECT * FROM evidence WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
+                        (tenant_id, frm),
+                    ).fetchall():
+                        ev = _evidence_from_row(row)
+                        ev.branch = name
+                        conn.execute(_EVIDENCE_INSERT, _evidence_insert_values(ev))
                 for row in conn.execute(
                     "SELECT record FROM documents WHERE tenant_id = ? AND branch = ? ORDER BY rowid",
                     (tenant_id, frm),
@@ -9364,14 +9453,8 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                     obs = _observation_from_row(row)
                     if not erase_observation_for_sources(obs, affected_cids):
                         continue
-                    conn.execute(
-                        "UPDATE observations SET status = 'retracted', standing = 0.0, content = ?, "
-                        "proof_quotes = '[]', contradiction_history = '[]', source_evidence_cids = '[]', "
-                        "version = ?, updated_at = ?, embedding = NULL "
-                        "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
-                        (obs.content, obs.version, dt_to_json(obs.updated_at), tenant_id, branch, obs.observation_id),
-                    )
-                    propagated["retracted_observations"].append(obs.observation_id)
+                    propagated["retracted_observations"] += self._erase_observations(
+                        conn, tenant_id, branch, [obs.observation_id])
                 # Hand-made knowledge pages citing an affected source or retracted observation.
                 for page in erase_manual_knowledge_pages(
                     [_knowledge_page_from_row(r).to_dict() for r in conn.execute(
@@ -10269,6 +10352,18 @@ class SqliteEngine(_EngineCommonMixin, _EngineCustodyMixin):
                 obs.updated_at = updated_at
             conn.commit()
             return obs.observation_id
+
+    def _erase_observations(self, conn: Any, tenant_id: str, branch: str, observation_ids: list[str]) -> list[str]:
+        """Retract observations and blank their text, as ``erase_observation_for_sources`` does."""
+        for observation_id in observation_ids:
+            conn.execute(
+                "UPDATE observations SET status = 'retracted', standing = 0.0, subject = '[erased]', topic = 'erased', "
+                "content = '[erased]', proof_quotes = '[]', contradiction_history = '[]', source_evidence_cids = '[]', "
+                "independent_source_count = 0, version = version + 1, updated_at = ?, embedding = NULL "
+                "WHERE tenant_id = ? AND branch = ? AND observation_id = ?",
+                (dt_to_json(utc_now()), tenant_id, branch, observation_id),
+            )
+        return list(observation_ids)
 
     def observation_get(
         self,

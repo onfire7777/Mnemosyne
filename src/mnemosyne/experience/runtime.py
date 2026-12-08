@@ -57,6 +57,23 @@ COMPONENTS = (
 )
 
 
+def project_observations_enabled(config: dict | None) -> bool:
+    """Whether tool output may be projected into assertions (default: no).
+
+    Hosts opt in with ``configure_learning(engine, project_observations=True)``
+    or ``MNEMOSYNE_PROJECT_OBSERVATIONS=1``. An explicit configuration value wins
+    over the environment so a host can pin its behaviour.
+    """
+    value = (config or {}).get("project_observations")
+    if value is None:
+        import os
+
+        value = os.environ.get("MNEMOSYNE_PROJECT_OBSERVATIONS", "")
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
 def now() -> datetime:
     return datetime.now(UTC)
 
@@ -1688,6 +1705,13 @@ class LearningRuntime:
         user_text = strip_nul(redact_secret_tree(user_text))
         assistant_text = strip_nul(redact_secret_tree(assistant_text))
         tool_events = strip_nul(redact_secret_tree(tool_events))
+        from mnemosyne.host_envelopes import pasted_evidence, split_pasted_content, strip_host_envelopes
+
+        # Hosts deliver their own notices through the user channel. Only the
+        # text a person typed may become user evidence or a first-person memory;
+        # what they pasted is kept below as lower-trust evidence.
+        raw_user_text = user_text or ""  # already redacted above
+        user_text, pasted_blocks = split_pasted_content(strip_host_envelopes(raw_user_text))
         state = self.writer.read(tenant_id)
         observation_key = None
         if observation_id is not None:
@@ -1715,10 +1739,19 @@ class LearningRuntime:
                 )
             if (source.actor, redact_secret_tree(source.content)) not in {
                 ("user", user_text),
+                ("user", raw_user_text),
                 ("assistant", assistant_text),
             }:
                 raise ValueError("captured source does not match the observed turn")
             supplied.append(source)
+        # A captured row holding the raw turn is not reused once host or pasted text is
+        # split off. What replaces it keeps that row's restrictions, trust and provenance:
+        # removing host text does not make an imported or low-trust row the person's word.
+        raw_source = next((source for source in supplied if source.actor == "user"
+                           and redact_secret_tree(source.content) == raw_user_text != user_text), None)
+        inherited = {"sensitivity": raw_source.sensitivity, "capability_tags": list(raw_source.capability_tags),
+                     "access_policy": dict(raw_source.access_policy),
+                     "trust_tier": int(raw_source.trust_tier)} if raw_source else {}
         receipts = [state["receipts"][key] for key in (receipt_ids or [])]
         used = {  # read-only scans use raw rows; copy-on-write wrapping is for writes
             key
@@ -1821,6 +1854,8 @@ class LearningRuntime:
             host_generated = actor == "user" and (is_host_envelope(text) or prefix_hash is not None and len(
                 self._template_sessions(tenant_id, user_id, session_id, prefix_hash)) >= 2)
             trust_tier = turn_trust_tier(actor, host_generated=host_generated)
+            if actor == "user":  # a captured row that held the raw turn keeps its trust ceiling
+                trust_tier = max(trust_tier, inherited.get("trust_tier", 0))
             has_direct_clauses = bool(
                 actor == "user" and direct_user_clauses(text, include_directives=True)
             )
@@ -1876,6 +1911,11 @@ class LearningRuntime:
                             "allow_principals": [user_id],
                         },
                     )
+            if actor == "user" and inherited:
+                evidence.sensitivity, evidence.capability_tags = inherited["sensitivity"], inherited["capability_tags"]
+                evidence.access_policy = inherited["access_policy"] or evidence.access_policy
+                # Naming the captured row makes forgetting it erase what was split from it.
+                evidence.metadata = {**evidence.metadata, **raw_source.metadata, "source_evidence_cid": raw_source.cid}
             # Clause guard keeps chatter such as "continue" from paying for a tenant export.
             if has_direct_clauses:
                 evidence.document_segment_id = restated_segment_id(self.engine, evidence)
@@ -1894,6 +1934,12 @@ class LearningRuntime:
         if (correction_source_cid and previous and getattr(self.engine.policy, "learning_ratified_proposals", False)
                 and ratification(user_text) and not direct_user_clauses(user_text, include_directives=True)):
             self._record_ratified_proposal(tenant_id, user_id, session_id, correction_source_cid, previous[-1], state)
+        for block in pasted_blocks:
+            cids.append(self.engine.append_evidence(pasted_evidence(
+                tenant_id, user_id, session_id, block,
+                message_cid=correction_source_cid or (raw_source.cid if raw_source else None),
+                metadata={"workspace": turn_workspace} if turn_workspace else None, **inherited,
+            )))
         compact_tool_events = []
         for event in tool_events or []:
             event_cid = None
@@ -2104,6 +2150,10 @@ class LearningRuntime:
         if episode["status"] == "erased":
             return []
         config = getattr(self.engine, "_learning_configuration", {})
+        # Tool output stays raw operational evidence for learning. Turning it into
+        # assertions filled personal memory with code, config and other tools'
+        # instructions, so projection is opt-in per host.
+        project_tools = project_observations_enabled(config)
         sources = [source for cid in episode.get("source_cids", [])
                    if (source := self.engine.get_evidence(tenant_id, cid)) is not None
                    and source.user_id == episode["user_id"] and not source.erased]
@@ -2131,7 +2181,7 @@ class LearningRuntime:
                     provider_cursor=(provider_cursors or {}).get(source.cid)))
                 if not use_provider and config.get("semantic_proposer") is not None:
                     projections[-1]["provider_pending"] = True
-            elif source.actor == "tool":
+            elif source.actor == "tool" and project_tools:
                 event = source.metadata.get("tool_observation")
                 if not isinstance(event, dict):
                     # Older sources predate event metadata. Recover only an
@@ -2145,7 +2195,7 @@ class LearningRuntime:
                 if (not use_provider and config.get("project_observation_proposer") is not None
                         and _independent_content(event or {}) and len(source.content) >= 40):
                     projections[-1]["provider_pending"] = True
-        tool_cids = [source.cid for source in sources if source.actor == "tool"]
+        tool_cids = [source.cid for source in sources if source.actor == "tool"] if project_tools else []
         for source in sources:
             if source.actor == "assistant" and tool_cids:
                 if provider_cids and source.cid not in provider_cids:
