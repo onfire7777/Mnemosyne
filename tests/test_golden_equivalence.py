@@ -148,19 +148,16 @@ deliberate change: every fact consolidation writes, owned or unowned, carries th
 scenarios in both canary modes reproduce the previous dumps exactly; only the content-hashed assertion labels
 moved with it. No decision, hit, score, standing, abstention or open relation changed.
 
-The three synthetic fixtures were refreshed on 7 Dec 2026 after exact thin/full agreement and
-two identical repeated runs; g0-write-gating reproduced unchanged. No assertion, relation or
-query result moved. What moved, and why:
+On the merge of every open line of work into one (7 Dec 2026) the three synthetic fixtures were
+re-dumped after exact thin/full agreement and two identical repeated runs; g0-write-gating
+reproduced unchanged. No assertion, relation, contradiction or query result moved. Two deliberate
+changes from the memory-formation work moved the dumps:
 
 * a canary branch is named by a hash of its candidate (``canary-<16 hex>``), not by the
   candidate's text, so ``merges[].from_branch`` and the rails' ``candidate_branch`` and
   ``rollback_branch`` changed; this is the only change in synthetic-rails;
-* forget retracts and wipes every observation that cites an erased source instead of only
-  clearing its vector: the forget report lists ``retracted_observations``, the audit rows of
-  those observations lose their subject and topic, and the next consolidation forms the
-  observation again from the evidence that is left (growth: 8 more ``observation_upsert`` and
-  6 more ``observation_reconcile``/``add_contradiction`` rows; conflicts: 2 more
-  ``observation_upsert`` rows). Internal id labels after that point shift accordingly.
+* forget also blanks the subject and topic of an observation it retracts, in the row and in
+  that observation's audit records (two audit rows each in growth and conflicts).
 
 To reproduce the original historical baseline instead:
 
