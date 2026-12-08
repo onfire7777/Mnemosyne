@@ -156,7 +156,12 @@ def test_host_generated_turn_is_low_trust_and_repeats_are_one_origin():
     from mnemosyne.observations import compute_independent_source_count
 
     engine = LocalMemoryEngine()
-    envelope = "<task-notification><summary>I prefer short output.</summary></task-notification>"
+    # A known host envelope is stripped before it is stored (host_envelopes.py); markup from a
+    # host this release does not know is kept, at low trust.
+    known = "<task-notification><summary>I prefer short output.</summary></task-notification>"
+    LearningRuntime(engine).observe_turn("t", "u", "s0", known, "")
+    assert not [ev for ev in engine.evidence.in_branch("t", "main").values() if ev.actor == "user"]
+    envelope = "<build-report><summary>I prefer short output.</summary></build-report>"
     LearningRuntime(engine).observe_turn("t", "u", "s", envelope, "")
     row = next(ev for ev in engine.evidence.in_branch("t", "main").values() if ev.content == envelope)
     assert row.trust_tier == 3
