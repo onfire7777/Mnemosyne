@@ -1319,6 +1319,12 @@ class LearningRuntime:
             }:
                 raise ValueError("captured source does not match the observed turn")
             supplied.append(source)
+        # A captured row holding the raw turn is not reused once host or pasted text is
+        # split off; what replaces it keeps that row's restrictions.
+        raw_source = next((source for source in supplied if source.actor == "user"
+                           and source.content == raw_user_text != user_text), None)
+        inherited = {"sensitivity": raw_source.sensitivity, "capability_tags": list(raw_source.capability_tags),
+                     "access_policy": dict(raw_source.access_policy)} if raw_source else {}
         receipts = [state["receipts"][key] for key in (receipt_ids or [])]
         used = {
             key
@@ -1443,6 +1449,9 @@ class LearningRuntime:
                             "allow_principals": [user_id],
                         },
                     )
+            if actor == "user" and inherited:
+                evidence.sensitivity, evidence.capability_tags = inherited["sensitivity"], inherited["capability_tags"]
+                evidence.access_policy = inherited["access_policy"] or evidence.access_policy
             # Clause guard keeps chatter such as "continue" from paying for a tenant export.
             if has_direct_clauses:
                 evidence.document_segment_id = restated_segment_id(self.engine, evidence)
@@ -1451,7 +1460,7 @@ class LearningRuntime:
         for block in pasted_blocks:
             cids.append(self.engine.append_evidence(pasted_evidence(
                 tenant_id, user_id, session_id, block, message_cid=correction_source_cid,
-                metadata={"workspace": turn_workspace} if turn_workspace else None,
+                metadata={"workspace": turn_workspace} if turn_workspace else None, **inherited,
             )))
         compact_tool_events = []
         for event in tool_events or []:

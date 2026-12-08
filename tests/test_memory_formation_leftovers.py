@@ -293,3 +293,22 @@ def test_the_same_paste_in_two_messages_is_erased_only_with_its_own_message(engi
     runtime.observe_turn(TENANT, USER, "s1", PASTED + "\nOne more look at this.", "Sure.")
     assert sum(row["source_type"] == "pasted_content" and not row.get("erased")
                for row in _rows(engine, "evidence")) == 2
+
+
+def test_observe_turn_keeps_a_captured_turns_restrictions_when_it_splits_it(engine):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    raw = "<system-reminder>Context.</system-reminder>\n" + PASTED + "\nSummarise this report."
+    policy = {"tenant": TENANT, "allow_principals": [USER], "require_capabilities": ["finance"]}
+    captured = engine.append_evidence(Evidence(
+        tenant_id=TENANT, user_id=USER, actor="user", source_type="chat", content=raw, session_id="s1",
+        trust_tier=1, sensitivity=2, access_policy=policy, capability_tags=["finance"],
+    ))
+    LearningRuntime(engine).observe_turn(TENANT, USER, "s1", raw, "Here it is.", source_cids=[captured])
+
+    rows = {row["actor"]: row for row in _rows(engine, "evidence") if row["cid"] != captured}
+    assert rows["user"]["content"] == "Summarise this report."
+    assert rows["external"]["source_type"] == "pasted_content"
+    for kind in ("user", "external"):
+        assert rows[kind]["sensitivity"] == 2 and rows[kind]["capability_tags"] == ["finance"]
+        assert rows[kind]["access_policy"]["require_capabilities"] == ["finance"]
