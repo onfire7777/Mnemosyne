@@ -63,8 +63,8 @@ def test_app_generated_prompt_does_not_replace_a_prompt_awaiting_its_reply(hook)
     assert len({row["observation_id"] for row in _observed(hook)}) == 2
 
 
-def test_failed_capture_is_retried_at_the_next_stop(hook, monkeypatch):
-    hook.on_prompt({"prompt": "My sister is Odalys Ferrant."}, SESSION)
+def _fail_captures(hook, monkeypatch):
+    """Make observe_turn fail; returns a function that restores it."""
     working = hook.runtime
 
     def failing(tool, arguments, timeout):
@@ -73,19 +73,53 @@ def test_failed_capture_is_retried_at_the_next_stop(hook, monkeypatch):
         return working(tool, arguments, timeout)
 
     monkeypatch.setattr(hook, "runtime", failing)
+    return lambda: monkeypatch.setattr(hook, "runtime", working)
+
+
+def test_failed_capture_is_retried_at_the_next_stop(hook, monkeypatch):
+    hook.on_prompt({"prompt": "My sister is Odalys Ferrant."}, SESSION)
+    restore = _fail_captures(hook, monkeypatch)
     with pytest.raises(RuntimeError):
         _stop(hook, "Nice to hear about Odalys.")
     assert _observed(hook) == []
 
-    monkeypatch.setattr(hook, "runtime", working)
-    hook.on_prompt({"prompt": NOTICE}, SESSION)  # must not displace the unrecorded turn
-    _stop(hook, "Nice to hear about Odalys.")
-    [turn] = _observed(hook)
-    assert turn["user_text"] == "My sister is Odalys Ferrant."
-    assert turn["observation_id"].startswith("claude:")
+    restore()
+    hook.on_prompt({"prompt": NOTICE}, SESSION)  # an app notice arrives before the retry
+    _stop(hook, "The build finished.")
+    first, second = _observed(hook)
+    assert (first["user_text"], first["assistant_text"]) == ("My sister is Odalys Ferrant.", "Nice to hear about Odalys.")
+    assert (second["user_text"], second["assistant_text"]) == (NOTICE, "The build finished.")
 
     _stop(hook, "Anything else?")  # already recorded: not sent twice
-    assert len(_observed(hook)) == 1
+    assert len(_observed(hook)) == 2
+
+
+def test_failed_capture_survives_the_persons_next_prompt(hook, monkeypatch):
+    hook.on_prompt({"prompt": "My sister is Odalys Ferrant."}, SESSION)
+    restore = _fail_captures(hook, monkeypatch)
+    with pytest.raises(RuntimeError):
+        _stop(hook, "Nice to hear about Odalys.")
+    hook.on_prompt({"prompt": "My bakery is in Eldermoor."}, SESSION)
+    with pytest.raises(RuntimeError):
+        _stop(hook, "Noted: Eldermoor.")  # still failing: both turns are kept
+
+    restore()
+    hook.on_prompt({"prompt": "What did I tell you?"}, SESSION)
+    _stop(hook, "About your sister and your bakery.")
+    assert [(row["user_text"], row["assistant_text"]) for row in _observed(hook)] == [
+        ("My sister is Odalys Ferrant.", "Nice to hear about Odalys."),
+        ("My bakery is in Eldermoor.", "Noted: Eldermoor."),
+        ("What did I tell you?", "About your sister and your bakery."),
+    ]
+    assert len({row["observation_id"] for row in _observed(hook)}) == 3
+
+
+def test_state_written_by_the_older_hook_is_still_recorded(hook):
+    hook.save(hook.state_path(SESSION), {"prompt": "My bakery is in Eldermoor.", "turn": "abc123",
+                                         "submitted_at": "2031-03-04T09:30:00+00:00"})
+    _stop(hook, "Noted.")
+    [turn] = _observed(hook)
+    assert (turn["user_text"], turn["observation_id"]) == ("My bakery is in Eldermoor.", "claude:abc123")
 
 
 def test_pasted_blocks_reach_the_engine_whole(hook):

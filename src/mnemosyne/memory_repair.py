@@ -26,8 +26,7 @@ from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne.host_envelopes import (
-    has_host_envelope, has_pasted_content, is_host_envelope_only, own_words, pasted_evidence, split_pasted_content,
-    strip_host_envelopes,
+    has_host_envelope, has_pasted_content, own_words, pasted_evidence, split_turn,
 )
 
 #: Assertion kinds tool-output projection produces. A consolidated fact counts only when all its evidence is tool output.
@@ -158,9 +157,11 @@ def _scan(conn, tenant_id: str, branch: str) -> dict[str, Any]:
         f"AND erased = 0 AND source_type IN ({','.join('?' for _ in _USER_SOURCE_TYPES)})",
         (tenant_id, branch, *_USER_SOURCE_TYPES),
     ):
-        if is_host_envelope_only(content):
+        if not (has_host_envelope(content) or has_pasted_content(content)):
+            continue
+        if split_turn(content) == ("", []):  # nothing the person typed or pasted
             envelope_cids.append(cid)
-        elif has_host_envelope(content) or has_pasted_content(content):
+        else:
             mixed_cids.append(cid)
     canaries = [
         row[0]
@@ -356,7 +357,7 @@ def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forg
     source = engine.get_evidence(tenant_id, cid, branch=branch)
     if source is None or source.erased:
         return {"erased": cid, "stored": None}
-    words, pasted = split_pasted_content(strip_host_envelopes(source.content))
+    words, pasted = split_turn(source.content)
     if words == source.content:  # nothing to remove: never erase the only copy
         return {"erased": cid, "stored": cid}
     new_cid = None

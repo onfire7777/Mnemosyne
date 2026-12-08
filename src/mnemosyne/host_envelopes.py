@@ -167,6 +167,40 @@ def pasted_evidence(tenant_id: str, user_id: str, session_id: str | None, block:
     )
 
 
+_OPENER = re.compile(rf"<(?P<tag>pasted_content|{_TAGS})\b[^>]*?(?P<self>/)?>", re.I)
+
+
+def split_turn(text: str | None) -> tuple[str, list[str]]:
+    """Return what the person typed and the blocks they pasted, without host envelopes.
+
+    Whichever element opens first owns the text up to its own closing tag. A paste is
+    opaque, so a host tag quoted inside one cannot swallow the words after it, and a
+    pasted_content tag mentioned inside a host envelope is host text, not a paste.
+    """
+    if not text:
+        return "", []
+    kept: list[str] = []
+    blocks: list[str] = []
+    position = 0
+    while (opener := _OPENER.search(text, position)) is not None:
+        tag = opener.group("tag").lower()
+        if opener.group("self"):
+            end = opener.end()
+            kept.append(text[position:end])
+        else:
+            close = re.compile(rf"</{re.escape(tag)}\b[^>]*>", re.I).search(text, opener.end())
+            end = close.end() if close else len(text)
+            if tag == "pasted_content":
+                kept.append(text[position:opener.start()] + "\n")
+                if body := text[opener.end():close.start() if close else len(text)].strip():
+                    blocks.append(body)
+            else:
+                kept.append(text[position:end])  # removed with everything in it by strip_host_envelopes
+        position = end
+    kept.append(text[position:])
+    return strip_host_envelopes("".join(kept)), blocks
+
+
 def own_words(text: str | None) -> str:
     """What the person typed: ``text`` without host envelopes or pasted blocks."""
-    return split_pasted_content(strip_host_envelopes(text))[0]
+    return split_turn(text)[0]

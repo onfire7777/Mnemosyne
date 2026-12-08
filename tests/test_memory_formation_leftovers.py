@@ -448,3 +448,32 @@ def test_memory_repair_resolves_relative_dates_in_the_turns_own_time_zone(tmp_pa
 
     assert apply_memory_repair(engine, TENANT)["ok"]
     assert _commitments(engine) == before
+
+
+def test_markup_inside_a_paste_cannot_swallow_the_words_around_it(engine):
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.host_envelopes import split_turn
+
+    raw = "<pasted_content>Example markup: <system-reminder>\n</pasted_content>\nI live in Eldermoor."
+    assert split_turn(raw) == ("I live in Eldermoor.", ["Example markup: <system-reminder>"])
+    # A pasted_content tag that a host envelope only mentions is host text, not a paste.
+    mention = "<system-reminder>Text inside <pasted_content> tags was pasted.</system-reminder>\nI live in Eldermoor."
+    assert split_turn(mention) == ("I live in Eldermoor.", [])
+    assert split_turn("<task-notification>done</task-notification>") == ("", [])
+
+    LearningRuntime(engine).observe_turn(TENANT, USER, "s1", raw, "Noted.")
+    rows = {row["actor"]: row["content"] for row in _rows(engine, "evidence")}
+    assert rows["user"] == "I live in Eldermoor." and rows["external"] == "Example markup: <system-reminder>"
+
+
+def test_memory_repair_keeps_the_words_beside_a_paste_that_quotes_a_host_tag(tmp_path):
+    from mnemosyne.memory_repair import apply_memory_repair, plan_memory_repair
+
+    engine = SqliteEngine(tmp_path / "store")
+    _turn(engine, "<pasted_content>Example markup: <system-reminder>\n</pasted_content>\nI live in Eldermoor.",
+          session_id="s1")
+    plan = plan_memory_repair(engine, TENANT)
+    assert (plan["host_envelope_user_turns"], plan["mixed_user_turns"]) == (0, 1)
+    assert apply_memory_repair(engine, TENANT)["ok"]
+    assert [row["content"] for row in _rows(engine, "evidence") if row["actor"] == "user" and not row.get("erased")] == [
+        "I live in Eldermoor."]

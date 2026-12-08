@@ -44,8 +44,9 @@ Only what the person typed. Three cases need care:
 - The app sends its own prompts through the user channel (a task notification
   when a background task ends). Such a prompt never replaces a real prompt that
   is still waiting for its reply, and `observe_turn` strips host envelopes.
-- A capture that fails leaves the turn unrecorded; the next `Stop` in the
-  session records it. `observation_id` makes a repeat harmless.
+- A capture that fails keeps the turn and its reply in the session's state
+  file. Every later `Stop` retries it, also after the person has sent more
+  prompts. `observation_id` makes a repeat harmless.
 - Pasted text (`<pasted_content>` blocks) is passed through whole. The engine
   stores it as lower-trust evidence that can be searched but never becomes a
   first-person memory. With a release older than that, the hook drops the
