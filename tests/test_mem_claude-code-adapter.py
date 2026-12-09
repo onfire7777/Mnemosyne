@@ -196,3 +196,13 @@ def test_failed_turn_does_not_block_later_turns_and_bad_lines_are_skipped(tmp_pa
     transcript = tmp_path / "partial.jsonl"
     transcript.write_text(_row("assistant", "2026-01-01T00:00:00Z", [{"type": "text", "text": "kept"}]) + '\n{"type"')
     assert [row["message"]["content"][0]["text"] for _, row in hook.transcript_rows(transcript)] == ["kept"]
+
+
+def test_turns_queued_by_the_smaller_hook_are_recorded(tmp_path, monkeypatch):
+    hook, calls = _hook(tmp_path, monkeypatch)
+    hook.save(hook.state_path("claude-s"), {"turns": [
+        {"prompt": "where is the kettle", "turn": "a1", "submitted_at": hook.datetime.now(hook.UTC).isoformat()}]})
+    hook.on_stop({"last_assistant_message": "On the shelf."}, "claude-s")
+    hook.recover()  # the worker's pass reads the same file
+    assert [(call[1]["user_text"], call[1]["assistant_text"]) for call in calls] == [("where is the kettle", "On the shelf.")]
+    assert json.loads(hook.state_path("claude-s").read_text()) == []

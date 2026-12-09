@@ -85,6 +85,8 @@ def load(path):
     if not path.exists():
         return []
     data = json.loads(path.read_text())
+    if isinstance(data, dict) and "turns" in data:  # written by the smaller integrations/claude hook
+        data = data["turns"]
     return data if isinstance(data, list) else [data]
 
 
