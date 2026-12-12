@@ -708,7 +708,7 @@ def extract_observed_claims(source, *, event=None, workspace=None):
 
 def _provider_claims(source, event, workspace, proposer, reviewer, *, synthesis=None, cursor=None):
     """One bounded, resumable proposal and independent claim reviews."""
-    from mnemosyne.semantic_memory import SourceSpan, validate_semantic_entailments
+    from mnemosyne.semantic_memory import SourceSpan, provider_error_type, validate_semantic_entailments
     from mnemosyne.projection_coverage import select_windows, advance_coverage
 
     if proposer is None or not _independent_content(event):
@@ -777,7 +777,7 @@ def _provider_claims(source, event, workspace, proposer, reviewer, *, synthesis=
     try:
         response = proposer.propose_memory(payload) if hasattr(proposer, "propose_memory") else proposer(payload)
     except Exception as error:
-        return [], [{"reason": "provider_unavailable", "error_type": type(error).__name__}], {"provider_pending": True, "provider_cursor": cursor}
+        return [], [{"reason": "provider_unavailable", "error_type": provider_error_type(error)}], {"provider_pending": True, "provider_cursor": cursor}
     if not isinstance(response, dict) or not isinstance(response.get("claims"), list):
         return [], [{"reason": "invalid_proposal_schema"}], advance_coverage(cursor, windows, remaining, None, claim_limit=4)
     claims, rejected = [], []

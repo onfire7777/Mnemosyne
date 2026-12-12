@@ -75,7 +75,7 @@ def test_transient_batch_review_failure_rereviews_the_same_window(tmp_path, monk
     assert Counter(row['status'] for row in rows)['active'] == 24
 
 
-def _stub_runtime(sources, outcome):
+def _stub_runtime(sources, outcome, error_type='HTTPError'):
     episode = {'id': 'episode', 'user_id': 'owner', 'status': 'open', 'source_cids': sources}
     calls = []
 
@@ -86,7 +86,7 @@ def _stub_runtime(sources, outcome):
         calls.append(cid)
         if outcome(cid):
             return [{'source_cid': cid, 'created_count': 1}]
-        return [{'source_cid': cid, 'rejected': [{'reason': 'provider_failed', 'error_type': 'HTTPError'}]}]
+        return [{'source_cid': cid, 'rejected': [{'reason': 'provider_failed', 'error_type': error_type}]}]
     runtime = SimpleNamespace(writer=SimpleNamespace(read=lambda _: {'episodes': {'episode': episode}}),
                               _project_episode_memory=project)
     return runtime, calls
@@ -114,6 +114,33 @@ def test_provider_outage_trips_circuit_and_dead_letters_revive_on_recovery(tmp_p
         report = _tick(runtime, path, now, monkeypatch)
     assert report['provider_dead'] == 0 and report['provider_pending'] == 0
     assert len(json.loads(path.read_text())['provider_completed']) == 3
+
+
+def test_provider_wide_refusal_spends_no_source_budget_and_is_probed_with_backoff(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+
+    from mnemosyne.semantic_memory import provider_error_type
+
+    refusal = provider_error_type(HTTPError('https://provider.example/v1', 402, 'Payment Required', None, None))
+    assert refusal == 'HTTPError-402' and provider_error_type(ValueError('bad json')) == 'ValueError'
+    up = [False]
+    runtime, calls = _stub_runtime(['a', 'b', 'c'], lambda cid: up[0], error_type=refusal)
+    path, now = tmp_path / 'pm.json', 1000.0
+    for _ in range(300):  # a day of one-minute ticks with the account refusing every call
+        report = _tick(runtime, path, now, monkeypatch)
+        now += 300
+    state = json.loads(path.read_text())
+    assert report['provider_dead'] == 0 and report['provider_pending'] == 3
+    assert report['provider_circuit_open'] == 'provider_failed:HTTPError-402' and report['provider_down_since']
+    assert all(item['attempts'] == 0 and 'revivals' not in item for item in state['provider_queue'].values())
+    assert len(calls) < 40  # hourly probes, not one refused call per tick
+    up[0] = True
+    for _ in range(14):
+        now += 300
+        report = _tick(runtime, path, now, monkeypatch)
+    state = json.loads(path.read_text())
+    assert len(state['provider_completed']) == 3 and 'provider_down' not in state
+    assert 'provider_circuit_open' not in report
 
 
 def test_source_that_always_fails_dies_for_good_after_max_revivals(tmp_path, monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from mnemosyne.experience.receipts import digest
@@ -19,10 +20,19 @@ _RETRYABLE_REASONS = (
 # circuit for the tick and its dead letters are revived once it recovers.
 _OUTAGE_PREFIXES = ('provider_failed', 'provider_unavailable', 'review_failed')
 MAX_REVIVALS = 3
+# The provider itself is refusing or unreachable: billing, credentials, rate
+# limit, server error or network. No source is at fault, so no source spends
+# an attempt or a revival on it, and the provider is probed with backoff.
+_PROVIDER_DOWN = re.compile(
+    r':(?:HTTPError-(?:401|402|403|429|5\d\d)|URLError|gaierror|Connection\w*Error|RemoteDisconnected)$')
 
 
 def _outage(token):
     return isinstance(token, str) and token.split(':', 1)[0] in _OUTAGE_PREFIXES
+
+
+def _provider_down(token):
+    return _outage(token) and bool(_PROVIDER_DOWN.search(token))
 
 
 def maintenance_context(engine, tenant_id, user_id):
@@ -137,6 +147,7 @@ def advance_project_memory(runtime, tenant_id, user_id, checkpoint_path, *, limi
     provider_queue = checkpoint.get('provider_queue', {}) if compatible else {}
     provider_completed = checkpoint.get('provider_completed', {}) if compatible else {}
     provider_dead = checkpoint.get('provider_dead', {}) if compatible else {}
+    provider_down = checkpoint.get('provider_down') if compatible else None
     if compatible and checkpoint.get('version') != PROJECTION_VERSION:
         # Earlier checkpoints declared whole sources done after a single
         # bounded proposal. Revisit deterministic snapshots and source coverage
@@ -166,6 +177,8 @@ def advance_project_memory(runtime, tenant_id, user_id, checkpoint_path, *, limi
     state = {'version': PROJECTION_VERSION, 'scope': scope, 'completed': completed, 'retries': retries,
              'provider_queue': provider_queue, 'provider_completed': provider_completed,
              'provider_dead': provider_dead}
+    if isinstance(provider_down, dict):
+        state['provider_down'] = provider_down
     pending = [(row, fingerprints[row['id']]) for row in rows]
     pending = [(row, fingerprint) for row, fingerprint in pending
                if completed.get(row['id']) != fingerprint]
@@ -227,11 +240,17 @@ def advance_project_memory(runtime, tenant_id, user_id, checkpoint_path, *, limi
                                'attempts': 0, 'next_attempt': 0, 'revivals': dead.get('revivals', 0) + 1}
         report['provider_revived'] += 1
         return provider_queue[key]
-    if not provider_queue and provider_limit and revivable:
+    blocked = state.get('provider_down', {}).get('next_probe', 0) > timestamp
+    if not provider_queue and provider_limit and revivable and not blocked:
         # Half-open probe: notice recovery even when every source already died.
         key = revivable.pop(0)
         eligible_sources = [(key, revive(key))]
     provider_ok = False
+    if blocked:
+        # Still inside the backoff of a provider-wide failure: ask nothing.
+        report['provider_circuit_open'] = state['provider_down'].get('error')
+        report['provider_down_since'] = state['provider_down'].get('since')
+        eligible_sources = []
     for key, item in eligible_sources[:provider_limit]:
         # A killed process leaves this source retryable with backoff. Sources
         # never attempted remain first in line on the next worker run.
@@ -268,12 +287,22 @@ def advance_project_memory(runtime, tenant_id, user_id, checkpoint_path, *, limi
                                      'phase': 'provider', 'type': failure_type})
         if failure_type is not None and key in provider_queue:
             item['last_error_type'] = failure_type
-            if item.get('attempts', 0) >= MAX_ATTEMPTS:
+            if _provider_down(failure_type):
+                item['attempts'] -= 1
+                item['next_attempt'] = 0
+                down = state.setdefault('provider_down', {'since': attempt_ts, 'failures': 0})
+                down['failures'] += 1
+                down.update(error=failure_type,
+                            next_probe=attempt_ts + min(3600, 60 * 2 ** min(down['failures'], 6)))
+                report['provider_down_since'] = down['since']
+            elif item.get('attempts', 0) >= MAX_ATTEMPTS:
                 provider_dead[key] = _dead_record(provider_queue.pop(key), time.time(), failure_type)
         _save_checkpoint(path, state)
         if _outage(failure_type):
             report['provider_circuit_open'] = failure_type
             break
+    if provider_ok and state.pop('provider_down', None) is not None:
+        _save_checkpoint(path, state)
     if provider_ok and revivable:
         for key in revivable:
             if key in provider_dead:

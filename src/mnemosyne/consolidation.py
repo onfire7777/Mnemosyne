@@ -5673,8 +5673,13 @@ _PERSONAL_PRONOUNS = frozenset("i me we us you he him she her it they them".spli
 # expletives, wh-words and subordinators ("That is what I meant", "If x is None").
 _NON_SUBJECT_OPENERS = _PERSONAL_PRONOUNS | frozenset(
     "this that these those there what who whom whose which where when why how "
-    "if whether because since unless although though while".split()
+    "if whether because since unless although though while "
+    # Discourse openers of an unpunctuated question or reply: "so is all that finished".
+    "so and but or then well ok okay".split()
 )
+# A clause word inside the subject means the "subject" is an instruction or a
+# clause, not a name: "keep going until everything is merged".
+_CLAUSE_WORDS = frozenset("until unless because whether if when while that which so".split())
 _DETERMINERS = frozenset("a an the this that these those my your our their his her its".split())
 _PREPOSITIONS = frozenset(
     "of in on at for from with to by about into onto over under between after before during".split()
@@ -5696,7 +5701,8 @@ def _entity_span(span: str) -> str:
 def _factual_subject(subject: str) -> bool:
     """A copular subject names something; it is not a pronoun, clause or instruction."""
     tokens = [re.sub(r"'s?$", "", token) for token in subject.lower().split()]
-    if not tokens or tokens[0] in _NON_SUBJECT_OPENERS or len(tokens) > 6:
+    if (not tokens or tokens[0] in _NON_SUBJECT_OPENERS or len(tokens) > 6
+            or _CLAUSE_WORDS.intersection(tokens[1:])):
         return False
     # "make sure the tests": a determiner inside the subject not opened by a preposition.
     return not any(

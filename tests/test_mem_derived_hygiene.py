@@ -77,7 +77,10 @@ def test_fact_extractor_rejects_pronoun_code_and_instruction_subjects():
 
     for junk in ["It is what it is.", "this is wrong", "That's what I meant", "no, I just said I wanted the shorter one",
                  "assert response is not None", "if x is None: return",
-                 "make sure the tests are passing before you commit"]:
+                 "make sure the tests are passing before you commit",
+                 # An unpunctuated question or instruction is not a statement about its first words.
+                 "so is all that finished", "ok is everything merged",
+                 "keep going until everything is merged into main cleanly"]:
         assert _extract_simple_fact(junk) == [], junk
     for text, fact in [("My sister Dana is moving to Lisbon in March.", ("My sister Dana", "is", "moving to Lisbon in March")),
                        ("Mara owns Helios.", ("Mara", "owns", "Helios")),

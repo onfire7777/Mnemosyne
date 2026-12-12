@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 from collections.abc import Mapping
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1763,7 +1764,13 @@ class CodexAdapter:
         # heavy facade/provider prepare_context OUTSIDE the session lock so concurrent
         # hooks never time out, and commits the returned receipt atomically.
         if event == "UserPromptSubmit":
-            with bounded_lock(path.with_suffix(".lock"), timeout=0.75):
+            with ExitStack() as held:
+                try:
+                    held.enter_context(bounded_lock(path.with_suffix(".lock"), timeout=0.75))
+                except TimeoutError:
+                    # Stop is still recording the previous turn under this lock.
+                    # The person still gets memory for this prompt, read-only.
+                    return self._subagent_context(payload, session)
                 state = json.loads(path.read_text()) if path.exists() else {"tool_events": []}
                 if state.get("session_id", session) != session:
                     raise ValueError("Codex hook state belongs to another session")

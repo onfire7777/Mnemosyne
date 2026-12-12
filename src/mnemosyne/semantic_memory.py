@@ -66,6 +66,16 @@ def _crowded_person_clause(text: str, name: str) -> bool:
 _UNSAFE = re.compile(r"\b(?:if|maybe|perhaps|might|would|could|should|may|probably|suppose|imagine|thinks?|thought|believes?|believed|says|said|claims?|claimed|according)\b", re.I)
 
 
+def provider_error_type(error: BaseException) -> str:
+    """Exception name plus its HTTP status, when it has one.
+
+    The status tells a worker whether the provider itself is refusing (billing,
+    credentials, rate limit, server) or rejected one request.
+    """
+    code = getattr(error, "code", None)
+    return f"{type(error).__name__}-{code}" if type(code) is int else type(error).__name__
+
+
 @dataclass(frozen=True)
 class SourceSpan:
     cid: str
@@ -301,7 +311,7 @@ def validate_semantic_entailment(row: dict, span: SourceSpan, *, reviewer=None, 
         response = (reviewer.review_memory_entailment(payload)
                     if hasattr(reviewer, "review_memory_entailment") else reviewer(payload))
     except Exception as error:
-        return {**rejected, "reason": "review_failed", "error_type": type(error).__name__}
+        return {**rejected, "reason": "review_failed", "error_type": provider_error_type(error)}
     return _finalize_review_response(response, span, historical)
 
 
@@ -348,7 +358,7 @@ def validate_semantic_entailments(items: list[tuple[dict, SourceSpan]], *, revie
                 "entailed": False,
                 "method": "requires_entailment_review",
                 "reason": "review_failed",
-                "error_type": type(error).__name__,
+                "error_type": provider_error_type(error),
             }
             for idx, _, _, _ in pending:
                 verdicts[idx] = dict(failed)
@@ -738,7 +748,7 @@ def build_semantic_projection(source, policy: dict, clauses: list[str], *, propo
     try:
         response = proposer.propose_memory(payload) if hasattr(proposer, "propose_memory") else proposer(payload)
     except Exception as exc:
-        result.rejected.append({"reason": "provider_failed", "error_type": type(exc).__name__})
+        result.rejected.append({"reason": "provider_failed", "error_type": provider_error_type(exc)})
         return result
     if not isinstance(response, dict) or not isinstance(response.get("claims"), list):
         result.rejected.append({"reason": "invalid_proposal_schema"})

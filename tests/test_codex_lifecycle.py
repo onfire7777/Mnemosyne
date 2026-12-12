@@ -686,3 +686,17 @@ def test_tool_event_redacts_structured_secrets_without_breaking_quoted_commands(
                                    "sk-abcdefghijklmnop": 1})
     assert event["arguments"] == {"command": 'echo "API_KEY=[REDACTED]"', "password": "[REDACTED]",
                                   "[REDACTED]": 1}
+
+
+def test_prompt_during_a_still_recording_turn_gets_read_only_memory_instead_of_failing(tmp_path):
+    from mnemosyne.hosts.locking import bounded_lock
+
+    host = LocalHost(tmp_path)
+    host.event("UserPromptSubmit", turn_id="first", prompt="My favorite editor is Helix.")
+    host.event("Stop", last_assistant_message="Noted.")
+    state_path = next((tmp_path / "state").glob("session-*.json"))
+    before = state_path.read_text()
+    with bounded_lock(state_path.with_suffix(".lock"), timeout=1):  # Stop still holds the session
+        response = host.event("UserPromptSubmit", turn_id="second", prompt="Which editor do I like?")
+    assert state_path.read_text() == before  # nothing was recorded for the busy session
+    assert response == {} or "Helix" in response["hookSpecificOutput"]["additionalContext"]
