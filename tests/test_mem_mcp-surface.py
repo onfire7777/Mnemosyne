@@ -162,6 +162,8 @@ def test_agent_profile_lists_a_described_compact_surface_and_keeps_every_tool_ca
             assert all(prop.get("description") for prop in schema["properties"].values()), tool["name"]
         init = agent.handle({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})
         assert init["result"]["instructions"] == MCP_INSTRUCTIONS
+        report = next(tool for tool in listed if tool["name"] == "report_use")
+        assert report["inputSchema"]["required"] == ["receipt_id", "used"] and "report_use" in MCP_INSTRUCTIONS
 
         token = SessionTokenVerifier(secret).sign(SessionIdentity(
             TENANT, USER, "operator", 0, agent_id="agent", session_id="s1", expires_at=2**31))

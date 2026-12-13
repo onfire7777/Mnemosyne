@@ -37,14 +37,14 @@ def _hook(tmp_path, monkeypatch, results=()):
     return hook, calls
 
 
-def _context(query):
+def _context(query, **arguments):
     engine = LocalMemoryEngine()
     tools = MemoryTools(engine)
     identity = SessionIdentity("t", "u", "agent", 1, agent_id="claude", session_id="claude-s")
     for text in ("I moved to Lisbon in March.", "My dog is called Pixel.", "I prefer tea over coffee."):
         engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type="chat", content=text,
             session_id="claude-s", trust_tier=0, access_policy={"tenant": "t", "allow_principals": ["u"]}))
-    return tools.prepare_context("t", "u", "claude-s", query, session_identity=identity)
+    return tools.prepare_context("t", "u", "claude-s", query, session_identity=identity, **arguments)
 
 
 def _row(kind, at, content, **extra):
@@ -66,6 +66,15 @@ def test_prompt_injects_headed_compiled_digest_without_ids(tmp_path, monkeypatch
         assert len(text.encode()) <= len(CodexAdapter._context_text(result).encode()) + len(hook.HEADER) + 1
         smaller.append(len(text) < len(result["_context_text"]))
     assert any(smaller)  # a query with no compiled memory keeps the legacy packet
+
+
+def test_prompt_block_carries_the_receipt_and_ids_report_use_needs(tmp_path, monkeypatch):
+    hook, _ = _hook(tmp_path, monkeypatch)
+    monkeypatch.setattr(hook, "warm_read", lambda tool, arguments, timeout: _context(
+        arguments["query"], delivery_envelope=arguments["delivery_envelope"]))
+    text = hook.on_prompt({"prompt": "what is my dog called"}, "claude-s")["hookSpecificOutput"]["additionalContext"]
+    [turn] = json.loads(hook.state_path("claude-s").read_text())
+    assert turn["receipt_id"] in text and "report_use" in text and "(used_items: [M1])" in text
 
 
 def test_queued_turns_observe_once_with_receipts_tools_and_redaction(tmp_path, monkeypatch):
@@ -98,6 +107,25 @@ def test_queued_turns_observe_once_with_receipts_tools_and_redaction(tmp_path, m
     assert SECRET not in json.dumps([one, two])
     hook.on_stop(payload, "claude-s")
     assert len(calls) == 2
+
+
+def test_bash_test_runs_are_graded_from_the_transcript(tmp_path, monkeypatch):
+    hook, _ = _hook(tmp_path, monkeypatch)
+    at, bash = "2026-01-05T10:00:00Z", {"type": "tool_use", "name": "Bash", "input": {"command": "python -m pytest -q"}}
+    done = {"stdout": "3 passed in 0.10s", "stderr": "", "interrupted": False}
+    rows = [json.loads(row) for row in (
+        _row("assistant", at, [{**bash, "id": "ok"}, {**bash, "id": "bad"}, {**bash, "id": "cut"}, {**bash, "id": "bg"}]),
+        _row("user", at, [{"type": "tool_result", "tool_use_id": "ok"}], toolUseResult=done, cwd="/work/alpha"),
+        _row("user", at, [{"type": "tool_result", "tool_use_id": "bad", "is_error": True,
+                           "content": "Exit code 1\n1 failed, 2 passed in 0.10s"}],
+             toolUseResult="Error: Exit code 1\n1 failed, 2 passed in 0.10s", cwd="/work/alpha"),
+        _row("user", at, [{"type": "tool_result", "tool_use_id": "cut"}], toolUseResult={**done, "interrupted": True}),
+        _row("user", at, [{"type": "tool_result", "tool_use_id": "bg"}], toolUseResult={**done, "backgroundTaskId": "b1"}),
+    )]
+    ok, bad, cut, background = hook.tool_events([(None, row) for row in rows])
+    assert (ok["passed"], ok["failed"], ok["exit_code"], ok["cwd"]) == (3, 0, 0, "/work/alpha")
+    assert (bad["passed"], bad["failed"], bad["exit_code"]) == (2, 1, 1)
+    assert "passed" not in cut and "passed" not in background  # no exit code is known for these
 
 
 def test_malformed_transcript_and_skipped_inputs(tmp_path, monkeypatch):

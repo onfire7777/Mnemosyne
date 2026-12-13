@@ -63,6 +63,22 @@ def test_observed_command_verifies_applied_memory_without_grading_task(tmp_path,
     assert not host.runtime.writer.read('t')['credit']
 
 
+def test_report_use_tool_gets_the_same_check_on_a_host_that_only_records_turns(tmp_path):
+    # The Claude Code hook has no report route of its own: the model calls report_use, Stop records the turn.
+    from mnemosyne.experience.integration import observe_completed_turn
+
+    host, context, identifier, _ = _host_with_command_memory(tmp_path)
+    host.runtime.report_use('t', 'u', context['receipt_id'], [identifier])
+    event = _tool_event('Bash', {'exit_code': 0, 'output': 'compiler output'},
+                        command='python -m compileall src', cwd=str(tmp_path), tool_id='compile')
+    result = observe_completed_turn(host.runtime, 't', 'u', 'session', 'Atlas build command',
+        'The command was checked.', tool_events=[event], receipt_ids=[context['receipt_id']])
+    episode = host.runtime.episode('t', result['episode_id'])
+    assert episode['cited_cids'] == [identifier]
+    assert episode['target_outcomes'][identifier]['value'] == 1
+    assert not host.runtime.writer.read('t')['credit']  # one checked use is not a randomized result
+
+
 def test_superseded_memory_cannot_receive_new_feedback(tmp_path):
     host, context, identifier, _ = _host_with_command_memory(tmp_path)
     host.event('MemoryUse', receipt_id=context['receipt_id'], used_items=[identifier])

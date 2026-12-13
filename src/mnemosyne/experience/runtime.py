@@ -1681,6 +1681,38 @@ class LearningRuntime:
             access_policy={"tenant": tenant_id, "allow_principals": [user_id]},
         ))
 
+    def report_use(self, tenant_id: str, user_id: str, receipt_id: str, used: list[str]) -> dict:
+        """Keep which served memories the model says it applied until that turn is recorded.
+
+        This establishes application only: an independent check must still grade each memory.
+        """
+        from .receipts import reporting_references
+
+        receipt = self.writer.read(tenant_id)["receipts"].get(receipt_id)
+        if receipt is None or receipt["user_id"] != user_id:
+            raise ValueError("receipt_id was not served to this user")
+        served = {}
+        for identifier, (field, reference) in reporting_references(receipt["items"]).items():
+            served.update({identifier: (field, identifier), reference: (field, identifier),
+                           reference.strip("[]"): (field, identifier)})
+        if (not isinstance(used, list) or not used
+                or any(not isinstance(value, str) or value not in served for value in used)):
+            raise ValueError("used must list IDs served by this receipt")
+
+        def record(state):
+            if any(receipt_id in row["receipt_ids"] for row in dict.values(state["episodes"])):
+                raise ValueError("this turn is already recorded; past use is not reconstructed")
+            reports = state["policy"].setdefault("reported_use", {})
+            report = reports.setdefault(receipt_id, {})
+            for field, identifier in map(served.get, used):
+                if identifier not in report.setdefault(field, []):
+                    report[field].append(identifier)
+            while len(reports) > 256:  # reports whose turn was never recorded
+                del reports[next(iter(reports))]
+            return {"receipt_id": receipt_id, **report, "verified": False}
+
+        return self.writer.apply(tenant_id, "report_use", record)
+
     def observe_turn(
         self,
         tenant_id: str,
@@ -1767,6 +1799,26 @@ class LearningRuntime:
                 or receipt["id"] in used
             ):
                 raise ValueError("receipt belongs to a different turn")
+            report = state["policy"].get("reported_use", {}).get(receipt["id"], {})
+            used_lessons = list(dict.fromkeys([*(used_lessons or []), *report.get("used_lessons", [])]))
+            used_skills = [*(used_skills or []), *report.get("used_skills", [])]
+            if report.get("used_items"):
+                from mnemosyne.hosts.memory_checks import contracts_current, observed_memory_checks
+
+                # What the Codex adapter does for its own reports, for every host: an applied memory
+                # with a frozen claim is graded when this turn's tool results re-observed that claim.
+                events = list(tool_events or [])
+                checked = {target for event in events if event.get("name") == "memory_observation_verifier"
+                           and event.get("receipt_id") == receipt["id"] for target in event.get("target_ids", [])}
+                checks = observed_memory_checks(
+                    receipt, [key for key in report["used_items"] if key not in checked], events,
+                    lambda cids: self._sources_live(tenant_id, cids, user_id),
+                    target_is_current=lambda key, contracts: contracts_current(
+                        self.engine, tenant_id, user_id, key, contracts))
+                # The declaration itself is application only, never a grade.
+                tool_events = [*events, *checks, {
+                    "name": "memory_use", "source": "host", "receipt_id": receipt["id"],
+                    "claims": [{"evidence_cids": list(report["used_items"])}]}]
         previous = [
             e
             for e in dict.values(state["episodes"])
@@ -1777,8 +1829,12 @@ class LearningRuntime:
         previous.sort(key=lambda e: (e["created_at"], e["id"]))
         followup_feedback = None
         for episode in previous[-1:]:
+            # Measured to when this prompt was sent, not to when its turn finished being recorded:
+            # a long-running turn must not push the person's reaction out of the window. A prompt
+            # can slightly predate the write of the previous turn; a backfilled one is no reaction.
             age = (
-                now() - datetime.fromisoformat(episode["created_at"])
+                (datetime.fromisoformat(mentioned_at) if mentioned_at else now())
+                - datetime.fromisoformat(episode["created_at"])
             ).total_seconds()
             previous_query = (
                 episode.get("user_text", "")
@@ -1788,7 +1844,7 @@ class LearningRuntime:
                 )
                 else ""
             )
-            replies = user_signals(user_text, previous_query) if 0 <= age <= 900 else []
+            replies = user_signals(user_text, previous_query) if -120 <= age <= 900 else []
             if episode["status"] != "open":
                 corrections = [item for item in replies if item["kind"] == "correction"]
                 if episode["status"] == "resolved" and corrections:
@@ -2106,6 +2162,8 @@ class LearningRuntime:
                     current["episodes"].setdefault(feedback["id"], feedback)
                     feedback_id = feedback["id"]
             current["episodes"][episode_id] = episode
+            for receipt_id in episode["receipt_ids"]:
+                current["policy"].get("reported_use", {}).pop(receipt_id, None)
             current["policy"].setdefault("turns", {})[session_id] = (
                 episode["turn_index"] + 1
             )

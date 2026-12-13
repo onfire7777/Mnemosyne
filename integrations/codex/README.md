@@ -67,7 +67,13 @@ the exact receipt, used target and checker call. Hosts that supply a current
 `available_tools` array enable matching capabilities; absent manifests remain
 unknown, and historical tool calls do not become current capability claims.
 
-Use `--report-use` with `used_items` for actually used ordinary memories or
+Every host reports application through the `report_use` MCP tool: the memory
+block carries the `receipt_id` and an ID after each memory, the model passes the
+IDs it applied, and the report is kept until that turn is recorded, where it is
+merged whichever host records it (Codex, Claude Code). A reported memory with a
+frozen claim is then checked against that turn's tool results.
+
+Codex can also use `--report-use` with `used_items` for actually used ordinary memories or
 knowledge pages, and `used_lessons` for lessons. Usage alone earns no reward.
 Structured verifier evidence retains its original claims and exact target.
 The `--report-capabilities` route accepts an explicit current tool manifest,

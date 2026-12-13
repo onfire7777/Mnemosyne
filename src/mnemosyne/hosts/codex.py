@@ -593,6 +593,11 @@ def _tool_event(name, response, *, tool_id=None, command=None, status=None,
     return event
 
 
+#: What every host's memory block says about reporting; the block's receipt_id and per-line IDs are its inputs.
+REPORT_USE = ("If a memory below changed what you did, call the mnemosyne report_use tool once with this "
+              "receipt_id and the IDs shown after used_items, used_lessons or used_skills. Reading is not use.")
+
+
 def _bound_verifications(events, reports, receipt_id, used_lessons, lesson_ids, served_ids=(), used_items=()):
     """A host declaration may identify evidence, but may never supply a grade."""
     bound = []
@@ -863,8 +868,8 @@ class CodexAdapter:
             "capabilities_command": (self.report_command[:-1] + ["--report-capabilities"]
                                      if self.report_command else None),
             "session_id": session, "turn_id": state["turn_id"],
-            "usage": "Send JSON on stdin to the command, with this session_id, turn_id and the context's receipt_id. "
-                     "Report only actually applied IDs in used_items, used_lessons and used_skills; reading is not use. "
+            "usage": REPORT_USE + " Without that tool, send JSON on stdin to the command, "
+                     "with this session_id, turn_id, the receipt_id and the IDs under their field names. "
                      "Optional verifications contain item_id, lesson_id or skill_id plus real call_id and check_id, never a grade. "
                      "Before applying memory, send the complete current available_tools list to capabilities_command when known; "
                      "use its refreshed receipt/context. Do not reconstruct past use.",
@@ -1365,8 +1370,11 @@ class CodexAdapter:
         episodes = learning["episodes"]
         receipt_id = state.setdefault("prepared_turns", {}).get(turn_id)
         receipt = learning["receipts"].get(receipt_id, {})
+        # Memory is prepared once per turn, for its first message; a follow-up sent mid-turn
+        # becomes the turn's prompt here. The receipt served for any of them is still this turn's.
+        prompts = {turn["prompt"], *(row.get("prompt") for row in turn.get("exchanges") or ())}
         if (receipt.get("user_id") != self.user_id or receipt.get("session_id") != session
-                or receipt.get("query") != turn["prompt"]):
+                or receipt.get("query") not in prompts):
             receipt_id = None
         if receipt_id and not self._delivery_confirmed(state, session, turn_id, receipt_id):
             receipt_id = None
@@ -1825,7 +1833,10 @@ class CodexAdapter:
                         used_lessons=[], used_items=[], verification_reports=[],
                     )
                     state.pop("prompt_sha256", None)
-                    for key in ("receipt_id", "assistant_text", "complete", "ended_at", "correlation_id", "capabilities_refresh"):
+                    # A prompt after SessionEnd resumes the session. A kept end_requested would close
+                    # every later turn as "unknown" at its Stop, before any outcome can reach it.
+                    for key in ("receipt_id", "assistant_text", "complete", "ended_at", "end_requested",
+                                "correlation_id", "capabilities_refresh"):
                         state.pop(key, None)
                 manifest = _tool_manifest(payload)
                 if manifest is not None:

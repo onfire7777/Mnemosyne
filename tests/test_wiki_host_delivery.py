@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 from mnemosyne.answering import AnswerReadContext
 from mnemosyne.context_composer import compose_context, token_bound
 from mnemosyne.experience.runtime import stat_key
@@ -86,6 +88,26 @@ def test_native_prepare_and_memory_use_attribute_served_wiki_version(tmp_path):
     state = host.runtime.writer.read("t")
     assert state["stats"][stat_key("item", identifier, page["version"], episode["task_class"])]["applied_n"] == 1
     assert not state["credit"]  # One use is not a randomized effectiveness result.
+
+
+def test_report_use_tool_is_kept_until_the_turn_is_recorded(tmp_path):
+    host, packet = _host(tmp_path)
+    tools, receipt = MemoryTools(host.engine), packet["receipt_id"]
+    page = packet["knowledge_pages"][0]["page_id"]
+    for user, used in (("u", ["not-served"]), ("u", []), ("someone-else", [page])):
+        with pytest.raises(ValueError):
+            tools.report_use("t", user, receipt, used)
+    # A second call adds to the first; the bracketed handle and its bare form name the same memory.
+    assert tools.report_use("t", "u", receipt, [page])["used_items"] == [page]
+    report = tools.report_use("t", "u", receipt, ["[M1]", "M1", page])
+    assert len(report["used_items"]) == 2 and report["verified"] is False
+    host.event("Stop", last_assistant_message="Atlas uses durable storage.")
+    episode = host.episodes()[-1]
+    assert sorted(episode["cited_cids"]) == sorted(report["used_items"])
+    assert not episode.get("target_outcomes")  # a report is application, never a grade
+    assert not host.runtime.writer.read("t")["policy"]["reported_use"]
+    with pytest.raises(ValueError, match="already recorded"):
+        tools.report_use("t", "u", receipt, [page])
 
 
 def test_erased_wiki_source_invalidates_prepared_item_and_its_attribution(tmp_path):

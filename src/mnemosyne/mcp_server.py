@@ -738,6 +738,7 @@ _DESTRUCTIVE_TOOLS = frozenset({
 _AGENT_TOOLS = frozenset({
     "search", "deep_search", "get", "capture", "correct", "supersede", "forget", "reflect", "explain",
     "schedule_intention", "list_intentions", "cancel_intention", "profile_record_explicit", "list_memories",
+    "report_use",
 })
 
 #: Left out of the agent listing under ``require_session``: the session binds the first
@@ -805,6 +806,8 @@ _AGENT_ARGUMENT_DESCRIPTIONS = {
     "cancelled_by": "User or agent cancelling it; the session user when omitted.",
     "expected_revision": "Optional revision guard; the call fails if the record changed since.",
     "include_revision": "Include each intention's revision for a later guarded update.",
+    "receipt_id": "The receipt_id shown in the injected memory block.",
+    "used": "IDs of the memories you applied, as shown after used_items, used_lessons or used_skills, e.g. [M1].",
     "limit": "Most items per page, default 50.",
     "cursor": "next_cursor from the previous page.",
 }
@@ -815,7 +818,9 @@ MCP_INSTRUCTIONS = (
     "Search when the injected memory block is missing or too thin for the task; use deep_search "
     "for multi-hop questions and reflect for a grounded answer with citations. Where offered, "
     "record a change with correct or supersede instead of capturing a contradiction, and use "
-    "forget only when the user asks. Set capture's actor honestly: user for what the user said, assistant for your "
+    "forget only when the user asks. When an injected memory block carries a receipt_id and a memory "
+    "in it changed what you did, call report_use once with that receipt_id and the applied IDs. "
+    "Set capture's actor honestly: user for what the user said, assistant for your "
     "own inference, tool or external for imported material."
 )
 

@@ -1,6 +1,8 @@
 import json
 from datetime import UTC, datetime
 
+import pytest
+
 from tests.test_codex_lifecycle import LocalHost
 
 
@@ -27,9 +29,10 @@ def _user_texts(host):
     return sorted(row["user_text"] for row in host.episodes())
 
 
-def test_steering_messages_in_one_turn_are_each_captured(tmp_path):
+@pytest.mark.parametrize("prepared_for", ["Deploy to staging; our staging DB is on port 5433.", "also bump the version"])
+def test_steering_messages_in_one_turn_are_each_captured(tmp_path, prepared_for):
     host = LocalHost(tmp_path)
-    host.event("UserPromptSubmit", turn_id="turn", prompt="also bump the version")
+    host.event("UserPromptSubmit", turn_id="turn", prompt=prepared_for)
     transcript = _steered_transcript(tmp_path, [
         ("user", "Deploy to staging; our staging DB is on port 5433."), ("final", "deployed"),
         ("user", "also bump the version"), ("final", "bumped"),
@@ -37,7 +40,7 @@ def test_steering_messages_in_one_turn_are_each_captured(tmp_path):
     host.event("Stop", transcript_path=str(transcript))
     episodes = host.episodes()
     assert len(episodes) == 2
-    # The receipt stays bound to the exchange whose prompt prepared it.
+    # The turn keeps its one receipt whichever of its messages memory was prepared for.
     assert sum(bool(row.get("receipt_ids")) for row in episodes) == 1
     assert any("5433" in text for text in _user_texts(host))
     host.event("Stop", transcript_path=str(transcript))

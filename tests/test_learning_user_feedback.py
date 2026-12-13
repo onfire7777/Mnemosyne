@@ -91,3 +91,23 @@ def test_existing_explicit_acceptance_remains_low_weight_feedback(text):
     assert prior["status"] == "resolved"
     assert prior["reward"] == 0.6
     assert [signal["kind"] for signal in prior["signals"]] == ["acceptance"]
+
+
+def test_reaction_window_runs_to_when_the_prompt_was_sent_not_when_its_turn_was_recorded(monkeypatch):
+    from datetime import datetime, timedelta
+
+    import mnemosyne.experience.runtime as module
+
+    def reaction(sent_after, recorded_after):
+        runtime = LearningRuntime(LocalMemoryEngine())
+        first = runtime.observe_turn("t", "u", "s", "Explain this code", "Here is my answer")
+        answered = datetime.fromisoformat(runtime.episode("t", first["episode_id"])["created_at"])
+        monkeypatch.setattr(module, "now", lambda: answered + recorded_after)
+        runtime.observe_turn("t", "u", "s", "Thanks!", "", mentioned_at=(answered + sent_after).isoformat())
+        monkeypatch.undo()
+        return [signal["kind"] for signal in runtime.episode("t", first["episode_id"])["signals"]]
+
+    # Sent a minute after the answer; that its own turn then ran for an hour is irrelevant.
+    assert reaction(timedelta(minutes=1), timedelta(hours=1)) == ["acceptance"]
+    # A backfilled prompt from long before the answer is no reaction to it.
+    assert reaction(timedelta(days=-2), timedelta(seconds=5)) == []

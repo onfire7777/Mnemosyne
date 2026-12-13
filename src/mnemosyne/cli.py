@@ -20706,7 +20706,7 @@ _CANONICAL_COMMAND: dict[str, str] = {alias: command for command, alias in MCP_T
 
 
 LEARNING_TOOL_COMMANDS = (
-    "prepare_context", "observe_turn", "record_signal", "end_session", "learning_status",
+    "prepare_context", "observe_turn", "report_use", "record_signal", "end_session", "learning_status",
     "learning_explain", "learning_rollback", "learning_pause", "learning_resume", "learning_pin",
     "learning_lock", "learning_mode", "learning_defects", "learning_defect_export", "learning_reflect", "learning_verify_defect", "learning_export_training",
 )
@@ -20748,6 +20748,17 @@ def cmd_observe_turn(args: argparse.Namespace) -> None:
         role=args.role,
         source_trust_tier=args.source_trust_tier,
         mentioned_at=args.mentioned_at,
+    ))
+
+def cmd_report_use(args: argparse.Namespace) -> None:
+    tools = load_tools(args)
+    emit(tools.report_use(
+        tenant_id=args.tenant_id,
+        user_id=args.user_id,
+        receipt_id=args.receipt_id,
+        used=args.used,
+        role=args.role,
+        source_trust_tier=args.source_trust_tier,
     ))
 
 def cmd_record_signal(args: argparse.Namespace) -> None:

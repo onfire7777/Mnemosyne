@@ -405,6 +405,16 @@ def test_session_end_closes_existing_episodes_when_latest_turn_is_incomplete(tmp
     assert host.episodes()[0]["status"] == "unknown"
 
 
+def test_turns_after_a_resumed_session_end_stay_open_for_their_outcome(tmp_path):
+    host = LocalHost(tmp_path)
+    host.event("UserPromptSubmit", turn_id="old", prompt="old request")
+    host.event("Stop", last_assistant_message="unverified response")
+    host.event("SessionEnd")
+    host.event("UserPromptSubmit", turn_id="new", prompt="another request")
+    host.event("Stop", last_assistant_message="another response")
+    assert [episode["status"] for episode in host.episodes()] == ["unknown", "open"]
+
+
 def test_changed_prompt_cannot_inherit_an_unrelated_prepared_receipt(tmp_path):
     host = LocalHost(tmp_path)
     host.event("UserPromptSubmit", turn_id="turn", prompt="original request")

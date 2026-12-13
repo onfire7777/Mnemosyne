@@ -823,6 +823,7 @@ def _profile_write_sink(kind: UserMemoryKind) -> str | None:
 TOOL_SPEC.extend([
     {'name': 'prepare_context', 'description': 'Prepare authorized learning context and a durable receipt.', 'arguments': ['tenant_id', 'user_id', 'session_id', 'query']},
     {'name': 'observe_turn', 'description': 'Capture a completed turn and actual trusted tool outcomes.', 'arguments': ['tenant_id', 'user_id', 'session_id', 'user_text', 'assistant_text']},
+    {'name': 'report_use', 'description': 'Say which memories from an injected memory block you actually applied in this turn. Pass the block\'s receipt_id and the IDs shown after used_items, used_lessons or used_skills on the lines you applied. Call it at most once per turn, only for memory that changed what you did; reading is not use.', 'arguments': ['tenant_id', 'user_id', 'receipt_id', 'used']},
     {'name': 'record_signal', 'description': 'Attach an external outcome to an owned captured episode.', 'arguments': ['tenant_id', 'user_id', 'session_id', 'kind', 'value']},
     {'name': 'end_session', 'description': 'Close owned unresolved session episodes.', 'arguments': ['tenant_id', 'user_id', 'session_id']},
     {'name': 'learning_status', 'description': 'Inspect tenant learning state with operator authority.', 'arguments': ['tenant_id']},
@@ -5327,6 +5328,19 @@ class MemoryTools:
                     mirrored.append(identifier)
             result["working_item_ids"] = mirrored
         return result
+
+    def report_use(self, tenant_id: str, user_id: str, receipt_id: str, used: list[str],
+                   role: WriteRole = "agent", source_trust_tier: int = 1,
+                   session_identity: SessionIdentity | None = None) -> dict[str, Any]:
+        # No session check: the agent's MCP session is not the hook session that was served the
+        # receipt. The receipt itself must belong to this tenant and user.
+        for value in (tenant_id, user_id, receipt_id):
+            _require_text(value, field="report identity")
+        if session_identity is not None and (
+                session_identity.tenant_id != tenant_id or session_identity.user_id != user_id):
+            raise PermissionError("learning session identity mismatch")
+        self._learning_access("report_use", role, source_trust_tier)
+        return self._learning_runtime().report_use(tenant_id, user_id, receipt_id, used)
 
     def record_signal(self, tenant_id: str, user_id: str, session_id: str,
                       kind: str, value: float, episode_id: str | None = None,

@@ -235,7 +235,9 @@ def test_long_capture_reads_grow_linearly_and_commitments_scan_once(engine, monk
     original = commitment_memory._scoped_main_assertions
     monkeypatch.setattr(commitment_memory, "_scoped_main_assertions",
                         lambda *args: scans.append(1) or original(*args))
-    cid = source(engine, "I plan to meet Alex on 2026-12-10. I plan to call Bo on 2026-12-11. I plan to visit Cy on 2026-12-12.",
+    from datetime import date, timedelta  # fixed dates stopped forming intentions once they had passed
+    first, second, third = ((date.today() + timedelta(days=offset)).isoformat() for offset in (30, 31, 32))
+    cid = source(engine, f"I plan to meet Alex on {first}. I plan to call Bo on {second}. I plan to visit Cy on {third}.",
                  metadata={"timezone": "America/Los_Angeles"})
     assert len(project_direct_user_memory(engine, "t", cid)["intention_ids"]) == 3
     assert len(scans) <= 1

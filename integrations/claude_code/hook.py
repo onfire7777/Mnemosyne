@@ -13,6 +13,7 @@ Never blocks Claude: on any failure it prints nothing and exits 0; errors go to 
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -108,7 +109,7 @@ def update(path, change):
 
 
 def on_prompt(payload, session):
-    from mnemosyne.hosts.codex import _RECENT_TURNS_IN_HOST_CONTEXT, CodexAdapter, redact  # same as Codex
+    from mnemosyne.hosts.codex import _RECENT_TURNS_IN_HOST_CONTEXT, REPORT_USE, CodexAdapter, redact  # same as Codex
     from mnemosyne.local_paths import normalize_workspace
     prompt = redact((payload.get("prompt") or "").strip())
     if not prompt or prompt.startswith("/"):
@@ -124,6 +125,8 @@ def on_prompt(payload, session):
         "query": prompt[:4000],  # shortcut: long prompts truncated, fine for a retrieval query
         # Scopes the resume handoff to this project's previous session.
         "workspace": normalize_workspace(payload.get("cwd")),
+        # Adds the receipt_id and per-memory IDs to the block; report_use keeps the report for Stop.
+        "delivery_envelope": {"memory_use_reporting": {"tool": "report_use", "usage": REPORT_USE}},
     }
     try:
         held = json.loads(held_path(session).read_text())
@@ -263,10 +266,23 @@ def tool_events(rows):
                     else:
                         output = _text(block.get("content"))
                     arguments = call.get("input") if isinstance(call.get("input"), dict) else {}
-                    events.append(_tool_event(call.get("name"), {"output": output}, tool_id=call.get("id"),
+                    response = {"output": output}
+                    if call.get("name") == "Bash":
+                        # Claude Code records no exit code: a failed call's text starts with it, and a
+                        # finished foreground call that is not an error exited 0. Without one, no test
+                        # run in a Claude turn is ever graded.
+                        failed = re.match(r"\s*(?:Error: )?Exit code (\d+)", output) if block.get("is_error") else None
+                        if failed:
+                            response["exit_code"] = int(failed.group(1))
+                        elif (not block.get("is_error") and isinstance(result, dict)
+                              and not result.get("interrupted") and not result.get("backgroundTaskId")
+                              # e.g. a grep without matches: exit 1 shown as a non-error
+                              and not result.get("returnCodeInterpretation")):
+                            response["exit_code"] = 0
+                    events.append(_tool_event(call.get("name"), response, tool_id=call.get("id"),
                                               command=arguments.get("command") if call.get("name") == "Bash" else None,
                                               status="failed" if block.get("is_error") else "completed",
-                                              arguments=arguments))
+                                              arguments=arguments, cwd=row.get("cwd")))
         return events
     except Exception:
         return []
@@ -316,6 +332,9 @@ def record(path, session, turns, rows, last_reply=None, last_ready=True, retries
                 "tool_events": tool_events(window),
                 "receipt_ids": [turn["receipt_id"]] if turn.get("receipt_id") else [],
                 "observation_id": "claude:" + turn["turn"],  # observe_turn ignores repeats of this id
+                # When the person wrote it: dates in the prompt and their reaction to the previous
+                # reply are judged from here, not from when Stop or a later recover runs.
+                "mentioned_at": turn["submitted_at"],
             }, timeout=55)
         except Exception as error:
             failure = failure or error
