@@ -28,7 +28,6 @@ import json
 from pathlib import Path
 import re
 import socket
-import sys
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -75,6 +74,7 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.security import SessionIdentity
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.recall_host import load_recall_server
 from tests.records import sample_hit
 from tests.e2e_mnemosyne.harness import (
     DeterministicCandidateExtractor,
@@ -101,7 +101,6 @@ if TYPE_CHECKING:
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _EMBEDDING_SERVICE_PATH = _REPO_ROOT / "integrations" / "codex" / "embedding_service.py"
-_RECALL_SERVER_PATH = _REPO_ROOT / "integrations" / "codex" / "recall_server.py"
 _LME_RUNNER_PATH = _REPO_ROOT / "eval" / "longmemeval_s" / "run_bench_LongMemEval.py"
 
 _HEX64_RE = re.compile(r"\b[0-9a-f]{64}\b", re.IGNORECASE)
@@ -1104,16 +1103,7 @@ def test_tier3_f12_f6_multi_host_recall_socket_and_live_consolidation_merges(
                 "observations": [o.content for o in obs_rows],
             }
 
-        rt_stub = SimpleNamespace(
-            AGENT="codex",
-            ROOT=tmp_path,
-            STATE=short_socket_dir,
-            configure_retrieval=lambda fac: None,
-            invoke=_invoke,
-            open_facade=None,
-        )
-        monkeypatch.setitem(sys.modules, "runtime", rt_stub)
-        rs = _load_module(_RECALL_SERVER_PATH, f"_e2e_rs_f12_f6_{uuid.uuid4().hex[:6]}")
+        rs = load_recall_server(root=tmp_path, state=short_socket_dir, invoke=_invoke)
         assert {"codex", "antigravity", "claude"} <= set(rs.HOST_AGENTS)
 
         rec_server = rs.Server(str(recall_sock), rs.Handler)

@@ -62,26 +62,14 @@ def test_deferred_receipt_requires_a_live_source_at_commit(tmp_path, monkeypatch
 
 
 def test_recall_server_does_not_rerun_busy_errors_in_local_mode(monkeypatch):
-    import importlib.util
-    import sys
-    import types
-    from pathlib import Path
-
-    stub = types.ModuleType("runtime")
-    stub.AGENT, stub.ROOT, stub.STATE = "codex", Path("/nonexistent"), Path("/nonexistent")
-    stub.configure_retrieval = stub.open_facade = None
+    from tests.recall_host import load_recall_server
 
     def busy(*_args):
         error = sqlite3.OperationalError("database is locked")
         error.sqlite_errorcode = sqlite3.SQLITE_BUSY
         raise error
 
-    stub.invoke = busy
-    monkeypatch.setitem(sys.modules, "runtime", stub)
-    path = Path(__file__).resolve().parents[1] / "integrations/codex/recall_server.py"
-    spec = importlib.util.spec_from_file_location("recall_server_busy_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = load_recall_server(invoke=busy)
     reruns = []
     monkeypatch.setattr(module, "local_invoke", lambda *args: reruns.append(args) or {})
     with pytest.raises(sqlite3.OperationalError):

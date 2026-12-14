@@ -70,6 +70,7 @@ from mnemosyne.quantized_vectors import discover_local_reranker
 from mnemosyne.queue import QueueWorker, SqliteQueue
 from mnemosyne.retrieval import RetrievalAdapters
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.recall_host import load_recall_server
 from tests.records import seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicCandidateExtractor,
@@ -98,7 +99,6 @@ if TYPE_CHECKING:
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CODEX_DIR = _REPO_ROOT / "integrations" / "codex"
 _EMBEDDING_SERVICE_PATH = _CODEX_DIR / "embedding_service.py"
-_RECALL_SERVER_PATH = _CODEX_DIR / "recall_server.py"
 _INSTALL_PATH = _CODEX_DIR / "install.py"
 _LME_RUNNER_PATH = _REPO_ROOT / "eval" / "longmemeval_s" / "run_bench_LongMemEval.py"
 
@@ -414,16 +414,7 @@ def test_tier4_scenario2_apple_silicon_zero_egress_multi_host_socket_recall_and_
                         ],
                     }
 
-                rt_stub = SimpleNamespace(
-                    AGENT="codex",
-                    ROOT=host_cfg["root"],
-                    STATE=short_socket_dir,
-                    configure_retrieval=lambda fac: None,
-                    invoke=_invoke,
-                    open_facade=None,
-                )
-                monkeypatch.setitem(sys.modules, "runtime", rt_stub)
-                rs = _load_module(_RECALL_SERVER_PATH, f"_e2e_t4_s2_rs_{uuid.uuid4().hex[:6]}")
+                rs = load_recall_server(root=host_cfg["root"], state=short_socket_dir, invoke=_invoke)
                 assert {"claude", "codex", "antigravity"} <= set(rs.HOST_AGENTS)
 
                 rec_server = rs.Server(str(recall_sock), rs.Handler)
@@ -1013,11 +1004,8 @@ def test_tier4_scenario6_host_install_and_vector_space_migration_workflow(
             adapters=RetrievalAdapters(embedding=provider, reranker=DeterministicReranker()),
         )
         try:
-            rt_stub = SimpleNamespace(
-                AGENT="codex",
-                ROOT=host_cfg["root"],
-                STATE=short_socket_dir,
-                configure_retrieval=lambda fac: None,
+            rs = load_recall_server(
+                root=host_cfg["root"], state=short_socket_dir,
                 invoke=lambda fac, tool, arguments, session_id=None, agent_id=None: {
                     "agent_id": agent_id,
                     "hits": [
@@ -1027,10 +1015,7 @@ def test_tier4_scenario6_host_install_and_vector_space_migration_workflow(
                         ).hits
                     ],
                 },
-                open_facade=None,
             )
-            monkeypatch.setitem(sys.modules, "runtime", rt_stub)
-            rs = _load_module(_RECALL_SERVER_PATH, f"_e2e_t4_s6_rs_{uuid.uuid4().hex[:6]}")
             rec_server = rs.Server(str(recall_sock), rs.Handler)
             rec_server.facade = SimpleNamespace(engine=verify_eng)
             rec_server.lock = threading.Lock()

@@ -385,3 +385,46 @@ def test_keep_remote_configuration_rejects_local_host_rewiring_before_writes(tmp
     assert not (tmp_path / "backup").exists()
     assert not (tmp_path / "daemons").exists()
     assert (dest / "retrieval_config.py").read_text() == config
+
+
+def test_shared_host_updates_match_only_local_clients_and_are_repeatable(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    clients = {
+        ".gemini/settings.json": "gemini-cli",
+        ".gemini/config/mcp_config.json": "antigravity",
+        "Library/Application Support/Claude/claude_desktop_config.json": "claude-desktop",
+    }
+    original = json.dumps({"mcpServers": {
+        "mnemosyne": {"command": "py", "args": ["runtime.py"], "env": {"PATH": "keep"}, "trust": False},
+        "other": {"command": "keep"},
+    }, "other": True})
+    for rel in clients:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(original)
+    remote = tmp_path / ".claude.json"
+    endpoint = '{"mcpServers":{"mnemosyne":{"url":"https://example.test/mcp"}}}'
+    remote.write_text(endpoint)
+    codex = tmp_path / ".codex/config.toml"
+    codex.parent.mkdir()
+    hosted = '[mcp_servers.mnemosyne]\nurl = "https://example.test/mcp"\n[mcp_servers.mnemosyne.env]\n'
+    codex.write_text(hosted)
+    plugin = tmp_path / ".gemini/config/plugins/mnemosyne/mcp_config.json"
+    plugin.parent.mkdir(parents=True)
+    plugin.touch()
+    update = _load_install().update_host_configs
+    changed = update(tmp_path / "backup")
+    assert codex.read_text() == hosted
+    assert set(changed) == {str(tmp_path / rel) for rel in clients}
+    for rel, agent in clients.items():
+        config = json.loads((tmp_path / rel).read_text())
+        env = config["mcpServers"]["mnemosyne"].pop("env")
+        assert env["MNEMOSYNE_AGENT_ID"] == agent and env["PATH"] == "keep"
+        assert env["MNEMOSYNE_EMBEDDING_PROVIDER"] == "local"
+        config["mcpServers"]["mnemosyne"]["env"] = {"PATH": "keep"}
+        assert config == json.loads(original)
+    copies = list((tmp_path / "backup/host-configs").iterdir())
+    assert len(copies) == len(clients) and all(p.read_text() == original for p in copies)
+    assert update(tmp_path / "again") == {}
+    assert remote.read_text() == endpoint and plugin.read_bytes() == b""

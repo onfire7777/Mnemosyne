@@ -156,23 +156,14 @@ def test_late_events_with_a_custody_failure_are_retired_after_three_tries(tmp_pa
 
 
 def test_recall_server_spends_only_the_clients_remaining_budget(monkeypatch):
-    import importlib.util
-    import sys
     import threading
     import time
     import types
-    from pathlib import Path
 
     import pytest
+    from tests.recall_host import load_recall_server
 
-    stub = types.ModuleType("runtime")
-    stub.AGENT, stub.ROOT, stub.STATE = "codex", Path("/nonexistent"), Path("/nonexistent")
-    stub.configure_retrieval = stub.invoke = stub.open_facade = None
-    monkeypatch.setitem(sys.modules, "runtime", stub)
-    source = Path(__file__).resolve().parents[1] / "integrations/codex/recall_server.py"
-    spec = importlib.util.spec_from_file_location("recall_server_w3", source)
-    server = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(server)
+    server = load_recall_server()
     calls = []
     monkeypatch.setattr(server, "recall", lambda *args: (calls.append("provider"), "provider"))
     monkeypatch.setattr(server, "local_invoke", lambda *args: calls.append("local"))

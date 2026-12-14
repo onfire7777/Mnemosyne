@@ -213,7 +213,7 @@ def test_remote_uses_native_transport_and_protects_existing_local_binding(tmp_pa
     assert install_remote_client(client, url, name="remote", path=cfg)["status"] == "already-configured"
 
 
-@pytest.mark.parametrize("client", ["chatgpt", "claude-web", "claude-desktop", "gemini", "gemini-enterprise"])
+@pytest.mark.parametrize("client", ["chatgpt", "claude-web", "claude-desktop", "gemini", "gemini-enterprise", "grokbot"])
 def test_hosted_accounts_have_interactive_instructions_and_no_disk_edits(tmp_path, client):
     from mnemosyne.client_catalog import install_remote_client, remote_client_recipe
 

@@ -60,14 +60,20 @@ def locked():
 def secret():
     path = ROOT / 'codex/session-secret'
     if not path.exists():
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            with os.fdopen(fd, 'w') as stream:
-                stream.write(secrets.token_hex(32))
-    return path.read_text().strip()
+        import tempfile
+        # Publish a complete private file without replacing a concurrent winner.
+        with tempfile.NamedTemporaryFile(dir=path.parent) as staging:
+            staging.write(secrets.token_hex(32).encode())
+            staging.flush()
+            os.fsync(staging.fileno())
+            try:
+                os.link(staging.name, path)
+            except FileExistsError:
+                pass
+    key = path.read_text().strip()
+    if not key:
+        raise ValueError('empty session key')
+    return key
 
 
 DEFAULT_RERANKER_MODEL = 'cross-encoder/ms-marco-MiniLM-L-6-v2'
@@ -712,13 +718,11 @@ BOUNDED_READS = {'prepare_context', 'search', 'deep_search'}
 WARM_SOCKET = STATE / 'recall.sock'
 
 
-def _allowed_host_agents():
-    extra = {
-        item.strip()
-        for item in os.environ.get('MNEMOSYNE_HOST_AGENTS', '').split(',')
-        if item.strip()
-    }
-    return {'claude', 'codex', 'antigravity'} | extra
+def warm_recall_agents() -> set[str]:
+    """Writer labels accepted by this machine's shared recall socket."""
+    extra = os.environ.get("MNEMOSYNE_HOST_AGENTS", "").split(",")
+    defaults = {"codex", "claude", "claude-desktop", "antigravity", "gemini-cli", "grokbot"}
+    return defaults | {a.strip() for a in extra if a.strip()}
 
 
 def _warm_socket_read(name, clean, session_id=None, *, timeout=6.5, embed_deadline=None):
@@ -726,12 +730,13 @@ def _warm_socket_read(name, clean, session_id=None, *, timeout=6.5, embed_deadli
     if os.environ.get('MNEMOSYNE_LOCAL_RECALL') == '1' or not WARM_SOCKET.exists():
         return None
     import socket
-    allowed_agents = _allowed_host_agents()
+    if AGENT not in warm_recall_agents():
+        return None  # Use the caller's bound identity in a fresh reader.
     request = {
         'tool': name,
         'arguments': clean,
         'session_id': session_id or clean.get('session_id'),
-        'agent_id': AGENT if AGENT in allowed_agents else 'codex',
+        'agent_id': AGENT,
         'budget_seconds': timeout,
     }
     if embed_deadline is not None:

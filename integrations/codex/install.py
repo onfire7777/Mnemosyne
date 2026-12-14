@@ -12,6 +12,7 @@ import re
 import runpy
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -37,12 +38,6 @@ _STALE_EMBEDDING_ENV_KEYS = (
     "MNEMOSYNE_EMBEDDING_CACHE_SCOPE",
     "MNEMOSYNE_EMBEDDING_EXTRA_BODY_JSON",
     "MNEMOSYNE_EMBEDDING_MODEL_REVISION",
-)
-_MANAGED_EMBEDDING_ENV_KEYS = _STALE_EMBEDDING_ENV_KEYS + (
-    "MNEMOSYNE_EMBEDDING_PROVIDER",
-    "MNEMOSYNE_EMBEDDING_SOCKET",
-    "MNEMOSYNE_EMBEDDING_MODEL",
-    "MNEMOSYNE_EMBEDDING_DIMS",
 )
 
 
@@ -74,35 +69,66 @@ def _load_sibling_module(filename: str, module_name: str):
     return module
 
 
-def install_release(destination, wheel):
-    """Unpack a built package before atomically activating its content hash."""
-    wheel = Path(wheel)
-    fingerprint = hashlib.sha256(wheel.read_bytes()).hexdigest()
+def _stage_release(destination, wheel, native_wheel):
+    """Validate both wheels before touching the running host or its selector."""
+    wheels = {"mnemosyne": Path(wheel)}
+    if native_wheel is not None:
+        wheels["mnemosyne_native"] = Path(native_wheel)
+    hashes = {}
+    for package, source in wheels.items():
+        with source.open("rb") as stream:
+            hashes[package] = hashlib.file_digest(stream, "sha256").hexdigest()
+    digest = hashes["mnemosyne"]
+    manifest = {"wheel_sha256": digest}
+    if native_wheel is not None:
+        manifest["native_wheel_sha256"] = hashes["mnemosyne_native"]
+        digest = hashlib.sha256("".join(hashes.values()).encode()).hexdigest()
     releases = destination.parent / "releases"
     releases.mkdir(parents=True, exist_ok=True, mode=0o700)
-    release = releases / fingerprint
-    if not release.exists():
-        with tempfile.TemporaryDirectory(prefix=".install-", dir=releases) as temporary:
-            stage = Path(temporary) / "package"
-            stage.mkdir()
-            with zipfile.ZipFile(wheel) as archive:
+    release = releases / digest
+    cached = release.exists()
+    if release.is_symlink():
+        raise ValueError("release directory cannot be a symlink")
+    with tempfile.TemporaryDirectory(prefix=".install-", dir=releases) as temporary:
+        stage = release if cached else Path(temporary) / "package"
+        stage.mkdir(exist_ok=True)
+        root = stage.resolve()
+        for package, source in wheels.items():
+            with zipfile.ZipFile(source) as archive:
                 for member in archive.infolist():
-                    target = (stage / member.filename).resolve()
-                    if not target.is_relative_to(stage.resolve()):
+                    name = member.filename
+                    target = stage / name
+                    if not target.resolve().is_relative_to(root) or ".." in Path(name).parts:
                         raise ValueError("wheel contains an invalid member path")
-                    if member.filename.startswith("mnemosyne/") or ".dist-info/" in member.filename:
-                        archive.extract(member, stage)
-            if not (stage / "mnemosyne/__init__.py").is_file():
-                raise ValueError("wheel does not contain the memory package")
+                    if name.startswith(package + "/") or name.split("/")[0].endswith(".dist-info"):
+                        if not cached:
+                            archive.extract(member, stage)
+                        elif not member.is_dir() and (not target.is_file() or target.read_bytes() != archive.read(member)):
+                            raise ValueError("cached release is incomplete or changed")
+            if not (stage / package / "__init__.py").is_file():
+                raise ValueError(f"wheel does not contain the {package} package")
+        if native_wheel is not None:
+            # Isolate the probe from older kernels on PYTHONPATH or in site-packages.
+            probe = subprocess.run([
+                sys.executable, "-ISB", "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); import mnemosyne_native as n; n.tokenize('probe')",
+                str(stage),
+            ], capture_output=True, timeout=30)
+            if probe.returncode:
+                raise ValueError("native wheel cannot run on this interpreter or platform")
+        if not cached:
             stage.rename(release)
-    manifest = {"path": str(release.resolve()), "wheel_sha256": fingerprint}
-    descriptor, temporary = tempfile.mkstemp(prefix="active-release.", dir=destination)
-    with os.fdopen(descriptor, "w") as stream:
-        json.dump(manifest, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, destination / "active-release.json")
+    return {**manifest, "path": str(release.resolve())}
+
+
+def _activate_release(destination, manifest):
+    _atomic_write_bytes(destination, destination / "active-release.json", json.dumps(manifest).encode())
     return manifest
+
+
+def install_release(destination, wheel, *, native_wheel=None):
+    """Unpack a built package before atomically activating its content hash."""
+    return _activate_release(destination, _stage_release(destination, wheel, native_wheel))
 
 
 def render_embedding_plist(
@@ -237,52 +263,29 @@ def install_launchagents(
     return results
 
 
-def _update_json_mcp_env(
-    config_path: Path,
-    server_key: str,
-    *,
-    socket_path: Path,
-    model: str,
-    dims: int,
-    backup_dir: Path,
-    backup_name: str,
-) -> str | None:
-    if not config_path.is_file():
-        return None
-    original_text = config_path.read_text(encoding="utf-8")
+def _remote_server(server):
+    return server.get("type", "stdio") != "stdio" or any(k in server for k in ("url", "httpUrl", "serverUrl"))
+
+
+def _local_env(current, settings):
+    return {k: v for k, v in current.items() if k not in _STALE_EMBEDDING_ENV_KEYS} | settings
+
+
+def _json_mcp_env(original_text, server_key, agent, settings):
     data = json.loads(original_text)
     servers = data.get("mcpServers")
-    if not isinstance(servers, dict) or server_key not in servers:
+    server = servers.get(server_key) if isinstance(servers, dict) else None
+    if not isinstance(server, dict) or _remote_server(server):
         return None
-    server_cfg = servers[server_key]
-    if not isinstance(server_cfg, dict):
+    env = _local_env(server.get("env") or {}, settings)
+    env.setdefault("MNEMOSYNE_AGENT_ID", agent)
+    if env == server.get("env"):
         return None
-    env = dict(server_cfg.get("env") or {})
-    for key in _STALE_EMBEDDING_ENV_KEYS:
-        env.pop(key, None)
-    env["MNEMOSYNE_EMBEDDING_PROVIDER"] = "local"
-    env["MNEMOSYNE_EMBEDDING_SOCKET"] = str(socket_path)
-    env["MNEMOSYNE_EMBEDDING_MODEL"] = model
-    env["MNEMOSYNE_EMBEDDING_DIMS"] = str(int(dims))
-    server_cfg["env"] = env
-    rendered = json.dumps(data, indent=2) + "\n"
-    json.loads(rendered)
-    backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    shutil.copy2(config_path, backup_dir / backup_name)
-    return _atomic_write_bytes(config_path.parent, config_path, rendered.encode("utf-8"))
+    server["env"] = env
+    return json.dumps(data, indent=2) + "\n"
 
 
-def _update_codex_toml_env(
-    config_path: Path,
-    *,
-    socket_path: Path,
-    model: str,
-    dims: int,
-    backup_dir: Path,
-) -> str | None:
-    if not config_path.is_file():
-        return None
-    original_text = config_path.read_text(encoding="utf-8")
+def _codex_toml_env(original_text, settings):
     before = tomllib.loads(original_text)
     lines = original_text.splitlines(keepends=True)
     header_re = re.compile(r"^\s*\[mcp_servers\.mnemosyne\.env\]\s*(?:#.*)?$")
@@ -297,43 +300,27 @@ def _update_codex_toml_env(
         len(lines),
     )
 
-    kept_body: list[str] = []
-    insert_at: int | None = None
-    managed = set(_MANAGED_EMBEDDING_ENV_KEYS)
-    for line in lines[start_idx + 1 : end_idx]:
+    server = before["mcp_servers"]["mnemosyne"]
+    if _remote_server(server):
+        return None
+    updated = _local_env(server["env"], settings)
+    if updated == server["env"]:
+        return None
+    server["env"] = updated
+    new_lines = [f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in settings.items()]
+    body = []
+    for line in lines[start_idx + 1:end_idx]:
         match = key_re.match(line)
-        if match and match.group(1) in managed:
-            if insert_at is None:
-                insert_at = len(kept_body)
+        if match and (match[1] in settings or match[1] in _STALE_EMBEDDING_ENV_KEYS):
             continue
-        kept_body.append(line)
-
-    if insert_at is None:
-        insert_at = len(kept_body)
-        while insert_at > 0 and not kept_body[insert_at - 1].strip():
-            insert_at -= 1
-
-    new_lines = [
-        f"MNEMOSYNE_EMBEDDING_PROVIDER = {json.dumps('local')}\n",
-        f"MNEMOSYNE_EMBEDDING_SOCKET = {json.dumps(str(socket_path))}\n",
-        f"MNEMOSYNE_EMBEDDING_MODEL = {json.dumps(model)}\n",
-        f"MNEMOSYNE_EMBEDDING_DIMS = {json.dumps(str(int(dims)))}\n",
-    ]
-    updated_body = kept_body[:insert_at] + new_lines + kept_body[insert_at:]
-    rendered = "".join(lines[: start_idx + 1] + updated_body + lines[end_idx:])
-    after = tomllib.loads(rendered)
-
-    # Verify zero unintended mutations outside [mcp_servers.mnemosyne.env].
-    before_rest = json.loads(json.dumps(before))
-    after_rest = json.loads(json.dumps(after))
-    before_rest.get("mcp_servers", {}).get("mnemosyne", {}).pop("env", None)
-    after_rest.get("mcp_servers", {}).get("mnemosyne", {}).pop("env", None)
-    if before_rest != after_rest:
-        raise RuntimeError("Codex config TOML update touched sections outside [mcp_servers.mnemosyne.env]")
-
-    backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    shutil.copy2(config_path, backup_dir / "codex_config.toml")
-    return _atomic_write_bytes(config_path.parent, config_path, rendered.encode("utf-8"))
+        body.append(line)
+    header = "".join(lines[:start_idx + 1])
+    if not header.endswith("\n"):
+        header += "\n"
+    rendered = header + "".join(new_lines + body + lines[end_idx:])
+    if tomllib.loads(rendered) != before:
+        raise RuntimeError("Codex update changed unrelated configuration")
+    return rendered
 
 
 def update_host_configs(
@@ -347,45 +334,48 @@ def update_host_configs(
     claude_config: Path | None = None,
     antigravity_config: Path | None = None,
 ) -> dict[str, str]:
-    """Surgically update Codex, Claude Code, and Antigravity MCP env blocks for local embeddings."""
-    target_state = Path(state_dir or os.environ.get("MNEMOSYNE_HOST_STATE", Path.home() / ".local/state/mnemosyne"))
-    socket_path = socket_path or target_state / "embedding.sock"
+    """Render every selected client before modifying any of them. Skip remote endpoints."""
+    home = Path.home()
+    state = Path(state_dir or os.environ.get("MNEMOSYNE_HOST_STATE", home / ".local/state/mnemosyne"))
+    settings = {
+        "MNEMOSYNE_EMBEDDING_PROVIDER": "local",
+        "MNEMOSYNE_EMBEDDING_SOCKET": str(socket_path or state / "embedding.sock"),
+        "MNEMOSYNE_EMBEDDING_MODEL": model,
+        "MNEMOSYNE_EMBEDDING_DIMS": str(int(dims)),
+    }
+    targets = [
+        (codex_config or home / ".codex/config.toml", "codex_config.toml", None, "codex"),
+        (claude_config or home / ".claude.json", "claude.json", "mnemosyne", "claude"),
+        (antigravity_config or home / ".gemini/config/plugins/mnemosyne/mcp_config.json",
+         "antigravity_mcp_config.json", "memory", "antigravity"),
+    ]
+    # An explicit path set can point at an isolated installation. Never mix in extra user files.
+    if not any((codex_config, claude_config, antigravity_config)):
+        targets.extend([
+            (home / ".gemini/config/mcp_config.json", "agy.json", "mnemosyne", "antigravity"),
+            (home / ".gemini/settings.json", "gemini.json", "mnemosyne", "gemini-cli"),
+            (home / "Library/Application Support/Claude/claude_desktop_config.json",
+             "claude_desktop_config.json", "mnemosyne", "claude-desktop"),
+        ])
+    pending = {}
+    for target, name, key, agent in targets:
+        path = Path(target)
+        if not path.is_file():
+            continue
+        original = path.read_bytes()
+        if not original.strip():
+            continue
+        text = original.decode("utf-8")
+        rendered = _codex_toml_env(text, settings) if key is None else _json_mcp_env(text, key, agent, settings)
+        if rendered is not None:
+            pending[path] = name, original, rendered.encode()
     backup_dir = backup / "host-configs"
-    codex_path = Path(codex_config or Path.home() / ".codex/config.toml")
-    claude_path = Path(claude_config or Path.home() / ".claude.json")
-    antigravity_path = Path(
-        antigravity_config or Path.home() / ".gemini/config/plugins/mnemosyne/mcp_config.json"
-    )
-
-    updated: dict[str, str] = {}
-    codex_hash = _update_codex_toml_env(
-        codex_path, socket_path=socket_path, model=model, dims=dims, backup_dir=backup_dir
-    )
-    if codex_hash is not None:
-        updated[str(codex_path)] = codex_hash
-    claude_hash = _update_json_mcp_env(
-        claude_path,
-        "mnemosyne",
-        socket_path=socket_path,
-        model=model,
-        dims=dims,
-        backup_dir=backup_dir,
-        backup_name="claude.json",
-    )
-    if claude_hash is not None:
-        updated[str(claude_path)] = claude_hash
-    ag_hash = _update_json_mcp_env(
-        antigravity_path,
-        "memory",
-        socket_path=socket_path,
-        model=model,
-        dims=dims,
-        backup_dir=backup_dir,
-        backup_name="antigravity_mcp_config.json",
-    )
-    if ag_hash is not None:
-        updated[str(antigravity_path)] = ag_hash
-    return updated
+    for path, (name, original, _) in pending.items():
+        if path.read_bytes() != original:
+            raise RuntimeError(f"Host config changed during update: {path}")
+        backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copy2(path, backup_dir / name)
+    return {str(path): _atomic_write_bytes(path.parent, path, data) for path, (_, _, data) in pending.items()}
 
 
 def claude_hook_entries(hook_path: Path) -> dict:
@@ -483,6 +473,7 @@ def install(
     backup,
     *,
     wheel=None,
+    native_wheel=None,
     render_reranker=False,
     embedding_mode=None,
     embedding_model=None,
@@ -547,6 +538,9 @@ def install(
         service_socket = Path(retained["SOCKET"])
 
     owner = resolve_owner(destination, Path(store_path or (destination.parent / "codex-memory")), tenant_id, user)
+    if native_wheel is not None and wheel is None:
+        raise ValueError("--native-wheel requires --wheel")
+    release = _stage_release(destination, wheel, native_wheel) if wheel is not None else None
     backup.mkdir(parents=True, mode=0o700, exist_ok=False)
     if (destination / "active-release.json").exists():
         shutil.copy2(destination / "active-release.json", backup / "active-release.json")
@@ -692,8 +686,8 @@ def install(
             antigravity_config=antigravity_config,
         )
 
-    if wheel is not None:
-        manifest["release"] = install_release(destination, wheel)
+    if release is not None:
+        manifest["release"] = _activate_release(destination, release)
     (backup / "installation.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
@@ -703,6 +697,7 @@ if __name__ == "__main__":
     parser.add_argument("--destination", type=Path, default=Path.home() / ".local/share/mnemosyne/codex")
     parser.add_argument("--backup", type=Path, required=True)
     parser.add_argument("--wheel", type=Path, help="activate an isolated built package snapshot")
+    parser.add_argument("--native-wheel", type=Path, help="pin a matching local Rust wheel with --wheel")
     parser.add_argument(
         "--render-reranker-service",
         action="store_true",
@@ -747,6 +742,7 @@ if __name__ == "__main__":
                 args.destination,
                 args.backup,
                 wheel=args.wheel,
+                native_wheel=args.native_wheel,
                 render_reranker=args.render_reranker_service,
                 embedding_mode=args.embedding_mode,
                 embedding_model=args.embedding_model,

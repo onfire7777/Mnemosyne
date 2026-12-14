@@ -17,7 +17,6 @@ import threading
 import tomllib
 from types import SimpleNamespace
 from typing import Any
-import uuid
 
 from unittest.mock import patch
 
@@ -35,6 +34,7 @@ from mnemosyne.models import Assertion, Preference
 from mnemosyne.observations import Observation
 from mnemosyne.retrieval import RetrievalAdapters, retrieval_adapters_from_env
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.recall_host import load_recall_server
 from tests.records import seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicReranker,
@@ -45,7 +45,6 @@ from tests.e2e_mnemosyne.harness import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EMBEDDING_SERVICE_PATH = REPO_ROOT / "integrations/codex/embedding_service.py"
-RECALL_SERVER_PATH = REPO_ROOT / "integrations/codex/recall_server.py"
 RUNTIME_TEMPLATE_PATH = REPO_ROOT / "integrations/codex/runtime_template.py"
 INSTALL_PATH = REPO_ROOT / "integrations/codex/install.py"
 
@@ -56,44 +55,6 @@ def _load_module(path: Path, alias: str) -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def _load_recall_server_isolated(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    runtime_module: Any | None = None,
-    extra_agents: str | None = None,
-) -> Any:
-    if extra_agents is None:
-        monkeypatch.delenv("MNEMOSYNE_HOST_AGENTS", raising=False)
-    else:
-        monkeypatch.setenv("MNEMOSYNE_HOST_AGENTS", extra_agents)
-
-    if runtime_module is None:
-        stub = SimpleNamespace(
-            AGENT="codex",
-            ROOT=Path("/nonexistent-e2e-root"),
-            STATE=Path("/nonexistent-e2e-state"),
-            configure_retrieval=lambda facade: None,
-            invoke=lambda facade, tool, arguments, session_id=None, agent_id=None: {
-                "ok": True,
-                "tool": tool,
-                "agent_id": agent_id,
-            },
-            open_facade=None,
-        )
-    else:
-        stub = runtime_module
-
-    saved = sys.modules.get("runtime")
-    sys.modules["runtime"] = stub  # type: ignore[assignment]
-    try:
-        return _load_module(RECALL_SERVER_PATH, f"_e2e_recall_server_{uuid.uuid4().hex[:8]}")
-    finally:
-        if saved is None:
-            sys.modules.pop("runtime", None)
-        else:
-            sys.modules["runtime"] = saved
 
 
 def _unix_rpc(sock_path: Path, payload: dict[str, Any] | str | bytes, *, timeout: float = 3.0) -> dict[str, Any]:
@@ -294,7 +255,7 @@ def test_tier1_f11_recall_server_hedged_embedder_disables_hedge_and_optional_liv
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tier 1 (F11): HedgedEmbedder disables concurrent MPS hedge on UnixSocketEmbeddingProvider and retries OSError."""
-    rs = _load_recall_server_isolated(monkeypatch)
+    rs = load_recall_server()
     calls: list[str] = []
 
     class _FlakySocketBackend:
@@ -530,7 +491,7 @@ def test_tier1_f12_host_agents_includes_claude_codex_antigravity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tier 1 (F12): recall_server.HOST_AGENTS includes claude, codex, and antigravity."""
-    rs = _load_recall_server_isolated(monkeypatch)
+    rs = load_recall_server()
     assert {"claude", "codex", "antigravity"}.issubset(rs.HOST_AGENTS)
 
 
@@ -560,15 +521,7 @@ def test_tier1_f12_shared_warm_recall_sock_serves_all_three_hosts(
         res = facade.engine.retrieve(query, tenant_id=tenant)
         return {"hits": [{"id": h.id, "text": h.text} for h in res.hits], "agent_id": agent_id, "tool": tool}
 
-    runtime_stub = SimpleNamespace(
-        AGENT="codex",
-        ROOT=tmp_path,
-        STATE=short_socket_path.parent,
-        configure_retrieval=lambda facade: None,
-        invoke=real_invoke,
-        open_facade=None,
-    )
-    rs = _load_recall_server_isolated(monkeypatch, runtime_module=runtime_stub)
+    rs = load_recall_server(root=tmp_path, state=short_socket_path.parent, invoke=real_invoke)
 
     srv = rs.Server(str(short_socket_path), rs.Handler)
     srv.facade = SimpleNamespace(engine=engine)
@@ -643,15 +596,7 @@ def test_tier1_f12_codex_user_prompt_succeeds_over_recall_sock(
             delivery_envelope=arguments.get("delivery_envelope"),
         )
 
-    runtime_stub = SimpleNamespace(
-        AGENT="codex",
-        ROOT=tmp_path,
-        STATE=short_socket_path.parent,
-        configure_retrieval=lambda fac: None,
-        invoke=_invoke,
-        open_facade=None,
-    )
-    rs = _load_recall_server_isolated(monkeypatch, runtime_module=runtime_stub)
+    rs = load_recall_server(root=tmp_path, state=short_socket_path.parent, invoke=_invoke)
 
     srv = rs.Server(str(short_socket_path), rs.Handler)
     srv.facade = facade
@@ -699,7 +644,7 @@ def test_tier1_f12_mnemosyne_host_agents_env_widens_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tier 1 (F12): MNEMOSYNE_HOST_AGENTS widens HOST_AGENTS while keeping default hosts intact."""
-    rs = _load_recall_server_isolated(monkeypatch, extra_agents="zed, cursor , ")
+    rs = load_recall_server(extra_agents="zed, cursor , ")
     assert {"claude", "codex", "antigravity", "zed", "cursor"}.issubset(rs.HOST_AGENTS)
 
 
@@ -743,7 +688,7 @@ def test_tier2_f12_unknown_or_empty_agent_id_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tier 2 (F12): Unknown or empty agent_id is rejected with PermissionError and no query echo."""
-    rs = _load_recall_server_isolated(monkeypatch)
+    rs = load_recall_server()
     rs_default = rs
     srv = rs_default.Server(str(short_socket_path), rs_default.Handler)
     srv.facade = SimpleNamespace(engine=SimpleNamespace(adapters=SimpleNamespace()))
@@ -785,7 +730,7 @@ def test_tier2_f12_codex_user_prompt_rejected_for_non_codex_hosts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tier 2 (F12): codex_user_prompt rejects non-codex host agents with PermissionError."""
-    rs = _load_recall_server_isolated(monkeypatch)
+    rs = load_recall_server()
     srv = rs.Server(str(short_socket_path), rs.Handler)
     srv.facade = SimpleNamespace(engine=SimpleNamespace(adapters=SimpleNamespace()))
     srv.lock = threading.Lock()
@@ -816,7 +761,7 @@ def test_tier2_f12_non_read_tools_rejected_on_recall_sock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tier 2 (F12): Write/mutating/unknown tools are rejected with PermissionError on recall.sock."""
-    rs = _load_recall_server_isolated(monkeypatch)
+    rs = load_recall_server()
     srv = rs.Server(str(short_socket_path), rs.Handler)
     srv.facade = SimpleNamespace(engine=SimpleNamespace(adapters=SimpleNamespace()))
     srv.lock = threading.Lock()
@@ -841,7 +786,13 @@ def test_tier2_f12_malformed_missing_tool_and_oversized_payload_handled_safely(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tier 2 (F12): Malformed JSON, missing tool, and oversized payloads return error without killing server."""
-    rs = _load_recall_server_isolated(monkeypatch)
+    calls = []
+
+    def echo(facade, tool, arguments, session_id, agent_id):
+        calls.append((agent_id, tool, arguments))
+        return {"query": arguments["query"]}
+
+    rs = load_recall_server(invoke=echo)
     srv = rs.Server(str(short_socket_path), rs.Handler)
     srv.facade = SimpleNamespace(engine=SimpleNamespace(adapters=SimpleNamespace()))
     srv.lock = threading.Lock()
@@ -865,7 +816,8 @@ def test_tier2_f12_malformed_missing_tool_and_oversized_payload_handled_safely(
 
         # Verify server loop survived all invalid inputs.
         ok = _unix_rpc(short_socket_path, {"tool": "search", "arguments": {"query": "ok"}, "agent_id": "antigravity"})
-        assert ok["result"]["ok"] is True
+        assert ok["result"] == {"query": "ok"}
+        assert calls == [("antigravity", "search", {"query": "ok"})]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1431,7 +1383,7 @@ def test_tier2_f13_malformed_host_config_fails_without_corrupting_siblings(
             antigravity_config=missing_ag,
         )
     assert corrupt_claude.read_text(encoding="utf-8") == "{corrupt json"
-    assert isinstance(tomllib.loads(codex_toml.read_text(encoding="utf-8")), dict)
+    assert codex_toml.read_bytes() == original_toml.encode()
     assert not missing_ag.exists()
 
 
@@ -1475,15 +1427,7 @@ def test_tier3_r4_f11_f12_multi_host_recall_sock_backed_by_live_embedding_sock(
             res = fac.engine.retrieve(str(arguments.get("query", "")), tenant_id="personal")
             return {"agent_id": agent_id, "hits": [h.id for h in res.hits]}
 
-        rt_stub = SimpleNamespace(
-            AGENT="codex",
-            ROOT=tmp_path,
-            STATE=short_socket_dir,
-            configure_retrieval=lambda fac: None,
-            invoke=invoke_search,
-            open_facade=None,
-        )
-        rs = _load_recall_server_isolated(monkeypatch, runtime_module=rt_stub)
+        rs = load_recall_server(root=tmp_path, state=short_socket_dir, invoke=invoke_search)
         rec_server = rs.Server(str(recall_sock), rs.Handler)
         rec_server.facade = SimpleNamespace(engine=engine)
         rec_server.lock = threading.Lock()

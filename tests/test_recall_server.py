@@ -1,34 +1,16 @@
 """Recall server provider wrappers: hedged query embedding."""
-import importlib.util
-import sys
 import time
-import types
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
-SERVER = Path(__file__).resolve().parents[1] / "integrations/codex/recall_server.py"
+from tests.recall_host import load_recall_server, load_script
 
 
 @pytest.fixture(scope="module")
-def server():
-    # The deployed runtime.py is not importable in tests; the wrappers do not use it.
-    stub = types.ModuleType("runtime")
-    stub.AGENT, stub.ROOT, stub.STATE = "codex", Path("/nonexistent"), Path("/nonexistent")
-    stub.configure_retrieval = stub.invoke = stub.open_facade = None
-    saved = sys.modules.get("runtime")
-    sys.modules["runtime"] = stub
-    try:
-        spec = importlib.util.spec_from_file_location("recall_server_under_test", SERVER)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        yield module
-    finally:
-        if saved is None:
-            sys.modules.pop("runtime", None)
-        else:
-            sys.modules["runtime"] = saved
+def server(tmp_path_factory):
+    return load_recall_server(root=tmp_path_factory.mktemp("host"), state=tmp_path_factory.mktemp("state"))
 
 
 @dataclass(frozen=True)
@@ -80,7 +62,7 @@ def test_deadline_sets_attempt_timeout(server):
 
 
 def test_host_agents_and_watched_files(server):
-    assert {"claude", "codex", "antigravity"}.issubset(server.HOST_AGENTS)
+    assert {"claude", "claude-desktop", "codex", "antigravity", "gemini-cli", "grokbot"}.issubset(server.HOST_AGENTS)
     watched_names = {path.name for path in server.WATCHED}
     assert "retrieval_config.py" in watched_names
     assert "runtime.py" in watched_names
@@ -153,7 +135,8 @@ def test_recall_server_handler_admits_antigravity_and_rejects_unknown(server, mo
                     client.sendall((json.dumps(payload) + "\n").encode())
                     return json.loads(client.makefile("rb").readline())
 
-            for agent in ("claude", "codex", "antigravity"):
+            agents = ("claude", "claude-desktop", "codex", "antigravity", "gemini-cli", "grokbot")
+            for agent in agents:
                 resp = rpc({"tool": "prepare_context", "arguments": {}, "session_id": f"s-{agent}", "agent_id": agent})
                 assert resp == {"result": {"ok": True, "agent_id": agent}, "mode": "provider"}
 
@@ -167,11 +150,7 @@ def test_recall_server_handler_admits_antigravity_and_rejects_unknown(server, mo
             srv.shutdown()
             srv.server_close()
 
-    assert seen_agents == [
-        ("prepare_context", "claude", "s-claude"),
-        ("prepare_context", "codex", "s-codex"),
-        ("prepare_context", "antigravity", "s-antigravity"),
-    ]
+    assert seen_agents == [("prepare_context", agent, f"s-{agent}") for agent in agents]
 
 
 def test_runtime_template_preserves_antigravity_and_normalizes_local_unix(tmp_path, monkeypatch):
@@ -186,10 +165,7 @@ def test_runtime_template_preserves_antigravity_and_normalizes_local_unix(tmp_pa
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("MNEMOSYNE_USER", "jake")  # the runtime has no default owner
 
-    rt_path = Path(__file__).resolve().parents[1] / "integrations/codex/runtime_template.py"
-    spec = importlib.util.spec_from_file_location("runtime_template_under_test", rt_path)
-    rt = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(rt)
+    rt = load_script("runtime_template_under_test", "runtime_template.py")
 
     # _normalize_embedding_env turns 'local_unix' into 'local' so retrieval_adapters_from_env never crashes.
     monkeypatch.setenv("MNEMOSYNE_EMBEDDING_PROVIDER", "local_unix")
@@ -199,10 +175,11 @@ def test_runtime_template_preserves_antigravity_and_normalizes_local_unix(tmp_pa
     adapters = retrieval_adapters_from_env()
     assert adapters.embedding.dims > 0
 
-    # _warm_socket_read preserves 'antigravity', 'claude', 'codex' and defaults unknown to 'codex'.
+    # A client outside the warm server's allowlist must keep its own identity on the cold path.
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mn-wt-") as tmp_dir:
         sock = Path(tmp_dir) / "recall.sock"
         received = []
+        agents = ["antigravity", "claude-desktop", "gemini-cli", "grokbot", "hermes"]
         ready = threading.Event()
 
         def serve_once():
@@ -210,7 +187,7 @@ def test_runtime_template_preserves_antigravity_and_normalizes_local_unix(tmp_pa
                 listener.bind(str(sock))
                 listener.listen(4)
                 ready.set()
-                for _ in range(3):
+                for _ in agents:
                     conn, _ = listener.accept()
                     with conn:
                         line = conn.makefile("rb").readline()
@@ -223,20 +200,15 @@ def test_runtime_template_preserves_antigravity_and_normalizes_local_unix(tmp_pa
         monkeypatch.setattr(rt, "WARM_SOCKET", sock)
         monkeypatch.delenv("MNEMOSYNE_LOCAL_RECALL", raising=False)
         monkeypatch.delenv("MNEMOSYNE_HOST_AGENTS", raising=False)
-        monkeypatch.setattr(rt, "AGENT", "antigravity")
-        res1 = rt._warm_socket_read("prepare_context", {"query": "hi"}, "s1")
         monkeypatch.setattr(rt, "AGENT", "unknown-agent")
-        res2 = rt._warm_socket_read("prepare_context", {"query": "hi"}, "s2")
+        unknown = rt._warm_socket_read("prepare_context", {"query": "hi"}, "unknown")
+        assert unknown is None
         monkeypatch.setenv("MNEMOSYNE_HOST_AGENTS", "hermes,cursor")
-        monkeypatch.setattr(rt, "AGENT", "hermes")
-        res3 = rt._warm_socket_read("prepare_context", {"query": "hi"}, "s3")
+        for agent in agents:
+            monkeypatch.setattr(rt, "AGENT", agent)
+            assert rt._warm_socket_read("prepare_context", {"query": "hi"}, agent)["ok"]
         thread.join(timeout=2.0)
-        assert res1 and res1["ok"] is True
-        assert res2 and res2["ok"] is True
-        assert res3 and res3["ok"] is True
-        assert received[0]["agent_id"] == "antigravity"
-        assert received[1]["agent_id"] == "codex"
-        assert received[2]["agent_id"] == "hermes"
+        assert [r["agent_id"] for r in received] == agents
 
 
 def test_recall_server_concurrent_burst_no_connection_refused(server, monkeypatch):

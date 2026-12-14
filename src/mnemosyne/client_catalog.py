@@ -73,6 +73,12 @@ _HOSTED = {
         "Pro supports reads. Writing requires an eligible Business, Enterprise or Edu workspace with writes enabled.",
     ),
     "claude-web": ("Claude web", _CLAUDE_CONNECTORS, _CLAUDE_SETUP),
+    "grokbot": (
+        "Grok Bot", "https://docs.grok.com/grok-bot/computer-and-apps",
+        "Open Connect apps and add a custom connector. Choose Remote HTTPS, name it Mnemosyne, "
+        "enter the hosted MCP URL and sign in with OAuth. Use the same memory account on each client. "
+        "A command connector runs on the bot's cloud computer and cannot open a database on your Mac.",
+    ),
     "claude-desktop": ("Claude Desktop remote connectors", _CLAUDE_CONNECTORS, _CLAUDE_SETUP),
     "gemini": (
         "Gemini Apps", "https://support.google.com/gemini/answer/17209137",

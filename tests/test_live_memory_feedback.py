@@ -1,4 +1,5 @@
 """Focused host checks: real observations, current code, and no invented credit."""
+from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
@@ -141,11 +142,16 @@ def test_mutation_timeout_is_never_retried_or_reported_as_success(monkeypatch):
     assert len(calls) == 1
 
 
-def test_installed_release_is_a_separate_snapshot_and_bad_wheel_cannot_replace_it(tmp_path):
+def _installer():
     path = Path(__file__).parents[1] / 'integrations/codex/install.py'
     spec = importlib.util.spec_from_file_location('release_installer_test', path)
     installer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(installer)
+    return installer
+
+
+def test_installed_release_is_a_separate_snapshot_and_bad_wheel_cannot_replace_it(tmp_path):
+    installer = _installer()
     destination = tmp_path / 'codex'
     destination.mkdir()
     wheel = tmp_path / 'package.whl'
@@ -254,3 +260,92 @@ def test_maintenance_reads_normal_captured_sources_under_unchanged_policy(tmp_pa
 def test_local_workspace_uri_is_normalized_without_accepting_remote_paths(value, expected):
     from mnemosyne.local_paths import normalize_workspace
     assert normalize_workspace(value) == expected
+
+
+def test_incompatible_native_wheel_preserves_the_active_installation(tmp_path):
+    installer = _installer()
+    dest = tmp_path / 'codex'
+    dest.mkdir()
+    (dest / 'reader.json').write_text('{}')
+    (dest / 'retrieval_config.py').write_text('')
+    (dest / 'runtime.py').write_text('# previous host')
+    wheel, broken = tmp_path / 'memory.whl', tmp_path / 'native.whl'
+    with zipfile.ZipFile(wheel, 'w') as archive:
+        archive.writestr('mnemosyne/__init__.py', 'VERSION = 1')
+    with zipfile.ZipFile(broken, 'w') as archive:
+        archive.writestr('mnemosyne_native/__init__.py', 'from .missing import kernel')
+    installer.install_release(dest, wheel)
+    original = (dest / 'active-release.json').read_bytes()
+    with pytest.raises(ValueError, match='native wheel'):
+        installer.install(dest, tmp_path / 'backup', user='alice', wheel=wheel, native_wheel=broken)
+    assert (dest / 'active-release.json').read_bytes() == original
+    assert (dest / 'runtime.py').read_text() == '# previous host'
+    assert not (dest / 'owner.json').exists()
+
+
+def test_native_release_pins_the_actual_kernel_beside_the_python_package(tmp_path):
+    native = pytest.importorskip('mnemosyne_native')
+    installer = _installer()
+    dest = tmp_path / 'codex'
+    dest.mkdir()
+    wheel, rust = tmp_path / 'memory.whl', tmp_path / 'native.whl'
+    with zipfile.ZipFile(wheel, 'w') as archive:
+        archive.writestr('mnemosyne/__init__.py', 'VERSION = 1')
+    with zipfile.ZipFile(rust, 'w') as archive:
+        for file in Path(native.__file__).parent.iterdir():
+            if file.suffix in {'.py', '.so', '.pyd'}:
+                archive.write(file, f'mnemosyne_native/{file.name}')
+    plain = installer.install_release(dest, wheel)
+    paired = installer.install_release(dest, wheel, native_wheel=rust)
+    assert paired['path'] != plain['path']
+    assert paired['native_wheel_sha256'] == sha256(rust.read_bytes()).hexdigest()
+    assert json.loads((dest / 'active-release.json').read_text()) == paired
+    binary = Path(native.mnemosyne_native.__file__)
+    assert (Path(paired['path']) / 'mnemosyne_native' / binary.name).read_bytes() == binary.read_bytes()
+    assert installer.install_release(dest, wheel) == plain
+    (Path(paired["path"]) / "mnemosyne_native" / binary.name).unlink()
+    with pytest.raises(ValueError, match="incomplete|changed"):
+        installer.install_release(dest, wheel, native_wheel=rust)
+    assert json.loads((dest / "active-release.json").read_text()) == plain
+
+
+def test_simultaneous_first_session_never_reads_unwritten_key(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    runtime = _runtime()
+    runtime.ROOT = tmp_path
+    (tmp_path / 'codex').mkdir()
+    started, proceed = threading.Event(), threading.Event()
+    generate = runtime.secrets.token_hex
+
+    def slow_first_key(size):
+        if not started.is_set():
+            started.set()
+            assert proceed.wait(5)
+        return generate(size)
+
+    monkeypatch.setattr(runtime.secrets, 'token_hex', slow_first_key)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(runtime.secret)
+        assert started.wait(5)
+        try:
+            other = pool.submit(runtime.secret)
+            path = tmp_path / 'codex/session-secret'
+            if path.exists():
+                assert path.read_bytes()
+        finally:
+            proceed.set()
+        assert first.result() == other.result() == runtime.secret()
+        assert len(first.result()) == 64
+
+
+def test_empty_session_key_stops_instead_of_signing_or_replacing_it(tmp_path):
+    runtime = _runtime()
+    runtime.ROOT = tmp_path
+    (tmp_path / 'codex').mkdir()
+    key = tmp_path / 'codex/session-secret'
+    key.write_bytes(b'')
+    with pytest.raises(ValueError, match='empty'):
+        runtime.secret()
+    assert key.read_bytes() == b''

@@ -6,17 +6,31 @@ name avoids shadowing runtime fixtures when running isolated integration checks.
 Credentials and model configuration remain in the destination's `reader.json`
 and `retrieval_config.py`, outside the repository.
 
-Update a configured installation with:
+## Upgrade an existing local host
+
+Back up the store and pause its maintenance job. Build the Python wheel from the
+revision you intend to run. For native acceleration, build the Rust wheel from
+the same checkout for the host's Python and platform. Supply both paths to the
+installer with a new backup directory.
 
 ```sh
-.venv/bin/python integrations/codex/install.py --backup /private/path/to/new-backup
+.venv/bin/python integrations/codex/install.py \
+  --backup "$HOME/.local/share/mnemosyne/backups/host-$(date +%Y%m%d-%H%M%S)" \
+  --embedding-mode keep --wheel "$PYTHON_WHEEL" --native-wheel "$NATIVE_WHEEL"
 ```
 
+Set `PYTHON_WHEEL` and `NATIVE_WHEEL` to the built files first. Omit
+`--native-wheel` for a Python snapshot. Omitting both wheel arguments refreshes
+scripts and keeps the current package selection. The installer checks the native
+import in isolation and records both hashes in `active-release.json`. The
+script backup contains the previous selector. Keep its referenced release
+directory for rollback. Back up data separately before migrating the store.
+
 The installer records the memory owner in `owner.json` (mode 0600), which the
-runtime, recall server and hooks read; `MNEMOSYNE_USER` and `MNEMOSYNE_TENANT`
+runtime, recall server and hooks read. `MNEMOSYNE_USER` and `MNEMOSYNE_TENANT`
 override it. On an update it keeps the installed owner or takes the store's
-single owner. Pass `--user <id>` for a new host or a store with several owners;
-there is no default owner. For a new machine, prefer `mneme profile connect
+single owner. Pass `--user <id>` for a new host or a store with several owners.
+There is no default owner. For a new machine, prefer `mneme profile connect
 claude-code --hooks` and `mneme profile connect codex --hooks`, which need none
 of this host's configuration.
 
@@ -25,12 +39,30 @@ backup directory. Stop the maintenance LaunchAgent during deployment and start
 it afterward. Existing stdio processes must reconnect to load package changes.
 The hook command stays unchanged, so existing command trust entries are retained.
 The installer also updates the CLI adapter, which selects the same installed
-package snapshot as MCP and the worker rather than importing a changing checkout.
+package snapshot as MCP and the worker.
+
+## Share the warm reader
+
+Give each local client its own `MNEMOSYNE_AGENT_ID` in the server environment.
+The shared socket accepts `codex`, `claude`, `claude-desktop`, `gemini-cli`,
+`antigravity` and `grokbot`. Add other trusted local labels to the comma-separated
+`MNEMOSYNE_HOST_AGENTS` in both the server and client environments. Unlisted
+clients keep their identity and use a separate process. Each client still
+needs access to the same local runtime. A [Grok Bot command connector](https://docs.grok.com/grok-bot/mcp)
+runs on the bot's cloud computer, outside this Mac.
+
+With local embeddings, `--update-host-configs` refreshes existing Codex, Claude
+Code, Claude Desktop, Gemini CLI and Antigravity settings on macOS. It leaves
+hosted entries, explicit agent labels and unrelated settings intact. Check
+the installer manifest for changed paths. See [shared profiles](../../docs/shared-profiles.md)
+to connect a new client.
+
+## Prompt handling
 
 `hook.py` runs lifecycle handling in a bounded child process. Prompt recall gets
 8 seconds, followed by a 5-second local-only attempt if needed. Local fallback
 uses the same custody checks and does not mix replacement vectors into the
-persistent embedding index. Fresh MCP `prepare_context`, `search` and `deep_search` calls use the same provider/local deadlines. Session state uses short per-session locks; storage
+persistent embedding index. Fresh MCP `prepare_context`, `search` and `deep_search` calls use the same provider/local deadlines. Session state uses short per-session locks. Storage
 transactions protect memory writes. No provider call holds the global host lock.
 
 Foreground retrieval scores retained vectors instead of embedding every missing

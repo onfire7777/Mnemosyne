@@ -1,4 +1,4 @@
-"""Warm read-only recall server for local hosts (Claude Code, Codex, Antigravity hooks).
+"""Warm read-only recall server for local hosts.
 
 Each `runtime.py call` read starts a cold process whose caches are rebuilt on
 every prompt (~6 s). This process keeps one facade open, so a recall costs only
@@ -10,8 +10,7 @@ It exits after replying once the deployed runtime or release changes, so launchd
 restarts it on the new code. Requests are served one at a time; clients set
 their own deadlines and fall back to the cold path when the socket is absent.
 
-Protocol: one JSON line {"tool", "arguments", "session_id", optional "agent_id" (a local host:
-codex, claude, or antigravity), "embed_deadline" and "budget_seconds" (the client's wait)} in, one JSON line out:
+Protocol: one JSON line {"tool", "arguments", "session_id", optional "agent_id" (a registered local host), "embed_deadline" and "budget_seconds" (the client's wait)} in, one JSON line out:
 {"result": ..., "mode": "provider"|"local"} or {"error": "<exception type>"}.
 """
 
@@ -64,13 +63,7 @@ EMBED_TIMEOUT = float(os.environ.get('MNEMOSYNE_RECALL_EMBED_TIMEOUT', _DEFAULT_
 EMBED_HEDGE_AFTER = float(os.environ.get('MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER', _DEFAULT_EMBED_HEDGE_AFTER))
 READ_TOOLS = {'prepare_context', 'search', 'deep_search'}
 CODEX_PROMPT_TOOL = 'codex_user_prompt'
-_DEFAULT_HOST_AGENTS = {'claude', 'codex', 'antigravity'}
-_EXTRA_HOST_AGENTS = {
-    item.strip()
-    for item in os.environ.get('MNEMOSYNE_HOST_AGENTS', '').split(',')
-    if item.strip()
-}
-HOST_AGENTS = _DEFAULT_HOST_AGENTS | _EXTRA_HOST_AGENTS
+HOST_AGENTS = _runtime.warm_recall_agents()
 MAX_EMBED_DEADLINE = 8.0
 # Below this much of the client's budget, answer by the cheap local recall instead.
 LOCAL_FLOOR = float(os.environ.get('MNEMOSYNE_RECALL_LOCAL_FLOOR', '3.5'))
